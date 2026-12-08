@@ -1,0 +1,13 @@
+build/
+models/
+runtime/dsp_out/
+__pycache__/
+*.o
+*.so
+*.pyc
+*.gguf
+*.safetensors
+*.bin
+*.wav
+.env
+.DS_Store

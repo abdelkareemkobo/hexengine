@@ -1,0 +1,112 @@
+/* Standalone FastRPC IDL for hexengine direct Hexagon v81 NPU kernels (zero llama.cpp). */
+
+#ifndef HEXRT_DSP_IDL
+#define HEXRT_DSP_IDL
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+struct hexrt_dsp_moe_expert_f16 {
+    uint32 m_rows;
+    uint32 n_cols;
+    uint32 k_cols;
+    uint32 a_off_bytes;
+    uint32 b_off_bytes;
+    uint32 c_off_bytes;
+};
+
+interface hexrt_dsp : remote_handle64 {
+    AEEResult hvx_add_i32(
+        in sequence<int32> a,
+        in sequence<int32> b,
+        rout sequence<int32> c,
+        rout uint64 pcycles,
+        rout uint64 usec
+    );
+
+    AEEResult hvx_gemv_i8(
+        in sequence<int8> w,
+        in sequence<int8> x,
+        rout sequence<int32> y,
+        in uint32 n_rows,
+        in uint32 k_cols,
+        rout uint64 pcycles,
+        rout uint64 usec
+    );
+
+    AEEResult hmx_gemm_f16(
+        in sequence<uint16> a,
+        in sequence<uint16> b,
+        rout sequence<uint16> c,
+        in uint32 m,
+        in uint32 n,
+        in uint32 k,
+        in uint32 repeats,
+        in uint32 use_dma64,
+        rout uint64 pcycles,
+        rout uint64 qtimer_ticks
+    );
+
+    AEEResult hmx_moe_batch_f16(
+        in sequence<uint16> a,
+        in sequence<uint16> b,
+        rout sequence<uint16> c,
+        in sequence<hexrt_dsp_moe_expert_f16> experts,
+        rout uint64 pcycles,
+        rout uint64 qtimer_ticks
+    );
+
+    /* Exact u8 x s8 -> int32 HMX GEMM; layouts in hexrt.h. */
+    AEEResult hmx_gemm_i8(
+        in sequence<uint8> a,
+        in sequence<int8> b,
+        rout sequence<int32> c,
+        in uint32 m,
+        in uint32 n,
+        in uint32 k,
+        in uint32 repeats,
+        in uint32 use_dma64,
+        rout uint64 pcycles,
+        rout uint64 qtimer_ticks
+    );
+
+    /* Bring-up probe: one INT8 HMX tile sequence on raw VTCM bytes. */
+    AEEResult hmx_i8_probe(
+        in sequence<uint8> act,
+        in sequence<uint8> wt,
+        in sequence<uint32> bias,
+        in sequence<uint32> cvt_ctrl,
+        rout sequence<uint8> result,
+        in uint32 mode,
+        in uint32 act_range,
+        in uint32 wt_range,
+        in uint32 out_range
+    );
+
+    AEEResult hmx_ring_run(
+        in int32 ctrl_fd,
+        in uint32 ctrl_bytes,
+        in int32 weights_fd,
+        in uint32 weights_bytes,
+        in int32 workspace_fd,
+        in uint32 workspace_bytes
+    );
+
+    /* Isolated VTCM experiment. Input sequences supply a repeating K32 tile seed. */
+    AEEResult hmx_v81_probe(
+        in sequence<uint8> a,
+        in sequence<uint8> b,
+        in sequence<uint32> bias,
+        in uint32 mode,
+        in uint32 k_tiles,
+        in uint32 repeats,
+        in uint32 convert,
+        rout sequence<uint8> result,
+        rout uint64 pcycles,
+        rout uint64 qtimer_ticks,
+        rout uint32 hmx_hz,
+        rout int32 hmx_clock_status
+    );
+};
+
+#endif /* HEXRT_DSP_IDL */
