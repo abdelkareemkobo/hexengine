@@ -21,6 +21,80 @@
 
 #include "dsp/hexrt_hmx_ring.h"
 
+#include <sched.h>
+#include <time.h>
+
+static _Atomic int g_hexrt_power_mode = HEXRT_POWER_BURST;
+
+int32_t hexrt_set_power_mode(hexrt_power_mode_t mode) {
+    if ((int)mode < 0 || (int)mode >= HEXRT_POWER_MODE_COUNT) return -1;
+    atomic_store_explicit(&g_hexrt_power_mode, (int)mode, memory_order_release);
+    return 0;
+}
+
+hexrt_power_mode_t hexrt_get_power_mode(void) {
+    return (hexrt_power_mode_t)atomic_load_explicit(&g_hexrt_power_mode, memory_order_acquire);
+}
+
+const char *hexrt_power_mode_name(hexrt_power_mode_t mode) {
+    static const char *names[HEXRT_POWER_MODE_COUNT] = {
+        "low_power_saver", "power_saver", "high_power_saver", "low_balanced",
+        "balanced", "high_performance", "sustained_high_performance", "burst"
+    };
+    if ((int)mode < 0 || (int)mode >= HEXRT_POWER_MODE_COUNT) return "unknown";
+    return names[(int)mode];
+}
+
+int32_t hexrt_parse_power_mode(const char *name, hexrt_power_mode_t *out) {
+    if (!name || !out) return -1;
+    for (int i = 0; i < HEXRT_POWER_MODE_COUNT; ++i) {
+        if (strcmp(name, hexrt_power_mode_name((hexrt_power_mode_t)i)) == 0) {
+            *out = (hexrt_power_mode_t)i;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int cmp_arena_desc(const void *a, const void *b) {
+    const hexrt_arena_item_t *ia = (const hexrt_arena_item_t *)a;
+    const hexrt_arena_item_t *ib = (const hexrt_arena_item_t *)b;
+    if (ia->size != ib->size) return (ib->size > ia->size) ? 1 : -1;
+    return (ia->id > ib->id) - (ia->id < ib->id);
+}
+
+uint64_t hexrt_arena_plan_largest_first(hexrt_arena_item_t *items, size_t count, uint64_t align) {
+    if (!items || count == 0) return 0;
+    if (align < 64) align = 64;
+    qsort(items, count, sizeof(*items), cmp_arena_desc);
+    uint64_t off = 0;
+    for (size_t i = 0; i < count; ++i) {
+        off = (off + align - 1) & ~(align - 1);
+        items[i].offset = off;
+        off += items[i].size;
+    }
+    return (off + align - 1) & ~(align - 1);
+}
+
+void hexrt_fwht_b32_f32(float *data, size_t n) {
+    if (!data || (n & 31U) != 0) return;
+    const float inv_sqrt32 = 0.17677669529663688f; /* 1 / sqrt(32) */
+    for (size_t base = 0; base < n; base += 32) {
+        float *x = data + base;
+        for (size_t len = 1; len < 32; len <<= 1) {
+            for (size_t i = 0; i < 32; i += (len << 1)) {
+                for (size_t j = 0; j < len; ++j) {
+                    float a = x[i + j];
+                    float b = x[i + j + len];
+                    x[i + j] = a + b;
+                    x[i + j + len] = a - b;
+                }
+            }
+        }
+        for (size_t i = 0; i < 32; ++i) x[i] *= inv_sqrt32;
+    }
+}
+
 #ifndef HEXRT_CPU_ONLY
 #include "fastrpc/remote.h"
 #include "fastrpc/rpcmem.h"
@@ -1270,7 +1344,19 @@ int32_t hexrt_npu_hmx_ring_wait_clocked(hexrt_hmx_ring_t *ring, hexrt_npu_ring_t
             status = -ETIMEDOUT;
             break;
         }
-        __asm__ volatile("yield");
+        hexrt_power_mode_t pm = hexrt_get_power_mode();
+        if (pm == HEXRT_POWER_BURST) {
+            __asm__ volatile("yield");
+        } else if (pm >= HEXRT_POWER_HIGH_PERFORMANCE) {
+            if (polls < 256U) __asm__ volatile("yield");
+            else sched_yield();
+        } else if (pm >= HEXRT_POWER_LOW_BALANCED) {
+            if (polls < 32U) __asm__ volatile("yield");
+            else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
+        } else {
+            struct timespec ts = {0, 200000};
+            nanosleep(&ts, NULL);
+        }
     }
     ring->pending = false;
     result.host_wall_ms = now_ms() - ring->submitted_ms;
@@ -1892,7 +1978,18 @@ int32_t hexrt_npu_hmx_moe_batch_f16(hexrt_npu_moe_batch_f16_t *req) {
     req->dsp_qtimer_ticks = qtimer_ticks;
     return req->status = rc;
 }
+
+int32_t hexrt_npu_release_session(void) {
+    release_npu_session();
+    return 0;
+}
+
+int32_t hexrt_npu_reacquire_session(void) {
+    return ensure_npu_session();
+}
 #else /* HEXRT_CPU_ONLY */
+int32_t hexrt_npu_release_session(void) { return 0; }
+int32_t hexrt_npu_reacquire_session(void) { return -1; }
 void *hexrt_rpcmem_alloc(uint64_t bytes) { (void)bytes; return NULL; }
 void hexrt_rpcmem_free(void *ptr) { (void)ptr; }
 int32_t hexrt_npu_open(uint64_t *handle) { if (handle) *handle = 0; return -1; }

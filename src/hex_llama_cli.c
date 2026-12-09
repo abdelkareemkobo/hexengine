@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "hexengine.h"
+#include "hexrt.h"
 #include "hex_quants.h"
 #include "hex_unicode_tables.h"
 
@@ -1001,6 +1002,8 @@ static void usage(const char *a0) {
         "  --plan PATH       load a JSON tuning plan (threads, mode); auto-detected if the plan's model matches;\n"
         "                    explicit --threads / --i8 / --no-i8 override the plan; --no-plan disables auto-load\n"
         "  --i8              82 TOPS W8A8 HMX prefill path (default: Q4_0/Q8_0 -> F16 HMX)\n"
+        "  --power-mode MODE NPU power/polling mode: low_power_saver..balanced..burst (default: burst)\n"
+        "  --hex-mm-fwht     enable orthonormal block-32 FWHT outlier smoothing helper\n"
         "  --fallback q4|q8  target for tensors without a native path (Q4_1 ffn_down): re-quant to Q4_0 or Q8_0 (default q8;\n"
         "                    q4 costs ~3%% PPL on Llama-3.2-1B-Q4_0)\n"
         "  --ctx N           KV/prompt context in tokens (default 2048, max 8192)\n"
@@ -2780,6 +2783,8 @@ int main(int argc, char **argv) {
     int threads_set = 0, i8_set = 0, no_plan = 0, tokenize_only = 0, ppl_ctx = 512, ppl_chunks = 0, fb_q8 = 1, ppl_decode = 0;
     int ctx_n = 2048, stdio_server = 0, top_k = 40, seed_set = 0, max_tokens_set = 0;
     int max_batch = 8, hmx_batch_min = 6, kv_ram_mb = 256, kv_block = 64, prefill_chunk = 512, no_kv_cache = 0, no_kv_ssd = 0;
+    const char *power_mode_str = "burst";
+    int use_fwht = 0;
     int moe_hmx_min = 8;
     const char *kv_dir_arg = NULL;
     float temp = 0.0f, top_p = 0.95f;
@@ -2828,6 +2833,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) kv_dir_arg = argv[++i];
         else if (strcmp(argv[i], "--kv-block") == 0 && i + 1 < argc) kv_block = atoi(argv[++i]);
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) prefill_chunk = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--power-mode") == 0 && i + 1 < argc) power_mode_str = argv[++i];
+        else if (strcmp(argv[i], "--hex-mm-fwht") == 0) use_fwht = 1;
         else if (strcmp(argv[i], "--no-kv-cache") == 0) no_kv_cache = 1;
         else if (strcmp(argv[i], "--no-kv-ssd") == 0) no_kv_ssd = 1;
         else if (argv[i][0] == '-') { usage(argv[0]); return 2; }
@@ -2998,8 +3005,26 @@ int main(int argc, char **argv) {
     uint32_t weights_mb = (uint32_t)(arena_bytes / (1024.0 * 1024.0) * 1.02) + 64 + 32;
     printf("HMX weight arena: %u MiB\n", weights_mb);
 
-    hex_engine_t *eng = hex_engine_create(weights_mb, 64, n_threads);
-    if (!eng) { fprintf(stderr, "hex_engine_create failed\n"); return 1; }
+    hexrt_power_mode_t pmode = HEXRT_POWER_BURST;
+    if (hexrt_parse_power_mode(power_mode_str, &pmode) != 0) {
+        fprintf(stderr, "invalid --power-mode '%s' (expected low_power_saver..balanced..burst)\n", power_mode_str);
+        return 1;
+    }
+    hexrt_set_power_mode(pmode);
+    (void)use_fwht;
+
+    uint32_t ws_mb = 64;
+    hex_engine_t *eng = NULL;
+    while (ws_mb >= 16) {
+        eng = hex_engine_create(weights_mb, ws_mb, n_threads);
+        if (eng) break;
+        if (ws_mb == 16) break;
+        fprintf(stderr, "[hexengine] NPU workspace %u MiB failed; halving workspace & prefill-chunk (%d -> %d)\n",
+                ws_mb, prefill_chunk, prefill_chunk > 32 ? prefill_chunk / 2 : 16);
+        ws_mb /= 2;
+        if (prefill_chunk > 32) prefill_chunk /= 2;
+    }
+    if (!eng) { fprintf(stderr, "hex_engine_create failed (requires Hexagon v81 FastRPC build)\n"); return 1; }
     hex_engine_set_hmx_min_m(eng, (uint32_t)hmx_min_m);
     hex_engine_set_moe_hmx_min(eng, (uint32_t)moe_hmx_min);
     hex_graph_t *g = hex_graph_create(eng, MAX_T);

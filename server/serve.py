@@ -174,6 +174,8 @@ class WorkerProc:
         self.model_id = os.path.basename(model_path)[:-5]
         cmd = _wrap_npu_cmd([os.path.join(BUILD_DIR, "hex_llama_cli"), model_path,
                "--stdio-server", "--ctx", str(a.ctx)], getattr(a, "cores", None))
+        if getattr(a, "power_mode", None):
+            cmd += ["--power-mode", a.power_mode]
         if getattr(a, "threads", None):
             cmd += ["--threads", str(a.threads)]
         if getattr(a, "moe_hmx_min", None) is not None:
@@ -1384,6 +1386,10 @@ def main():
     ap.add_argument("--ctx", type=int, default=2048, help="context tokens per sequence (<= 8192)")
     ap.add_argument("--spec", choices=["ngram", "eagle3"], help="speculative decoding (lossless, greedy; disables batching)")
     ap.add_argument("--cores", default=None, help="optional taskset CPU range (e.g. 6-17 on Snapdragon X2 Elite)")
+    ap.add_argument("--power-mode", default="burst",
+                    choices=["low_power_saver", "power_saver", "high_power_saver", "low_balanced",
+                             "balanced", "high_performance", "sustained_high_performance", "burst"],
+                    help="Hexagon NPU power/polling mode (default: burst)")
     ap.add_argument("--allow-local-paths", action="store_true", help="allow JSON {\"path\": ...} in /v1/audio/transcriptions (off by default)")
     ap.add_argument("--threads", type=int, help="worker threads (default: tuning plan / 12)")
     ap.add_argument("--max-tokens", type=int, default=256, help="default max_tokens when a request omits it")

@@ -4,6 +4,7 @@
 #ifndef HEXRT_H
 #define HEXRT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -519,6 +520,40 @@ int32_t hexrt_npu_hmx_ring_draft_load(hexrt_hmx_ring_t *ring, const int8_t *weig
 int32_t hexrt_npu_hmx_ring_draft_i8(hexrt_hmx_ring_t *ring, const int8_t *hidden, int32_t *output,
                                    hexrt_npu_ring_timing_t *timing);
 int32_t hexrt_npu_hmx_ring_close(hexrt_hmx_ring_t *ring);
+
+/* ---- 8-Level NPU Power Mode & Smart Host Polling ---- */
+typedef enum {
+    HEXRT_POWER_LOW_POWER_SAVER = 0,
+    HEXRT_POWER_POWER_SAVER = 1,
+    HEXRT_POWER_HIGH_POWER_SAVER = 2,
+    HEXRT_POWER_LOW_BALANCED = 3,
+    HEXRT_POWER_BALANCED = 4,
+    HEXRT_POWER_HIGH_PERFORMANCE = 5,
+    HEXRT_POWER_SUSTAINED_HIGH_PERFORMANCE = 6,
+    HEXRT_POWER_BURST = 7,
+    HEXRT_POWER_MODE_COUNT = 8
+} hexrt_power_mode_t;
+
+int32_t hexrt_set_power_mode(hexrt_power_mode_t mode);
+hexrt_power_mode_t hexrt_get_power_mode(void);
+int32_t hexrt_parse_power_mode(const char *name, hexrt_power_mode_t *out);
+const char *hexrt_power_mode_name(hexrt_power_mode_t mode);
+
+/* ---- Clean FastRPC NPU Session Release / Reacquire ---- */
+int32_t hexrt_npu_release_session(void);
+int32_t hexrt_npu_reacquire_session(void);
+
+/* ---- Largest-First IOVA Arena Layout Planner (Anti-Fragmentation) ---- */
+typedef struct {
+    uint32_t id;
+    uint64_t size;
+    uint64_t offset; /* filled by hexrt_arena_plan_largest_first */
+} hexrt_arena_item_t;
+
+uint64_t hexrt_arena_plan_largest_first(hexrt_arena_item_t *items, size_t count, uint64_t align);
+
+/* ---- Orthonormal Block-32 Fast Walsh-Hadamard Transform (Outlier Smoothing) ---- */
+void hexrt_fwht_b32_f32(float *data, size_t n);
 
 #ifdef __cplusplus
 }

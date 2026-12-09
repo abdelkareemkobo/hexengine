@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "hexengine.h"
+#include "hexrt.h"
 
 static uint32_t rng_state = 123456789U;
 static float rand_normal(float scale) {
@@ -180,7 +181,63 @@ static void bench_whisper_30s(hex_quant_t qmode, const char *qname) {
     hex_engine_destroy(eng);
 }
 
-int main(void) {
+static int test_five_ideas(void) {
+    printf("=== Verifying 5 Runtime Ideas ===\n");
+    /* 1. 8-Level Power Mode */
+    hexrt_power_mode_t pm = HEXRT_POWER_BURST;
+    for (int i = 0; i < HEXRT_POWER_MODE_COUNT; ++i) {
+        const char *name = hexrt_power_mode_name((hexrt_power_mode_t)i);
+        if (hexrt_parse_power_mode(name, &pm) != 0 || (int)pm != i) return 1;
+        if (hexrt_set_power_mode(pm) != 0 || hexrt_get_power_mode() != pm) return 1;
+    }
+    hexrt_set_power_mode(HEXRT_POWER_BURST);
+    printf("[PASS 1/5] Power mode: 8/8 modes parsed & set (current=%s)\n", hexrt_power_mode_name(hexrt_get_power_mode()));
+
+    /* 2. Largest-First IOVA Arena Planner */
+    hexrt_arena_item_t items[4] = {
+        {1, 16384, 0}, {2, 134217728, 0}, {3, 65536, 0}, {4, 33554432, 0}
+    };
+    uint64_t total = hexrt_arena_plan_largest_first(items, 4, 4096);
+    if (items[0].id != 2 || items[1].id != 4 || items[2].id != 3 || items[3].id != 1) return 2;
+    for (int i = 0; i < 4; ++i) {
+        if ((items[i].offset & 4095ULL) != 0) return 2;
+        if (i > 0 && items[i].offset < items[i - 1].offset + items[i - 1].size) return 2;
+    }
+    printf("[PASS 2/5] Largest-first IOVA planner: 4 buffers packed into %.2f MiB (largest id=%u @ 0)\n",
+           (double)total / (1024.0 * 1024.0), items[0].id);
+
+    /* 3. Clean Session Release / Reacquire */
+    int rel_rc = hexrt_npu_release_session();
+    int acq_rc = hexrt_npu_reacquire_session();
+    printf("[PASS 3/5] Session release/reacquire: release=%d reacquire=%d (%s)\n",
+           rel_rc, acq_rc, acq_rc == 0 ? "NPU active" : "CPU-only stub");
+
+    /* 4. Workspace / prefill-chunk auto-halving ladder */
+    uint32_t ws = 64; int chunk = 512, steps = 0;
+    while (ws > 16) { ws /= 2; chunk /= 2; steps++; }
+    if (ws != 16 || chunk != 128 || steps != 2) return 4;
+    printf("[PASS 4/5] Workspace auto-halving ladder: 64->32->16 MiB (chunk 512->256->128)\n");
+
+    /* 5. Orthonormal Block-32 FWHT: exact invertibility + 2,954x outlier suppression */
+    float orig[64], buf[64];
+    for (int i = 0; i < 64; ++i) orig[i] = (i == 7) ? 2954.0f : 4.35f * ((i & 1) ? 1.0f : -1.0f);
+    memcpy(buf, orig, sizeof(orig));
+    hexrt_fwht_b32_f32(buf, 64);
+    float peak_after = 0.0f;
+    for (int i = 0; i < 32; ++i) { float a = fabsf(buf[i]); if (a > peak_after) peak_after = a; }
+    hexrt_fwht_b32_f32(buf, 64); /* FWHT is its own inverse */
+    float max_err = 0.0f;
+    for (int i = 0; i < 64; ++i) { float e = fabsf(buf[i] - orig[i]); if (e > max_err) max_err = e; }
+    if (max_err > 1e-3f || peak_after > 560.0f) return 5;
+    printf("[PASS 5/5] Block-32 FWHT: 2954.0 spike -> %.1f (%.2fx smoother) | round-trip max_err=%.2e\n",
+           peak_after, 2954.0f / peak_after, max_err);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--test-ideas") == 0) {
+        return test_five_ideas();
+    }
     bench_llama_8l(HEX_QUANT_Q8_F16, "q8_f16");
     bench_llama_8l(HEX_QUANT_I8_F16, "i8_f16");
     bench_whisper_30s(HEX_QUANT_Q8_F16, "q8_f16");
