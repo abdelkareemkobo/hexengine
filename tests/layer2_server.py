@@ -410,6 +410,7 @@ def run_layer2(traces_path=DEFAULT_TRACES):
     os.makedirs(os.path.join(models_dir, "cohere-transcribe-2.0-nano"), exist_ok=True)
     _write_mock_gguf(os.path.join(models_dir, "Mock-Llama-1B.gguf"), "llama")
     _write_mock_gguf(os.path.join(models_dir, "Mock-Qwen2-1B.gguf"), "qwen2")
+    _write_mock_gguf(os.path.join(models_dir, "Mock-Qwen3-1B.gguf"), "qwen3")
 
     env = dict(
         os.environ,

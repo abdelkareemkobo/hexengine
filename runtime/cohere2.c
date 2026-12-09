@@ -950,25 +950,73 @@ static float *wav_to_mel(const char *wav_path, const float *fb, const float *win
             fseek(f, (long)csz, SEEK_CUR);
         }
     }
-    if (sr != C2_SAMPLE_RATE || ch != 1 || bps != 16 || data_bytes < 2 || (data_bytes & 1) || data_bytes > 256u * 1024u * 1024u) {
-        fprintf(stderr, "FATAL: expected 16kHz mono 16-bit WAV (got sr=%u ch=%u bps=%u bytes=%u)\n", sr, ch, bps, data_bytes);
+    if (sr < 8000u || sr > 192000u || ch < 1u || ch > 8u || bps != 16u ||
+        data_bytes < (uint32_t)(2u * ch) || (data_bytes % (2u * ch)) != 0 || data_bytes > 256u * 1024u * 1024u) {
+        fprintf(stderr, "FATAL: expected 16-bit PCM WAV (8-192kHz, 1-8ch; got sr=%u ch=%u bps=%u bytes=%u)\n", sr, ch, bps, data_bytes);
         fclose(f); return NULL;
     }
-    int n_samp = (int)(data_bytes / 2);
+    int n_frames_in = (int)(data_bytes / (2u * ch));
     int16_t *pcm = (int16_t *)malloc(data_bytes);
     if (!pcm || fread(pcm, 1, data_bytes, f) != data_bytes) { free(pcm); fclose(f); return NULL; }
     fclose(f);
-    *out_audio_s = (double)n_samp / C2_SAMPLE_RATE;
 
-    /* Preemphasis (0.97) */
-    float *wav = (float *)malloc((size_t)n_samp * sizeof(float));
-    if (!wav) { free(pcm); return NULL; }
-    wav[0] = (float)pcm[0] / 32768.0f;
-    for (int i = 1; i < n_samp; ++i) {
-        wav[i] = (float)pcm[i] / 32768.0f - 0.97f * ((float)pcm[i - 1] / 32768.0f);
+    int n_samp = n_frames_in;
+    float *mono = NULL;
+    if (sr == C2_SAMPLE_RATE && ch == 1u) {
+        /* Exact fast path for native 16 kHz mono WAV (bit-identical to reference). */
+        float *wav = (float *)malloc((size_t)n_samp * sizeof(float));
+        if (!wav) { free(pcm); return NULL; }
+        wav[0] = (float)pcm[0] / 32768.0f;
+        for (int i = 1; i < n_samp; ++i)
+            wav[i] = (float)pcm[i] / 32768.0f - 0.97f * ((float)pcm[i - 1] / 32768.0f);
+        free(pcm);
+        mono = wav;
+    } else {
+        /* Downmix multi-channel to mono float, then resample to 16 kHz (box-average when downsampling, linear when upsampling). */
+        float *src = (float *)malloc((size_t)n_frames_in * sizeof(float));
+        if (!src) { free(pcm); return NULL; }
+        const float inv_ch = 1.0f / ((float)ch * 32768.0f);
+        for (int i = 0; i < n_frames_in; ++i) {
+            float acc = 0.0f;
+            const int16_t *fr = pcm + (size_t)i * ch;
+            for (uint16_t c = 0; c < ch; ++c) acc += (float)fr[c];
+            src[i] = acc * inv_ch;
+        }
+        free(pcm);
+        if (sr != C2_SAMPLE_RATE) {
+            double ratio = (double)sr / (double)C2_SAMPLE_RATE;
+            n_samp = (int)((double)n_frames_in / ratio);
+            if (n_samp < 1) n_samp = 1;
+            float *rs = (float *)malloc((size_t)n_samp * sizeof(float));
+            if (!rs) { free(src); return NULL; }
+            if (sr > C2_SAMPLE_RATE) {
+                for (int i = 0; i < n_samp; ++i) {
+                    int a = (int)((double)i * ratio);
+                    int b = (int)((double)(i + 1) * ratio);
+                    if (b <= a) b = a + 1;
+                    if (b > n_frames_in) b = n_frames_in;
+                    float acc = 0.0f;
+                    for (int k = a; k < b; ++k) acc += src[k];
+                    rs[i] = acc / (float)(b - a);
+                }
+            } else {
+                for (int i = 0; i < n_samp; ++i) {
+                    double pos = (double)i * ratio;
+                    int i0 = (int)pos;
+                    int i1 = (i0 + 1 < n_frames_in) ? (i0 + 1) : (n_frames_in - 1);
+                    float frac = (float)(pos - (double)i0);
+                    rs[i] = src[i0] * (1.0f - frac) + src[i1] * frac;
+                }
+            }
+            free(src);
+            src = rs;
+        }
+        /* Apply 0.97 preemphasis in-place (reverse order to avoid extra allocation). */
+        for (int i = n_samp - 1; i >= 1; --i) src[i] -= 0.97f * src[i - 1];
+        mono = src;
     }
-    free(pcm);
-
+    *out_audio_s = (double)n_samp / C2_SAMPLE_RATE;
+    float *wav = mono;
     /* Center-padded STFT (n_fft=512, hop=160, win=400 centered at +56) */
     int valid_frames = n_samp / C2_MEL_HOP;
     int T_mel = valid_frames + 1;

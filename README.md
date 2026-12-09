@@ -7,11 +7,12 @@ An experimental, minimal C99 + Python stdlib inference lab for **Snapdragon X2 E
 ## What's Inside
 
 - **C99 LLM Runtime (`src/hexengine.c`, `src/hex_llama_cli.c`):**
-  - Direct GGUF loading (`Llama`, `Qwen2`, `OLMoE`, `Mixtral` MoE, K-quants, FlashAttention, BPE tokenizer).
+  - Direct GGUF loading (`Llama`, `Qwen2`, `Qwen3`, `OLMoE`, `Mixtral` MoE, K-quants, FlashAttention, BPE tokenizer, up to `65,536` context, `min_p` + `repeat_penalty` + `presence_penalty`).
   - Hybrid Oryon CPU + Hexagon v81 HMX prefill/decode with continuous batching and RAM + SSD block prefix KV cache.
-  - *Note:* LLM execution in `hex_llama_cli` requires the Hexagon v81 FastRPC build (`FASTRPC_INC` + `runtime/dsp_out`); in CPU-only builds only `--tokenize-only` is supported.
+  - Automatic **portable CPU NEON fallback** (`--cpu` or CPU-only build without FastRPC) so `hex_llama_cli` runs LLMs out of the box on ARMv8.6-A Linux.
 - **Lossless Cohere Transcribe 2.0 ASR (`runtime/cohere2.c` → `cohere2_cli`):**
   - Direct `safetensors` `mmap` for `CohereLabs/cohere-transcribe-2.0-nano` (450M) and `CohereLabs/cohere-transcribe-2.0` (2B).
+  - Built-in 16-bit PCM WAV loader with automatic multi-channel downmix & `8–192 kHz → 16 kHz` resampling (bit-exact fast path on native 16 kHz mono).
   - Runs on **ARMv8.6-A CPU (`--cpu`)** without an NPU, or with **Hexagon v81 FP16 HMX** (`65.7× RT` Arabic / `89.3× RT` English on Nano, `100%` exact greedy token parity), plus `--low-mem` (1-layer streaming HMX), `--dec-q4`, and `--align` word timestamps.
 - **Zero-Dependency Local HTTP Server (`server/serve.py`):**
   - Binds `127.0.0.1` by default (stdlib only).

@@ -20,9 +20,8 @@
 extern "C" {
 #endif
 
-/* Largest supported KV context (tokens): softmax scratch in the CPU attention kernel is sized for it. */
-#define HEX_MAX_CTX 8192U
-
+/* Largest supported KV context (tokens): per-thread softmax scratch is heap-allocated on demand. */
+#define HEX_MAX_CTX 65536U
 typedef struct hex_engine hex_engine_t;
 typedef struct hex_graph hex_graph_t;
 
@@ -96,7 +95,8 @@ int hex_lm_head_batch(hex_engine_t *eng, hex_lm_type_t type, const void *weights
  * drafts on HMX, raise it (up to 16) to force the CPU path. */
 void hex_engine_set_hmx_min_m(hex_engine_t *eng, uint32_t min_m);
 uint32_t hex_engine_get_hmx_min_m(const hex_engine_t *eng);
-
+/* Non-zero when the engine fell back to portable CPU NEON mode (no Hexagon FastRPC NPU). */
+int hex_engine_is_cpu_only(const hex_engine_t *eng);
 /* Graph builder API (zero model-specific C code!) */
 hex_graph_t *hex_graph_create(hex_engine_t *eng, uint32_t max_seq);
 void hex_graph_destroy(hex_graph_t *g);

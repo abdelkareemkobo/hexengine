@@ -119,11 +119,11 @@ static void skip_val(const uint8_t **p, uint32_t t) {
 }
 
 static const char *const model_arches[] = {
-    "llama", "qwen2", "olmoe", "qwen3moe", "qwen2moe", "mixtral", "eagle3",
+    "llama", "qwen2", "qwen3", "olmoe", "qwen3moe", "qwen2moe", "mixtral", "eagle3",
 };
 
 static int qwen_chat(const char *arch) {
-    return !strcmp(arch, "qwen2") || !strcmp(arch, "qwen2moe") || !strcmp(arch, "qwen3moe");
+    return !strcmp(arch, "qwen2") || !strcmp(arch, "qwen3") || !strcmp(arch, "qwen2moe") || !strcmp(arch, "qwen3moe");
 }
 
 static int gguf_load(const char *path, gguf_model_t *m) {
@@ -1003,11 +1003,12 @@ static void usage(const char *a0) {
         "                    explicit --threads / --i8 / --no-i8 override the plan; --no-plan disables auto-load\n"
         "  --i8              82 TOPS W8A8 HMX prefill path (default: Q4_0/Q8_0 -> F16 HMX)\n"
         "  --power-mode MODE NPU power/polling mode: low_power_saver..balanced..burst (default: burst)\n"
+        "  --cpu             force portable CPU NEON mode (skip Hexagon NPU arena allocation)\n"
         "  --hex-mm-fwht     enable orthonormal block-32 FWHT outlier smoothing helper\n"
         "  --fallback q4|q8  target for tensors without a native path (Q4_1 ffn_down): re-quant to Q4_0 or Q8_0 (default q8;\n"
         "                    q4 costs ~3%% PPL on Llama-3.2-1B-Q4_0)\n"
-        "  --ctx N           KV/prompt context in tokens (default 2048, max 8192)\n"
-        "  --temp F --top-p F --top-k K --seed N   sampling (default temp 0 = exact greedy; top-p 0.95, top-k 40)\n"
+        "  --ctx N           KV/prompt context in tokens (default 2048, max 65536)\n"
+        "  --temp F --top-p F --min-p F --top-k K --repeat-penalty F --presence-penalty F --repeat-last-n N --seed N\n"
         "  --stdio-server    resident worker: pack model once, read one JSON request per stdin line, stream JSON events\n"
         "                    (continuous batching + block prefix KV cache unless --spec-ngram / --draft-eagle3):\n"
         "    --max-batch N (8, <=16) --hmx-batch-min N (6: batched decode M>=N on HMX) --prefill-chunk N (512)\n"
@@ -1314,9 +1315,17 @@ static void spec_generate(const spec_env_t *S, const spec_cfg_t *cfg, const int 
     free(hist);
 }
 
-/* ==================== SAMPLING (temp / top-k / top-p / seed) ==================== */
+/* ==================== SAMPLING (temp / top-k / top-p / min-p / repeat & presence penalty / seed) ==================== */
 
-typedef struct { float temp, top_p; int top_k; uint64_t rng; } sampler_t;
+typedef struct {
+    float temp, top_p, min_p, repeat_penalty, presence_penalty;
+    int top_k, repeat_last_n;
+    uint64_t rng;
+} sampler_t;
+
+static inline int sampler_needs_logits(const sampler_t *sp) {
+    return sp->temp > 0.0f || sp->repeat_penalty != 1.0f || sp->presence_penalty != 0.0f;
+}
 
 static uint64_t rng_next(uint64_t *s) {   /* splitmix64 */
     uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
@@ -1325,9 +1334,41 @@ static uint64_t rng_next(uint64_t *s) {   /* splitmix64 */
     return z ^ (z >> 31);
 }
 
+static void apply_penalties(float *lg, uint32_t V, const sampler_t *sp, const int *hist, int n_hist) {
+    if (!hist || n_hist <= 0) return;
+    if (sp->repeat_penalty == 1.0f && sp->presence_penalty == 0.0f) return;
+    int win = sp->repeat_last_n > 0 ? sp->repeat_last_n : 64;
+    if (win > 512) win = 512;
+    int start = n_hist > win ? n_hist - win : 0;
+    int seen[512];
+    int n_seen = 0;
+    for (int i = start; i < n_hist; ++i) {
+        const int tok = hist[i];
+        if (tok < 0 || (uint32_t)tok >= V) continue;
+        int dup = 0;
+        for (int j = 0; j < n_seen; ++j) if (seen[j] == tok) { dup = 1; break; }
+        if (dup) continue;
+        seen[n_seen++] = tok;
+        if (sp->repeat_penalty != 1.0f && sp->repeat_penalty > 0.0f) {
+            if (lg[tok] > 0.0f) lg[tok] /= sp->repeat_penalty;
+            else lg[tok] *= sp->repeat_penalty;
+        }
+        if (sp->presence_penalty != 0.0f) lg[tok] -= sp->presence_penalty;
+    }
+}
+
 #define SAMPLE_MAX_K 1024
-/* temp > 0: keep the top_k logits (<=1024), softmax(logit/temp), keep the smallest prefix with mass >= top_p, sample. */
-static int sample_token(const float *lg, uint32_t V, sampler_t *sp) {
+/* Apply optional repeat/presence penalties, then either greedy argmax (temp<=0) or top_k -> min_p -> top_p sampling. */
+static int sample_token_hist(float *lg, uint32_t V, sampler_t *sp, const int *hist, int n_hist) {
+    apply_penalties(lg, V, sp, hist, n_hist);
+    if (sp->temp <= 0.0f) {
+        float best = -1e30f;
+        int best_id = 0;
+        for (uint32_t v = 0; v < V; ++v) {
+            if (lg[v] > best) { best = lg[v]; best_id = (int)v; }
+        }
+        return best_id;
+    }
     int K = sp->top_k <= 0 || sp->top_k > SAMPLE_MAX_K ? SAMPLE_MAX_K : sp->top_k;
     if ((uint32_t)K > V) K = (int)V;
     float val[SAMPLE_MAX_K];
@@ -1342,7 +1383,13 @@ static int sample_token(const float *lg, uint32_t V, sampler_t *sp) {
     }
     float pr[SAMPLE_MAX_K];
     double sum = 0.0;
-    for (int i = 0; i < n; ++i) { pr[i] = expf((val[i] - val[0]) / sp->temp); sum += pr[i]; }
+    int n_minp = n;
+    for (int i = 0; i < n; ++i) {
+        pr[i] = expf((val[i] - val[0]) / sp->temp);
+        if (sp->min_p > 0.0f && i > 0 && pr[i] < sp->min_p) { n_minp = i; break; }
+        sum += pr[i];
+    }
+    n = n_minp > 0 ? n_minp : 1;
     double keep = 0.0;
     int nk = 0;
     for (; nk < n; ++nk) { keep += pr[nk] / sum; if (keep >= (double)sp->top_p) { ++nk; break; } }
@@ -1375,11 +1422,11 @@ static int is_stop_id(const gen_ctx_t *C, int t) {
     return 0;
 }
 
-static int pick_token(const gen_ctx_t *C, const float *hidden, sampler_t *sp) {
+static int pick_token(const gen_ctx_t *C, const float *hidden, sampler_t *sp, const int *hist, int n_hist) {
     const run_t *R = C->R;
-    if (sp->temp <= 0.0f) return hex_lm_head(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, hidden, R->rows, R->D, NULL);
+    if (!sampler_needs_logits(sp)) return hex_lm_head(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, hidden, R->rows, R->D, NULL);
     hex_lm_head(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, hidden, R->rows, R->D, C->logits);
-    return sample_token(C->logits, R->rows, sp);
+    return sample_token_hist(C->logits, R->rows, sp, hist, n_hist);
 }
 
 /* One request: prefill ids[0..n_prompt) at KV position 0 (the KV cache is simply overwritten), then decode.
@@ -1392,7 +1439,7 @@ static void run_generation(const gen_ctx_t *C, int n_prompt, int max_tokens, sam
     res->spec = "none";
     g_t_first = -1.0;
     const double t0 = now_ms();
-    const int want_spec = (C->spec_ngram || C->have_eagle) && sp->temp <= 0.0f;
+    const int want_spec = (C->spec_ngram || C->have_eagle) && !sampler_needs_logits(sp);
     if (want_spec) {
         spec_cfg_t cfg = { .mode = C->have_eagle ? 2 : 1, .K = C->spec_k > 0 ? C->spec_k : (C->have_eagle ? 4 : 6),
                            .nmax = C->ngram_nmax, .nmin = C->ngram_nmin };
@@ -1408,19 +1455,20 @@ static void run_generation(const gen_ctx_t *C, int n_prompt, int max_tokens, sam
         for (int i = 0; i < n_prompt; ++i) embed_lookup(R, C->ids[i], C->x_buf + (size_t)i * D);
         hex_graph_run_pos(R->g, (uint32_t)n_prompt, 0, R->t_x, C->x_buf, R->t_x, C->y_buf, C->prof);
         if (hidden_has_nan(C->y_buf + (size_t)(n_prompt - 1) * D, D)) (*C->nan_events)++;
-        int next_tok = pick_token(C, C->y_buf + (size_t)(n_prompt - 1) * D, sp);
+        int next_tok = pick_token(C, C->y_buf + (size_t)(n_prompt - 1) * D, sp, C->ids, n_prompt);
         int n_gen = 0;
         double dec_ms = 0.0;
         while (n_gen < max_tokens) {
             if (is_stop_id(C, next_tok)) break;
             emit_tok(R, next_tok);
+            if ((uint32_t)(n_prompt + n_gen) < C->max_t) C->ids[n_prompt + n_gen] = next_tok;
             n_gen++;
             if (n_gen >= max_tokens) break;
             const double ts = now_ms();
             embed_lookup(R, next_tok, C->x_buf);
             hex_graph_run_pos(R->g, 1, (uint32_t)(n_prompt + n_gen - 1), R->t_x, C->x_buf, R->t_x, C->y_buf, C->prof);
             if (hidden_has_nan(C->y_buf, D)) (*C->nan_events)++;
-            next_tok = pick_token(C, C->y_buf, sp);
+            next_tok = pick_token(C, C->y_buf, sp, C->ids, n_prompt + n_gen);
             dec_ms += now_ms() - ts;
         }
         res->n_gen = n_gen;
@@ -1510,10 +1558,11 @@ typedef struct {
     char *cancel;                 /* {"cancel": "<id>"} */
     char *stops[REQ_MAX_STOPS];   /* "stop": "s" | ["s1", ...] (stop strings, excluded from output) */
     int n_stops;
-    int chat, max_tokens, top_k, has_max, has_temp, has_top_p, has_top_k, has_seed, quit;
+    int chat, max_tokens, top_k, repeat_last_n;
+    int has_max, has_temp, has_top_p, has_min_p, has_top_k, has_rep_pen, has_pres_pen, has_rep_last_n, has_seed, quit;
     int cache;                    /* "cache": false disables prefix-KV lookup + commit for this request */
     int stats, kv_flush, return_tokens, config, hmx_batch_min;
-    double temp, top_p;
+    double temp, top_p, min_p, repeat_penalty, presence_penalty;
     unsigned long long seed;
 } req_t;
 
@@ -1648,7 +1697,11 @@ static int req_parse(const char *line, req_t *r) {
         else if (strcmp(key, "max_tokens") == 0) { r->max_tokens = atoi(p); r->has_max = 1; p = js_skip(p); }
         else if (strcmp(key, "temp") == 0 || strcmp(key, "temperature") == 0) { r->temp = atof(p); r->has_temp = 1; p = js_skip(p); }
         else if (strcmp(key, "top_p") == 0) { r->top_p = atof(p); r->has_top_p = 1; p = js_skip(p); }
+        else if (strcmp(key, "min_p") == 0) { r->min_p = atof(p); r->has_min_p = 1; p = js_skip(p); }
         else if (strcmp(key, "top_k") == 0) { r->top_k = atoi(p); r->has_top_k = 1; p = js_skip(p); }
+        else if (strcmp(key, "repeat_penalty") == 0) { r->repeat_penalty = atof(p); r->has_rep_pen = 1; p = js_skip(p); }
+        else if (strcmp(key, "presence_penalty") == 0) { r->presence_penalty = atof(p); r->has_pres_pen = 1; p = js_skip(p); }
+        else if (strcmp(key, "repeat_last_n") == 0) { r->repeat_last_n = atoi(p); r->has_rep_last_n = 1; p = js_skip(p); }
         else if (strcmp(key, "seed") == 0) { r->seed = strtoull(p, NULL, 10); r->has_seed = 1; p = js_skip(p); }
         else p = js_skip(p);
         free(key);
@@ -1659,7 +1712,7 @@ static int req_parse(const char *line, req_t *r) {
     return *p == '}' ? 0 : -1;
 }
 
-typedef struct { float temp, top_p; int top_k, max_tokens; uint64_t seed; int seed_set; } samp_defaults_t;
+typedef struct { float temp, top_p, min_p, repeat_penalty, presence_penalty; int top_k, repeat_last_n, max_tokens; uint64_t seed; int seed_set; } samp_defaults_t;
 
 static void server_loop(const gen_ctx_t *C, const gguf_model_t *gm, const tokenizer_t *tk, const samp_defaults_t *def, uint64_t *seed_ctr) {
     char *line = NULL;
@@ -1674,9 +1727,20 @@ static void server_loop(const gen_ctx_t *C, const gguf_model_t *gm, const tokeni
         }
         if (rq.quit) { req_free(&rq); break; }
         snprintf(g_cur_id, sizeof(g_cur_id), "%s", rq.id ? rq.id : "");
-        sampler_t sp = { (float)(rq.has_temp ? rq.temp : def->temp), (float)(rq.has_top_p ? rq.top_p : def->top_p),
-                         rq.has_top_k ? rq.top_k : def->top_k, 0 };
+        sampler_t sp = {
+            (float)(rq.has_temp ? rq.temp : def->temp),
+            (float)(rq.has_top_p ? rq.top_p : def->top_p),
+            (float)(rq.has_min_p ? rq.min_p : def->min_p),
+            (float)(rq.has_rep_pen ? rq.repeat_penalty : def->repeat_penalty),
+            (float)(rq.has_pres_pen ? rq.presence_penalty : def->presence_penalty),
+            rq.has_top_k ? rq.top_k : def->top_k,
+            rq.has_rep_last_n ? rq.repeat_last_n : def->repeat_last_n,
+            0,
+        };
+        if (sp.temp < 0.0f) sp.temp = 0.0f;
         if (sp.top_p <= 0.0f || sp.top_p > 1.0f) sp.top_p = 1.0f;
+        if (sp.min_p < 0.0f || sp.min_p > 1.0f) sp.min_p = 0.0f;
+        if (sp.repeat_penalty <= 0.0f) sp.repeat_penalty = 1.0f;
         unsigned long long seed = rq.has_seed ? rq.seed : (def->seed_set ? def->seed : (*seed_ctr)++);
         sp.rng = seed;
         int max_tokens = rq.has_max ? rq.max_tokens : def->max_tokens;
@@ -2159,9 +2223,9 @@ static int bs_accept(bsrv_t *S, seq_t *q, int tok) {
 /* Token from hidden row: identical to the legacy single-sequence path for greedy and sampled requests. */
 static int bs_pick(bsrv_t *S, seq_t *q, const float *hidden) {
     const run_t *R = S->C->R;
-    if (q->sp.temp <= 0.0f) return hex_lm_head(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, hidden, R->rows, R->D, NULL);
+    if (!sampler_needs_logits(&q->sp)) return hex_lm_head(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, hidden, R->rows, R->D, NULL);
     hex_lm_head(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, hidden, R->rows, R->D, S->logits);
-    return sample_token(S->logits, R->rows, &q->sp);
+    return sample_token_hist(S->logits, R->rows, &q->sp, q->toks, q->n_prompt + q->n_gen);
 }
 
 static void bs_admit(bsrv_t *S, seq_t *q, pend_t *pd) {
@@ -2174,10 +2238,20 @@ static void bs_admit(bsrv_t *S, seq_t *q, pend_t *pd) {
     snprintf(q->id, sizeof(q->id), "%s", rq->id ? rq->id : "");
     q->t_arrive = pd->t_arrive;
     q->t_admit = now_ms();
-    q->sp = (sampler_t){ (float)(rq->has_temp ? rq->temp : def->temp), (float)(rq->has_top_p ? rq->top_p : def->top_p),
-                         rq->has_top_k ? rq->top_k : def->top_k, 0 };
+    q->sp = (sampler_t){
+        (float)(rq->has_temp ? rq->temp : def->temp),
+        (float)(rq->has_top_p ? rq->top_p : def->top_p),
+        (float)(rq->has_min_p ? rq->min_p : def->min_p),
+        (float)(rq->has_rep_pen ? rq->repeat_penalty : def->repeat_penalty),
+        (float)(rq->has_pres_pen ? rq->presence_penalty : def->presence_penalty),
+        rq->has_top_k ? rq->top_k : def->top_k,
+        rq->has_rep_last_n ? rq->repeat_last_n : def->repeat_last_n,
+        0,
+    };
     if (q->sp.temp < 0.0f) q->sp.temp = 0.0f;
     if (q->sp.top_p <= 0.0f || q->sp.top_p > 1.0f) q->sp.top_p = 1.0f;
+    if (q->sp.min_p < 0.0f || q->sp.min_p > 1.0f) q->sp.min_p = 0.0f;
+    if (q->sp.repeat_penalty <= 0.0f) q->sp.repeat_penalty = 1.0f;
     q->seed = rq->has_seed ? rq->seed : (def->seed_set ? def->seed : (*S->seed_ctr)++);
     q->sp.rng = q->seed;
     q->max_tokens = rq->has_max ? rq->max_tokens : def->max_tokens;
@@ -2315,7 +2389,7 @@ static void bs_decode_step(bsrv_t *S) {
         embed_lookup(R, q->cur, C->x_buf + (size_t)r * D);
         S->row_pos[r] = (uint32_t)(q->n_prompt + q->n_gen - 1);
         S->row_slot[r] = q->slot;
-        any_sampled |= q->sp.temp > 0.0f;
+        any_sampled |= sampler_needs_logits(&q->sp);
     }
     hex_engine_set_hmx_min_m(R->eng, (uint32_t)S->hmx_batch_min);
     const double t0 = now_ms();
@@ -2328,7 +2402,9 @@ static void bs_decode_step(bsrv_t *S) {
             hex_lm_head_batch_logits(R->eng, (hex_lm_type_t)R->lm_type, R->out->data, C->y_buf, (uint32_t)M, R->rows, D, toks,
                                      any_sampled ? S->logits : NULL);
             for (int r = 0; r < M; ++r)
-                if (rows[r]->sp.temp > 0.0f) toks[r] = sample_token(S->logits + (size_t)r * R->rows, R->rows, &rows[r]->sp);
+                if (sampler_needs_logits(&rows[r]->sp))
+                    toks[r] = sample_token_hist(S->logits + (size_t)r * R->rows, R->rows, &rows[r]->sp,
+                                                rows[r]->toks, rows[r]->n_prompt + rows[r]->n_gen);
         }
     }
     const double dt = now_ms() - t0;
@@ -2781,13 +2857,13 @@ int main(int argc, char **argv) {
     const char *eagle_path = NULL, *prompt_file = NULL;
     int spec_ngram = 0, spec_k = 0, ngram_nmax = 4, ngram_nmin = 3, hmx_min_m = 16, verify_bench = 0, no_plain = 0, spec_reps = 1;
     int threads_set = 0, i8_set = 0, no_plan = 0, tokenize_only = 0, ppl_ctx = 512, ppl_chunks = 0, fb_q8 = 1, ppl_decode = 0;
-    int ctx_n = 2048, stdio_server = 0, top_k = 40, seed_set = 0, max_tokens_set = 0;
+    int ctx_n = 2048, stdio_server = 0, top_k = 40, repeat_last_n = 64, seed_set = 0, max_tokens_set = 0;
     int max_batch = 8, hmx_batch_min = 6, kv_ram_mb = 256, kv_block = 64, prefill_chunk = 512, no_kv_cache = 0, no_kv_ssd = 0;
     const char *power_mode_str = "burst";
-    int use_fwht = 0;
+    int use_fwht = 0, force_cpu = 0;
     int moe_hmx_min = 8;
     const char *kv_dir_arg = NULL;
-    float temp = 0.0f, top_p = 0.95f;
+    float temp = 0.0f, top_p = 0.95f, min_p = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
     unsigned long long seed_v = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) { n_threads = atoi(argv[++i]); threads_set = 1; }
@@ -2824,8 +2900,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_n = atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) top_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) repeat_penalty = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) presence_penalty = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--repeat-last-n") == 0 && i + 1 < argc) repeat_last_n = atoi(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) { seed_v = strtoull(argv[++i], NULL, 10); seed_set = 1; }
+        else if (strcmp(argv[i], "--cpu") == 0) force_cpu = 1;
         else if (strcmp(argv[i], "--stdio-server") == 0) stdio_server = 1;
         else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) max_batch = atoi(argv[++i]);
         else if (strcmp(argv[i], "--hmx-batch-min") == 0 && i + 1 < argc) hmx_batch_min = atoi(argv[++i]);
@@ -3015,16 +3096,22 @@ int main(int argc, char **argv) {
 
     uint32_t ws_mb = 64;
     hex_engine_t *eng = NULL;
-    while (ws_mb >= 16) {
-        eng = hex_engine_create(weights_mb, ws_mb, n_threads);
-        if (eng) break;
-        if (ws_mb == 16) break;
-        fprintf(stderr, "[hexengine] NPU workspace %u MiB failed; halving workspace & prefill-chunk (%d -> %d)\n",
-                ws_mb, prefill_chunk, prefill_chunk > 32 ? prefill_chunk / 2 : 16);
-        ws_mb /= 2;
-        if (prefill_chunk > 32) prefill_chunk /= 2;
+    if (force_cpu) {
+        eng = hex_engine_create(0, ws_mb, n_threads);
+    } else {
+        while (ws_mb >= 16) {
+            eng = hex_engine_create(weights_mb, ws_mb, n_threads);
+            if (eng) break;
+            if (ws_mb == 16) break;
+            fprintf(stderr, "[hexengine] NPU workspace %u MiB failed; halving workspace & prefill-chunk (%d -> %d)\n",
+                    ws_mb, prefill_chunk, prefill_chunk > 32 ? prefill_chunk / 2 : 16);
+            ws_mb /= 2;
+            if (prefill_chunk > 32) prefill_chunk /= 2;
+        }
     }
-    if (!eng) { fprintf(stderr, "hex_engine_create failed (requires Hexagon v81 FastRPC build)\n"); return 1; }
+    if (!eng) { fprintf(stderr, "hex_engine_create failed\n"); return 1; }
+    if (hex_engine_is_cpu_only(eng))
+        printf("[hexengine] running in portable CPU NEON mode (%dT, no Hexagon NPU)\n", n_threads);
     hex_engine_set_hmx_min_m(eng, (uint32_t)hmx_min_m);
     hex_engine_set_moe_hmx_min(eng, (uint32_t)moe_hmx_min);
     hex_graph_t *g = hex_graph_create(eng, MAX_T);
@@ -3168,7 +3255,7 @@ int main(int argc, char **argv) {
 
     /* ---------------- resident worker: model stays packed in RAM/rpcmem, one JSON request per stdin line ---------------- */
     if (stdio_server && batched) {
-        samp_defaults_t def = { temp, top_p, top_k, max_tokens_set ? max_tokens : 128, seed_v, seed_set };
+        samp_defaults_t def = { temp, top_p, min_p, repeat_penalty, presence_penalty, top_k, repeat_last_n, max_tokens_set ? max_tokens : 128, seed_v, seed_set };
         kvcache_t kvc;
         memset(&kvc, 0, sizeof(kvc));
         uint32_t kv_layers = 0, kv_dim = 0;
@@ -3213,7 +3300,7 @@ int main(int argc, char **argv) {
         fprintf(sout, "{\"ready\":true,\"model\":\"%s\",\"ctx\":%u,\"threads\":%d,\"load_ms\":%.1f,\"spec\":\"%s\",\"batched\":false}\n",
                 base_name(path), MAX_T, n_threads, now_ms() - t_load0, have_eagle ? "eagle3" : (spec_ngram ? "ngram" : "none"));
         fflush(sout);
-        samp_defaults_t def = { temp, top_p, top_k, max_tokens_set ? max_tokens : 128, seed_v, seed_set };
+        samp_defaults_t def = { temp, top_p, min_p, repeat_penalty, presence_penalty, top_k, repeat_last_n, max_tokens_set ? max_tokens : 128, seed_v, seed_set };
         server_loop(&GC, &gm, &tk, &def, &seed_ctr);
     }
 
@@ -3224,15 +3311,15 @@ int main(int argc, char **argv) {
     }
 
     /* ---------------- generation ---------------- */
-    if (prompt && !ppl_file && !verify_bench && temp > 0.0f) {
-        /* sampled one-shot (temp > 0): no speculation, no plain-vs-spec parity compare */
+    if (prompt && !ppl_file && !verify_bench && (temp > 0.0f || repeat_penalty != 1.0f || presence_penalty != 0.0f)) {
+        /* sampled or penalized one-shot: no speculation, no plain-vs-spec parity compare */
         const int n_prompt = build_prompt_ids(&tk, &gm, prompt, chat, ids, (int)MAX_T);
         if (n_prompt < 0) { fprintf(stderr, "prompt too long (ctx %u)\n", MAX_T); return 1; }
         if (n_prompt + max_tokens > (int)MAX_T - 20) max_tokens = (int)MAX_T - 20 - n_prompt;
         if (max_tokens < 1) { fprintf(stderr, "prompt too long (%d tokens, ctx %u)\n", n_prompt, MAX_T); return 1; }
-        sampler_t sp = { temp, top_p, top_k, seed_set ? seed_v : (uint64_t)time(NULL) };
-        printf("\n=== Sampled generation (%d prompt tokens, temp %.2f top_p %.2f top_k %d seed %llu) ===\nOutput: ", n_prompt,
-               temp, top_p, top_k, (unsigned long long)sp.rng);
+        sampler_t sp = { temp, top_p, min_p, repeat_penalty, presence_penalty, top_k, repeat_last_n, seed_set ? seed_v : (uint64_t)time(NULL) };
+        printf("\n=== Sampled generation (%d prompt tokens, temp %.2f top_p %.2f min_p %.2f top_k %d rep %.2f pres %.2f seed %llu) ===\nOutput: ", n_prompt,
+               temp, top_p, min_p, top_k, repeat_penalty, presence_penalty, (unsigned long long)sp.rng);
         fflush(stdout);
         gen_res_t gr;
         run_generation(&GC, n_prompt, max_tokens, &sp, &gr);

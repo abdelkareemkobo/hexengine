@@ -35,7 +35,7 @@ COHERE2_BIN = os.path.join(BUILD_DIR, "cohere2_cli")
 COHERE2_NANO_DIR = os.path.join(MODELS, "cohere-transcribe-2.0-nano")
 COHERE2_2B_DIR = os.path.join(MODELS, "cohere-transcribe-2.0")
 SKIP_WORDS = ("mmproj", "eagle3", "dflash", "dspark", "vocab", "transcribe", "parakeet", "s1-mini")
-SERVABLE_ARCH = ("llama", "qwen2", "olmoe", "qwen2moe", "qwen3moe", "mixtral")
+SERVABLE_ARCH = ("llama", "qwen2", "qwen3", "olmoe", "qwen2moe", "qwen3moe", "mixtral")
 POWER_MODES = ("low_power_saver", "power_saver", "high_power_saver", "low_balanced",
                "balanced", "high_performance", "sustained_high_performance", "burst")
 ARGS = None
@@ -549,7 +549,7 @@ def tool_call_text(name, args):
 def render(msgs, arch):
     """msgs: [{role: system|user|assistant|tool, content: str}]. A trailing assistant message is a prefill: it is
     rendered open (no end-of-turn) and the model continues it. Llama-3: BOS is added by the worker."""
-    chatml = arch in ("qwen2", "qwen2moe", "qwen3moe")
+    chatml = arch in ("qwen2", "qwen3", "qwen2moe", "qwen3moe")
     prefill = msgs and msgs[-1]["role"] == "assistant"
     if arch == "olmoe":
         out = ["<|endoftext|>"]
@@ -830,7 +830,7 @@ def worker_request(text, req, stops, extra_keys):
     w = {"prompt": text, "chat": False, "max_tokens": max(1, int(req.get("max_tokens") or req.get("max_completion_tokens") or ARGS.max_tokens))}
     t = req.get("temperature")
     w["temp"] = float(t) if t is not None else 0.0
-    for k in ("top_p", "top_k", "seed"):
+    for k in ("top_p", "min_p", "top_k", "repeat_penalty", "presence_penalty", "repeat_last_n", "seed"):
         if req.get(k) is not None:
             w[k] = req[k]
     if stops:

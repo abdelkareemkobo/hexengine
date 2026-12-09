@@ -123,15 +123,17 @@ typedef struct {
     float eps;
     hex_epilogue_t epi;
     uint32_t groups, raw_type;
+    float *attn_scores;
+    uint32_t attn_scores_stride;
     const weight_slot_t *expert_slots;
     const int *expert_ids;
     const moe_route_t *routes;
 } pool_task_t;
 
 struct hex_engine {
+    int cpu_only;
     uint64_t cdsp_handle;
     hexrt_hmx_ring_t *ring;
-
     uint8_t *weights_arena;
     size_t weights_cap;
     size_t weights_used;
@@ -152,7 +154,8 @@ struct hex_engine {
     int8_t *mr_xq;
     float *mr_xs;
     int32_t *mr_xsum;
-
+    float *attn_scores;
+    uint32_t attn_scores_stride;
     /* Spin-barrier thread pool (sub-microsecond wakeup!) */
     int n_threads;
     pthread_t threads[MAX_THREADS];
@@ -1329,19 +1332,18 @@ static void worker_lm_head_mr(const pool_task_t *t, int tid, int nt) {
 /* Multi-head GQA KV-cache attention for M<16 decode / speculative verify (or pos_offset > 0).
  * Work unit = (row, head) so M verify rows spread over all threads; every unit runs the same code, so row r of an
  * M-row verify is bit-identical to the M=1 decode of that position. 4 independent FMA chains per dot, NEON exp. */
-static void worker_attn_decode(const pool_task_t *t, int tid, int nt) {
+static void worker_attn_decode(const pool_task_t *t, int sl, int ns, int worker_tid) {
     const uint32_t H_q = t->n_heads, H_kv = t->n_kv_heads, D = t->head_dim;
     const uint32_t groups = H_q / H_kv;
     const uint32_t kv_stride = H_kv * D;
     const uint32_t out_stride = H_q * D;
     const float scale = 1.0f / sqrtf((float)D);
     const uint32_t units = t->m_real * H_q;
-    const uint32_t u0 = (uint32_t)(((uint64_t)units * (uint64_t)tid) / (uint64_t)nt);
-    const uint32_t u1 = (uint32_t)(((uint64_t)units * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    const uint32_t u0 = (uint32_t)(((uint64_t)units * (uint64_t)sl) / (uint64_t)ns);
+    const uint32_t u1 = (uint32_t)(((uint64_t)units * (uint64_t)(sl + 1)) / (uint64_t)ns);
 
-    /* Per-thread softmax scratch sized for the largest supported context (HEX_MAX_CTX*4 B = 32 KiB of thread stack;
-     * kv_len <= HEX_MAX_CTX is enforced by hex_op_flash_attn_kv / hex_graph_run_pos / hex_attn_decode). */
-    float scores[HEX_MAX_CTX];
+    /* Per-OS-thread heap softmax scratch sized dynamically for active kv_len (removes 8K thread-stack cap). */
+    float *scores = t->attn_scores + (size_t)worker_tid * t->attn_scores_stride;
     for (uint32_t u = u0; u < u1; ++u) {
         const uint32_t r = u / H_q, hq = u % H_q;
         const uint32_t hkv = hq / groups;
@@ -1415,7 +1417,7 @@ static void worker_expert_raw(const pool_task_t *t, int tid, int nt) {
     }
 }
 
-static void run_task_slice(const pool_task_t *t, int tid, int nt);
+static void run_task_slice(const pool_task_t *t, int sl, int ns, int worker_tid);
 
 /* Dynamic scheduling: GEMV / LM-head self-schedule row chunks; every other kernel is cut into
  * 4*nt slices claimed from an atomic counter, so a preempted core never stalls the barrier. */
@@ -1423,18 +1425,18 @@ static void run_task_dynamic(const pool_task_t *t, int tid, int nt) {
     if (!t->work_ctr || t->kind == JOB_GEMV_Q4_0 || t->kind == JOB_GEMV_Q8_0 || t->kind == JOB_LM_HEAD_Q6_K ||
         t->kind == JOB_GEMV_Q4_0_MR || t->kind == JOB_GEMV_Q8_0_MR || t->kind == JOB_LM_HEAD_MR ||
         t->kind == JOB_MOE_M1_GATE || t->kind == JOB_MOE_M1_DOWN) {
-        run_task_slice(t, tid, nt);
+        run_task_slice(t, tid, nt, tid);
         return;
     }
     const uint32_t ns = (uint32_t)nt * 4U;
     for (;;) {
         const uint32_t sl = __atomic_fetch_add(t->work_ctr, 1, __ATOMIC_RELAXED);
         if (sl >= ns) break;
-        run_task_slice(t, (int)sl, (int)ns);
+        run_task_slice(t, (int)sl, (int)ns, tid);
     }
 }
 
-static void run_task_slice(const pool_task_t *t, int tid, int nt) {
+static void run_task_slice(const pool_task_t *t, int tid, int nt, int worker_tid) {
     switch (t->kind) {
     case JOB_PACK_A_F16:
     case JOB_SDPA_PACK_Q_STRIDED:   worker_pack_a_f16(t, tid, nt); break;
@@ -1458,7 +1460,7 @@ static void run_task_slice(const pool_task_t *t, int tid, int nt) {
     case JOB_EXPERT_RAW:            worker_expert_raw(t, tid, nt); break;
     case JOB_LM_HEAD_MR:            worker_lm_head_mr(t, tid, nt); break;
     case JOB_ROPE:                  worker_rope(t, tid, nt); break;
-    case JOB_ATTN_DECODE:           worker_attn_decode(t, tid, nt); break;
+    case JOB_ATTN_DECODE:           worker_attn_decode(t, tid, nt, worker_tid); break;
     case JOB_LM_HEAD_Q6_K:          worker_lm_head(t, tid, nt); break;
     case JOB_UNPACK_C_F16_SWIGLU:   worker_unpack_c_f16_swiglu(t, tid, nt); break;
     case JOB_UNPACK_C_I8_SWIGLU:    worker_unpack_c_i8_swiglu(t, tid, nt); break;
@@ -1516,10 +1518,10 @@ static void dispatch_pool(hex_engine_t *eng, const pool_task_t *task) {
             pool_task_t tt = *task;
             uint32_t ctr = 0;
             tt.work_ctr = &ctr;
-            run_task_slice(&tt, 0, 1);
+            run_task_slice(&tt, 0, 1, 0);
             return;
         }
-        run_task_slice(task, 0, 1);
+        run_task_slice(task, 0, 1, 0);
         return;
     }
     eng->task = *task;
@@ -1537,12 +1539,24 @@ static void dispatch_pool(hex_engine_t *eng, const pool_task_t *task) {
 /* ==================== ENGINE LIFECYCLE & WEIGHTS ==================== */
 
 static int ensure_ring_open(hex_engine_t *eng) {
-    if (eng->ring) return 0;
+    if (eng->cpu_only || eng->ring) return 0;
     return hexrt_npu_hmx_ring_open(eng->cdsp_handle, eng->weights_arena,
                                    (uint32_t)eng->weights_cap, eng->workspace,
                                    (uint32_t)eng->workspace_cap, &eng->ring);
 }
 
+static int ensure_attn_scores(hex_engine_t *eng, uint32_t need) {
+    if (need <= eng->attn_scores_stride && eng->attn_scores) return 0;
+    uint32_t stride = eng->attn_scores_stride ? eng->attn_scores_stride : 2048U;
+    while (stride < need) stride = (stride < HEX_MAX_CTX / 2) ? (stride * 2U) : HEX_MAX_CTX;
+    if (stride > HEX_MAX_CTX) stride = HEX_MAX_CTX;
+    float *buf = (float *)malloc((size_t)MAX_THREADS * stride * sizeof(float));
+    if (!buf) return -ENOMEM;
+    free(eng->attn_scores);
+    eng->attn_scores = buf;
+    eng->attn_scores_stride = stride;
+    return 0;
+}
 static int reopen_ring(hex_engine_t *eng) {
     if (eng->ring) { hexrt_npu_hmx_ring_close(eng->ring); eng->ring = NULL; }
     return ensure_ring_open(eng);
@@ -1553,21 +1567,28 @@ hex_engine_t *hex_engine_create(uint32_t weights_mb, uint32_t workspace_mb, int 
     if (posix_memalign(&aligned, 64, sizeof(hex_engine_t)) != 0) return NULL;
     hex_engine_t *eng = aligned;
     memset(eng, 0, sizeof(*eng));
-    if (weights_mb < 64) weights_mb = 512;
+    const int force_cpu = (weights_mb == 0);
+    if (!force_cpu && weights_mb < 64) weights_mb = 512;
     if (workspace_mb < 32) workspace_mb = 64;
     if (n_threads < 1) n_threads = 6;
     if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
 
-    eng->weights_cap = (size_t)weights_mb * 1024ULL * 1024ULL;
-    eng->dyn_b_cap = 32ULL * 1024ULL * 1024ULL;
-    eng->dyn_b_off = eng->weights_cap - eng->dyn_b_cap;
-    eng->workspace_cap = (size_t)workspace_mb * 1024ULL * 1024ULL;
-
-    eng->weights_arena = (uint8_t *)hexrt_rpcmem_alloc(eng->weights_cap);
-    eng->workspace = (uint8_t *)hexrt_rpcmem_alloc(eng->workspace_cap);
-    if (!eng->weights_arena || !eng->workspace || hexrt_npu_open(&eng->cdsp_handle) != 0) {
-        hex_engine_destroy(eng);
-        return NULL;
+    if (!force_cpu) {
+        eng->weights_cap = (size_t)weights_mb * 1024ULL * 1024ULL;
+        eng->dyn_b_cap = 32ULL * 1024ULL * 1024ULL;
+        eng->dyn_b_off = eng->weights_cap - eng->dyn_b_cap;
+        eng->workspace_cap = (size_t)workspace_mb * 1024ULL * 1024ULL;
+        eng->weights_arena = (uint8_t *)hexrt_rpcmem_alloc(eng->weights_cap);
+        eng->workspace = (uint8_t *)hexrt_rpcmem_alloc(eng->workspace_cap);
+        if (!eng->weights_arena || !eng->workspace || hexrt_npu_open(&eng->cdsp_handle) != 0) {
+            if (eng->cdsp_handle) { hexrt_npu_close(eng->cdsp_handle); eng->cdsp_handle = 0; }
+            if (eng->weights_arena) { hexrt_rpcmem_free(eng->weights_arena); eng->weights_arena = NULL; }
+            if (eng->workspace) { hexrt_rpcmem_free(eng->workspace); eng->workspace = NULL; }
+            eng->weights_cap = eng->workspace_cap = eng->dyn_b_cap = eng->dyn_b_off = 0;
+            eng->cpu_only = 1;
+        }
+    } else {
+        eng->cpu_only = 1;
     }
 
     eng->a_off[0] = 0;
@@ -1575,8 +1596,8 @@ hex_engine_t *hex_engine_create(uint32_t weights_mb, uint32_t workspace_mb, int 
     eng->c_off[0] = 16ULL * 1024ULL * 1024ULL;
     eng->c_off[1] = 40ULL * 1024ULL * 1024ULL;
 
-    eng->hmx_min_m = 16;
-    eng->moe_hmx_min = 8;
+    eng->hmx_min_m = eng->cpu_only ? UINT32_MAX : 16U;
+    eng->moe_hmx_min = eng->cpu_only ? UINT32_MAX : 8U;
     eng->mr_xq = (int8_t *)malloc((size_t)MAX_MR * MR_MAX_K);
     eng->mr_xs = (float *)malloc((size_t)MAX_MR * (MR_MAX_K / 32) * sizeof(float));
     eng->mr_xsum = (int32_t *)malloc((size_t)MAX_MR * (MR_MAX_K / 32) * sizeof(int32_t));
@@ -1608,7 +1629,7 @@ void hex_engine_destroy(hex_engine_t *eng) {
         free(eng->weights[i].q4x4);
         free(eng->weights[i].q8x4);
     }
-    free(eng->mr_xq); free(eng->mr_xs); free(eng->mr_xsum);
+    free(eng->mr_xq); free(eng->mr_xs); free(eng->mr_xsum); free(eng->attn_scores);
     if (eng->weights_arena) hexrt_rpcmem_free(eng->weights_arena);
     if (eng->workspace) hexrt_rpcmem_free(eng->workspace);
     free(eng);
@@ -1628,7 +1649,7 @@ int hex_register_weight_f32(hex_engine_t *eng, const float *w, uint32_t n, uint3
     if (mode == HEX_QUANT_Q8_F16) {
         const size_t n_blocks = ((size_t)n * k) / 32;
         const size_t dst_bytes = ((size_t)(n / 32) * (k / 32)) * 1152ULL;
-        if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
+        if (!eng->cpu_only && off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
         uint8_t *tmp = (uint8_t *)malloc(n_blocks * 34);
         if (!tmp) return -ENOMEM;
         for (size_t b = 0; b < n_blocks; ++b) {
@@ -1648,17 +1669,20 @@ int hex_register_weight_f32(hex_engine_t *eng, const float *w, uint32_t n, uint3
                 qs[i] = (int8_t)q;
             }
         }
-        int32_t rc = hexrt_pack_hmx_q8_f16(eng->weights_arena + off, tmp, n, k);
-        if (rc == 0) slot->q8x4 = repack_q8x4(tmp, n, k, &slot->q8x4_bytes); /* M<16 decode GEMV copy */
+        int32_t rc = eng->cpu_only ? 0 : hexrt_pack_hmx_q8_f16(eng->weights_arena + off, tmp, n, k);
+        if (rc == 0) slot->q8x4 = repack_q8x4(tmp, n, k, &slot->q8x4_bytes);
         free(tmp);
         if (rc != 0) return rc;
-        slot->arena_off = off;
-        slot->arena_bytes = dst_bytes;
-        eng->weights_used = off + dst_bytes;
-    } else if (mode == HEX_QUANT_Q4_F16) {
+        if (!slot->q8x4) return -ENOMEM;
+        if (!eng->cpu_only) {
+            slot->arena_off = off;
+            slot->arena_bytes = dst_bytes;
+            eng->weights_used = off + dst_bytes;
+        }
+    } else if (mode == HEX_QUANT_Q4_F16 || eng->cpu_only) {
         const size_t n_blocks = ((size_t)n * k) / 32;
         const size_t dst_bytes = ((size_t)(n / 32) * (k / 32)) * 640ULL;
-        if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
+        if (!eng->cpu_only && off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
         uint8_t *tmp = (uint8_t *)malloc(n_blocks * 18);
         if (!tmp) return -ENOMEM;
         for (size_t b = 0; b < n_blocks; ++b) {
@@ -1679,14 +1703,17 @@ int hex_register_weight_f32(hex_engine_t *eng, const float *w, uint32_t n, uint3
                 qs[i] = (uint8_t)(q0 | (q1 << 4));
             }
         }
-        int32_t rc = hexrt_pack_hmx_q4_f16(eng->weights_arena + off, tmp, n, k);
+        int32_t rc = eng->cpu_only ? 0 : hexrt_pack_hmx_q4_f16(eng->weights_arena + off, tmp, n, k);
         if (rc != 0) { free(tmp); return rc; }
         slot->raw_q4_0 = tmp;
         slot->owned_q4_0 = tmp;
         slot->q4x4 = repack_q4x4(tmp, n, k, &slot->q4x4_bytes);
-        slot->arena_off = off;
-        slot->arena_bytes = dst_bytes;
-        eng->weights_used = off + dst_bytes;
+        if (!slot->q4x4) { free(tmp); slot->raw_q4_0 = slot->owned_q4_0 = NULL; return -ENOMEM; }
+        if (!eng->cpu_only) {
+            slot->arena_off = off;
+            slot->arena_bytes = dst_bytes;
+            eng->weights_used = off + dst_bytes;
+        }
     } else {
         const size_t dst_bytes = (size_t)n * k;
         if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
@@ -1770,16 +1797,18 @@ int hex_register_weight_q4_0(hex_engine_t *eng, const void *ggml_q4_0, uint32_t 
     slot->mode = HEX_QUANT_Q4_F16;
     slot->raw_q4_0 = (const uint8_t *)ggml_q4_0;
 
-    const size_t dst_bytes = ((size_t)(n / 32) * (k / 32)) * 640ULL;
-    const size_t off = align_up(eng->weights_used, 4096);
-    if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
-
-    int32_t rc = hexrt_pack_hmx_q4_f16(eng->weights_arena + off, ggml_q4_0, n, k);
-    if (rc != 0) return rc;
+    if (!eng->cpu_only) {
+        const size_t dst_bytes = ((size_t)(n / 32) * (k / 32)) * 640ULL;
+        const size_t off = align_up(eng->weights_used, 4096);
+        if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
+        int32_t rc = hexrt_pack_hmx_q4_f16(eng->weights_arena + off, ggml_q4_0, n, k);
+        if (rc != 0) return rc;
+        slot->arena_off = off;
+        slot->arena_bytes = dst_bytes;
+        eng->weights_used = off + dst_bytes;
+    }
     slot->q4x4 = repack_q4x4((const uint8_t *)ggml_q4_0, n, k, &slot->q4x4_bytes);
-    slot->arena_off = off;
-    slot->arena_bytes = dst_bytes;
-    eng->weights_used = off + dst_bytes;
+    if (!slot->q4x4) return -ENOMEM;
     return eng->n_weights++;
 }
 
@@ -1818,10 +1847,12 @@ int hex_gemv_rows(hex_engine_t *eng, int weight_id, const float *x, uint32_t m, 
 int hex_attn_decode(hex_engine_t *eng, const float *q, const float *k_cache, const float *v_cache, float *out,
                     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t pos) {
     if (!eng || !q || !k_cache || !v_cache || !out || !n_kv_heads || (n_heads % n_kv_heads) || pos >= HEX_MAX_CTX) return -EINVAL;
+    if (ensure_attn_scores(eng, pos + 1) != 0) return -ENOMEM;
     pool_task_t t = {
         .kind = JOB_ATTN_DECODE, .x = q, .y = out, .m_real = 1, .row_stride = n_heads * head_dim, .col_off = 0,
         .n_heads = n_heads, .n_kv_heads = n_kv_heads, .head_dim = head_dim, .pos_offset = pos, .kv_real = pos + 1,
         .is_causal = 1, .kv_k = (float *)k_cache, .kv_v = (float *)v_cache,
+        .attn_scores = eng->attn_scores, .attn_scores_stride = eng->attn_scores_stride,
     };
     dispatch_pool(eng, &t);
     return 0;
@@ -1829,6 +1860,7 @@ int hex_attn_decode(hex_engine_t *eng, const float *q, const float *k_cache, con
 
 int hex_register_weight_q4_0_i8(hex_engine_t *eng, const void *ggml_q4_0, uint32_t n, uint32_t k) {
     if (!eng || !ggml_q4_0 || (n % 64) || (k % 32)) return -EINVAL;
+    if (eng->cpu_only) return hex_register_weight_q4_0(eng, ggml_q4_0, n, k);
     float *tmp = (float *)malloc((size_t)n * k * sizeof(float));
     if (!tmp) return -ENOMEM;
     const uint8_t *src = (const uint8_t *)ggml_q4_0;
@@ -1863,22 +1895,24 @@ int hex_register_weight_q8_0(hex_engine_t *eng, const void *ggml_q8_0, uint32_t 
     slot->k = k;
     slot->mode = HEX_QUANT_Q8_F16;
 
-    const size_t dst_bytes = ((size_t)(n / 32) * (k / 32)) * 1152ULL;
-    const size_t off = align_up(eng->weights_used, 4096);
-    if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
-
-    int32_t rc = hexrt_pack_hmx_q8_f16(eng->weights_arena + off, ggml_q8_0, n, k);
-    if (rc != 0) return rc;
+    if (!eng->cpu_only) {
+        const size_t dst_bytes = ((size_t)(n / 32) * (k / 32)) * 1152ULL;
+        const size_t off = align_up(eng->weights_used, 4096);
+        if (off + dst_bytes > eng->dyn_b_off) return -ENOMEM;
+        int32_t rc = hexrt_pack_hmx_q8_f16(eng->weights_arena + off, ggml_q8_0, n, k);
+        if (rc != 0) return rc;
+        slot->arena_off = off;
+        slot->arena_bytes = dst_bytes;
+        eng->weights_used = off + dst_bytes;
+    }
     slot->q8x4 = repack_q8x4((const uint8_t *)ggml_q8_0, n, k, &slot->q8x4_bytes);
     if (!slot->q8x4) return -ENOMEM;
-    slot->arena_off = off;
-    slot->arena_bytes = dst_bytes;
-    eng->weights_used = off + dst_bytes;
     return eng->n_weights++;
 }
 
 void hex_engine_set_moe_hmx_min(hex_engine_t *eng, uint32_t min_m) {
-    if (eng) eng->moe_hmx_min = min_m < 2 ? 2 : min_m;
+    if (!eng) return;
+    eng->moe_hmx_min = eng->cpu_only ? UINT32_MAX : (min_m < 2 ? 2 : min_m);
 }
 
 int hex_register_expert(hex_engine_t *eng, uint32_t type, const void *first, const void *second,
@@ -1894,7 +1928,7 @@ int hex_register_expert(hex_engine_t *eng, uint32_t type, const void *first, con
         ws.mode = q4 ? HEX_QUANT_Q4_F16 : HEX_QUANT_Q8_F16;
         const size_t half_bytes = (size_t)n * k / 1024 * (q4 ? 640 : 1152);
         ws.arena_bytes = half_bytes * parts;
-        if (ws.arena_bytes <= eng->dyn_b_cap) ws.expert_hmx = malloc(ws.arena_bytes);
+        if (!eng->cpu_only && ws.arena_bytes <= eng->dyn_b_cap) ws.expert_hmx = malloc(ws.arena_bytes);
         uint8_t *joined = NULL;
         if (second) {
             const size_t part_bytes = row_bytes * n;
@@ -1912,7 +1946,7 @@ int hex_register_expert(hex_engine_t *eng, uint32_t type, const void *first, con
         if (!rc && q4) ws.q4x4 = repack_q4x4(raw, ws.n, k, &ws.q4x4_bytes);
         if (!rc && !q4) ws.q8x4 = repack_q8x4(raw, ws.n, k, &ws.q8x4_bytes);
         free(joined);
-        if (rc || (!ws.q4x4 && !ws.q8x4) || (!ws.expert_hmx && ws.arena_bytes <= eng->dyn_b_cap)) {
+        if (rc || (!ws.q4x4 && !ws.q8x4) || (!eng->cpu_only && !ws.expert_hmx && ws.arena_bytes <= eng->dyn_b_cap)) {
             free(ws.expert_hmx);
             free(ws.q4x4);
             free(ws.q8x4);
@@ -1978,12 +2012,13 @@ int hex_lm_head_q6_k_argmax(hex_engine_t *eng, const void *q6_k_weights, const f
 
 void hex_engine_set_hmx_min_m(hex_engine_t *eng, uint32_t min_m) {
     if (!eng) return;
+    if (eng->cpu_only) { eng->hmx_min_m = UINT32_MAX; return; }
     if (min_m < 1) min_m = 1;
     eng->hmx_min_m = min_m;
 }
 
 uint32_t hex_engine_get_hmx_min_m(const hex_engine_t *eng) { return eng ? eng->hmx_min_m : 0; }
-
+int hex_engine_is_cpu_only(const hex_engine_t *eng) { return eng ? eng->cpu_only : 1; }
 int hex_lm_head_batch(hex_engine_t *eng, hex_lm_type_t type, const void *weights, const float *hidden,
                       uint32_t m, uint32_t vocab_size, uint32_t dim, int *argmax_out) {
     return hex_lm_head_batch_logits(eng, type, weights, hidden, m, vocab_size, dim, argmax_out, NULL);
@@ -2255,18 +2290,21 @@ static int exec_linear(hex_engine_t *eng, const hex_op_t *op, const float *x, fl
 
     /* Roofline auto-placement: M < hmx_min_m -> Oryon Prime NEON Q4_0 / Q8_0 GEMV (zero RPC latency!).
      * M >= 2 uses the multi-row kernel: weights are streamed once for all M rows (bit-identical per row). */
-    if (m >= 2 && m < hmx_min && m <= MAX_MR && k <= MR_MAX_K && (slot->q8x4 || slot->q4x4)) {
+    if (m >= 2 && m < hmx_min && k <= MR_MAX_K && (slot->q8x4 || slot->q4x4)) {
         const uint32_t nb = k / 32;
         const int is_q8 = slot->q8x4 != NULL;
-        for (uint32_t r = 0; r < m; ++r)
-            quant_x_q8(x + (size_t)r * k, k, eng->mr_xq + (size_t)r * k, eng->mr_xs + (size_t)r * nb, eng->mr_xsum + (size_t)r * nb);
         const uint32_t chunk = (uint32_t)(((size_t)64 * 1024) / ((size_t)nb * (is_q8 ? 136 : 72)));
-        pool_task_t gtask = {
-            .kind = is_q8 ? JOB_GEMV_Q8_0_MR : JOB_GEMV_Q4_0_MR, .q4x4 = slot->q4x4, .q8x4 = slot->q8x4,
-            .xq_i8 = eng->mr_xq, .xq_scales = eng->mr_xs, .xq_sums = eng->mr_xsum, .bias = op->b_f32, .y = y,
-            .m_real = m, .n = n, .k = k, .epi = op->epi, .chunk = chunk ? chunk : 1,
-        };
-        dispatch_pool(eng, &gtask);
+        for (uint32_t r0 = 0; r0 < m; r0 += MAX_MR) {
+            const uint32_t mr = (m - r0 < MAX_MR) ? (m - r0) : MAX_MR;
+            for (uint32_t r = 0; r < mr; ++r)
+                quant_x_q8(x + (size_t)(r0 + r) * k, k, eng->mr_xq + (size_t)r * k, eng->mr_xs + (size_t)r * nb, eng->mr_xsum + (size_t)r * nb);
+            pool_task_t gtask = {
+                .kind = is_q8 ? JOB_GEMV_Q8_0_MR : JOB_GEMV_Q4_0_MR, .q4x4 = slot->q4x4, .q8x4 = slot->q8x4,
+                .xq_i8 = eng->mr_xq, .xq_scales = eng->mr_xs, .xq_sums = eng->mr_xsum, .bias = op->b_f32,
+                .y = y + (size_t)r0 * n, .m_real = mr, .n = n, .k = k, .epi = op->epi, .chunk = chunk ? chunk : 1,
+            };
+            dispatch_pool(eng, &gtask);
+        }
         if (prof) {
             prof->linear_wall_ms += (now_ms() - t0);
             prof->linear_flops += 2ULL * (uint64_t)m * n * k;
@@ -2793,13 +2831,20 @@ static int graph_run_ex(hex_graph_t *g, uint32_t seq_len, uint32_t pos_offset, u
             const int moe_flash = g->moe.input && seq_len > 1 && seq_len >= eng->hmx_min_m &&
                                   pos_offset + seq_len <= op->kv_max_seq;
             const int dense_flash = !g->moe.input && seq_len >= 16 && pos_offset == 0;
-            if (!row_pos && !g->force_cpu_attn && (moe_flash || dense_flash) &&
+            if (!eng->cpu_only && !row_pos && !g->force_cpu_attn && (moe_flash || dense_flash) &&
                 op->head_dim <= 256 && flash_hw_fits(op, pos_offset + seq_len)) {
                 if (prof) prof->flash_hmx_calls++;
                 rc = exec_flash_attn(eng, op, x, qkv_stride, y, seq_len, pos_offset, slot, prof);
                 if (rc != 0) return rc;
             } else {
                 double t0 = now_ms();
+                uint32_t need_kv = pos_offset + seq_len;
+                if (row_pos) {
+                    need_kv = 1;
+                    for (uint32_t r = 0; r < seq_len; ++r)
+                        if (row_pos[r] + 1 > need_kv) need_kv = row_pos[r] + 1;
+                }
+                if (ensure_attn_scores(eng, need_kv) != 0) return -ENOMEM;
                 pool_task_t task = {
                     .kind = JOB_ATTN_DECODE, .x = x, .y = y, .m_real = seq_len,
                     .row_stride = qkv_stride, .col_off = op->q_col_off,
@@ -2808,6 +2853,7 @@ static int graph_run_ex(hex_graph_t *g, uint32_t seq_len, uint32_t pos_offset, u
                     .is_causal = op->is_causal, .kv_k = op->kv_k + (row_pos ? 0 : (size_t)slot * slot_stride),
                     .kv_v = op->kv_v + (row_pos ? 0 : (size_t)slot * slot_stride),
                     .row_pos = row_pos, .row_slot = row_slot, .slot_stride = slot_stride,
+                    .attn_scores = eng->attn_scores, .attn_scores_stride = eng->attn_scores_stride,
                 };
                 dispatch_pool(eng, &task);
                 if (prof) prof->attn_wall_ms += (now_ms() - t0);
