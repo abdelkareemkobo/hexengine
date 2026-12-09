@@ -231,8 +231,9 @@
   <div class="readout">
     <span title="Aggregate decode throughput (10 s)"><span id="p-dot" class="led off"></span><em id="p-tok">0.0</em> tok/s</span>
     <span title="SoC peak temperature"><em id="p-temp">--</em> °C</span>
-    <button id="theme-btn" class="icon" title="Toggle light / dark" aria-label="Toggle theme">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="6"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg>
+    <button id="theme-btn" class="btn btn-3" style="height:28px;padding:0 10px;gap:6px;border:1px solid var(--line2);font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase" title="Toggle light / dark" aria-label="Toggle theme">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="6"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg>
+      <span id="theme-lbl">LIGHT</span>
     </button>
   </div>
 </header>
@@ -288,7 +289,8 @@
         <select id="asr-lang"><option value="en">English · en</option><option value="ar">العربية · ar</option></select>
       </label>
       <span class="sep"></span>
-      <label class="switch" title="--dec-q4"><input id="asr-q4" type="checkbox" />Q4 decode</label>
+      <label class="switch" title="Transcribe live every ~1.1s while recording"><input id="asr-live" type="checkbox" checked />Live stream</label>
+      <label class="switch" title="--dec-q4"><input id="asr-q4" type="checkbox" checked />Q4 decode</label>
       <label class="switch" title="--low-mem"><input id="asr-lowmem" type="checkbox" />Low-mem</label>
     </div>
 
@@ -377,10 +379,15 @@ function fallbackCopy(text) {
 }
 
 // ── Theme ──
-document.documentElement.dataset.theme = localStorage.getItem("hex-theme") || "dark";
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  const lbl = $("#theme-lbl");
+  if (lbl) lbl.textContent = t === "dark" ? "LIGHT" : "DARK";
+}
+applyTheme(localStorage.getItem("hex-theme") || "dark");
 $("#theme-btn").onclick = () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
+  applyTheme(next);
   localStorage.setItem("hex-theme", next);
 };
 
@@ -459,16 +466,18 @@ async function pollStatus() {
     $("#t-kv").textContent = `${rh} / ${sh}`;
 
     const mb = $("#md-tbl tbody"); mb.replaceChildren();
-    if (!models.length) {
+    const asrRows = (s.asr?.models || []).map(id => ({ id, arch: "asr", size_mb: "–", servable: true, loaded: false, pinned: false }));
+    const allModels = [...models, ...asrRows];
+    if (!allModels.length) {
       const tr = el("tr"); const td = el("td", "empty-row", "No models discovered."); td.colSpan = 5; tr.appendChild(td); mb.appendChild(tr);
     }
-    for (const m of models) {
+    for (const m of allModels) {
       mb.appendChild(fillRow(el("tr"), [
         [m.id, m.loaded ? "on" : ""], [m.arch, "dim"], [m.size_mb, "r"], [m.servable ? "yes" : "no", m.servable ? "" : "dim"],
-        [m.loaded ? "● loaded" : m.pinned ? "pinned" : "idle", m.loaded ? "on" : "dim"],
+        [m.loaded ? "● loaded" : m.pinned ? "pinned" : (m.arch === "asr" ? "on-demand" : "idle"), m.loaded ? "on" : "dim"],
       ]));
     }
-    $("#md-n").textContent = String(models.length).padStart(2, "0");
+    $("#md-n").textContent = String(allModels.length).padStart(2, "0");
 
     if (!modelsInitialized) {
       modelsInitialized = true;
@@ -686,6 +695,47 @@ $("#asr-copy").onclick = e => copyText($("#asr-out").textContent || "", e.curren
 
 // Browser-side 16 kHz mono 16-bit PCM WAV encoder (box-filter decimation → no server ffmpeg needed)
 let recCtx = null, recStream = null, recNode = null, recSrc = null, recChunks = [], recT0 = 0, recTimer = null;
+let liveTimer = null, liveInFlight = false;
+function mergeChunks() {
+  const total = recChunks.reduce((a, b) => a + b.length, 0);
+  const merged = new Float32Array(total);
+  let off = 0; for (const c of recChunks) { merged.set(c, off); off += c.length; }
+  return merged;
+}
+async function liveTranscribeTick() {
+  if (!recCtx || liveInFlight || !$("#asr-live")?.checked) return;
+  const sr = recCtx.sampleRate;
+  const merged = mergeChunks();
+  if (merged.length < sr * 0.5) return;
+  liveInFlight = true;
+  try {
+    const lang = $("#asr-lang").value;
+    const fd = new FormData();
+    fd.append("file", encodeWav16k(merged, sr), "live.wav");
+    if ($("#asr-model").value) fd.append("model", $("#asr-model").value);
+    fd.append("language", lang);
+    if ($("#asr-q4").checked) fd.append("dec_q4", "true");
+    if ($("#asr-lowmem").checked) fd.append("low_mem", "true");
+    const r = await fetch("/v1/audio/transcriptions", { method: "POST", body: fd });
+    const raw = await r.text();
+    let j = null; try { j = JSON.parse(raw); } catch (_) {}
+    if (r.ok && j && j.text) {
+      const out = $("#asr-out");
+      out.textContent = j.text;
+      out.className = "transcript";
+      out.dir = lang === "ar" ? "rtl" : "ltr";
+      $("#asr-copy").disabled = false;
+      const meta = $("#asr-meta");
+      meta.replaceChildren(
+        el("span", "tag", `LIVE · ${j.timings?.asr_ms ?? "?"} ms`),
+        el("span", "", j.model || ""),
+        el("span", "", j.language || lang)
+      );
+    }
+  } catch (_) {} finally {
+    liveInFlight = false;
+  }
+}
 function encodeWav16k(samples, srcRate) {
   const ratio = srcRate / 16000;
   const outLen = Math.floor(samples.length / ratio);
@@ -707,20 +757,19 @@ function encodeWav16k(samples, srcRate) {
 function setRecBtn(recording) {
   const btn = $("#rec-btn");
   btn.className = "btn " + (recording ? "btn-stop" : "btn-1");
-  btn.lastElementChild.textContent = recording ? "Stop · transcribe" : "Record";
+  btn.lastElementChild.textContent = recording ? "Stop" : "Record";
 }
 
 $("#rec-btn").onclick = async () => {
   if (recCtx) {
     clearInterval(recTimer);
+    clearInterval(liveTimer);
     recSrc.disconnect(); recNode.disconnect(); recStream.getTracks().forEach(t => t.stop());
     const sr = recCtx.sampleRate; await recCtx.close(); recCtx = null;
     setRecBtn(false);
-    const total = recChunks.reduce((a, b) => a + b.length, 0);
-    const merged = new Float32Array(total);
-    let off = 0; for (const c of recChunks) { merged.set(c, off); off += c.length; }
+    const merged = mergeChunks();
     recChunks = [];
-    if (total > sr * 0.1) sendWav(encodeWav16k(merged, sr), `${(total / sr).toFixed(1)} s recording`);
+    if (merged.length > sr * 0.1) sendWav(encodeWav16k(merged, sr), `${(merged.length / sr).toFixed(1)} s final`);
     else asrStatus("Recording too short.", "bad");
     return;
   }
@@ -736,8 +785,9 @@ $("#rec-btn").onclick = async () => {
     recSrc.connect(recNode); recNode.connect(recCtx.destination);
     setRecBtn(true);
     recT0 = performance.now();
-    const tick = () => asrStatus(`● REC  ${((performance.now() - recT0) / 1000).toFixed(1)} s`, "busy");
+    const tick = () => asrStatus(`● REC ${$("#asr-live")?.checked ? "(LIVE) " : ""}${((performance.now() - recT0) / 1000).toFixed(1)} s`, "busy");
     tick(); recTimer = setInterval(tick, 100);
+    liveTimer = setInterval(liveTranscribeTick, 1100);
   } catch (e) {
     recStream?.getTracks().forEach(t => t.stop());
     if (recCtx) { recCtx.close(); recCtx = null; }
