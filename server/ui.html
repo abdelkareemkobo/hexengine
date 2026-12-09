@@ -135,6 +135,29 @@
   .body{white-space:pre-wrap;word-break:break-word;font-size:15px;line-height:1.7;unicode-bidi:plaintext}
   .msg.user .body{color:var(--ink2)}
   .msg.err .body{color:var(--err)}
+  .body .md-p{margin:0 0 10px}
+  .body .md-p:last-child{margin-bottom:0}
+  .body .md-h{margin:14px 0 6px;font:600 15px/1.35 var(--sans);color:var(--ink);letter-spacing:-.01em}
+  .body .md-h:first-child{margin-top:0}
+  .body .md-ul,.body .md-ol{margin:6px 0 10px;padding-left:22px}
+  .body .md-ul li,.body .md-ol li{margin:3px 0}
+  .body .md-ic{padding:1px 5px;background:var(--s2);border:1px solid var(--line);font:12.5px/1.4 var(--mono);color:var(--sig)}
+  .body .md-code{margin:10px 0;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+  .body .md-code-head{display:flex;justify-content:space-between;align-items:center;padding:5px 12px;border-bottom:1px solid var(--line);background:var(--s1)}
+  .body .md-code pre{margin:0;padding:12px 14px;overflow-x:auto;font:12.5px/1.6 var(--mono);color:var(--ink);white-space:pre}
+  .sys-box{margin-top:12px;padding:10px 14px;display:flex;flex-direction:column;gap:6px}
+  .sys-box textarea{width:100%;border:0;background:none;resize:vertical;outline:none;font:13px/1.5 var(--mono);color:var(--ink);min-height:42px;max-height:140px}
+  .sys-box textarea::placeholder{color:var(--ink3)}
+  .bar-r{display:flex;gap:8px;align-items:center}
+  .btn-on{border-color:var(--sig-line)!important;color:var(--sig)!important;background:var(--sig-dim)!important}
+  .btn-xs{height:24px;padding:0 10px;font-size:10px;letter-spacing:.1em}
+  .wave{width:100%;max-width:560px;height:44px;display:block;border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 55%,transparent)}
+  .sparks{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:40px}
+  .spark-card{padding:16px 20px;display:flex;flex-direction:column;gap:10px}
+  .spark-head{display:flex;justify-content:space-between;align-items:center;font:500 11px/1 var(--mono);color:var(--ink3)}
+  .spark-head em{font-style:normal;color:var(--ink)}
+  .spark-svg{width:100%;height:68px;display:block;overflow:visible}
+  @media (max-width:820px){.sparks{grid-template-columns:1fr}}
   .cursor::after{content:"";display:inline-block;width:7px;height:14px;background:var(--sig);margin-left:2px;vertical-align:-2px;animation:blink 1s steps(2,start) infinite}
   details.think{border-left:1px solid var(--line2);padding:2px 0 2px 14px;margin-bottom:12px}
   details.think summary{cursor:pointer;list-style:none;user-select:none}
@@ -253,11 +276,21 @@
   <section id="view-chat" class="view narrow active">
     <div class="bar">
       <div class="bar-l">
+        <label class="field"><span class="lbl">Thread</span><select id="chat-thread" style="max-width:210px"></select></label>
         <label class="field"><span class="lbl">Model</span><select id="chat-model"><option value="">— waiting for server —</option></select></label>
         <label class="field"><span class="lbl">Max tok</span><input id="chat-max" type="number" value="256" min="16" max="4096" step="32" /></label>
         <label class="field"><span class="lbl">Temp</span><input id="chat-temp" type="number" value="0" min="0" max="2" step="0.1" /></label>
       </div>
-      <button id="chat-clear" class="btn btn-3">Clear</button>
+      <div class="bar-r">
+        <button id="sys-toggle" class="btn btn-2" style="height:32px;padding:0 12px" title="Edit system prompt">System</button>
+        <button id="chat-new" class="btn btn-2" style="height:32px;padding:0 12px" title="Start a new thread">+ New</button>
+        <button id="chat-clear" class="btn btn-3" title="Delete current thread">Del</button>
+      </div>
+    </div>
+
+    <div id="sys-box" class="sys-box frame" hidden>
+      <span class="lbl">System prompt</span>
+      <textarea id="chat-sys" rows="2" placeholder="Optional system instructions for this thread…"></textarea>
     </div>
 
     <div id="chat-feed" class="feed"></div>
@@ -265,10 +298,13 @@
     <div class="composer">
       <div class="compose frame">
         <textarea id="chat-input" rows="1" placeholder="Message HexEngine…"></textarea>
+        <button id="chat-mic" class="btn btn-2" style="height:34px;padding:0 10px" title="Voice input (Cohere Transcribe 2.0)" aria-label="Voice input">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2M5.5 14.5h5"/></svg>
+        </button>
         <button id="chat-send" class="btn btn-1">Send</button>
         <button id="chat-stop" class="btn btn-stop" hidden>Stop</button>
       </div>
-      <div class="hint"><span class="lbl">Enter send · Shift+Enter newline</span><span class="lbl">Local · Offline</span></div>
+      <div class="hint"><span id="chat-hint" class="lbl">Enter send · Shift+Enter newline</span><span class="lbl">Local · Offline</span></div>
     </div>
   </section>
 
@@ -305,6 +341,7 @@
     </div>
 
     <div id="dropzone" class="drop frame">
+      <canvas id="asr-wave" class="wave" width="560" height="44" aria-label="Live microphone waveform"></canvas>
       <div class="actions">
         <button id="rec-btn" class="btn btn-1"><span class="rec-dot"></span><span>Record</span></button>
         <button id="upload-btn" class="btn btn-2">Upload WAV</button>
@@ -316,7 +353,10 @@
     <div class="out frame">
       <div class="out-head">
         <div id="asr-meta" class="out-meta"><span class="lbl">Transcript</span></div>
-        <button id="asr-copy" class="btn btn-3" disabled>Copy</button>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button id="asr-to-chat" class="btn btn-2 btn-xs" disabled>Send to Chat →</button>
+          <button id="asr-copy" class="btn btn-3" disabled>Copy</button>
+        </div>
       </div>
       <p id="asr-out" class="transcript placeholder">Transcript will appear here.</p>
     </div>
@@ -337,6 +377,17 @@
       <div class="kpi"><span class="lbl">Swaps · uptime</span><div class="v"><span id="t-swaps">–</span><small id="t-up"></small></div></div>
     </div>
 
+    <div class="sparks">
+      <div class="spark-card frame">
+        <div class="spark-head"><span class="lbl">Throughput · 60 s</span><span>peak <em id="sp-tok-peak">0.0</em> tok/s</span></div>
+        <svg id="spark-tok" class="spark-svg" viewBox="0 0 300 68" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="spark-card frame">
+        <div class="spark-head"><span class="lbl">SoC thermal · 60 s</span><span>range <em id="sp-temp-rng">--</em> °C</span></div>
+        <svg id="spark-temp" class="spark-svg" viewBox="0 0 300 68" preserveAspectRatio="none"></svg>
+      </div>
+    </div>
+
     <div class="sec"><span class="lbl">Resident workers</span><span class="n" id="wk-n"></span></div>
     <div class="tbl frame">
       <table id="wk-tbl">
@@ -348,7 +399,7 @@
     <div class="sec"><span class="lbl">Discovered models</span><span class="n" id="md-n"></span></div>
     <div class="tbl frame">
       <table id="md-tbl">
-        <thead><tr><th>Model ID</th><th>Arch</th><th class="r">Size MB</th><th>Servable</th><th>State</th></tr></thead>
+        <thead><tr><th>Model ID</th><th>Arch</th><th class="r">Size MB</th><th>Servable</th><th>State</th><th class="r">Action</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -413,10 +464,11 @@ $("#p-power").onchange = async e => {
 };
 
 // ── Tabs ──
-$$(".tab").forEach(btn => btn.onclick = () => {
-  $$(".tab").forEach(b => { b.classList.toggle("active", b === btn); b.setAttribute("aria-selected", b === btn); });
-  $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + btn.dataset.tab));
-});
+function switchTab(name) {
+  $$(".tab").forEach(b => { const on = b.dataset.tab === name; b.classList.toggle("active", on); b.setAttribute("aria-selected", on); });
+  $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
+}
+$$(".tab").forEach(btn => btn.onclick = () => switchTab(btn.dataset.tab));
 
 // ── curl snippet (uses the actual origin) ──
 const ORIGIN = location.origin.startsWith("http") ? location.origin : "http://127.0.0.1:8080";
@@ -426,8 +478,78 @@ $("#curl").textContent =
   -d '{"messages":[{"role":"user","content":"Hello from Snapdragon X2!"}],"max_tokens":64}'`;
 $("#curl-copy").onclick = e => copyText($("#curl").textContent, e.currentTarget);
 
-// ── Status polling ──
+// ── Status polling & 60 s sparklines ──
 let modelsInitialized = false, polling = false;
+const telemetryHist = [];
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs) {
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+  return n;
+}
+function renderSpark(svg, vals, opts) {
+  svg.replaceChildren();
+  const W = 300, H = 68, pad = 6;
+  const maxV = Math.max(opts.minMax ?? 1, ...vals);
+  const minV = opts.floor ?? 0;
+  const span = Math.max(0.001, maxV - minV);
+  // horizontal guide lines
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const y = pad + (H - 2 * pad) * frac;
+    svg.appendChild(svgEl("line", { x1: 0, y1: y, x2: W, y2: y, stroke: "var(--line)", "stroke-width": 1 }));
+  }
+  if (opts.warnAt && opts.warnAt >= minV && opts.warnAt <= maxV) {
+    const wy = H - pad - ((opts.warnAt - minV) / span) * (H - 2 * pad);
+    svg.appendChild(svgEl("line", { x1: 0, y1: wy, x2: W, y2: wy, stroke: "var(--warn)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.65 }));
+  }
+  if (vals.length < 2) return;
+  const pts = vals.map((v, i) => {
+    const x = (i / Math.max(1, vals.length - 1)) * W;
+    const y = H - pad - ((Math.max(minV, v) - minV) / span) * (H - 2 * pad);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const col = opts.color || "var(--sig)";
+  svg.appendChild(svgEl("polygon", { points: `0,${H} ${pts.join(" ")} ${W},${H}`, fill: col, opacity: 0.10 }));
+  svg.appendChild(svgEl("polyline", { points: pts.join(" "), fill: "none", stroke: col, "stroke-width": 1.6, "vector-effect": "non-scaling-stroke" }));
+  const last = pts[pts.length - 1].split(",");
+  svg.appendChild(svgEl("circle", { cx: last[0], cy: last[1], r: 2.5, fill: col }));
+}
+function renderSparklines() {
+  const toks = telemetryHist.map(p => p.tok);
+  const temps = telemetryHist.map(p => p.temp);
+  const peakTok = toks.length ? Math.max(...toks) : 0;
+  $("#sp-tok-peak").textContent = num(peakTok);
+  renderSpark($("#spark-tok"), toks, { minMax: Math.max(10, peakTok * 1.15), floor: 0, color: "var(--sig)" });
+
+  const validT = temps.filter(t => t > 0);
+  if (validT.length) {
+    const lo = Math.min(...validT), hi = Math.max(...validT);
+    $("#sp-temp-rng").textContent = `${num(lo, 0)}–${num(hi, 0)}`;
+    renderSpark($("#spark-temp"), temps, { minMax: Math.max(85, hi + 5), floor: Math.max(0, Math.min(30, lo - 5)), warnAt: 80, color: hi >= 80 ? "var(--warn)" : "var(--sig)" });
+  } else {
+    $("#sp-temp-rng").textContent = "--";
+    renderSpark($("#spark-temp"), [], { minMax: 95, floor: 0 });
+  }
+}
+async function modelAction(mid, action, btn) {
+  btn.disabled = true; btn.textContent = "…";
+  try {
+    const r = await fetch(`/v1/models/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: mid }),
+    });
+    if (!r.ok) {
+      let msg = await r.text();
+      try { msg = JSON.parse(msg).error?.message || msg; } catch (_) {}
+      alert(`${action} failed: ${msg}`);
+    }
+  } catch (e) {
+    alert(`${action} failed: ${e.message}`);
+  } finally {
+    await pollStatus();
+  }
+}
 function fillRow(tr, cells) {
   for (const [v, cls] of cells) tr.appendChild(el("td", cls, v ?? "–"));
   return tr;
@@ -493,15 +615,30 @@ async function pollStatus() {
     const asrRows = (s.asr?.models || []).map(id => ({ id, arch: "asr", size_mb: "–", servable: true, loaded: false, pinned: false }));
     const allModels = [...models, ...asrRows];
     if (!allModels.length) {
-      const tr = el("tr"); const td = el("td", "empty-row", "No models discovered."); td.colSpan = 5; tr.appendChild(td); mb.appendChild(tr);
+      const tr = el("tr"); const td = el("td", "empty-row", "No models discovered."); td.colSpan = 6; tr.appendChild(td); mb.appendChild(tr);
     }
     for (const m of allModels) {
-      mb.appendChild(fillRow(el("tr"), [
+      const tr = fillRow(el("tr"), [
         [m.id, m.loaded ? "on" : ""], [m.arch, "dim"], [m.size_mb, "r"], [m.servable ? "yes" : "no", m.servable ? "" : "dim"],
         [m.loaded ? "● loaded" : m.pinned ? "pinned" : (m.arch === "asr" ? "on-demand" : "idle"), m.loaded ? "on" : "dim"],
-      ]));
+      ]);
+      const tdAct = el("td", "r");
+      if (m.servable && m.arch !== "asr") {
+        const act = m.loaded ? "unload" : "load";
+        const b = el("button", "btn btn-2 btn-xs", m.loaded ? "Unload" : "Load");
+        b.onclick = () => modelAction(m.id, act, b);
+        tdAct.appendChild(b);
+      } else {
+        tdAct.textContent = "–"; tdAct.className = "r dim";
+      }
+      tr.appendChild(tdAct);
+      mb.appendChild(tr);
     }
     $("#md-n").textContent = String(allModels.length).padStart(2, "0");
+
+    telemetryHist.push({ tok, temp });
+    if (telemetryHist.length > 30) telemetryHist.shift();
+    renderSparklines();
 
     if (!modelsInitialized) {
       modelsInitialized = true;
@@ -509,6 +646,13 @@ async function pollStatus() {
         models.filter(x => x.servable).map(m => ({ id: m.id, label: m.id + (m.loaded ? "  ●" : "") })),
         s.default_model, "No servable models");
       fillSelect($("#asr-model"), (s.asr?.models || []).map(id => ({ id, label: id })), s.asr?.default, "No ASR models found");
+    } else {
+      // keep ● loaded indicator fresh without disrupting user selection
+      const sel = $("#chat-model");
+      const loadedSet = new Set(models.filter(m => m.loaded).map(m => m.id));
+      for (const opt of sel.options) {
+        if (opt.value) opt.textContent = opt.value + (loadedSet.has(opt.value) ? "  ●" : "");
+      }
     }
   } catch (_) {
     $("#p-dot").className = "led off";
@@ -517,18 +661,173 @@ async function pollStatus() {
 pollStatus();
 setInterval(pollStatus, 2000);
 
-// ── Chat ──
+// ── Markdown (safe DOM builder, zero external deps) ──
+function appendInline(parent, text) {
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith("`")) parent.appendChild(el("code", "md-ic", tok.slice(1, -1)));
+    else parent.appendChild(el("strong", null, tok.slice(2, -2)));
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+function renderMarkdown(container, text, live) {
+  const src = String(text || "");
+  const parts = src.split(/(```[^\n]*\n[\s\S]*?(?:```|$))/g);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("```")) {
+      const nl = part.indexOf("\n");
+      const lang = nl > 3 ? part.slice(3, nl).trim() : "code";
+      let code = nl >= 0 ? part.slice(nl + 1) : part.slice(3);
+      if (code.endsWith("```")) code = code.slice(0, -3);
+      code = code.replace(/\n$/, "");
+      const box = el("div", "md-code");
+      const head = el("div", "md-code-head");
+      head.appendChild(el("span", "lbl", lang || "code"));
+      const cp = el("button", "btn btn-3 btn-xs", "Copy");
+      cp.onclick = () => copyText(code, cp);
+      head.appendChild(cp);
+      const pre = el("pre", null, code);
+      box.append(head, pre);
+      container.appendChild(box);
+      continue;
+    }
+    const lines = part.split("\n");
+    let list = null, listTag = null, para = [];
+    const flushPara = () => {
+      if (!para.length) return;
+      const p = el("p", "md-p");
+      para.forEach((ln, idx) => {
+        if (idx) p.appendChild(document.createElement("br"));
+        appendInline(p, ln);
+      });
+      container.appendChild(p);
+      para = [];
+    };
+    const flushList = () => { if (list) { container.appendChild(list); list = null; listTag = null; } };
+    for (const ln of lines) {
+      const hm = ln.match(/^(#{1,3})\s+(.+)$/);
+      const ulm = ln.match(/^\s*[-*•]\s+(.+)$/);
+      const olm = ln.match(/^\s*\d+[.)]\s+(.+)$/);
+      if (!ln.trim()) { flushPara(); flushList(); continue; }
+      if (hm) { flushPara(); flushList(); const h = el("div", "md-h"); appendInline(h, hm[2]); container.appendChild(h); continue; }
+      if (ulm) {
+        flushPara();
+        if (listTag !== "ul") { flushList(); list = el("ul", "md-ul"); listTag = "ul"; }
+        const li = el("li"); appendInline(li, ulm[1]); list.appendChild(li); continue;
+      }
+      if (olm) {
+        flushPara();
+        if (listTag !== "ol") { flushList(); list = el("ol", "md-ol"); listTag = "ol"; }
+        const li = el("li"); appendInline(li, olm[1]); list.appendChild(li); continue;
+      }
+      flushList();
+      para.push(ln);
+    }
+    flushPara(); flushList();
+  }
+  if (live) {
+    const cur = el("span", "cursor");
+    const last = container.lastElementChild;
+    if (last && (last.tagName === "P" || last.tagName === "DIV") && !last.classList.contains("md-code")) last.appendChild(cur);
+    else container.appendChild(cur);
+  }
+}
+
+// ── Chat & Persistent Threads ──
+const THREAD_KEY = "hex-threads-v1";
+let threads = [], activeThreadId = null;
 let history = [];
 let abortCtrl = null, chatGen = 0;
 const feed = $("#chat-feed");
 const input = $("#chat-input");
 const main = $("main");
 
+function makeThread() {
+  return { id: "t_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: "New thread", system: "", messages: [], updatedAt: Date.now() };
+}
+function loadThreads() {
+  try { threads = JSON.parse(localStorage.getItem(THREAD_KEY) || "[]"); } catch (_) { threads = []; }
+  if (!Array.isArray(threads) || !threads.length) threads = [makeThread()];
+  activeThreadId = threads[0].id;
+}
+function curThread() { return threads.find(t => t.id === activeThreadId) || threads[0]; }
+function saveThreads() {
+  const t = curThread();
+  t.system = $("#chat-sys").value;
+  t.messages = history;
+  const firstUser = history.find(m => m.role === "user")?.content || "";
+  t.title = firstUser ? firstUser.slice(0, 32).replace(/\s+/g, " ") + (firstUser.length > 32 ? "…" : "") : "New thread";
+  t.updatedAt = Date.now();
+  try { localStorage.setItem(THREAD_KEY, JSON.stringify(threads.slice(0, 30))); } catch (_) {}
+  renderThreadSelect();
+}
+function renderThreadSelect() {
+  const sel = $("#chat-thread");
+  sel.innerHTML = "";
+  for (const t of threads) {
+    const o = el("option", null, `${t.title}${t.messages.length ? ` (${t.messages.length})` : ""}`);
+    o.value = t.id;
+    if (t.id === activeThreadId) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+function syncSysToggle() {
+  const has = !!$("#chat-sys").value.trim();
+  $("#sys-toggle").classList.toggle("btn-on", has || !$("#sys-box").hidden);
+}
 function showEmpty() {
   feed.replaceChildren($("#empty-tpl").content.cloneNode(true));
   feed.querySelectorAll(".chip").forEach(c => c.onclick = () => sendChat(c.dataset.prompt));
 }
-showEmpty();
+function renderThread() {
+  const t = curThread();
+  history = Array.isArray(t.messages) ? t.messages : [];
+  $("#chat-sys").value = t.system || "";
+  syncSysToggle();
+  if (!history.length) { showEmpty(); return; }
+  feed.replaceChildren();
+  for (const m of history) {
+    if (m.role === "user") {
+      addMsg("user").body.textContent = m.content;
+    } else if (m.role === "assistant") {
+      const a = addMsg("assistant");
+      renderAssistant(a.body, m.think || "", m.content || "", false);
+      if (m.meta?.length) {
+        a.meta.replaceChildren(...m.meta.map(([k, v]) => { const s = el("span", null, k ? k + " " : ""); s.appendChild(el("em", null, v)); return s; }));
+      }
+    }
+  }
+  scrollDown(true);
+}
+loadThreads();
+renderThreadSelect();
+renderThread();
+
+$("#chat-thread").onchange = e => {
+  chatGen++; abortCtrl?.abort();
+  activeThreadId = e.target.value;
+  renderThread();
+};
+$("#chat-new").onclick = () => {
+  chatGen++; abortCtrl?.abort();
+  const t = makeThread();
+  threads.unshift(t);
+  activeThreadId = t.id;
+  saveThreads();
+  renderThread();
+  input.focus();
+};
+$("#sys-toggle").onclick = () => {
+  $("#sys-box").hidden = !$("#sys-box").hidden;
+  syncSysToggle();
+  if (!$("#sys-box").hidden) $("#chat-sys").focus();
+};
+$("#chat-sys").addEventListener("input", () => { syncSysToggle(); saveThreads(); });
 
 function addMsg(role) {
   const m = el("div", "msg " + role);
@@ -544,8 +843,7 @@ function renderAssistant(body, think, content, live) {
     det.append(el("summary", "lbl", live && !content ? "Reasoning…" : "Reasoning"), el("div", null, think));
     body.appendChild(det);
   }
-  const span = el("span", live ? "cursor" : null, content);
-  body.appendChild(span);
+  renderMarkdown(body, content, live);
 }
 function nearBottom() { return main.scrollHeight - main.scrollTop - main.clientHeight < 120; }
 function scrollDown(force) { if (force || nearBottom()) main.scrollTop = main.scrollHeight; }
@@ -557,6 +855,7 @@ async function sendChat(text) {
   $("#chat-empty")?.remove();
   input.value = ""; input.style.height = "auto";
   history.push({ role: "user", content: prompt });
+  saveThreads();
 
   addMsg("user").body.textContent = prompt;
   const a = addMsg("assistant");
@@ -568,8 +867,11 @@ async function sendChat(text) {
   setBusy(true);
   let full = "", think = "", ttft = null, toks = 0, timings = null, usage = null, streamErr = null;
   const t0 = performance.now();
-  // keep the held-open details state across re-renders
   const isOpen = () => a.body.querySelector("details")?.open;
+  const sysText = $("#chat-sys").value.trim();
+  const apiMsgs = (sysText ? [{ role: "system", content: sysText }] : []).concat(
+    history.map(m => ({ role: m.role, content: m.content }))
+  );
   try {
     const resp = await fetch("/v1/chat/completions", {
       method: "POST",
@@ -577,7 +879,7 @@ async function sendChat(text) {
       signal: ctrl.signal,
       body: JSON.stringify({
         model: $("#chat-model").value || undefined,
-        messages: history,
+        messages: apiMsgs,
         max_tokens: parseInt($("#chat-max").value, 10) || 256,
         temperature: parseFloat($("#chat-temp").value) || 0,
         stream: true,
@@ -622,20 +924,18 @@ async function sendChat(text) {
       a.m.classList.add("err");
       full = full ? full + "\n\n" : "";
       a.body.textContent = full + "Error · " + e.message;
-      history.pop();  // drop the failed user turn so the next request stays well-formed
+      history.pop();
+      saveThreads();
       return;
     }
   } finally {
     if (abortCtrl === ctrl) { abortCtrl = null; setBusy(false); }
     pollStatus();
   }
-  if (gen !== chatGen) return;  // conversation was cleared mid-stream
-  // success or user abort: keep whatever was produced
+  if (gen !== chatGen) return;
   const open = isOpen();
   renderAssistant(a.body, think, full || (ctrl.signal.aborted ? "" : "(empty)"), false);
   if (open) a.body.querySelector("details").open = true;
-  if (full || think) history.push({ role: "assistant", content: full });
-  else history.pop();
 
   const elapsed = (performance.now() - t0) / 1000;
   const ttftMs = timings?.ttft_ms ?? ttft ?? 0;
@@ -645,12 +945,29 @@ async function sendChat(text) {
   if (cached) parts.push(["KV cached", `${cached} tok`]);
   if (ctrl.signal.aborted) parts.push(["", "stopped"]);
   a.meta.replaceChildren(...parts.map(([k, v]) => { const s = el("span", null, k ? k + " " : ""); s.appendChild(el("em", null, v)); return s; }));
+
+  if (full || think) history.push({ role: "assistant", content: full, think, meta: parts });
+  else history.pop();
+  saveThreads();
   scrollDown();
 }
 
 $("#chat-send").onclick = () => sendChat();
 $("#chat-stop").onclick = () => abortCtrl?.abort();
-$("#chat-clear").onclick = () => { chatGen++; abortCtrl?.abort(); history = []; showEmpty(); input.focus(); };
+$("#chat-clear").onclick = () => {
+  chatGen++; abortCtrl?.abort();
+  if (threads.length > 1) {
+    threads = threads.filter(t => t.id !== activeThreadId);
+    activeThreadId = threads[0].id;
+  } else {
+    threads[0] = makeThread();
+    activeThreadId = threads[0].id;
+  }
+  history = curThread().messages;
+  saveThreads();
+  renderThread();
+  input.focus();
+};
 input.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
 });
@@ -658,6 +975,66 @@ input.addEventListener("input", () => {
   input.style.height = "auto";
   input.style.height = Math.min(200, input.scrollHeight) + "px";
 });
+
+// ── Chat Voice Input (Speak -> Chat composer) ──
+let cmCtx = null, cmStream = null, cmNode = null, cmSrc = null, cmChunks = [], cmTimer = null, cmT0 = 0;
+$("#chat-mic").onclick = async () => {
+  const btn = $("#chat-mic"), hint = $("#chat-hint");
+  if (cmCtx) {
+    clearInterval(cmTimer);
+    cmSrc.disconnect(); cmNode.disconnect(); cmStream.getTracks().forEach(t => t.stop());
+    const sr = cmCtx.sampleRate; await cmCtx.close(); cmCtx = null;
+    btn.className = "btn btn-2";
+    const total = cmChunks.reduce((a, b) => a + b.length, 0);
+    const merged = new Float32Array(total);
+    let off = 0; for (const c of cmChunks) { merged.set(c, off); off += c.length; }
+    cmChunks = [];
+    if (merged.length < sr * 0.15) { hint.textContent = "Enter send · Shift+Enter newline"; return; }
+    hint.textContent = "Transcribing voice on Hexagon v81…";
+    btn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("file", encodeWav16k(merged, sr), "chat_mic.wav");
+      if ($("#asr-model").value) fd.append("model", $("#asr-model").value);
+      fd.append("language", $("#asr-lang").value || "en");
+      if ($("#asr-q4").checked) fd.append("dec_q4", "true");
+      const r = await fetch("/v1/audio/transcriptions", { method: "POST", body: fd });
+      const j = await r.json();
+      if (r.ok && j.text) {
+        input.value = (input.value ? input.value.trimEnd() + " " : "") + j.text.trim();
+        input.style.height = "auto";
+        input.style.height = Math.min(200, input.scrollHeight) + "px";
+        input.focus();
+        hint.textContent = `Transcribed (${j.timings?.asr_ms ?? "?"} ms) · Press Enter to send`;
+      } else {
+        hint.textContent = "Voice error · " + (j.error?.message || r.status);
+      }
+    } catch (e) {
+      hint.textContent = "Voice error · " + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("needs HTTPS or localhost");
+    cmStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    cmCtx = new (window.AudioContext || window.webkitAudioContext)();
+    cmSrc = cmCtx.createMediaStreamSource(cmStream);
+    cmNode = cmCtx.createScriptProcessor(4096, 1, 1);
+    cmChunks = [];
+    cmNode.onaudioprocess = e => cmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    cmSrc.connect(cmNode); cmNode.connect(cmCtx.destination);
+    btn.className = "btn btn-stop";
+    cmT0 = performance.now();
+    const tick = () => { hint.textContent = `● Listening ${((performance.now() - cmT0) / 1000).toFixed(1)} s — click Mic to transcribe`; };
+    tick(); cmTimer = setInterval(tick, 100);
+  } catch (e) {
+    cmStream?.getTracks().forEach(t => t.stop());
+    if (cmCtx) { cmCtx.close(); cmCtx = null; }
+    hint.textContent = "Mic unavailable · " + e.message;
+  }
+};
 
 // ── Speech (Cohere Transcribe 2.0) ──
 const asrStatus = (msg, kind = "") => { const st = $("#asr-status"); st.textContent = msg; st.className = "status " + kind; };
@@ -693,6 +1070,7 @@ async function sendWav(blob, label) {
       el("span", null, `${j.model ?? ""} · ${j.language ?? lang}`)
     );
     $("#asr-copy").disabled = false;
+    $("#asr-to-chat").disabled = !j.text;
     asrStatus(`Done · ${label}`);
   } catch (e) {
     asrStatus("Transcription failed · " + e.message, "bad");
@@ -716,6 +1094,54 @@ dz.addEventListener("drop", e => {
 window.addEventListener("dragover", e => e.preventDefault());
 window.addEventListener("drop", e => e.preventDefault());
 $("#asr-copy").onclick = e => copyText($("#asr-out").textContent || "", e.currentTarget);
+$("#asr-to-chat").onclick = () => {
+  const txt = ($("#asr-out").textContent || "").trim();
+  if (!txt || $("#asr-out").classList.contains("placeholder")) return;
+  switchTab("chat");
+  sendChat(txt);
+};
+
+// ── Live Mic Oscilloscope ──
+const waveCanvas = $("#asr-wave");
+const waveCtx = waveCanvas.getContext("2d");
+const waveBuf = new Float32Array(128);
+let waveRaf = null;
+function drawWave(active) {
+  const W = waveCanvas.width, H = waveCanvas.height, mid = H / 2;
+  const cs = getComputedStyle(document.documentElement);
+  const sig = cs.getPropertyValue("--sig").trim() || "#3ee6c0";
+  const line = cs.getPropertyValue("--line2").trim() || "rgba(200,220,230,.16)";
+  waveCtx.clearRect(0, 0, W, H);
+  // subtle center baseline + vertical reticle ticks
+  waveCtx.strokeStyle = line;
+  waveCtx.lineWidth = 1;
+  waveCtx.beginPath();
+  waveCtx.moveTo(0, mid); waveCtx.lineTo(W, mid);
+  for (let x = 28; x < W; x += 56) { waveCtx.moveTo(x, mid - 3); waveCtx.lineTo(x, mid + 3); }
+  waveCtx.stroke();
+  if (!active) return;
+  waveCtx.strokeStyle = sig;
+  waveCtx.lineWidth = 1.6;
+  waveCtx.beginPath();
+  for (let i = 0; i < waveBuf.length; i++) {
+    const x = (i / (waveBuf.length - 1)) * W;
+    const y = mid - Math.max(-0.95, Math.min(0.95, waveBuf[i] * 2.4)) * (mid - 4);
+    if (i === 0) waveCtx.moveTo(x, y); else waveCtx.lineTo(x, y);
+  }
+  waveCtx.stroke();
+}
+function startWave() {
+  const loop = () => { drawWave(true); waveRaf = requestAnimationFrame(loop); };
+  cancelAnimationFrame(waveRaf);
+  waveRaf = requestAnimationFrame(loop);
+}
+function stopWave() {
+  cancelAnimationFrame(waveRaf);
+  waveRaf = null;
+  waveBuf.fill(0);
+  drawWave(false);
+}
+drawWave(false);
 
 // Browser-side 16 kHz mono 16-bit PCM WAV encoder (box-filter decimation → no server ffmpeg needed)
 let recCtx = null, recStream = null, recNode = null, recSrc = null, recChunks = [], recT0 = 0, recTimer = null;
@@ -749,6 +1175,7 @@ async function liveTranscribeTick() {
       out.className = "transcript";
       out.dir = lang === "ar" ? "rtl" : "ltr";
       $("#asr-copy").disabled = false;
+      $("#asr-to-chat").disabled = false;
       const meta = $("#asr-meta");
       meta.replaceChildren(
         el("span", "tag", `LIVE · ${j.timings?.asr_ms ?? "?"} ms`),
@@ -788,6 +1215,7 @@ $("#rec-btn").onclick = async () => {
   if (recCtx) {
     clearInterval(recTimer);
     clearInterval(liveTimer);
+    stopWave();
     recSrc.disconnect(); recNode.disconnect(); recStream.getTracks().forEach(t => t.stop());
     const sr = recCtx.sampleRate; await recCtx.close(); recCtx = null;
     setRecBtn(false);
@@ -805,9 +1233,15 @@ $("#rec-btn").onclick = async () => {
     recSrc = recCtx.createMediaStreamSource(recStream);
     recNode = recCtx.createScriptProcessor(4096, 1, 1);
     recChunks = [];
-    recNode.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    recNode.onaudioprocess = e => {
+      const ch = e.inputBuffer.getChannelData(0);
+      recChunks.push(new Float32Array(ch));
+      const step = Math.max(1, Math.floor(ch.length / waveBuf.length));
+      for (let i = 0; i < waveBuf.length; i++) waveBuf[i] = ch[i * step] || 0;
+    };
     recSrc.connect(recNode); recNode.connect(recCtx.destination);
     setRecBtn(true);
+    startWave();
     recT0 = performance.now();
     const tick = () => asrStatus(`● REC ${$("#asr-live")?.checked ? "(LIVE) " : ""}${((performance.now() - recT0) / 1000).toFixed(1)} s`, "busy");
     tick(); recTimer = setInterval(tick, 100);
@@ -816,6 +1250,7 @@ $("#rec-btn").onclick = async () => {
     recStream?.getTracks().forEach(t => t.stop());
     if (recCtx) { recCtx.close(); recCtx = null; }
     setRecBtn(false);
+    stopWave();
     asrStatus("Microphone unavailable · " + e.message, "bad");
   }
 };

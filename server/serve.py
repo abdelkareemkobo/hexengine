@@ -921,6 +921,34 @@ class Handler(BaseHTTPRequestHandler):
                         POOL._evict(mid, f"power_mode -> {mode}")
                         reloaded.append(mid)
             return self._send(200, {"power_mode": mode, "reloaded": reloaded})
+        if path == "/v1/models/load":
+            try:
+                j = json.loads(self._body(65536) or b"{}")
+                mid = REGISTRY.resolve(j.get("model"))
+            except Exception:
+                return self._err(400, "invalid JSON body")
+            if not mid:
+                return self._err(404, f"unknown model {j.get('model')!r}")
+            try:
+                POOL.preload(mid)
+            except PoolFull as e:
+                return self._err(503, str(e))
+            except RuntimeError as e:
+                return self._err(500, f"worker failed to start: {e}")
+            return self._send(200, {"loaded": mid})
+        if path == "/v1/models/unload":
+            try:
+                j = json.loads(self._body(65536) or b"{}")
+                mid = REGISTRY.resolve(j.get("model"))
+            except Exception:
+                return self._err(400, "invalid JSON body")
+            if not mid:
+                return self._err(404, f"unknown model {j.get('model')!r}")
+            with POOL.lock:
+                POOL.pins.discard(mid)
+                if mid in POOL.workers:
+                    POOL._evict(mid, "manual unload")
+            return self._send(200, {"unloaded": mid})
         if path not in ("/v1/chat/completions", "/v1/messages"):
             self._body()
             return self._err(404, "not found")
