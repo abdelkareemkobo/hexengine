@@ -6,454 +6,542 @@
 <title>HexEngine Studio</title>
 <style>
   :root{
-    --bg:#0b0e14; --surface:#121721; --raised:#1a2130; --hover:#20293b;
-    --ink:#e8edf5; --ink2:#8b96a8; --ink3:#5c677a;
-    --accent:#10b981; --accent-hi:#34d399; --accent-tint:rgba(16,185,129,.12);
-    --amber:#f59e0b; --amber-tint:rgba(245,158,11,.13);
-    --danger:#ef4444; --danger-tint:rgba(239,68,68,.14);
-    --line:rgba(148,163,184,.12);
-    --shadow:0 8px 28px rgba(0,0,0,.28);
-    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-    --mono:"JetBrains Mono","Fira Code",ui-monospace,SFMono-Regular,Menlo,monospace;
+    --bg:#07090b; --s1:#0c0f12; --s2:#12161a; --s3:#181d22;
+    --ink:#e6ebee; --ink2:#8a949c; --ink3:#525b63;
+    --line:rgba(200,220,230,.08); --line2:rgba(200,220,230,.16);
+    --sig:#3ee6c0; --sig-ink:#04140f; --sig-dim:rgba(62,230,192,.10); --sig-line:rgba(62,230,192,.32);
+    --warn:#e8b04a; --err:#ef6b5e; --err-dim:rgba(239,107,94,.10);
+    --sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Arabic",sans-serif;
+    --mono:"JetBrains Mono","IBM Plex Mono","Fira Code",ui-monospace,SFMono-Regular,Menlo,monospace;
+    color-scheme:dark;
   }
   [data-theme="light"]{
-    --bg:#f4f6f9; --surface:#ffffff; --raised:#eef2f7; --hover:#e5ebf3;
-    --ink:#0f172a; --ink2:#475569; --ink3:#94a3b8;
-    --accent:#059669; --accent-hi:#047857; --accent-tint:rgba(5,150,105,.10);
-    --amber:#d97706; --amber-tint:rgba(217,119,6,.10);
-    --danger:#dc2626; --danger-tint:rgba(220,38,38,.10);
-    --line:rgba(15,23,42,.08);
-    --shadow:0 6px 20px rgba(15,23,42,.06);
+    --bg:#f3f4f2; --s1:#fbfbfa; --s2:#eceeeb; --s3:#e3e6e2;
+    --ink:#101416; --ink2:#5a6469; --ink3:#9aa2a6;
+    --line:rgba(16,20,22,.08); --line2:rgba(16,20,22,.16);
+    --sig:#0a8f74; --sig-ink:#ffffff; --sig-dim:rgba(10,143,116,.08); --sig-line:rgba(10,143,116,.35);
+    --warn:#b7791f; --err:#c2412f; --err-dim:rgba(194,65,47,.08);
+    color-scheme:light;
   }
   *{box-sizing:border-box}
-  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
-  body{display:flex;flex-direction:column}
-  .tnum{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  [hidden]{display:none!important}
+  html,body{margin:0;height:100%}
+  body{
+    background:var(--bg);color:var(--ink);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased;
+    display:flex;flex-direction:column;
+    background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:24px 24px;background-position:-12px -12px;
+  }
+  ::selection{background:var(--sig-dim);color:var(--ink)}
+  code,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  code{font-size:.88em;color:var(--ink2)}
+  button,select,input,textarea{font:inherit;color:inherit}
+  button{cursor:pointer}
+  :focus-visible{outline:1px solid var(--sig);outline-offset:2px}
+  .lbl{font:500 10.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink3)}
 
-  /* Top Silicon Pulse Bar */
+  /* ── Frame: hairline panel with corner brackets ── */
+  .frame{position:relative;background:var(--s1);border:1px solid var(--line)}
+  .frame::before,.frame::after{
+    content:"";position:absolute;width:8px;height:8px;pointer-events:none;border-color:var(--line2);border-style:solid;
+  }
+  .frame::before{top:-1px;left:-1px;border-width:1px 0 0 1px}
+  .frame::after{bottom:-1px;right:-1px;border-width:0 1px 1px 0}
+
+  /* ── Header ── */
   header{
-    position:sticky;top:0;z-index:20;background:var(--bg);
-    border-bottom:1px solid var(--line);padding:12px 24px;
-    display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+    position:sticky;top:0;z-index:10;height:56px;padding:0 28px;
+    display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:24px;
+    background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line);
   }
-  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px;letter-spacing:-.02em}
-  .brand svg{width:24px;height:24px;color:var(--accent-hi);flex-shrink:0}
-  .brand small{font-weight:500;font-size:12px;color:var(--ink3);margin-left:2px}
-  .tabs{display:inline-flex;background:var(--surface);padding:4px;border-radius:10px;gap:4px}
+  .brand{display:flex;align-items:center;gap:12px;white-space:nowrap}
+  .brand svg{width:18px;height:18px;color:var(--sig);flex-shrink:0}
+  .brand b{font:600 12px/1 var(--mono);letter-spacing:.22em}
+  .brand span{font:400 12px/1 var(--mono);letter-spacing:.22em;color:var(--ink3)}
+  nav{display:flex;gap:4px}
   .tab{
-    appearance:none;border:0;background:transparent;color:var(--ink2);
-    padding:6px 14px;border-radius:7px;font:600 13px/1 var(--sans);cursor:pointer;transition:all .15s;
+    position:relative;border:0;background:none;padding:18px 14px;
+    font:500 11px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--ink3);transition:color .15s;
   }
-  .tab:hover{color:var(--ink)}
-  .tab.active{background:var(--raised);color:var(--ink)}
-  .pulse{display:flex;align-items:center;gap:12px;font-size:12px;color:var(--ink2)}
-  .pill{
-    display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
-    background:var(--surface);color:var(--ink2);font-weight:600;
-  }
-  .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--accent-tint)}
-  .dot.warn{background:var(--amber);box-shadow:0 0 0 3px var(--amber-tint)}
-  .dot.off{background:var(--ink3);box-shadow:none}
-  .icon-btn{
-    appearance:none;border:0;background:transparent;color:var(--ink2);
-    padding:6px 8px;border-radius:8px;cursor:pointer;font-size:14px;
-  }
-  .icon-btn:hover{background:var(--surface);color:var(--ink)}
+  .tab:hover{color:var(--ink2)}
+  .tab.active{color:var(--ink)}
+  .tab.active::after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:1px;background:var(--sig)}
+  .tab i{font-style:normal;color:var(--ink3);margin-right:6px}
+  .readout{display:flex;align-items:center;justify-content:flex-end;gap:20px;font:500 12px/1 var(--mono);color:var(--ink2);white-space:nowrap}
+  .readout em{font-style:normal;color:var(--ink)}
+  .led{width:6px;height:6px;border-radius:50%;background:var(--sig);display:inline-block;margin-right:8px;vertical-align:1px}
+  .led.warn{background:var(--warn)} .led.off{background:var(--ink3)}
+  .led.live{animation:blink 1.6s steps(2,start) infinite}
+  @keyframes blink{50%{opacity:.25}}
+  .icon{border:1px solid var(--line);background:none;width:28px;height:28px;display:grid;place-items:center;color:var(--ink2);transition:border-color .15s,color .15s}
+  .icon:hover{border-color:var(--line2);color:var(--ink)}
+  .icon svg{width:14px;height:14px}
 
-  /* Workspace Containers */
-  main{flex:1;overflow-y:auto;padding:24px}
+  /* ── Layout ── */
+  main{flex:1;overflow-y:auto;padding:40px 28px 0}
   .view{display:none;margin:0 auto}
-  .view.active{display:block}
-  .narrow{max-width:860px}
-  .wide{max-width:1200px}
+  .view.active{display:flex;flex-direction:column}
+  .narrow{max-width:820px;min-height:100%}
+  .wide{max-width:1120px;padding-bottom:48px}
 
-  /* Controls & Buttons (Strict 3-tier hierarchy) */
-  .btn-primary{
-    appearance:none;border:0;background:var(--accent);color:#fff;
-    padding:9px 16px;border-radius:8px;font:600 14px/1 var(--sans);cursor:pointer;
-    display:inline-flex;align-items:center;gap:8px;transition:opacity .15s,transform .1s;
+  /* ── Controls ── */
+  .btn{
+    border:1px solid transparent;height:34px;padding:0 16px;display:inline-flex;align-items:center;gap:8px;
+    font:500 11px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;transition:background .15s,border-color .15s,color .15s,opacity .15s;
   }
-  .btn-primary:hover{opacity:.92} .btn-primary:active{transform:scale(.98)}
-  .btn-primary:disabled{opacity:.45;cursor:not-allowed}
-  .btn-secondary{
-    appearance:none;border:1px solid var(--line);background:var(--surface);color:var(--ink);
-    padding:8px 14px;border-radius:8px;font:600 13px/1 var(--sans);cursor:pointer;
-    display:inline-flex;align-items:center;gap:6px;transition:background .15s;
+  .btn-1{background:var(--sig);color:var(--sig-ink);font-weight:600}
+  .btn-1:hover{opacity:.88}
+  .btn-1:disabled{opacity:.35;cursor:not-allowed}
+  .btn-2{background:none;border-color:var(--line2);color:var(--ink)}
+  .btn-2:hover{border-color:var(--ink3)}
+  .btn-3{background:none;color:var(--ink3);padding:0 8px;height:28px}
+  .btn-3:hover{color:var(--ink)}
+  .btn-stop{background:var(--err-dim);border-color:var(--err);color:var(--err)}
+  .field{display:flex;flex-direction:column;gap:7px}
+  select,input[type=number]{
+    height:32px;background:var(--s1);border:1px solid var(--line);border-radius:0;padding:0 10px;
+    font:500 12px/1 var(--mono);color:var(--ink);outline:none;transition:border-color .15s;
   }
-  .btn-secondary:hover{background:var(--raised)}
-  .btn-ghost{
-    appearance:none;border:0;background:transparent;color:var(--ink2);
-    padding:7px 10px;border-radius:8px;font:600 13px/1 var(--sans);cursor:pointer;
-  }
-  .btn-ghost:hover{background:var(--surface);color:var(--ink)}
-  .btn-danger-soft{
-    appearance:none;border:0;background:var(--danger-tint);color:var(--danger);
-    padding:9px 16px;border-radius:8px;font:600 14px/1 var(--sans);cursor:pointer;
-  }
-  select,input[type="number"]{
-    background:var(--surface);color:var(--ink);border:1px solid var(--line);
-    border-radius:8px;padding:7px 10px;font:500 13px var(--sans);outline:none;
-  }
-  select:focus,input:focus,textarea:focus{border-color:var(--accent)}
+  select{padding-right:28px;appearance:none;max-width:280px;
+    background-image:linear-gradient(45deg,transparent 50%,var(--ink3) 50%),linear-gradient(135deg,var(--ink3) 50%,transparent 50%);
+    background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}
+  select:hover,input[type=number]:hover{border-color:var(--line2)}
+  select:focus,input:focus{border-color:var(--sig-line)}
+  input[type=number]{width:76px}
+  .switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none;font:500 12px/1 var(--mono);color:var(--ink2);height:32px}
+  .switch input{appearance:none;margin:0;width:26px;height:14px;border:1px solid var(--line2);position:relative;transition:border-color .15s,background .15s;cursor:pointer}
+  .switch input::after{content:"";position:absolute;top:2px;left:2px;width:8px;height:8px;background:var(--ink3);transition:transform .15s,background .15s}
+  .switch input:checked{border-color:var(--sig-line);background:var(--sig-dim)}
+  .switch input:checked::after{transform:translateX(12px);background:var(--sig)}
+  .switch:hover{color:var(--ink)}
 
-  /* Chat View */
-  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
-  .toolbar-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  .chat-feed{display:flex;flex-direction:column;gap:16px;min-height:46vh;padding-bottom:24px}
-  .empty{
-    text-align:center;padding:56px 24px;color:var(--ink2);
-    display:flex;flex-direction:column;align-items:center;gap:16px;
-  }
-  .empty h2{margin:0;font-size:24px;letter-spacing:-.02em;color:var(--ink)}
-  .empty p{margin:0;max-width:48ch;font-size:14px}
-  .chips{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:8px}
-  .chip{
-    appearance:none;border:0;background:var(--surface);color:var(--ink2);
-    padding:8px 14px;border-radius:999px;font:500 13px var(--sans);cursor:pointer;transition:all .15s;
-  }
-  .chip:hover{background:var(--raised);color:var(--ink)}
-  .msg{display:flex;flex-direction:column;gap:6px;max-width:74ch}
-  .msg.user{align-self:flex-end;align-items:flex-end}
-  .msg.assistant{align-self:flex-start;width:100%}
-  .bubble{padding:14px 18px;border-radius:14px;white-space:pre-wrap;word-break:break-word;font-size:15px;line-height:1.6}
-  .msg.user .bubble{background:var(--raised);color:var(--ink);border-bottom-right-radius:4px}
-  .msg.assistant .bubble{background:var(--surface);color:var(--ink);border-bottom-left-radius:4px}
-  .think{
-    background:var(--bg);color:var(--ink2);border-radius:8px;padding:8px 12px;margin-bottom:10px;
-    font-size:13px;line-height:1.5;
-  }
-  .think summary{cursor:pointer;font-weight:600;color:var(--ink3);user-select:none}
-  .msg-meta{font-size:12px;color:var(--ink3);display:flex;gap:10px;padding:0 4px}
-  .msg-meta b{color:var(--accent-hi);font-weight:600}
+  /* ── Chat ── */
+  .bar{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-bottom:20px;border-bottom:1px solid var(--line)}
+  .bar-l{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end}
+  .feed{flex:1;display:flex;flex-direction:column;gap:28px;padding:32px 0}
+  .empty{margin:auto 0;padding:48px 0;display:flex;flex-direction:column;align-items:flex-start;gap:20px}
+  .empty h1{margin:0;font:300 32px/1.2 var(--sans);letter-spacing:-.02em}
+  .empty h1 b{font-weight:500;color:var(--sig)}
+  .empty p{margin:0;max-width:52ch;color:var(--ink2)}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  .chip{border:1px solid var(--line);background:var(--s1);padding:9px 14px;color:var(--ink2);font-size:13px;transition:border-color .15s,color .15s}
+  .chip:hover{border-color:var(--sig-line);color:var(--ink)}
+  .chip[dir=rtl]{font-family:var(--sans)}
+  .msg{display:flex;flex-direction:column;gap:8px;max-width:100%}
+  .msg .who{display:flex;align-items:center;gap:10px}
+  .msg .who::after{content:"";flex:1;height:1px;background:var(--line)}
+  .msg.user .who .lbl{color:var(--ink2)}
+  .msg.assistant .who .lbl{color:var(--sig)}
+  .body{white-space:pre-wrap;word-break:break-word;font-size:15px;line-height:1.7;unicode-bidi:plaintext}
+  .msg.user .body{color:var(--ink2)}
+  .msg.err .body{color:var(--err)}
+  .cursor::after{content:"";display:inline-block;width:7px;height:14px;background:var(--sig);margin-left:2px;vertical-align:-2px;animation:blink 1s steps(2,start) infinite}
+  details.think{border-left:1px solid var(--line2);padding:2px 0 2px 14px;margin-bottom:12px}
+  details.think summary{cursor:pointer;list-style:none;user-select:none}
+  details.think summary::-webkit-details-marker{display:none}
+  details.think summary::before{content:"+ ";font-family:var(--mono);color:var(--ink3)}
+  details.think[open] summary::before{content:"− "}
+  details.think div{margin-top:8px;color:var(--ink3);font-size:13px;line-height:1.6;white-space:pre-wrap;unicode-bidi:plaintext}
+  .meta{display:flex;gap:20px;font:500 11px/1 var(--mono);color:var(--ink3)}
+  .meta em{font-style:normal;color:var(--ink)}
+  .composer{position:sticky;bottom:0;padding:16px 0 28px;background:linear-gradient(transparent,var(--bg) 24px)}
+  .compose{display:flex;align-items:flex-end;gap:12px;padding:12px 12px 12px 18px;transition:border-color .15s}
+  .compose:focus-within{border-color:var(--sig-line)}
+  .compose textarea{flex:1;border:0;background:none;resize:none;outline:none;font:15px/1.6 var(--sans);color:var(--ink);min-height:34px;max-height:200px;padding:5px 0;unicode-bidi:plaintext}
+  .compose textarea::placeholder{color:var(--ink3)}
+  .hint{margin-top:8px;display:flex;justify-content:space-between}
 
-  .composer{
-    position:sticky;bottom:0;background:var(--bg);padding-top:12px;
-  }
-  .composer-box{
-    background:var(--surface);border-radius:14px;padding:12px;box-shadow:var(--shadow);
-    display:flex;gap:10px;align-items:flex-end;
-  }
-  .composer-box textarea{
-    flex:1;border:0;background:transparent;color:var(--ink);resize:none;outline:none;
-    font:15px/1.5 var(--sans);min-height:28px;max-height:180px;padding:4px 6px;
-  }
+  /* ── Speech ── */
+  .head{margin-bottom:28px}
+  .head h2{margin:8px 0 6px;font:300 26px/1.2 var(--sans);letter-spacing:-.015em}
+  .head p{margin:0;color:var(--ink2);max-width:62ch}
+  .controls{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end;margin-bottom:24px}
+  .controls .sep{width:1px;height:32px;background:var(--line)}
+  .drop{padding:40px 24px;display:flex;flex-direction:column;align-items:center;gap:18px;text-align:center;transition:border-color .15s,background .15s}
+  .drop.drag{border-color:var(--sig-line);background:var(--sig-dim)}
+  .drop .actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+  .rec-dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+  .btn-stop .rec-dot{animation:blink 1s steps(2,start) infinite}
+  .status{font:500 12px/1.4 var(--mono);color:var(--ink2)}
+  .status.busy{color:var(--sig)} .status.bad{color:var(--err)}
+  .out{margin-top:16px;padding:20px 24px 24px}
+  .out-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:12px}
+  .out-meta{display:flex;gap:16px;align-items:center;font:500 11px/1 var(--mono);color:var(--ink3);flex-wrap:wrap}
+  .out-meta em{font-style:normal;color:var(--sig)}
+  .transcript{margin:0;font-size:19px;line-height:1.7;white-space:pre-wrap;word-break:break-word;min-height:3.4em}
+  .transcript.placeholder{color:var(--ink3);font-size:15px}
+  .transcript[dir=rtl]{font-size:21px}
 
-  /* Speech View */
-  .card{background:var(--surface);border-radius:14px;padding:24px;margin-bottom:16px}
-  .card h3{margin:0 0 6px;font-size:18px;letter-spacing:-.015em}
-  .card p.sub{margin:0 0 20px;font-size:13px;color:var(--ink2)}
-  .asr-controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:20px}
-  .toggle{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink2);cursor:pointer;user-select:none}
-  .dropzone{
-    border:1.5px dashed var(--line);border-radius:12px;padding:28px 20px;text-align:center;
-    background:var(--bg);transition:border-color .15s,background .15s;
-    display:flex;flex-direction:column;align-items:center;gap:12px;
-  }
-  .dropzone.drag{border-color:var(--accent);background:var(--accent-tint)}
-  .asr-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
-  .transcript-box{
-    margin-top:16px;background:var(--bg);border-radius:12px;padding:20px;min-height:96px;
-  }
-  .transcript-text{font-size:18px;line-height:1.65;color:var(--ink);white-space:pre-wrap;margin:0}
-  .transcript-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:12px;color:var(--ink2)}
-  .badge{display:inline-block;padding:3px 9px;border-radius:999px;background:var(--accent-tint);color:var(--accent-hi);font-weight:700;font-size:12px}
+  /* ── Telemetry ── */
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));border:1px solid var(--line);background:var(--s1);margin-bottom:40px}
+  .kpi{padding:22px 22px 20px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:14px}
+  .kpi:last-child{border-right:0}
+  .kpi .v{font:300 30px/1 var(--mono);letter-spacing:-.02em;color:var(--ink);font-variant-numeric:tabular-nums}
+  .kpi .v small{font-size:13px;color:var(--ink3);margin-left:4px;letter-spacing:0}
+  .kpi.hot .v{color:var(--warn)}
+  .gauge{height:2px;background:var(--line);position:relative}
+  .gauge i{position:absolute;inset:0 auto 0 0;background:var(--sig);transition:width .4s,background .4s}
+  .ticks{display:flex;justify-content:space-between;font:500 9px/1 var(--mono);color:var(--ink3);margin-top:-6px}
+  .sec{display:flex;align-items:center;gap:14px;margin:0 0 14px}
+  .sec::after{content:"";flex:1;height:1px;background:var(--line)}
+  .sec .lbl{color:var(--ink2)}
+  .sec .n{font:500 10.5px/1 var(--mono);color:var(--ink3)}
+  .tbl{overflow-x:auto;margin-bottom:40px}
+  table{width:100%;border-collapse:collapse;font:12.5px/1.4 var(--mono);font-variant-numeric:tabular-nums}
+  th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+  th{font:500 10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);font-weight:500}
+  tbody tr:last-child td{border-bottom:0}
+  tbody tr:hover td{background:var(--s2)}
+  td.r,th.r{text-align:right}
+  td.on{color:var(--sig)} td.dim{color:var(--ink3)}
+  td.empty-row{color:var(--ink3);padding:20px 16px}
+  .api{padding:20px 24px}
+  .eps{display:flex;flex-wrap:wrap;gap:8px 20px;font:500 12px/1.4 var(--mono);color:var(--ink2);margin-bottom:16px}
+  .eps b{color:var(--sig);font-weight:500;margin-right:6px}
+  pre.code{margin:0;padding:16px 18px;background:var(--bg);border:1px solid var(--line);overflow-x:auto;font:12px/1.65 var(--mono);color:var(--ink2)}
+  .api-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
 
-  /* Telemetry View */
-  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:24px}
-  .kpi{background:var(--surface);border-radius:12px;padding:18px 20px}
-  .kpi .val{font-size:28px;font-weight:700;letter-spacing:-.02em;color:var(--ink);line-height:1.15}
-  .kpi .lbl{font-size:12px;font-weight:600;color:var(--ink2);margin-top:6px;text-transform:uppercase;letter-spacing:.05em}
-  .thermal-bar{height:5px;border-radius:99px;background:var(--raised);margin-top:10px;overflow:hidden}
-  .thermal-fill{height:100%;background:var(--accent);transition:width .3s,background .3s}
-  .sec-title{font-size:14px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--ink2);margin:24px 0 10px}
-  .tbl-wrap{background:var(--surface);border-radius:12px;overflow-x:auto}
-  table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--line)}
-  th{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--ink3)}
-  tr:last-child td{border-bottom:0}
-  td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
-  .ok{color:var(--accent-hi);font-weight:600}
-  .dim{color:var(--ink3)}
-  pre.code{background:var(--bg);padding:14px;border-radius:10px;overflow-x:auto;font:12.5px/1.55 var(--mono);color:var(--ink2);margin:8px 0 0}
+  @media (max-width:820px){
+    header{grid-template-columns:1fr auto;height:auto;padding:10px 16px;row-gap:0}
+    nav{grid-column:1/-1;order:3;overflow-x:auto}
+    .tab{padding:12px 10px}
+    .brand span{display:none}
+    .readout{gap:12px}
+    main{padding:24px 16px 0}
+    .kpi{border-right:0;border-bottom:1px solid var(--line)}
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
-      <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
-      <circle cx="12" cy="12" r="3" fill="currentColor"></circle>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" aria-hidden="true">
+      <polygon points="12 2 20.66 7 20.66 17 12 22 3.34 17 3.34 7"/>
+      <polygon points="12 8 15.46 10 15.46 14 12 16 8.54 14 8.54 10" fill="currentColor" stroke="none"/>
     </svg>
-    <span>HexEngine</span><small>Studio</small>
+    <b>HEXENGINE</b><span>/ STUDIO</span>
   </div>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="chat">Chat</button>
-    <button class="tab" data-tab="speech">Speech (Cohere 2)</button>
-    <button class="tab" data-tab="telemetry">Silicon Telemetry</button>
+  <nav role="tablist">
+    <button class="tab active" data-tab="chat" role="tab"><i>01</i>Chat</button>
+    <button class="tab" data-tab="speech" role="tab"><i>02</i>Speech</button>
+    <button class="tab" data-tab="telemetry" role="tab"><i>03</i>Telemetry</button>
   </nav>
 
-  <div class="pulse">
-    <span class="pill tnum"><span id="p-dot" class="dot"></span><span id="p-tok">0.0</span> tok/s</span>
-    <span class="pill tnum"><span id="p-temp">--</span> °C</span>
-    <button id="theme-btn" class="icon-btn" title="Toggle Light / Dark theme">◐</button>
+  <div class="readout">
+    <span title="Aggregate decode throughput (10 s)"><span id="p-dot" class="led off"></span><em id="p-tok">0.0</em> tok/s</span>
+    <span title="SoC peak temperature"><em id="p-temp">--</em> °C</span>
+    <button id="theme-btn" class="icon" title="Toggle light / dark" aria-label="Toggle theme">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="6"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg>
+    </button>
   </div>
 </header>
 
 <main>
-  <!-- CHAT VIEW -->
+  <!-- ═════════ CHAT ═════════ -->
   <section id="view-chat" class="view narrow active">
-    <div class="toolbar">
-      <div class="toolbar-left">
-        <select id="chat-model" title="Select LLM model"></select>
-        <label style="font-size:12px;color:var(--ink2)">Max tokens
-          <input id="chat-max" type="number" value="256" min="16" max="4096" step="32" style="width:78px;margin-left:4px" />
-        </label>
-        <label style="font-size:12px;color:var(--ink2)">Temp
-          <input id="chat-temp" type="number" value="0" min="0" max="2" step="0.1" style="width:64px;margin-left:4px" />
-        </label>
+    <div class="bar">
+      <div class="bar-l">
+        <label class="field"><span class="lbl">Model</span><select id="chat-model"><option value="">— waiting for server —</option></select></label>
+        <label class="field"><span class="lbl">Max tok</span><input id="chat-max" type="number" value="256" min="16" max="4096" step="32" /></label>
+        <label class="field"><span class="lbl">Temp</span><input id="chat-temp" type="number" value="0" min="0" max="2" step="0.1" /></label>
       </div>
-      <button id="chat-clear" class="btn-ghost">Clear</button>
+      <button id="chat-clear" class="btn btn-3">Clear</button>
     </div>
 
-    <div id="chat-feed" class="chat-feed">
-      <div class="empty" id="chat-empty">
-        <h2>Local Snapdragon X2 Inference</h2>
-        <p>Direct C99 runtime on Oryon Prime cores + Hexagon v81 HMX. Zero cloud, zero PyTorch, live prefix KV caching.</p>
-        <div class="chips">
-          <button class="chip" data-prompt="Explain how a CPU cache works in 3 short sentences.">Explain CPU cache</button>
-          <button class="chip" data-prompt="Write a minimal thread-safe ring buffer in C99.">C99 ring buffer</button>
-          <button class="chip" data-prompt="لخص فائدة تشغيل نماذج الذكاء الاصطناعي محلياً في 3 نقاط قصيرة.">ملخص بالعربية</button>
-        </div>
-      </div>
-    </div>
+    <div id="chat-feed" class="feed"></div>
 
     <div class="composer">
-      <div class="composer-box">
-        <textarea id="chat-input" rows="1" placeholder="Message HexEngine... (Enter to send, Shift+Enter for newline)"></textarea>
-        <button id="chat-send" class="btn-primary">Send</button>
-        <button id="chat-stop" class="btn-danger-soft" style="display:none">Stop</button>
+      <div class="compose frame">
+        <textarea id="chat-input" rows="1" placeholder="Message HexEngine…"></textarea>
+        <button id="chat-send" class="btn btn-1">Send</button>
+        <button id="chat-stop" class="btn btn-stop" hidden>Stop</button>
       </div>
+      <div class="hint"><span class="lbl">Enter send · Shift+Enter newline</span><span class="lbl">Local · Offline</span></div>
     </div>
   </section>
 
-  <!-- SPEECH VIEW -->
+  <template id="empty-tpl">
+    <div class="empty" id="chat-empty">
+      <span class="lbl">Snapdragon X2 Elite · Hexagon v81</span>
+      <h1>Inference, <b>on-device.</b></h1>
+      <p>Pure C99 runtime on Oryon cores and Hexagon HMX. No cloud, no PyTorch, live prefix KV caching.</p>
+      <div class="chips">
+        <button class="chip" data-prompt="Explain how a CPU cache works in 3 short sentences.">Explain CPU cache</button>
+        <button class="chip" data-prompt="Write a minimal thread-safe ring buffer in C99.">C99 ring buffer</button>
+        <button class="chip" dir="rtl" data-prompt="لخص فائدة تشغيل نماذج الذكاء الاصطناعي محلياً في 3 نقاط قصيرة.">ملخص بالعربية</button>
+      </div>
+    </div>
+  </template>
+
+  <!-- ═════════ SPEECH ═════════ -->
   <section id="view-speech" class="view narrow">
-    <div class="card">
-      <h3>Lossless Speech-to-Text</h3>
-      <p class="sub">Runs Cohere Transcribe 2.0 directly on Hexagon v81 FP16 HMX + Oryon BFDOT via <code>POST /v1/audio/transcriptions</code>.</p>
+    <div class="head">
+      <span class="lbl">Cohere Transcribe 2.0 · HMX FP16</span>
+      <h2>Speech to text</h2>
+      <p>Record from the mic or drop a 16 kHz mono WAV. Runs locally via <code>POST /v1/audio/transcriptions</code>.</p>
+    </div>
 
-      <div class="asr-controls">
-        <select id="asr-model" title="ASR model"></select>
-        <select id="asr-lang" title="Language">
-          <option value="en">English (en)</option>
-          <option value="ar">العربية (ar)</option>
-        </select>
-        <label class="toggle"><input id="asr-q4" type="checkbox" /> Fast Q4 Decode (<code>--dec-q4</code>)</label>
-        <label class="toggle"><input id="asr-lowmem" type="checkbox" /> Low-Mem Stream (<code>--low-mem</code>)</label>
-      </div>
+    <div class="controls">
+      <label class="field"><span class="lbl">Model</span><select id="asr-model"><option value="">— waiting for server —</option></select></label>
+      <label class="field"><span class="lbl">Language</span>
+        <select id="asr-lang"><option value="en">English · en</option><option value="ar">العربية · ar</option></select>
+      </label>
+      <span class="sep"></span>
+      <label class="switch" title="--dec-q4"><input id="asr-q4" type="checkbox" />Q4 decode</label>
+      <label class="switch" title="--low-mem"><input id="asr-lowmem" type="checkbox" />Low-mem</label>
+    </div>
 
-      <div id="dropzone" class="dropzone">
-        <div class="asr-actions">
-          <button id="rec-btn" class="btn-primary">● Record Mic</button>
-          <button id="upload-btn" class="btn-secondary">Upload 16 kHz WAV</button>
-          <input id="wav-file" type="file" accept=".wav,audio/wav" style="display:none" />
-        </div>
-        <div id="asr-status" style="font-size:13px;color:var(--ink2)">Drop a 16 kHz mono WAV file here or record live from your microphone.</div>
+    <div id="dropzone" class="drop frame">
+      <div class="actions">
+        <button id="rec-btn" class="btn btn-1"><span class="rec-dot"></span><span>Record</span></button>
+        <button id="upload-btn" class="btn btn-2">Upload WAV</button>
+        <input id="wav-file" type="file" accept=".wav,audio/wav,audio/x-wav" hidden />
       </div>
+      <div id="asr-status" class="status">Drop a WAV here, or record from the microphone.</div>
+    </div>
 
-      <div class="transcript-box">
-        <div class="transcript-head">
-          <span id="asr-meta" class="tnum">Ready</span>
-          <button id="asr-copy" class="btn-ghost" style="padding:3px 8px">Copy</button>
-        </div>
-        <p id="asr-out" class="transcript-text" style="color:var(--ink3)">Transcript will appear here...</p>
+    <div class="out frame">
+      <div class="out-head">
+        <div id="asr-meta" class="out-meta"><span class="lbl">Transcript</span></div>
+        <button id="asr-copy" class="btn btn-3" disabled>Copy</button>
       </div>
+      <p id="asr-out" class="transcript placeholder">Transcript will appear here.</p>
     </div>
   </section>
 
-  <!-- TELEMETRY VIEW -->
+  <!-- ═════════ TELEMETRY ═════════ -->
   <section id="view-telemetry" class="view wide">
     <div class="kpis">
-      <div class="kpi"><div id="t-agg" class="val tnum">-</div><div class="lbl">Aggregate tok/s (10s)</div></div>
-      <div class="kpi"><div id="t-act" class="val tnum">-</div><div class="lbl">Active Sequences</div></div>
-      <div class="kpi">
-        <div id="t-temp" class="val tnum">-</div>
-        <div class="lbl">SoC Peak Temp</div>
-        <div class="thermal-bar"><div id="t-temp-bar" class="thermal-fill" style="width:0%"></div></div>
+      <div class="kpi"><span class="lbl">Throughput · 10 s</span><div class="v"><span id="t-agg">–</span><small>tok/s</small></div></div>
+      <div class="kpi"><span class="lbl">Active sequences</span><div class="v" id="t-act">–</div></div>
+      <div class="kpi" id="k-temp">
+        <span class="lbl">SoC peak temp</span>
+        <div class="v"><span id="t-temp">–</span><small>°C</small></div>
+        <div class="gauge"><i id="t-temp-bar" style="width:0%"></i></div>
+        <div class="ticks"><span>0</span><span>80</span><span>95</span></div>
       </div>
-      <div class="kpi"><div id="t-kv" class="val tnum">-</div><div class="lbl">KV Hits (RAM / SSD)</div></div>
-      <div class="kpi"><div id="t-swaps" class="val tnum">-</div><div class="lbl">Model Swaps · Uptime</div></div>
+      <div class="kpi"><span class="lbl">KV hits · RAM / SSD</span><div class="v" id="t-kv">–</div></div>
+      <div class="kpi"><span class="lbl">Swaps · uptime</span><div class="v"><span id="t-swaps">–</span><small id="t-up"></small></div></div>
     </div>
 
-    <div class="sec-title">Resident Workers</div>
-    <div class="tbl-wrap">
+    <div class="sec"><span class="lbl">Resident workers</span><span class="n" id="wk-n"></span></div>
+    <div class="tbl frame">
       <table id="wk-tbl">
-        <thead><tr><th>Model</th><th class="num">PID</th><th class="num">Inflight</th><th class="num">Batch</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">HMX Steps</th><th class="num">KV RAM</th><th class="num">Idle s</th></tr></thead>
+        <thead><tr><th>Model</th><th class="r">PID</th><th class="r">Inflight</th><th class="r">Batch</th><th class="r">Requests</th><th class="r">Tokens</th><th class="r">HMX steps</th><th class="r">KV RAM</th><th class="r">Idle s</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
 
-    <div class="sec-title">Discovered Models</div>
-    <div class="tbl-wrap">
+    <div class="sec"><span class="lbl">Discovered models</span><span class="n" id="md-n"></span></div>
+    <div class="tbl frame">
       <table id="md-tbl">
-        <thead><tr><th>Model ID</th><th>Arch</th><th class="num">Size MB</th><th>Servable</th><th>State</th></tr></thead>
+        <thead><tr><th>Model ID</th><th>Arch</th><th class="r">Size MB</th><th>Servable</th><th>State</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
 
-    <div class="sec-title">OpenAI &amp; Anthropic Compatible API</div>
-    <div class="card" style="padding:16px 20px">
-      <div style="font-size:13px;color:var(--ink2)">Endpoints: <code>POST /v1/chat/completions</code> · <code>POST /v1/messages</code> · <code>POST /v1/audio/transcriptions</code> · <code>GET /v1/models</code> · <code>GET /status</code></div>
-      <pre class="code">curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"Hello from Snapdragon X2!"}],"max_tokens":64}'</pre>
+    <div class="sec"><span class="lbl">OpenAI · Anthropic compatible API</span></div>
+    <div class="api frame">
+      <div class="eps">
+        <span><b>POST</b>/v1/chat/completions</span><span><b>POST</b>/v1/messages</span>
+        <span><b>POST</b>/v1/audio/transcriptions</span><span><b>GET</b>/v1/models</span><span><b>GET</b>/status</span>
+      </div>
+      <div class="api-head"><span class="lbl">curl</span><button id="curl-copy" class="btn btn-3">Copy</button></div>
+      <pre class="code" id="curl"></pre>
     </div>
   </section>
 </main>
 
 <script>
+"use strict";
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const num = (v, d = 1) => (typeof v === "number" && isFinite(v) ? v : 0).toFixed(d);
 
-// Theme toggle
-const savedTheme = localStorage.getItem("hex-theme") || "dark";
-document.documentElement.dataset.theme = savedTheme;
+function flash(btn, txt = "Copied") {
+  const old = btn.textContent; btn.textContent = txt;
+  setTimeout(() => { btn.textContent = old; }, 1200);
+}
+function copyText(text, btn) {
+  const done = () => flash(btn);
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text) && done());
+  else if (fallbackCopy(text)) done();
+}
+function fallbackCopy(text) {
+  const ta = el("textarea"); ta.value = text; ta.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch (_) {}
+  ta.remove(); return ok;
+}
+
+// ── Theme ──
+document.documentElement.dataset.theme = localStorage.getItem("hex-theme") || "dark";
 $("#theme-btn").onclick = () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   localStorage.setItem("hex-theme", next);
 };
 
-// Tabs
+// ── Tabs ──
 $$(".tab").forEach(btn => btn.onclick = () => {
-  $$(".tab").forEach(b => b.classList.toggle("active", b === btn));
+  $$(".tab").forEach(b => { b.classList.toggle("active", b === btn); b.setAttribute("aria-selected", b === btn); });
   $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + btn.dataset.tab));
 });
 
-// Status polling (live silicon telemetry)
-let modelsInitialized = false;
-async function pollStatus() {
-  try {
-    const s = await (await fetch("/status")).json();
-    $("#p-tok").textContent = (s.aggregate_tok_s_10s ?? 0).toFixed(1);
-    const temp = s.thermal?.max_c ?? 0;
-    $("#p-temp").textContent = temp ? temp.toFixed(1) : "--";
-    $("#p-dot").className = "dot" + (temp >= 80 ? " warn" : (Object.keys(s.workers || {}).length ? "" : " off"));
+// ── curl snippet (uses the actual origin) ──
+const ORIGIN = location.origin.startsWith("http") ? location.origin : "http://127.0.0.1:8080";
+$("#curl").textContent =
+`curl ${ORIGIN}/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{"messages":[{"role":"user","content":"Hello from Snapdragon X2!"}],"max_tokens":64}'`;
+$("#curl-copy").onclick = e => copyText($("#curl").textContent, e.currentTarget);
 
-    $("#t-agg").textContent = (s.aggregate_tok_s_10s ?? 0).toFixed(1);
+// ── Status polling ──
+let modelsInitialized = false, polling = false;
+function fillRow(tr, cells) {
+  for (const [v, cls] of cells) tr.appendChild(el("td", cls, v ?? "–"));
+  return tr;
+}
+function fillSelect(sel, items, def, emptyText) {
+  const prev = sel.value; sel.innerHTML = "";
+  if (!items.length) { const o = el("option", null, emptyText); o.value = ""; sel.appendChild(o); return; }
+  for (const it of items) {
+    const o = el("option", null, it.label); o.value = it.id;
+    if (prev ? it.id === prev : it.id === def) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+async function pollStatus() {
+  if (polling) return; polling = true;
+  try {
+    const r = await fetch("/status", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    const tok = s.aggregate_tok_s_10s ?? 0;
+    const temp = s.thermal?.max_c ?? 0;
+    const workers = Object.entries(s.workers || {});
+    const models = s.models || [];
+
+    $("#p-tok").textContent = num(tok);
+    $("#p-temp").textContent = temp ? num(temp) : "--";
+    $("#p-dot").className = "led" + (temp >= 80 ? " warn" : workers.length ? "" : " off") + (tok > 0 ? " live" : "");
+
+    $("#t-agg").textContent = num(tok);
     $("#t-act").textContent = s.active_sequences ?? 0;
-    $("#t-temp").textContent = temp ? temp.toFixed(1) + " °C" : "-";
-    const pct = Math.min(100, Math.max(0, (temp / 95) * 100));
-    $("#t-temp-bar").style.width = pct + "%";
-    $("#t-temp-bar").style.background = temp >= 80 ? "var(--amber)" : "var(--accent)";
-    $("#t-swaps").textContent = `${s.swaps ?? 0} · ${Math.round(s.uptime_s ?? 0)}s`;
+    $("#t-temp").textContent = temp ? num(temp) : "–";
+    const bar = $("#t-temp-bar");
+    bar.style.width = Math.min(100, Math.max(0, temp / 95 * 100)) + "%";
+    bar.style.background = temp >= 80 ? "var(--warn)" : "var(--sig)";
+    $("#k-temp").classList.toggle("hot", temp >= 80);
+    $("#t-swaps").textContent = s.swaps ?? 0;
+    const up = Math.round(s.uptime_s ?? 0);
+    $("#t-up").textContent = " · " + (up >= 3600 ? `${Math.floor(up / 3600)}h${String(Math.floor(up % 3600 / 60)).padStart(2, "0")}m` : up >= 60 ? `${Math.floor(up / 60)}m${String(up % 60).padStart(2, "0")}s` : up + "s");
 
     let rh = 0, sh = 0;
-    const wb = $("#wk-tbl tbody"); wb.innerHTML = "";
-    const entries = Object.entries(s.workers || {});
-    if (!entries.length) {
-      wb.innerHTML = '<tr><td colspan="9" class="dim">No resident worker loaded yet (loads on first chat request)</td></tr>';
+    const wb = $("#wk-tbl tbody"); wb.replaceChildren();
+    if (!workers.length) {
+      const tr = el("tr"); const td = el("td", "empty-row", "No resident worker — loads on first chat request."); td.colSpan = 9; tr.appendChild(td); wb.appendChild(tr);
     }
-    for (const [m, w] of entries) {
+    for (const [m, w] of workers) {
       const e = w.engine || {}, k = w.kv_cache || {};
       rh += k.ram_hit_blocks || 0; sh += k.ssd_hit_blocks || 0;
-      const tr = document.createElement("tr");
-      [
-        [m, ""], [w.pid, "num"], [w.inflight, "num"], [(w.max_batch || 1), "num"],
-        [w.requests, "num"], [e.generated_tokens ?? "-", "num"],
-        [`${e.hmx_decode_steps ?? 0}/${e.decode_steps ?? 0}`, "num"],
-        [k.ram_used_mb !== undefined ? `${k.ram_used_mb}/${k.ram_cap_mb} MB` : "-", "num"],
-        [w.idle_s ?? "-", "num"]
-      ].forEach(([v, cls]) => {
-        const td = document.createElement("td"); td.textContent = v; if (cls) td.className = cls; tr.appendChild(td);
-      });
-      wb.appendChild(tr);
+      wb.appendChild(fillRow(el("tr"), [
+        [m, w.alive === false ? "dim" : "on"], [w.pid, "r"], [w.inflight, "r"], [w.max_batch || 1, "r"],
+        [w.requests, "r"], [e.generated_tokens, "r"],
+        [`${e.hmx_decode_steps ?? 0}/${e.decode_steps ?? 0}`, "r"],
+        [k.ram_used_mb !== undefined ? `${k.ram_used_mb}/${k.ram_cap_mb} MB` : "–", "r"],
+        [w.idle_s, "r"],
+      ]));
     }
+    $("#wk-n").textContent = String(workers.length).padStart(2, "0");
     $("#t-kv").textContent = `${rh} / ${sh}`;
 
-    const mb = $("#md-tbl tbody"); mb.innerHTML = "";
-    for (const m of (s.models || [])) {
-      const tr = document.createElement("tr");
-      [[m.id, m.loaded ? "ok" : ""], [m.arch, ""], [m.size_mb, "num"], [m.servable ? "yes" : "no", ""],
-       [m.loaded ? "● loaded" : (m.pinned ? "pinned" : "idle"), m.loaded ? "ok" : "dim"]].forEach(([v, cls]) => {
-        const td = document.createElement("td"); td.textContent = v; if (cls) td.className = cls; tr.appendChild(td);
-      });
-      mb.appendChild(tr);
+    const mb = $("#md-tbl tbody"); mb.replaceChildren();
+    if (!models.length) {
+      const tr = el("tr"); const td = el("td", "empty-row", "No models discovered."); td.colSpan = 5; tr.appendChild(td); mb.appendChild(tr);
     }
+    for (const m of models) {
+      mb.appendChild(fillRow(el("tr"), [
+        [m.id, m.loaded ? "on" : ""], [m.arch, "dim"], [m.size_mb, "r"], [m.servable ? "yes" : "no", m.servable ? "" : "dim"],
+        [m.loaded ? "● loaded" : m.pinned ? "pinned" : "idle", m.loaded ? "on" : "dim"],
+      ]));
+    }
+    $("#md-n").textContent = String(models.length).padStart(2, "0");
 
     if (!modelsInitialized) {
       modelsInitialized = true;
-      const chatSel = $("#chat-model"); chatSel.innerHTML = "";
-      for (const m of (s.models || []).filter(x => x.servable)) {
-        const o = document.createElement("option"); o.value = m.id;
-        o.textContent = m.id + (m.loaded ? " (loaded)" : "");
-        if (m.id === s.default_model) o.selected = true;
-        chatSel.appendChild(o);
-      }
-      const asrSel = $("#asr-model"); asrSel.innerHTML = "";
-      const asrList = s.asr?.models || [];
-      if (!asrList.length) {
-        const o = document.createElement("option"); o.value = ""; o.textContent = "No ASR models found";
-        asrSel.appendChild(o);
-      } else {
-        for (const id of asrList) {
-          const o = document.createElement("option"); o.value = id; o.textContent = id;
-          if (id === s.asr.default) o.selected = true;
-          asrSel.appendChild(o);
-        }
-      }
+      fillSelect($("#chat-model"),
+        models.filter(x => x.servable).map(m => ({ id: m.id, label: m.id + (m.loaded ? "  ●" : "") })),
+        s.default_model, "No servable models");
+      fillSelect($("#asr-model"), (s.asr?.models || []).map(id => ({ id, label: id })), s.asr?.default, "No ASR models found");
     }
-  } catch (_) { $("#p-dot").className = "dot off"; }
+  } catch (_) {
+    $("#p-dot").className = "led off";
+  } finally { polling = false; }
 }
 pollStatus();
 setInterval(pollStatus, 2000);
 
-// ---------------- CHAT ----------------
+// ── Chat ──
 let history = [];
-let abortCtrl = null;
-const chatFeed = $("#chat-feed");
-const chatInput = $("#chat-input");
+let abortCtrl = null, chatGen = 0;
+const feed = $("#chat-feed");
+const input = $("#chat-input");
+const main = $("main");
 
-function renderAssistant(bubble, thinkText, contentText) {
-  bubble.innerHTML = "";
-  if (thinkText) {
-    const det = document.createElement("details"); det.className = "think";
-    const sum = document.createElement("summary"); sum.textContent = "Reasoning";
-    const body = document.createElement("div"); body.textContent = thinkText;
-    det.append(sum, body); bubble.appendChild(det);
-  }
-  const span = document.createElement("span");
-  span.textContent = contentText || (thinkText ? "" : "…");
-  bubble.appendChild(span);
+function showEmpty() {
+  feed.replaceChildren($("#empty-tpl").content.cloneNode(true));
+  feed.querySelectorAll(".chip").forEach(c => c.onclick = () => sendChat(c.dataset.prompt));
 }
+showEmpty();
+
+function addMsg(role) {
+  const m = el("div", "msg " + role);
+  const who = el("div", "who"); who.appendChild(el("span", "lbl", role === "user" ? "You" : "HexEngine"));
+  const body = el("div", "body"); const meta = el("div", "meta");
+  m.append(who, body, meta); feed.appendChild(m);
+  return { m, body, meta };
+}
+function renderAssistant(body, think, content, live) {
+  body.replaceChildren();
+  if (think) {
+    const det = el("details", "think");
+    det.append(el("summary", "lbl", live && !content ? "Reasoning…" : "Reasoning"), el("div", null, think));
+    body.appendChild(det);
+  }
+  const span = el("span", live ? "cursor" : null, content);
+  body.appendChild(span);
+}
+function nearBottom() { return main.scrollHeight - main.scrollTop - main.clientHeight < 120; }
+function scrollDown(force) { if (force || nearBottom()) main.scrollTop = main.scrollHeight; }
+function setBusy(b) { $("#chat-send").hidden = b; $("#chat-stop").hidden = !b; }
 
 async function sendChat(text) {
-  const prompt = (text ?? chatInput.value).trim();
+  const prompt = (text ?? input.value).trim();
   if (!prompt || abortCtrl) return;
   $("#chat-empty")?.remove();
-  chatInput.value = ""; chatInput.style.height = "auto";
+  input.value = ""; input.style.height = "auto";
   history.push({ role: "user", content: prompt });
 
-  const uDiv = document.createElement("div"); uDiv.className = "msg user";
-  const uBub = document.createElement("div"); uBub.className = "bubble"; uBub.textContent = prompt;
-  uDiv.appendChild(uBub); chatFeed.appendChild(uDiv);
+  addMsg("user").body.textContent = prompt;
+  const a = addMsg("assistant");
+  renderAssistant(a.body, "", "", true);
+  scrollDown(true);
 
-  const aDiv = document.createElement("div"); aDiv.className = "msg assistant";
-  const aBub = document.createElement("div"); aBub.className = "bubble"; aBub.textContent = "…";
-  const aMeta = document.createElement("div"); aMeta.className = "msg-meta tnum";
-  aDiv.append(aBub, aMeta); chatFeed.appendChild(aDiv);
-  aDiv.scrollIntoView({ behavior: "smooth", block: "end" });
-
-  abortCtrl = new AbortController();
-  $("#chat-send").style.display = "none";
-  $("#chat-stop").style.display = "inline-flex";
-
-  let full = "", think = "", t0 = performance.now(), ttft = null, toks = 0, timings = null, usage = null;
+  const gen = chatGen;
+  const ctrl = abortCtrl = new AbortController();
+  setBusy(true);
+  let full = "", think = "", ttft = null, toks = 0, timings = null, usage = null, streamErr = null;
+  const t0 = performance.now();
+  // keep the held-open details state across re-renders
+  const isOpen = () => a.body.querySelector("details")?.open;
   try {
     const resp = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: abortCtrl.signal,
+      signal: ctrl.signal,
       body: JSON.stringify({
         model: $("#chat-model").value || undefined,
         messages: history,
@@ -463,63 +551,91 @@ async function sendChat(text) {
       }),
     });
     if (!resp.ok) {
-      const err = await resp.text();
-      aBub.textContent = "Error " + resp.status + ": " + err;
-      return;
+      let msg = await resp.text();
+      try { msg = JSON.parse(msg).error?.message || msg; } catch (_) {}
+      throw new Error(`HTTP ${resp.status} · ${msg}`);
     }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
+    const handle = line => {
+      if (!line.startsWith("data:")) return;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === "[DONE]") return;
+      let j; try { j = JSON.parse(raw); } catch (_) { return; }
+      if (j.error) { streamErr = j.error.message || "stream error"; return; }
+      const d = j.choices?.[0]?.delta;
+      if (d?.reasoning_content) { ttft ??= performance.now() - t0; think += d.reasoning_content; toks++; }
+      if (d?.content) { ttft ??= performance.now() - t0; full += d.content; toks++; }
+      if (j.timings) timings = j.timings;
+      if (j.usage) usage = j.usage;
+    };
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split("\n");
       buf = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue;
-        const raw = line.slice(5).trim();
-        if (!raw || raw === "[DONE]") continue;
-        const j = JSON.parse(raw);
-        const d = j.choices?.[0]?.delta;
-        if (d?.reasoning_content) { if (ttft === null) ttft = performance.now() - t0; think += d.reasoning_content; toks++; }
-        if (d?.content) { if (ttft === null) ttft = performance.now() - t0; full += d.content; toks++; }
-        if (j.timings) timings = j.timings;
-        if (j.usage) usage = j.usage;
-        renderAssistant(aBub, think, full);
-      }
+      lines.forEach(handle);
+      const open = isOpen();
+      renderAssistant(a.body, think, full, true);
+      if (open) a.body.querySelector("details").open = true;
+      scrollDown();
     }
-    history.push({ role: "assistant", content: full });
-    const elapsed = (performance.now() - t0) / 1000;
-    const tps = timings?.predicted_per_second ?? (toks / Math.max(0.01, elapsed - (ttft || 0) / 1000));
-    const cached = usage?.prompt_tokens_details?.cached_tokens ?? 0;
-    aMeta.innerHTML = `<span>TTFT <b>${(ttft ?? 0).toFixed(0)} ms</b></span><span>Decode <b>${tps.toFixed(1)} tok/s</b></span>${cached ? `<span>KV Cached <b>${cached} tok</b></span>` : ""}`;
+    buf += dec.decode(); if (buf) handle(buf);
+    if (streamErr) throw new Error(streamErr);
   } catch (e) {
-    if (e.name !== "AbortError") aBub.textContent = "Request failed: " + e.message;
+    if (e.name !== "AbortError" && gen === chatGen) {
+      a.m.classList.add("err");
+      full = full ? full + "\n\n" : "";
+      a.body.textContent = full + "Error · " + e.message;
+      history.pop();  // drop the failed user turn so the next request stays well-formed
+      return;
+    }
   } finally {
-    abortCtrl = null;
-    $("#chat-send").style.display = "inline-flex";
-    $("#chat-stop").style.display = "none";
+    if (abortCtrl === ctrl) { abortCtrl = null; setBusy(false); }
     pollStatus();
   }
+  if (gen !== chatGen) return;  // conversation was cleared mid-stream
+  // success or user abort: keep whatever was produced
+  const open = isOpen();
+  renderAssistant(a.body, think, full || (ctrl.signal.aborted ? "" : "(empty)"), false);
+  if (open) a.body.querySelector("details").open = true;
+  if (full || think) history.push({ role: "assistant", content: full });
+  else history.pop();
+
+  const elapsed = (performance.now() - t0) / 1000;
+  const ttftMs = timings?.ttft_ms ?? ttft ?? 0;
+  const tps = timings?.decode_tok_s ?? timings?.predicted_per_second ?? (toks / Math.max(0.01, elapsed - (ttft || 0) / 1000));
+  const cached = usage?.prompt_tokens_details?.cached_tokens ?? timings?.cached_tokens ?? 0;
+  const parts = [["TTFT", `${num(ttftMs, 0)} ms`], ["Decode", `${num(tps)} tok/s`]];
+  if (cached) parts.push(["KV cached", `${cached} tok`]);
+  if (ctrl.signal.aborted) parts.push(["", "stopped"]);
+  a.meta.replaceChildren(...parts.map(([k, v]) => { const s = el("span", null, k ? k + " " : ""); s.appendChild(el("em", null, v)); return s; }));
+  scrollDown();
 }
 
 $("#chat-send").onclick = () => sendChat();
 $("#chat-stop").onclick = () => abortCtrl?.abort();
-$("#chat-clear").onclick = () => { history = []; chatFeed.innerHTML = ""; };
-$$(".chip").forEach(c => c.onclick = () => sendChat(c.dataset.prompt));
-chatInput.addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+$("#chat-clear").onclick = () => { chatGen++; abortCtrl?.abort(); history = []; showEmpty(); input.focus(); };
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
 });
-chatInput.addEventListener("input", () => {
-  chatInput.style.height = "auto";
-  chatInput.style.height = Math.min(180, chatInput.scrollHeight) + "px";
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(200, input.scrollHeight) + "px";
 });
 
-// ---------------- SPEECH (COHERE TRANSCRIBE 2.0) ----------------
+// ── Speech (Cohere Transcribe 2.0) ──
+const asrStatus = (msg, kind = "") => { const st = $("#asr-status"); st.textContent = msg; st.className = "status " + kind; };
+let asrBusy = false;
+
 async function sendWav(blob, label) {
-  const st = $("#asr-status"), out = $("#asr-out"), meta = $("#asr-meta");
-  st.textContent = `Transcribing ${label} on Hexagon v81...`;
+  if (asrBusy) return;
+  asrBusy = true;
+  const out = $("#asr-out"), meta = $("#asr-meta");
+  $("#upload-btn").disabled = true;
+  asrStatus(`Transcribing ${label} on Hexagon v81…`, "busy");
   const lang = $("#asr-lang").value;
   const fd = new FormData();
   fd.append("file", blob, "audio.wav");
@@ -527,33 +643,49 @@ async function sendWav(blob, label) {
   fd.append("language", lang);
   if ($("#asr-q4").checked) fd.append("dec_q4", "true");
   if ($("#asr-lowmem").checked) fd.append("low_mem", "true");
+  const t0 = performance.now();
   try {
     const r = await fetch("/v1/audio/transcriptions", { method: "POST", body: fd });
-    const j = await r.json();
-    if (!r.ok) {
-      st.textContent = "Error: " + (j.error?.message || r.status);
-      return;
-    }
+    const raw = await r.text();
+    let j = {}; try { j = JSON.parse(raw); } catch (_) { j = { error: { message: raw.slice(0, 300) } }; }
+    if (!r.ok) { asrStatus("Error · " + (j.error?.message || r.status), "bad"); return; }
     out.textContent = j.text || "(empty)";
-    out.style.color = "var(--ink)";
+    out.className = "transcript";
     out.dir = lang === "ar" ? "rtl" : "ltr";
-    meta.innerHTML = `<span class="badge">${j.timings?.asr_ms ?? "?"} ms</span> &nbsp; ${j.model} · ${j.language}`;
-    st.textContent = "Done.";
+    out.lang = lang;
+    const kv = (k, v) => { const s = el("span", null, k + " "); s.appendChild(el("em", null, v)); return s; };
+    meta.replaceChildren(
+      kv("ASR", `${j.timings?.asr_ms ?? "?"} ms`),
+      kv("Round-trip", `${num(performance.now() - t0, 0)} ms`),
+      el("span", null, `${j.model ?? ""} · ${j.language ?? lang}`)
+    );
+    $("#asr-copy").disabled = false;
+    asrStatus(`Done · ${label}`);
   } catch (e) {
-    st.textContent = "Transcription failed: " + e.message;
+    asrStatus("Transcription failed · " + e.message, "bad");
+  } finally {
+    asrBusy = false; $("#upload-btn").disabled = false;
   }
 }
 
 $("#upload-btn").onclick = () => $("#wav-file").click();
-$("#wav-file").onchange = e => { const f = e.target.files[0]; if (f) sendWav(f, f.name); };
+$("#wav-file").onchange = e => { const f = e.target.files[0]; if (f) sendWav(f, f.name); e.target.value = ""; };
 const dz = $("#dropzone");
-dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
-dz.ondragleave = () => dz.classList.remove("drag");
-dz.ondrop = e => { e.preventDefault(); dz.classList.remove("drag"); const f = e.dataTransfer.files[0]; if (f) sendWav(f, f.name); };
-$("#asr-copy").onclick = () => navigator.clipboard?.writeText($("#asr-out").textContent || "");
+let dragDepth = 0;
+dz.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; dz.classList.add("drag"); });
+dz.addEventListener("dragover", e => e.preventDefault());
+dz.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; dz.classList.remove("drag"); } });
+dz.addEventListener("drop", e => {
+  e.preventDefault(); dragDepth = 0; dz.classList.remove("drag");
+  const f = e.dataTransfer.files[0]; if (f) sendWav(f, f.name);
+});
+// don't let a missed drop navigate away from the page
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => e.preventDefault());
+$("#asr-copy").onclick = e => copyText($("#asr-out").textContent || "", e.currentTarget);
 
-// Browser 16 kHz mono 16-bit PCM WAV recorder (zero server ffmpeg required!)
-let recCtx = null, recStream = null, recNode = null, recChunks = [];
+// Browser-side 16 kHz mono 16-bit PCM WAV encoder (box-filter decimation → no server ffmpeg needed)
+let recCtx = null, recStream = null, recNode = null, recSrc = null, recChunks = [], recT0 = 0, recTimer = null;
 function encodeWav16k(samples, srcRate) {
   const ratio = srcRate / 16000;
   const outLen = Math.floor(samples.length / ratio);
@@ -565,37 +697,52 @@ function encodeWav16k(samples, srcRate) {
   v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
   ws(36, "data"); v.setUint32(40, outLen * 2, true);
   for (let i = 0; i < outLen; i++) {
-    const s = Math.max(-1, Math.min(1, samples[Math.floor(i * ratio)] || 0));
+    const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.min(samples.length, Math.floor((i + 1) * ratio)));
+    let acc = 0; for (let k = a; k < b; k++) acc += samples[k];
+    const s = Math.max(-1, Math.min(1, acc / (b - a) || 0));
     v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
   return new Blob([buf], { type: "audio/wav" });
 }
+function setRecBtn(recording) {
+  const btn = $("#rec-btn");
+  btn.className = "btn " + (recording ? "btn-stop" : "btn-1");
+  btn.lastElementChild.textContent = recording ? "Stop · transcribe" : "Record";
+}
 
 $("#rec-btn").onclick = async () => {
-  const btn = $("#rec-btn");
   if (recCtx) {
-    recNode.disconnect(); recStream.getTracks().forEach(t => t.stop());
+    clearInterval(recTimer);
+    recSrc.disconnect(); recNode.disconnect(); recStream.getTracks().forEach(t => t.stop());
     const sr = recCtx.sampleRate; await recCtx.close(); recCtx = null;
-    btn.textContent = "● Record Mic"; btn.className = "btn-primary";
+    setRecBtn(false);
     const total = recChunks.reduce((a, b) => a + b.length, 0);
     const merged = new Float32Array(total);
     let off = 0; for (const c of recChunks) { merged.set(c, off); off += c.length; }
     recChunks = [];
-    if (total > 1600) sendWav(encodeWav16k(merged, sr), `${(total / sr).toFixed(1)}s mic recording`);
+    if (total > sr * 0.1) sendWav(encodeWav16k(merged, sr), `${(total / sr).toFixed(1)} s recording`);
+    else asrStatus("Recording too short.", "bad");
     return;
   }
+  if (asrBusy) return;
   try {
-    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("needs HTTPS or localhost");
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
     recCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const src = recCtx.createMediaStreamSource(recStream);
+    recSrc = recCtx.createMediaStreamSource(recStream);
     recNode = recCtx.createScriptProcessor(4096, 1, 1);
     recChunks = [];
     recNode.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-    src.connect(recNode); recNode.connect(recCtx.destination);
-    btn.textContent = "■ Stop & Transcribe"; btn.className = "btn-danger-soft";
-    $("#asr-status").textContent = "Recording from microphone...";
+    recSrc.connect(recNode); recNode.connect(recCtx.destination);
+    setRecBtn(true);
+    recT0 = performance.now();
+    const tick = () => asrStatus(`● REC  ${((performance.now() - recT0) / 1000).toFixed(1)} s`, "busy");
+    tick(); recTimer = setInterval(tick, 100);
   } catch (e) {
-    $("#asr-status").textContent = "Microphone unavailable: " + e.message;
+    recStream?.getTracks().forEach(t => t.stop());
+    if (recCtx) { recCtx.close(); recCtx = null; }
+    setRecBtn(false);
+    asrStatus("Microphone unavailable · " + e.message, "bad");
   }
 };
 </script>
