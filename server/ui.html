@@ -579,7 +579,7 @@ async function pollStatus() {
     if (s.power_mode && $("#p-power") && document.activeElement !== $("#p-power")) {
       $("#p-power").value = s.power_mode;
     }
-    $("#p-dot").className = "led" + (temp >= 80 ? " warn" : workers.length ? "" : " off") + (tok > 0 ? " live" : "");
+    $("#p-dot").className = "led" + (s.loading ? " warn live" : temp >= 80 ? " warn" : workers.length ? "" : " off") + (!s.loading && tok > 0 ? " live" : "");
 
     $("#t-agg").textContent = num(tok);
     $("#t-act").textContent = s.active_sequences ?? 0;
@@ -618,9 +618,10 @@ async function pollStatus() {
       const tr = el("tr"); const td = el("td", "empty-row", "No models discovered."); td.colSpan = 6; tr.appendChild(td); mb.appendChild(tr);
     }
     for (const m of allModels) {
+      const isLoading = s.loading === m.id;
       const tr = fillRow(el("tr"), [
         [m.id, m.loaded ? "on" : ""], [m.arch, "dim"], [m.size_mb, "r"], [m.servable ? "yes" : "no", m.servable ? "" : "dim"],
-        [m.loaded ? "● loaded" : m.pinned ? "pinned" : (m.arch === "asr" ? "on-demand" : "idle"), m.loaded ? "on" : "dim"],
+        [isLoading ? "◐ loading…" : m.loaded ? "● loaded" : m.pinned ? "pinned" : (m.arch === "asr" ? "on-demand" : "idle"), isLoading ? "" : m.loaded ? "on" : "dim"],
       ]);
       const tdAct = el("td", "r");
       if (m.servable && m.arch !== "asr") {
