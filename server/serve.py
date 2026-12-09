@@ -36,6 +36,8 @@ COHERE2_NANO_DIR = os.path.join(MODELS, "cohere-transcribe-2.0-nano")
 COHERE2_2B_DIR = os.path.join(MODELS, "cohere-transcribe-2.0")
 SKIP_WORDS = ("mmproj", "eagle3", "dflash", "dspark", "vocab", "transcribe", "parakeet", "s1-mini")
 SERVABLE_ARCH = ("llama", "qwen2", "olmoe", "qwen2moe", "qwen3moe", "mixtral")
+POWER_MODES = ("low_power_saver", "power_saver", "high_power_saver", "low_balanced",
+               "balanced", "high_performance", "sustained_high_performance", "burst")
 ARGS = None
 POOL = None
 REGISTRY = None
@@ -903,6 +905,22 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0].rstrip("/")
         if path == "/v1/audio/transcriptions":
             return self.asr()
+        if path == "/v1/power-mode":
+            try:
+                j = json.loads(self._body(65536) or b"{}")
+                mode = str(j.get("mode", "")).strip()
+            except Exception:
+                return self._err(400, "invalid JSON body")
+            if mode not in POWER_MODES:
+                return self._err(400, f"invalid power mode {mode!r}; expected one of {POWER_MODES}")
+            ARGS.power_mode = mode
+            reloaded = []
+            if j.get("reload", True):
+                with POOL.lock:
+                    for mid in list(POOL.workers):
+                        POOL._evict(mid, f"power_mode -> {mode}")
+                        reloaded.append(mid)
+            return self._send(200, {"power_mode": mode, "reloaded": reloaded})
         if path not in ("/v1/chat/completions", "/v1/messages"):
             self._body()
             return self._err(404, "not found")
@@ -1323,7 +1341,8 @@ def status_json():
             "aggregate_tok_s_10s": round(sum(v["agg_tok_s_10s"] for v in workers.values()), 1),
             "swaps": POOL.swaps, "swap_log": list(POOL.swap_log),
             "asr": {"available": ASR_AVAILABLE, "default": DEFAULT_ASR_MODEL, "models": list(ASR_MODELS), "runs": POOL.asr_runs},
-            "thermal": {"max_c": temp, "zone": zone}, "npu_lock": NPU_LOCK}
+            "thermal": {"max_c": temp, "zone": zone}, "power_mode": getattr(ARGS, "power_mode", "burst"),
+            "power_modes": list(POWER_MODES), "npu_lock": NPU_LOCK}
 
 
 DASHBOARD = """<!doctype html><html><head><meta charset="utf-8"><title>HexEngine</title>

@@ -231,6 +231,16 @@
   <div class="readout">
     <span title="Aggregate decode throughput (10 s)"><span id="p-dot" class="led off"></span><em id="p-tok">0.0</em> tok/s</span>
     <span title="SoC peak temperature"><em id="p-temp">--</em> °C</span>
+    <select id="p-power" title="Hexagon NPU power &amp; polling mode" style="height:28px;padding:0 22px 0 8px;font-family:var(--mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase">
+      <option value="burst">PWR: BURST</option>
+      <option value="sustained_high_performance">PWR: SUSTAINED</option>
+      <option value="high_performance">PWR: HIGH PERF</option>
+      <option value="balanced">PWR: BALANCED</option>
+      <option value="low_balanced">PWR: LOW BAL</option>
+      <option value="high_power_saver">PWR: HI SAVER</option>
+      <option value="power_saver">PWR: SAVER</option>
+      <option value="low_power_saver">PWR: LOW SAVER</option>
+    </select>
     <button id="theme-btn" class="btn btn-3" style="height:28px;padding:0 10px;gap:6px;border:1px solid var(--line2);font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase" title="Toggle light / dark" aria-label="Toggle theme">
       <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="6"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg>
       <span id="theme-lbl">LIGHT</span>
@@ -390,6 +400,17 @@ $("#theme-btn").onclick = () => {
   applyTheme(next);
   localStorage.setItem("hex-theme", next);
 };
+$("#p-power").onchange = async e => {
+  const mode = e.target.value;
+  try {
+    await fetch("/v1/power-mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, reload: true }),
+    });
+    pollStatus();
+  } catch (_) {}
+};
 
 // ── Tabs ──
 $$(".tab").forEach(btn => btn.onclick = () => {
@@ -433,6 +454,9 @@ async function pollStatus() {
 
     $("#p-tok").textContent = num(tok);
     $("#p-temp").textContent = temp ? num(temp) : "--";
+    if (s.power_mode && $("#p-power") && document.activeElement !== $("#p-power")) {
+      $("#p-power").value = s.power_mode;
+    }
     $("#p-dot").className = "led" + (temp >= 80 ? " warn" : workers.length ? "" : " off") + (tok > 0 ? " live" : "");
 
     $("#t-agg").textContent = num(tok);
