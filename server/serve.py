@@ -893,7 +893,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/status":
             return self._send(200, status_json())
         if path == "/":
-            return self._send(200, DASHBOARD.encode(), "text/html; charset=utf-8")
+            ui_path = os.path.join(HERE, "ui.html")
+            html = open(ui_path, "rb").read() if os.path.isfile(ui_path) else DASHBOARD.encode()
+            return self._send(200, html, "text/html; charset=utf-8")
         self._err(404, "not found")
 
     # ---------------------------------------------------------------- POST

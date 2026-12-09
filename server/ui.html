@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HexEngine Studio</title>
+<style>
+  :root{
+    --bg:#0b0e14; --surface:#121721; --raised:#1a2130; --hover:#20293b;
+    --ink:#e8edf5; --ink2:#8b96a8; --ink3:#5c677a;
+    --accent:#10b981; --accent-hi:#34d399; --accent-tint:rgba(16,185,129,.12);
+    --amber:#f59e0b; --amber-tint:rgba(245,158,11,.13);
+    --danger:#ef4444; --danger-tint:rgba(239,68,68,.14);
+    --line:rgba(148,163,184,.12);
+    --shadow:0 8px 28px rgba(0,0,0,.28);
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    --mono:"JetBrains Mono","Fira Code",ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  [data-theme="light"]{
+    --bg:#f4f6f9; --surface:#ffffff; --raised:#eef2f7; --hover:#e5ebf3;
+    --ink:#0f172a; --ink2:#475569; --ink3:#94a3b8;
+    --accent:#059669; --accent-hi:#047857; --accent-tint:rgba(5,150,105,.10);
+    --amber:#d97706; --amber-tint:rgba(217,119,6,.10);
+    --danger:#dc2626; --danger-tint:rgba(220,38,38,.10);
+    --line:rgba(15,23,42,.08);
+    --shadow:0 6px 20px rgba(15,23,42,.06);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
+  body{display:flex;flex-direction:column}
+  .tnum{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+  /* Top Silicon Pulse Bar */
+  header{
+    position:sticky;top:0;z-index:20;background:var(--bg);
+    border-bottom:1px solid var(--line);padding:12px 24px;
+    display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+  }
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px;letter-spacing:-.02em}
+  .brand svg{width:24px;height:24px;color:var(--accent-hi);flex-shrink:0}
+  .brand small{font-weight:500;font-size:12px;color:var(--ink3);margin-left:2px}
+  .tabs{display:inline-flex;background:var(--surface);padding:4px;border-radius:10px;gap:4px}
+  .tab{
+    appearance:none;border:0;background:transparent;color:var(--ink2);
+    padding:6px 14px;border-radius:7px;font:600 13px/1 var(--sans);cursor:pointer;transition:all .15s;
+  }
+  .tab:hover{color:var(--ink)}
+  .tab.active{background:var(--raised);color:var(--ink)}
+  .pulse{display:flex;align-items:center;gap:12px;font-size:12px;color:var(--ink2)}
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
+    background:var(--surface);color:var(--ink2);font-weight:600;
+  }
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--accent-tint)}
+  .dot.warn{background:var(--amber);box-shadow:0 0 0 3px var(--amber-tint)}
+  .dot.off{background:var(--ink3);box-shadow:none}
+  .icon-btn{
+    appearance:none;border:0;background:transparent;color:var(--ink2);
+    padding:6px 8px;border-radius:8px;cursor:pointer;font-size:14px;
+  }
+  .icon-btn:hover{background:var(--surface);color:var(--ink)}
+
+  /* Workspace Containers */
+  main{flex:1;overflow-y:auto;padding:24px}
+  .view{display:none;margin:0 auto}
+  .view.active{display:block}
+  .narrow{max-width:860px}
+  .wide{max-width:1200px}
+
+  /* Controls & Buttons (Strict 3-tier hierarchy) */
+  .btn-primary{
+    appearance:none;border:0;background:var(--accent);color:#fff;
+    padding:9px 16px;border-radius:8px;font:600 14px/1 var(--sans);cursor:pointer;
+    display:inline-flex;align-items:center;gap:8px;transition:opacity .15s,transform .1s;
+  }
+  .btn-primary:hover{opacity:.92} .btn-primary:active{transform:scale(.98)}
+  .btn-primary:disabled{opacity:.45;cursor:not-allowed}
+  .btn-secondary{
+    appearance:none;border:1px solid var(--line);background:var(--surface);color:var(--ink);
+    padding:8px 14px;border-radius:8px;font:600 13px/1 var(--sans);cursor:pointer;
+    display:inline-flex;align-items:center;gap:6px;transition:background .15s;
+  }
+  .btn-secondary:hover{background:var(--raised)}
+  .btn-ghost{
+    appearance:none;border:0;background:transparent;color:var(--ink2);
+    padding:7px 10px;border-radius:8px;font:600 13px/1 var(--sans);cursor:pointer;
+  }
+  .btn-ghost:hover{background:var(--surface);color:var(--ink)}
+  .btn-danger-soft{
+    appearance:none;border:0;background:var(--danger-tint);color:var(--danger);
+    padding:9px 16px;border-radius:8px;font:600 14px/1 var(--sans);cursor:pointer;
+  }
+  select,input[type="number"]{
+    background:var(--surface);color:var(--ink);border:1px solid var(--line);
+    border-radius:8px;padding:7px 10px;font:500 13px var(--sans);outline:none;
+  }
+  select:focus,input:focus,textarea:focus{border-color:var(--accent)}
+
+  /* Chat View */
+  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  .toolbar-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .chat-feed{display:flex;flex-direction:column;gap:16px;min-height:46vh;padding-bottom:24px}
+  .empty{
+    text-align:center;padding:56px 24px;color:var(--ink2);
+    display:flex;flex-direction:column;align-items:center;gap:16px;
+  }
+  .empty h2{margin:0;font-size:24px;letter-spacing:-.02em;color:var(--ink)}
+  .empty p{margin:0;max-width:48ch;font-size:14px}
+  .chips{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:8px}
+  .chip{
+    appearance:none;border:0;background:var(--surface);color:var(--ink2);
+    padding:8px 14px;border-radius:999px;font:500 13px var(--sans);cursor:pointer;transition:all .15s;
+  }
+  .chip:hover{background:var(--raised);color:var(--ink)}
+  .msg{display:flex;flex-direction:column;gap:6px;max-width:74ch}
+  .msg.user{align-self:flex-end;align-items:flex-end}
+  .msg.assistant{align-self:flex-start;width:100%}
+  .bubble{padding:14px 18px;border-radius:14px;white-space:pre-wrap;word-break:break-word;font-size:15px;line-height:1.6}
+  .msg.user .bubble{background:var(--raised);color:var(--ink);border-bottom-right-radius:4px}
+  .msg.assistant .bubble{background:var(--surface);color:var(--ink);border-bottom-left-radius:4px}
+  .think{
+    background:var(--bg);color:var(--ink2);border-radius:8px;padding:8px 12px;margin-bottom:10px;
+    font-size:13px;line-height:1.5;
+  }
+  .think summary{cursor:pointer;font-weight:600;color:var(--ink3);user-select:none}
+  .msg-meta{font-size:12px;color:var(--ink3);display:flex;gap:10px;padding:0 4px}
+  .msg-meta b{color:var(--accent-hi);font-weight:600}
+
+  .composer{
+    position:sticky;bottom:0;background:var(--bg);padding-top:12px;
+  }
+  .composer-box{
+    background:var(--surface);border-radius:14px;padding:12px;box-shadow:var(--shadow);
+    display:flex;gap:10px;align-items:flex-end;
+  }
+  .composer-box textarea{
+    flex:1;border:0;background:transparent;color:var(--ink);resize:none;outline:none;
+    font:15px/1.5 var(--sans);min-height:28px;max-height:180px;padding:4px 6px;
+  }
+
+  /* Speech View */
+  .card{background:var(--surface);border-radius:14px;padding:24px;margin-bottom:16px}
+  .card h3{margin:0 0 6px;font-size:18px;letter-spacing:-.015em}
+  .card p.sub{margin:0 0 20px;font-size:13px;color:var(--ink2)}
+  .asr-controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:20px}
+  .toggle{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink2);cursor:pointer;user-select:none}
+  .dropzone{
+    border:1.5px dashed var(--line);border-radius:12px;padding:28px 20px;text-align:center;
+    background:var(--bg);transition:border-color .15s,background .15s;
+    display:flex;flex-direction:column;align-items:center;gap:12px;
+  }
+  .dropzone.drag{border-color:var(--accent);background:var(--accent-tint)}
+  .asr-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+  .transcript-box{
+    margin-top:16px;background:var(--bg);border-radius:12px;padding:20px;min-height:96px;
+  }
+  .transcript-text{font-size:18px;line-height:1.65;color:var(--ink);white-space:pre-wrap;margin:0}
+  .transcript-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:12px;color:var(--ink2)}
+  .badge{display:inline-block;padding:3px 9px;border-radius:999px;background:var(--accent-tint);color:var(--accent-hi);font-weight:700;font-size:12px}
+
+  /* Telemetry View */
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:24px}
+  .kpi{background:var(--surface);border-radius:12px;padding:18px 20px}
+  .kpi .val{font-size:28px;font-weight:700;letter-spacing:-.02em;color:var(--ink);line-height:1.15}
+  .kpi .lbl{font-size:12px;font-weight:600;color:var(--ink2);margin-top:6px;text-transform:uppercase;letter-spacing:.05em}
+  .thermal-bar{height:5px;border-radius:99px;background:var(--raised);margin-top:10px;overflow:hidden}
+  .thermal-fill{height:100%;background:var(--accent);transition:width .3s,background .3s}
+  .sec-title{font-size:14px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--ink2);margin:24px 0 10px}
+  .tbl-wrap{background:var(--surface);border-radius:12px;overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--line)}
+  th{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--ink3)}
+  tr:last-child td{border-bottom:0}
+  td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .ok{color:var(--accent-hi);font-weight:600}
+  .dim{color:var(--ink3)}
+  pre.code{background:var(--bg);padding:14px;border-radius:10px;overflow-x:auto;font:12.5px/1.55 var(--mono);color:var(--ink2);margin:8px 0 0}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+      <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+      <circle cx="12" cy="12" r="3" fill="currentColor"></circle>
+    </svg>
+    <span>HexEngine</span><small>Studio</small>
+  </div>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="chat">Chat</button>
+    <button class="tab" data-tab="speech">Speech (Cohere 2)</button>
+    <button class="tab" data-tab="telemetry">Silicon Telemetry</button>
+  </nav>
+
+  <div class="pulse">
+    <span class="pill tnum"><span id="p-dot" class="dot"></span><span id="p-tok">0.0</span> tok/s</span>
+    <span class="pill tnum"><span id="p-temp">--</span> °C</span>
+    <button id="theme-btn" class="icon-btn" title="Toggle Light / Dark theme">◐</button>
+  </div>
+</header>
+
+<main>
+  <!-- CHAT VIEW -->
+  <section id="view-chat" class="view narrow active">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <select id="chat-model" title="Select LLM model"></select>
+        <label style="font-size:12px;color:var(--ink2)">Max tokens
+          <input id="chat-max" type="number" value="256" min="16" max="4096" step="32" style="width:78px;margin-left:4px" />
+        </label>
+        <label style="font-size:12px;color:var(--ink2)">Temp
+          <input id="chat-temp" type="number" value="0" min="0" max="2" step="0.1" style="width:64px;margin-left:4px" />
+        </label>
+      </div>
+      <button id="chat-clear" class="btn-ghost">Clear</button>
+    </div>
+
+    <div id="chat-feed" class="chat-feed">
+      <div class="empty" id="chat-empty">
+        <h2>Local Snapdragon X2 Inference</h2>
+        <p>Direct C99 runtime on Oryon Prime cores + Hexagon v81 HMX. Zero cloud, zero PyTorch, live prefix KV caching.</p>
+        <div class="chips">
+          <button class="chip" data-prompt="Explain how a CPU cache works in 3 short sentences.">Explain CPU cache</button>
+          <button class="chip" data-prompt="Write a minimal thread-safe ring buffer in C99.">C99 ring buffer</button>
+          <button class="chip" data-prompt="لخص فائدة تشغيل نماذج الذكاء الاصطناعي محلياً في 3 نقاط قصيرة.">ملخص بالعربية</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <div class="composer-box">
+        <textarea id="chat-input" rows="1" placeholder="Message HexEngine... (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="chat-send" class="btn-primary">Send</button>
+        <button id="chat-stop" class="btn-danger-soft" style="display:none">Stop</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SPEECH VIEW -->
+  <section id="view-speech" class="view narrow">
+    <div class="card">
+      <h3>Lossless Speech-to-Text</h3>
+      <p class="sub">Runs Cohere Transcribe 2.0 directly on Hexagon v81 FP16 HMX + Oryon BFDOT via <code>POST /v1/audio/transcriptions</code>.</p>
+
+      <div class="asr-controls">
+        <select id="asr-model" title="ASR model"></select>
+        <select id="asr-lang" title="Language">
+          <option value="en">English (en)</option>
+          <option value="ar">العربية (ar)</option>
+        </select>
+        <label class="toggle"><input id="asr-q4" type="checkbox" /> Fast Q4 Decode (<code>--dec-q4</code>)</label>
+        <label class="toggle"><input id="asr-lowmem" type="checkbox" /> Low-Mem Stream (<code>--low-mem</code>)</label>
+      </div>
+
+      <div id="dropzone" class="dropzone">
+        <div class="asr-actions">
+          <button id="rec-btn" class="btn-primary">● Record Mic</button>
+          <button id="upload-btn" class="btn-secondary">Upload 16 kHz WAV</button>
+          <input id="wav-file" type="file" accept=".wav,audio/wav" style="display:none" />
+        </div>
+        <div id="asr-status" style="font-size:13px;color:var(--ink2)">Drop a 16 kHz mono WAV file here or record live from your microphone.</div>
+      </div>
+
+      <div class="transcript-box">
+        <div class="transcript-head">
+          <span id="asr-meta" class="tnum">Ready</span>
+          <button id="asr-copy" class="btn-ghost" style="padding:3px 8px">Copy</button>
+        </div>
+        <p id="asr-out" class="transcript-text" style="color:var(--ink3)">Transcript will appear here...</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TELEMETRY VIEW -->
+  <section id="view-telemetry" class="view wide">
+    <div class="kpis">
+      <div class="kpi"><div id="t-agg" class="val tnum">-</div><div class="lbl">Aggregate tok/s (10s)</div></div>
+      <div class="kpi"><div id="t-act" class="val tnum">-</div><div class="lbl">Active Sequences</div></div>
+      <div class="kpi">
+        <div id="t-temp" class="val tnum">-</div>
+        <div class="lbl">SoC Peak Temp</div>
+        <div class="thermal-bar"><div id="t-temp-bar" class="thermal-fill" style="width:0%"></div></div>
+      </div>
+      <div class="kpi"><div id="t-kv" class="val tnum">-</div><div class="lbl">KV Hits (RAM / SSD)</div></div>
+      <div class="kpi"><div id="t-swaps" class="val tnum">-</div><div class="lbl">Model Swaps · Uptime</div></div>
+    </div>
+
+    <div class="sec-title">Resident Workers</div>
+    <div class="tbl-wrap">
+      <table id="wk-tbl">
+        <thead><tr><th>Model</th><th class="num">PID</th><th class="num">Inflight</th><th class="num">Batch</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">HMX Steps</th><th class="num">KV RAM</th><th class="num">Idle s</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="sec-title">Discovered Models</div>
+    <div class="tbl-wrap">
+      <table id="md-tbl">
+        <thead><tr><th>Model ID</th><th>Arch</th><th class="num">Size MB</th><th>Servable</th><th>State</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="sec-title">OpenAI &amp; Anthropic Compatible API</div>
+    <div class="card" style="padding:16px 20px">
+      <div style="font-size:13px;color:var(--ink2)">Endpoints: <code>POST /v1/chat/completions</code> · <code>POST /v1/messages</code> · <code>POST /v1/audio/transcriptions</code> · <code>GET /v1/models</code> · <code>GET /status</code></div>
+      <pre class="code">curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Hello from Snapdragon X2!"}],"max_tokens":64}'</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const $$ = s => document.querySelectorAll(s);
+
+// Theme toggle
+const savedTheme = localStorage.getItem("hex-theme") || "dark";
+document.documentElement.dataset.theme = savedTheme;
+$("#theme-btn").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem("hex-theme", next);
+};
+
+// Tabs
+$$(".tab").forEach(btn => btn.onclick = () => {
+  $$(".tab").forEach(b => b.classList.toggle("active", b === btn));
+  $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + btn.dataset.tab));
+});
+
+// Status polling (live silicon telemetry)
+let modelsInitialized = false;
+async function pollStatus() {
+  try {
+    const s = await (await fetch("/status")).json();
+    $("#p-tok").textContent = (s.aggregate_tok_s_10s ?? 0).toFixed(1);
+    const temp = s.thermal?.max_c ?? 0;
+    $("#p-temp").textContent = temp ? temp.toFixed(1) : "--";
+    $("#p-dot").className = "dot" + (temp >= 80 ? " warn" : (Object.keys(s.workers || {}).length ? "" : " off"));
+
+    $("#t-agg").textContent = (s.aggregate_tok_s_10s ?? 0).toFixed(1);
+    $("#t-act").textContent = s.active_sequences ?? 0;
+    $("#t-temp").textContent = temp ? temp.toFixed(1) + " °C" : "-";
+    const pct = Math.min(100, Math.max(0, (temp / 95) * 100));
+    $("#t-temp-bar").style.width = pct + "%";
+    $("#t-temp-bar").style.background = temp >= 80 ? "var(--amber)" : "var(--accent)";
+    $("#t-swaps").textContent = `${s.swaps ?? 0} · ${Math.round(s.uptime_s ?? 0)}s`;
+
+    let rh = 0, sh = 0;
+    const wb = $("#wk-tbl tbody"); wb.innerHTML = "";
+    const entries = Object.entries(s.workers || {});
+    if (!entries.length) {
+      wb.innerHTML = '<tr><td colspan="9" class="dim">No resident worker loaded yet (loads on first chat request)</td></tr>';
+    }
+    for (const [m, w] of entries) {
+      const e = w.engine || {}, k = w.kv_cache || {};
+      rh += k.ram_hit_blocks || 0; sh += k.ssd_hit_blocks || 0;
+      const tr = document.createElement("tr");
+      [
+        [m, ""], [w.pid, "num"], [w.inflight, "num"], [(w.max_batch || 1), "num"],
+        [w.requests, "num"], [e.generated_tokens ?? "-", "num"],
+        [`${e.hmx_decode_steps ?? 0}/${e.decode_steps ?? 0}`, "num"],
+        [k.ram_used_mb !== undefined ? `${k.ram_used_mb}/${k.ram_cap_mb} MB` : "-", "num"],
+        [w.idle_s ?? "-", "num"]
+      ].forEach(([v, cls]) => {
+        const td = document.createElement("td"); td.textContent = v; if (cls) td.className = cls; tr.appendChild(td);
+      });
+      wb.appendChild(tr);
+    }
+    $("#t-kv").textContent = `${rh} / ${sh}`;
+
+    const mb = $("#md-tbl tbody"); mb.innerHTML = "";
+    for (const m of (s.models || [])) {
+      const tr = document.createElement("tr");
+      [[m.id, m.loaded ? "ok" : ""], [m.arch, ""], [m.size_mb, "num"], [m.servable ? "yes" : "no", ""],
+       [m.loaded ? "● loaded" : (m.pinned ? "pinned" : "idle"), m.loaded ? "ok" : "dim"]].forEach(([v, cls]) => {
+        const td = document.createElement("td"); td.textContent = v; if (cls) td.className = cls; tr.appendChild(td);
+      });
+      mb.appendChild(tr);
+    }
+
+    if (!modelsInitialized) {
+      modelsInitialized = true;
+      const chatSel = $("#chat-model"); chatSel.innerHTML = "";
+      for (const m of (s.models || []).filter(x => x.servable)) {
+        const o = document.createElement("option"); o.value = m.id;
+        o.textContent = m.id + (m.loaded ? " (loaded)" : "");
+        if (m.id === s.default_model) o.selected = true;
+        chatSel.appendChild(o);
+      }
+      const asrSel = $("#asr-model"); asrSel.innerHTML = "";
+      const asrList = s.asr?.models || [];
+      if (!asrList.length) {
+        const o = document.createElement("option"); o.value = ""; o.textContent = "No ASR models found";
+        asrSel.appendChild(o);
+      } else {
+        for (const id of asrList) {
+          const o = document.createElement("option"); o.value = id; o.textContent = id;
+          if (id === s.asr.default) o.selected = true;
+          asrSel.appendChild(o);
+        }
+      }
+    }
+  } catch (_) { $("#p-dot").className = "dot off"; }
+}
+pollStatus();
+setInterval(pollStatus, 2000);
+
+// ---------------- CHAT ----------------
+let history = [];
+let abortCtrl = null;
+const chatFeed = $("#chat-feed");
+const chatInput = $("#chat-input");
+
+function renderAssistant(bubble, thinkText, contentText) {
+  bubble.innerHTML = "";
+  if (thinkText) {
+    const det = document.createElement("details"); det.className = "think";
+    const sum = document.createElement("summary"); sum.textContent = "Reasoning";
+    const body = document.createElement("div"); body.textContent = thinkText;
+    det.append(sum, body); bubble.appendChild(det);
+  }
+  const span = document.createElement("span");
+  span.textContent = contentText || (thinkText ? "" : "…");
+  bubble.appendChild(span);
+}
+
+async function sendChat(text) {
+  const prompt = (text ?? chatInput.value).trim();
+  if (!prompt || abortCtrl) return;
+  $("#chat-empty")?.remove();
+  chatInput.value = ""; chatInput.style.height = "auto";
+  history.push({ role: "user", content: prompt });
+
+  const uDiv = document.createElement("div"); uDiv.className = "msg user";
+  const uBub = document.createElement("div"); uBub.className = "bubble"; uBub.textContent = prompt;
+  uDiv.appendChild(uBub); chatFeed.appendChild(uDiv);
+
+  const aDiv = document.createElement("div"); aDiv.className = "msg assistant";
+  const aBub = document.createElement("div"); aBub.className = "bubble"; aBub.textContent = "…";
+  const aMeta = document.createElement("div"); aMeta.className = "msg-meta tnum";
+  aDiv.append(aBub, aMeta); chatFeed.appendChild(aDiv);
+  aDiv.scrollIntoView({ behavior: "smooth", block: "end" });
+
+  abortCtrl = new AbortController();
+  $("#chat-send").style.display = "none";
+  $("#chat-stop").style.display = "inline-flex";
+
+  let full = "", think = "", t0 = performance.now(), ttft = null, toks = 0, timings = null, usage = null;
+  try {
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: abortCtrl.signal,
+      body: JSON.stringify({
+        model: $("#chat-model").value || undefined,
+        messages: history,
+        max_tokens: parseInt($("#chat-max").value, 10) || 256,
+        temperature: parseFloat($("#chat-temp").value) || 0,
+        stream: true,
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.text();
+      aBub.textContent = "Error " + resp.status + ": " + err;
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        const j = JSON.parse(raw);
+        const d = j.choices?.[0]?.delta;
+        if (d?.reasoning_content) { if (ttft === null) ttft = performance.now() - t0; think += d.reasoning_content; toks++; }
+        if (d?.content) { if (ttft === null) ttft = performance.now() - t0; full += d.content; toks++; }
+        if (j.timings) timings = j.timings;
+        if (j.usage) usage = j.usage;
+        renderAssistant(aBub, think, full);
+      }
+    }
+    history.push({ role: "assistant", content: full });
+    const elapsed = (performance.now() - t0) / 1000;
+    const tps = timings?.predicted_per_second ?? (toks / Math.max(0.01, elapsed - (ttft || 0) / 1000));
+    const cached = usage?.prompt_tokens_details?.cached_tokens ?? 0;
+    aMeta.innerHTML = `<span>TTFT <b>${(ttft ?? 0).toFixed(0)} ms</b></span><span>Decode <b>${tps.toFixed(1)} tok/s</b></span>${cached ? `<span>KV Cached <b>${cached} tok</b></span>` : ""}`;
+  } catch (e) {
+    if (e.name !== "AbortError") aBub.textContent = "Request failed: " + e.message;
+  } finally {
+    abortCtrl = null;
+    $("#chat-send").style.display = "inline-flex";
+    $("#chat-stop").style.display = "none";
+    pollStatus();
+  }
+}
+
+$("#chat-send").onclick = () => sendChat();
+$("#chat-stop").onclick = () => abortCtrl?.abort();
+$("#chat-clear").onclick = () => { history = []; chatFeed.innerHTML = ""; };
+$$(".chip").forEach(c => c.onclick = () => sendChat(c.dataset.prompt));
+chatInput.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+chatInput.addEventListener("input", () => {
+  chatInput.style.height = "auto";
+  chatInput.style.height = Math.min(180, chatInput.scrollHeight) + "px";
+});
+
+// ---------------- SPEECH (COHERE TRANSCRIBE 2.0) ----------------
+async function sendWav(blob, label) {
+  const st = $("#asr-status"), out = $("#asr-out"), meta = $("#asr-meta");
+  st.textContent = `Transcribing ${label} on Hexagon v81...`;
+  const lang = $("#asr-lang").value;
+  const fd = new FormData();
+  fd.append("file", blob, "audio.wav");
+  if ($("#asr-model").value) fd.append("model", $("#asr-model").value);
+  fd.append("language", lang);
+  if ($("#asr-q4").checked) fd.append("dec_q4", "true");
+  if ($("#asr-lowmem").checked) fd.append("low_mem", "true");
+  try {
+    const r = await fetch("/v1/audio/transcriptions", { method: "POST", body: fd });
+    const j = await r.json();
+    if (!r.ok) {
+      st.textContent = "Error: " + (j.error?.message || r.status);
+      return;
+    }
+    out.textContent = j.text || "(empty)";
+    out.style.color = "var(--ink)";
+    out.dir = lang === "ar" ? "rtl" : "ltr";
+    meta.innerHTML = `<span class="badge">${j.timings?.asr_ms ?? "?"} ms</span> &nbsp; ${j.model} · ${j.language}`;
+    st.textContent = "Done.";
+  } catch (e) {
+    st.textContent = "Transcription failed: " + e.message;
+  }
+}
+
+$("#upload-btn").onclick = () => $("#wav-file").click();
+$("#wav-file").onchange = e => { const f = e.target.files[0]; if (f) sendWav(f, f.name); };
+const dz = $("#dropzone");
+dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
+dz.ondragleave = () => dz.classList.remove("drag");
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove("drag"); const f = e.dataTransfer.files[0]; if (f) sendWav(f, f.name); };
+$("#asr-copy").onclick = () => navigator.clipboard?.writeText($("#asr-out").textContent || "");
+
+// Browser 16 kHz mono 16-bit PCM WAV recorder (zero server ffmpeg required!)
+let recCtx = null, recStream = null, recNode = null, recChunks = [];
+function encodeWav16k(samples, srcRate) {
+  const ratio = srcRate / 16000;
+  const outLen = Math.floor(samples.length / ratio);
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, "RIFF"); v.setUint32(4, 36 + outLen * 2, true); ws(8, "WAVE");
+  ws(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36, "data"); v.setUint32(40, outLen * 2, true);
+  for (let i = 0; i < outLen; i++) {
+    const s = Math.max(-1, Math.min(1, samples[Math.floor(i * ratio)] || 0));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+$("#rec-btn").onclick = async () => {
+  const btn = $("#rec-btn");
+  if (recCtx) {
+    recNode.disconnect(); recStream.getTracks().forEach(t => t.stop());
+    const sr = recCtx.sampleRate; await recCtx.close(); recCtx = null;
+    btn.textContent = "● Record Mic"; btn.className = "btn-primary";
+    const total = recChunks.reduce((a, b) => a + b.length, 0);
+    const merged = new Float32Array(total);
+    let off = 0; for (const c of recChunks) { merged.set(c, off); off += c.length; }
+    recChunks = [];
+    if (total > 1600) sendWav(encodeWav16k(merged, sr), `${(total / sr).toFixed(1)}s mic recording`);
+    return;
+  }
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    recCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = recCtx.createMediaStreamSource(recStream);
+    recNode = recCtx.createScriptProcessor(4096, 1, 1);
+    recChunks = [];
+    recNode.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(recNode); recNode.connect(recCtx.destination);
+    btn.textContent = "■ Stop & Transcribe"; btn.className = "btn-danger-soft";
+    $("#asr-status").textContent = "Recording from microphone...";
+  } catch (e) {
+    $("#asr-status").textContent = "Microphone unavailable: " + e.message;
+  }
+};
+</script>
+</body>
+</html>
