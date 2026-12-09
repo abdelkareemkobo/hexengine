@@ -1543,6 +1543,11 @@ static int ensure_ring_open(hex_engine_t *eng) {
                                    (uint32_t)eng->workspace_cap, &eng->ring);
 }
 
+static int reopen_ring(hex_engine_t *eng) {
+    if (eng->ring) { hexrt_npu_hmx_ring_close(eng->ring); eng->ring = NULL; }
+    return ensure_ring_open(eng);
+}
+
 hex_engine_t *hex_engine_create(uint32_t weights_mb, uint32_t workspace_mb, int n_threads) {
     void *aligned;
     if (posix_memalign(&aligned, 64, sizeof(hex_engine_t)) != 0) return NULL;
@@ -2331,13 +2336,17 @@ static int exec_linear(hex_engine_t *eng, const hex_op_t *op, const float *x, fl
         const uint32_t mp_ = (uint32_t)align_up(mr_, m_align); \
         const void *a_ = eng->workspace + eng->a_off[cur_]; \
         void *c_ = eng->workspace + eng->c_off[cur_]; \
-        if (slot->mode == HEX_QUANT_Q8_F16) \
-            rc = hexrt_npu_hmx_ring_submit_q8_f16(eng->ring, (const uint16_t *)a_, b_ptr, (uint16_t *)c_, mr_, n, k, 128, 5); \
-        else if (slot->mode == HEX_QUANT_Q4_F16) \
-            rc = hexrt_npu_hmx_ring_submit_q4_f16(eng->ring, (const uint16_t *)a_, b_ptr, (uint16_t *)c_, mr_, n, k, 128, 5); \
-        else { \
-            hexrt_npu_gemm_i8_t ireq = { .a = a_, .b = b_ptr, .c = c_, .m = mp_, .n = n, .k = k, .repeats = 1, .use_dma64 = 1 }; \
-            rc = hexrt_npu_hmx_ring_submit_i8_f16(eng->ring, &ireq); \
+        for (int attempt_ = 0; attempt_ < 2; ++attempt_) { \
+            if (slot->mode == HEX_QUANT_Q8_F16) \
+                rc = hexrt_npu_hmx_ring_submit_q8_f16(eng->ring, (const uint16_t *)a_, b_ptr, (uint16_t *)c_, mr_, n, k, 128, 5); \
+            else if (slot->mode == HEX_QUANT_Q4_F16) \
+                rc = hexrt_npu_hmx_ring_submit_q4_f16(eng->ring, (const uint16_t *)a_, b_ptr, (uint16_t *)c_, mr_, n, k, 128, 5); \
+            else { \
+                hexrt_npu_gemm_i8_t ireq = { .a = a_, .b = b_ptr, .c = c_, .m = mp_, .n = n, .k = k, .repeats = 1, .use_dma64 = 1 }; \
+                rc = hexrt_npu_hmx_ring_submit_i8_f16(eng->ring, &ireq); \
+            } \
+            if (rc == -32 && attempt_ == 0 && reopen_ring(eng) == 0) continue; \
+            break; \
         } \
         if (rc != 0) return rc; \
     } while (0)
@@ -2641,8 +2650,12 @@ static int exec_flash_attn(hex_engine_t *eng, const hex_op_t *op, const float *q
         const uint32_t s_ = j_ % n_slabs, hkv_ = (j_ / n_slabs) / groups; \
         const uint32_t r0_ = s_ * SLAB_M; \
         const uint32_t mr_ = (T - r0_ < SLAB_M) ? (T - r0_) : SLAB_M; \
-        rc = hexrt_npu_hmx_ring_submit_flash_attn_f16(eng->ring, a_q[p_], kt_set[hkv_ & 1], v_use[p_], c_o[p_], \
-                mr_, kvlim_real[p_], D, pos + r0_, op->is_causal ? 1U : 0U); \
+        for (int attempt_ = 0; attempt_ < 2; ++attempt_) { \
+            rc = hexrt_npu_hmx_ring_submit_flash_attn_f16(eng->ring, a_q[p_], kt_set[hkv_ & 1], v_use[p_], c_o[p_], \
+                    mr_, kvlim_real[p_], D, pos + r0_, op->is_causal ? 1U : 0U); \
+            if (rc == -32 && attempt_ == 0 && reopen_ring(eng) == 0) continue; \
+            break; \
+        } \
         if (rc != 0) return rc; \
     } while (0)
 
