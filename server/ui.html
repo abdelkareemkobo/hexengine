@@ -809,17 +809,19 @@ renderThreadSelect();
 renderThread();
 
 $("#chat-thread").onchange = e => {
-  chatGen++; abortCtrl?.abort();
+  chatGen++;
+  const ctrl = abortCtrl; abortCtrl = null; setBusy(false); ctrl?.abort();
   activeThreadId = e.target.value;
   renderThread();
 };
 $("#chat-new").onclick = () => {
-  chatGen++; abortCtrl?.abort();
+  chatGen++;
+  const ctrl = abortCtrl; abortCtrl = null; setBusy(false); ctrl?.abort();
   const t = makeThread();
   threads.unshift(t);
   activeThreadId = t.id;
-  saveThreads();
   renderThread();
+  saveThreads();
   input.focus();
 };
 $("#sys-toggle").onclick = () => {
@@ -854,7 +856,8 @@ async function sendChat(text) {
   if (!prompt || abortCtrl) return;
   $("#chat-empty")?.remove();
   input.value = ""; input.style.height = "auto";
-  history.push({ role: "user", content: prompt });
+  const hist = history;
+  hist.push({ role: "user", content: prompt });
   saveThreads();
 
   addMsg("user").body.textContent = prompt;
@@ -924,15 +927,26 @@ async function sendChat(text) {
       a.m.classList.add("err");
       full = full ? full + "\n\n" : "";
       a.body.textContent = full + "Error · " + e.message;
-      history.pop();
+      hist.pop();
       saveThreads();
+      return;
+    }
+    if (gen !== chatGen && !full && !think) {
+      // switched or cleared mid-reply before any output: drop dangling user turn from its own thread
+      hist.pop();
+      try { localStorage.setItem(THREAD_KEY, JSON.stringify(threads.slice(0, 30))); } catch (_) {}
       return;
     }
   } finally {
     if (abortCtrl === ctrl) { abortCtrl = null; setBusy(false); }
     pollStatus();
   }
-  if (gen !== chatGen) return;
+  if (gen !== chatGen) {
+    if (full || think) hist.push({ role: "assistant", content: full, think });
+    else hist.pop();
+    try { localStorage.setItem(THREAD_KEY, JSON.stringify(threads.slice(0, 30))); } catch (_) {}
+    return;
+  }
   const open = isOpen();
   renderAssistant(a.body, think, full || (ctrl.signal.aborted ? "" : "(empty)"), false);
   if (open) a.body.querySelector("details").open = true;
@@ -946,8 +960,8 @@ async function sendChat(text) {
   if (ctrl.signal.aborted) parts.push(["", "stopped"]);
   a.meta.replaceChildren(...parts.map(([k, v]) => { const s = el("span", null, k ? k + " " : ""); s.appendChild(el("em", null, v)); return s; }));
 
-  if (full || think) history.push({ role: "assistant", content: full, think, meta: parts });
-  else history.pop();
+  if (full || think) hist.push({ role: "assistant", content: full, think, meta: parts });
+  else hist.pop();
   saveThreads();
   scrollDown();
 }
@@ -955,7 +969,8 @@ async function sendChat(text) {
 $("#chat-send").onclick = () => sendChat();
 $("#chat-stop").onclick = () => abortCtrl?.abort();
 $("#chat-clear").onclick = () => {
-  chatGen++; abortCtrl?.abort();
+  chatGen++;
+  const ctrl = abortCtrl; abortCtrl = null; setBusy(false); ctrl?.abort();
   if (threads.length > 1) {
     threads = threads.filter(t => t.id !== activeThreadId);
     activeThreadId = threads[0].id;
@@ -963,9 +978,8 @@ $("#chat-clear").onclick = () => {
     threads[0] = makeThread();
     activeThreadId = threads[0].id;
   }
-  history = curThread().messages;
-  saveThreads();
   renderThread();
+  saveThreads();
   input.focus();
 };
 input.addEventListener("keydown", e => {
@@ -981,9 +995,10 @@ let cmCtx = null, cmStream = null, cmNode = null, cmSrc = null, cmChunks = [], c
 $("#chat-mic").onclick = async () => {
   const btn = $("#chat-mic"), hint = $("#chat-hint");
   if (cmCtx) {
+    const ctx = cmCtx; cmCtx = null;
     clearInterval(cmTimer);
     cmSrc.disconnect(); cmNode.disconnect(); cmStream.getTracks().forEach(t => t.stop());
-    const sr = cmCtx.sampleRate; await cmCtx.close(); cmCtx = null;
+    const sr = ctx.sampleRate; await ctx.close();
     btn.className = "btn btn-2";
     const total = cmChunks.reduce((a, b) => a + b.length, 0);
     const merged = new Float32Array(total);
@@ -1145,7 +1160,7 @@ drawWave(false);
 
 // Browser-side 16 kHz mono 16-bit PCM WAV encoder (box-filter decimation → no server ffmpeg needed)
 let recCtx = null, recStream = null, recNode = null, recSrc = null, recChunks = [], recT0 = 0, recTimer = null;
-let liveTimer = null, liveInFlight = false;
+let liveTimer = null, liveInFlight = false, asrGen = 0;
 function mergeChunks() {
   const total = recChunks.reduce((a, b) => a + b.length, 0);
   const merged = new Float32Array(total);
@@ -1154,6 +1169,7 @@ function mergeChunks() {
 }
 async function liveTranscribeTick() {
   if (!recCtx || liveInFlight || !$("#asr-live")?.checked) return;
+  const gen = asrGen;
   const sr = recCtx.sampleRate;
   const merged = mergeChunks();
   if (merged.length < sr * 0.5) return;
@@ -1169,6 +1185,7 @@ async function liveTranscribeTick() {
     const r = await fetch("/v1/audio/transcriptions", { method: "POST", body: fd });
     const raw = await r.text();
     let j = null; try { j = JSON.parse(raw); } catch (_) {}
+    if (gen !== asrGen || !recCtx) return;
     if (r.ok && j && j.text) {
       const out = $("#asr-out");
       out.textContent = j.text;
@@ -1213,11 +1230,13 @@ function setRecBtn(recording) {
 
 $("#rec-btn").onclick = async () => {
   if (recCtx) {
+    const ctx = recCtx; recCtx = null;
+    asrGen++;
     clearInterval(recTimer);
     clearInterval(liveTimer);
     stopWave();
     recSrc.disconnect(); recNode.disconnect(); recStream.getTracks().forEach(t => t.stop());
-    const sr = recCtx.sampleRate; await recCtx.close(); recCtx = null;
+    const sr = ctx.sampleRate; await ctx.close();
     setRecBtn(false);
     const merged = mergeChunks();
     recChunks = [];

@@ -18,7 +18,7 @@ models on demand (drain in-flight requests -> clean quit -> spawn the requested 
          [--idle-ttl SEC] [--pin MODEL]... [--spec ngram|eagle3] [--cores 6-17] [--threads N]
 """
 import argparse, atexit, collections, contextlib, email.parser, email.policy, glob, json, os, queue, re, select, shutil, signal, struct
-import subprocess, sys, tempfile, threading, time, uuid
+import subprocess, sys, tempfile, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -221,20 +221,40 @@ class WorkerProc:
             self.err_tail.append(line.decode("utf-8", "replace").rstrip())
 
     def _wait_ready(self, timeout):
+        q = queue.Queue()
+        def _pump():
+            try:
+                while True:
+                    raw = self.p.stdout.readline()
+                    q.put(raw)
+                    if not raw:
+                        return
+                    try:
+                        if json.loads(raw).get("ready"):
+                            return
+                    except ValueError:
+                        pass
+            except Exception:
+                q.put(b"")
+        t = threading.Thread(target=_pump, daemon=True)
+        t.start()
         deadline = time.time() + timeout
         try:
             while True:
                 rem = deadline - time.time()
                 if rem <= 0:
                     raise RuntimeError("worker did not become ready in time")
-                r, _, _ = select.select([self.p.stdout], [], [], min(rem, 1.0))
-                if not r:
+                try:
+                    raw = q.get(timeout=min(rem, 1.0))
+                except queue.Empty:
                     if self.p.poll() is not None:
                         raise RuntimeError("worker exited during startup: " + " | ".join(self.err_tail))
                     continue
-                raw = self.p.stdout.readline()
                 if not raw:
-                    self.p.wait(timeout=5)
+                    try:
+                        self.p.wait(timeout=5)
+                    except Exception:
+                        pass
                     raise RuntimeError("worker exited during startup: " + " | ".join(self.err_tail))
                 try:
                     ev = json.loads(raw)
@@ -242,15 +262,12 @@ class WorkerProc:
                     continue
                 if ev.get("ready"):
                     return ev
-        except Exception:
+        except BaseException:
             try:
                 os.killpg(self.p.pid, signal.SIGTERM)
-                self.p.wait(timeout=3)
+                self.p.wait(timeout=5)
             except Exception:
-                try:
-                    self.p.kill()
-                except Exception:
-                    pass
+                pass
             raise
 
     def _reader(self):
@@ -293,7 +310,7 @@ class WorkerProc:
             self.queues[rid] = q
         try:
             self._send(req)
-        except (BrokenPipeError, OSError) as e:
+        except (BrokenPipeError, OSError, ValueError) as e:
             with self.qlock:
                 self.queues.pop(rid, None)
             q.put({"type": "error", "error": f"worker pipe closed: {e}"})
@@ -322,7 +339,7 @@ class WorkerProc:
             if not finished and self.alive():
                 try:
                     self._send({"cancel": rid, "id": "cancel-" + rid})
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
     def control(self, obj, timeout=5.0):
@@ -338,7 +355,8 @@ class WorkerProc:
 
     def tok_rate(self, window=10.0):
         now = time.time()
-        n = sum(1 for t in reversed(self.tok_events) if now - t <= window)
+        evs = list(self.tok_events)
+        n = sum(1 for t in reversed(evs) if now - t <= window)
         return round(n / window, 1)
 
     # lease bookkeeping (pool)
@@ -365,16 +383,17 @@ class WorkerProc:
                 self.p.wait(timeout=20)
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            os.killpg(self.p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
         if self.p.poll() is None:
             try:
-                os.killpg(self.p.pid, signal.SIGTERM)
                 self.p.wait(timeout=5)
             except Exception:  # noqa: BLE001
-                try:
-                    os.killpg(self.p.pid, signal.SIGKILL)
-                    self.p.wait(timeout=5)
-                except Exception:  # noqa: BLE001
-                    pass
+                pass
 
 
 class Worker(WorkerProc):
@@ -413,7 +432,7 @@ class Pool:
     def _evict(self, mid, why):
         w = self.workers.pop(mid)
         t0 = time.time()
-        w.wait_idle()
+        w.wait_idle(timeout=15.0)
         w.close()
         self.swap_log.append({"t": round(time.time() - T_START, 1), "evicted": mid, "why": why,
                               "close_s": round(time.time() - t0, 2), "exit_code": w.p.returncode})
@@ -426,6 +445,7 @@ class Pool:
             if w is not None and not w.alive():
                 log(f"worker for {mid} died: {' | '.join(w.err_tail)}")
                 self.workers.pop(mid)
+                w.close()
                 w = None
             if w is None:
                 while len(self.workers) >= self.a.max_loaded_models:
@@ -466,7 +486,10 @@ class Pool:
                 self.asr_runs += 1
                 for mid in self.pins:
                     if mid in self.reg.models and mid not in self.workers:
-                        self.workers[mid] = self._spawn(mid)
+                        try:
+                            self.workers[mid] = self._spawn(mid)
+                        except Exception as e:  # noqa: BLE001
+                            log(f"failed to respawn pinned model {mid} after ASR: {e}")
 
     def preload(self, mid):
         with self.lease(mid):
@@ -828,6 +851,20 @@ def timings(d):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 120
+
+    def _check_origin(self):
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        if ARGS.host in ("127.0.0.1", "localhost", "::1") and host and host not in ("127.0.0.1", "localhost", "[::1]"):
+            self._err(403, f"disallowed Host header {host!r}")
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            o_host = (urllib.parse.urlparse(origin).hostname or "").lower()
+            if o_host not in ("127.0.0.1", "localhost", "::1"):
+                self._err(403, f"disallowed Origin {origin!r}")
+                return False
+        return True
 
     def log_message(self, fmt, *a):
         if ARGS.verbose:
@@ -902,6 +939,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- POST
     def do_POST(self):
+        if not self._check_origin():
+            return
         path = self.path.split("?")[0].rstrip("/")
         if path == "/v1/audio/transcriptions":
             return self.asr()
@@ -979,7 +1018,10 @@ class Handler(BaseHTTPRequestHandler):
         if not msgs:
             return self._err(400, "no renderable messages", anth)
         text, prefill = render(msgs, arch)
-        w = worker_request(text, req, stops, ("return_tokens",))
+        try:
+            w = worker_request(text, req, stops, ("return_tokens",))
+        except (ValueError, TypeError) as e:
+            return self._err(400, f"bad request parameter: {e}", anth)
         parser = OutputParser([s["name"] for s in specs], prefill)
         stream = bool(req.get("stream"))
         try:
@@ -1215,10 +1257,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, str(e))
         qs = {}
         if "?" in self.path:
-            for kv in self.path.split("?", 1)[1].split("&"):
-                if "=" in kv:
-                    k, v = kv.split("=", 1)
-                    qs[k] = v
+            for k, vs in urllib.parse.parse_qs(self.path.split("?", 1)[1], keep_blank_values=True).items():
+                if vs:
+                    qs[k] = vs[0]
         req_model = qs.get("model")
         lang = qs.get("language") or qs.get("lang") or "en"
         dec_q4 = qs.get("dec_q4", "").lower() in ("1", "true", "yes")
@@ -1267,6 +1308,8 @@ class Handler(BaseHTTPRequestHandler):
                     f.write(data)
                 wav = tmp
 
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", str(lang)) or str(lang).startswith("-"):
+                return self._err(400, f"invalid language {lang!r}")
             model_id = resolve_asr_model(req_model)
             if not model_id:
                 return self._err(404, f"unknown ASR model {req_model!r}; available: {list(ASR_MODELS)}")
@@ -1283,11 +1326,24 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     base_cmd = [ASR_BIN, "--model", spec["path"], wav]
                 cmd = _wrap_npu_cmd(base_cmd, getattr(ARGS, "cores", None))
-                p = subprocess.run(cmd, env=worker_env(), capture_output=True, text=True, timeout=600)
-                return p, time.time() - t0
+                proc = subprocess.Popen(cmd, env=worker_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, start_new_session=True)
+                try:
+                    out, err = proc.communicate(timeout=600)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise
+                return subprocess.CompletedProcess(cmd, proc.returncode, out, err), time.time() - t0
 
             t0 = time.time()
-            p, run_s = POOL.npu_exclusive(run)
+            try:
+                p, run_s = POOL.npu_exclusive(run)
+            except subprocess.TimeoutExpired:
+                return self._err(504, f"{spec['kind']} timed out")
             if p.returncode != 0:
                 return self._err(500, f"{spec['kind']} failed: " + (p.stderr or p.stdout)[-400:])
             if spec["kind"] == "cohere2":
