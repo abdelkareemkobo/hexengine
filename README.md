@@ -49,6 +49,21 @@ hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir ./models/cohere-tr
 python3 server/serve.py --models-dir ./models --port 8080
 ```
 
+## Testing (3-Layer Differential Replay)
+
+Zero-dependency replay verification across engine invariants, `serve.py` protocol/chaos traces, and headless Chrome UI flows:
+
+```bash
+# Fast portable check (~4.5s, no NPU or large models needed)
+python3 tests/replay.py
+
+# Base-vs-head differential replay against HEAD (auto-selects blast-radius layers)
+python3 tests/replay.py --diff-git HEAD --auto-layers
+
+# Full real-silicon run on Snapdragon X2 Elite (with 6s HMX idle watchdog check)
+HEXENGINE_MODELS=/path/to/models python3 tests/replay.py --silicon --idle-test
+```
+
 ## Security Notes
 
 - Designed for **local trusted models** (`127.0.0.1` only). Do not load untrusted GGUF files from unknown sources.

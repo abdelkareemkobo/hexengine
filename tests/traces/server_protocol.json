@@ -1,0 +1,183 @@
+[
+  {
+    "id": "health_and_models",
+    "kind": "http",
+    "method": "GET",
+    "path": "/v1/models",
+    "expect_status": 200,
+    "expect_json_contains": {
+      "object": "list"
+    },
+    "expect_model_ids": ["Mock-Llama-1B", "Mock-Qwen2-1B", "cohere-transcribe-2.0-nano"]
+  },
+  {
+    "id": "openai_non_stream_think_and_tool",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "Mock-Llama-1B",
+      "messages": [{"role": "user", "content": "__MOCK_TOOL_CALL__"}],
+      "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+      "max_tokens": 64,
+      "stream": false
+    },
+    "expect_status": 200,
+    "expect_finish_reason": "tool_calls",
+    "expect_tool_name": "get_weather",
+    "expect_reasoning_contains": "Cairo"
+  },
+  {
+    "id": "openai_sse_stream_arabic",
+    "kind": "sse",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "Mock-Llama-1B",
+      "messages": [{"role": "user", "content": "CACHE_PREFIX __MOCK_ARABIC__"}],
+      "max_tokens": 64,
+      "stream": true
+    },
+    "expect_status": 200,
+    "expect_text_contains": "محرك هيكس",
+    "expect_cached_tokens_gte": 16,
+    "expect_done_marker": true
+  },
+  {
+    "id": "anthropic_non_stream_thinking",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/messages",
+    "body": {
+      "model": "Mock-Llama-1B",
+      "system": "Be concise.",
+      "messages": [{"role": "user", "content": "__MOCK_THINK__"}],
+      "max_tokens": 64,
+      "stream": false
+    },
+    "expect_status": 200,
+    "expect_anthropic_blocks": ["thinking", "text"]
+  },
+  {
+    "id": "anthropic_sse_stream",
+    "kind": "sse",
+    "method": "POST",
+    "path": "/v1/messages",
+    "body": {
+      "model": "Mock-Llama-1B",
+      "messages": [{"role": "user", "content": "__MOCK_THINK__"}],
+      "max_tokens": 64,
+      "stream": true
+    },
+    "expect_status": 200,
+    "expect_anthropic_events": ["message_start", "content_block_delta", "message_stop"]
+  },
+  {
+    "id": "security_foreign_origin_rejected",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/power-mode",
+    "headers": {"Origin": "https://evil.example"},
+    "body": {"mode": "balanced"},
+    "expect_status": 403
+  },
+  {
+    "id": "security_foreign_host_rejected",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/power-mode",
+    "headers": {"Host": "attacker.local:8080"},
+    "body": {"mode": "balanced"},
+    "expect_status": 403
+  },
+  {
+    "id": "validation_bad_max_tokens",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "Mock-Llama-1B",
+      "messages": [{"role": "user", "content": "hi"}],
+      "max_tokens": "not_a_number"
+    },
+    "expect_status": 400
+  },
+  {
+    "id": "validation_negative_content_length",
+    "kind": "raw_http",
+    "raw": "POST /v1/power-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -5\r\nConnection: close\r\n\r\n",
+    "expect_status": 400
+  },
+  {
+    "id": "validation_asr_local_path_blocked_by_default",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/audio/transcriptions",
+    "body": {"path": "/etc/passwd", "language": "en"},
+    "expect_status": 403
+  },
+  {
+    "id": "asr_multipart_wav_en_q4_lowmem",
+    "kind": "asr_multipart",
+    "model": "cohere-transcribe-2.0-nano",
+    "language": "en",
+    "dec_q4": true,
+    "low_mem": true,
+    "expect_status": 200,
+    "expect_text_contains": "[q4,lowmem]"
+  },
+  {
+    "id": "asr_multipart_wav_ar",
+    "kind": "asr_multipart",
+    "model": "nano",
+    "language": "ar",
+    "expect_status": 200,
+    "expect_text_contains": "ساخنا"
+  },
+  {
+    "id": "power_mode_switch_and_reload",
+    "kind": "power_mode_switch",
+    "mode": "balanced",
+    "expect_echo_mode": "balanced"
+  },
+  {
+    "id": "lru_model_swap_llama_to_qwen",
+    "kind": "http",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "Mock-Qwen2-1B",
+      "messages": [{"role": "user", "content": "hello qwen"}],
+      "max_tokens": 32,
+      "stream": false
+    },
+    "expect_status": 200,
+    "expect_model": "Mock-Qwen2-1B"
+  },
+  {
+    "id": "chaos_mid_stream_client_disconnect_cancels_slot",
+    "kind": "chaos_disconnect",
+    "model": "Mock-Qwen2-1B"
+  },
+  {
+    "id": "chaos_status_poll_under_concurrent_streaming",
+    "kind": "chaos_status_under_load",
+    "model": "Mock-Qwen2-1B",
+    "n_polls": 25
+  },
+  {
+    "id": "chaos_worker_crash_mid_stream_and_auto_respawn",
+    "kind": "chaos_crash_respawn",
+    "model": "Mock-Qwen2-1B"
+  },
+  {
+    "id": "chaos_concurrent_chat_and_asr_npu_lock",
+    "kind": "chaos_chat_and_asr",
+    "model": "Mock-Llama-1B"
+  },
+  {
+    "id": "manual_unload_and_load",
+    "kind": "load_unload",
+    "model": "Mock-Llama-1B"
+  }
+]

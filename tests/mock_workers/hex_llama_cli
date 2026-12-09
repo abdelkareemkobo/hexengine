@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Deterministic minimal-cut mock for `hex_llama_cli --stdio-server`.
+
+Speaks the exact NDJSON stdio protocol of hex_llama_cli so Layer 2 tests run the
+real, unmodified server/serve.py (HTTP, SSE, OutputParser, Pool LRU, flock,
+cancellation, crash recovery) in milliseconds with zero multi-GB GGUF weights.
+"""
+import json
+import os
+import sys
+import threading
+import time
+
+args = sys.argv[1:]
+model_path = args[0] if args else "mock.gguf"
+power_mode = "burst"
+ctx = 2048
+max_batch = 8
+for i, a in enumerate(args):
+    if a == "--power-mode" and i + 1 < len(args):
+        power_mode = args[i + 1]
+    elif a == "--ctx" and i + 1 < len(args):
+        ctx = int(args[i + 1])
+    elif a == "--max-batch" and i + 1 < len(args):
+        max_batch = int(args[i + 1])
+
+# Optional startup chaos: print noisy log line + ready JSON in the SAME write()
+# burst (regression test for Opus audit #1: select() + buffered readline()).
+out_lock = threading.Lock()
+cancel_set = set()
+cancel_lock = threading.Lock()
+active_count = 0
+generated_tokens = 0
+requests_seen = 0
+cancels_seen = 0
+
+startup_burst = (
+    '{"type":"log","msg":"mock worker init"}\n'
+    + json.dumps({
+        "ready": True,
+        "load_ms": 12.4,
+        "batched": True,
+        "max_batch": max_batch,
+        "hmx_batch_min": 6,
+        "ctx": ctx,
+        "power_mode": power_mode,
+        "model": os.path.basename(model_path),
+    })
+    + "\n"
+)
+os.write(1, startup_burst.encode())
+
+
+def emit(obj):
+    line = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
+    with out_lock:
+        os.write(1, line)
+
+
+def handle_request(req):
+    global active_count, generated_tokens, requests_seen
+    rid = req.get("id", "req")
+    prompt = req.get("prompt", "")
+    max_tok = int(req.get("max_tokens", 32))
+
+    # Chaos triggers encoded directly in prompt text for trace replay
+    if "__MOCK_CRASH__" in prompt:
+        emit({"type": "delta", "id": rid, "text": "partial "})
+        time.sleep(0.02)
+        os._exit(137)
+
+    if "__MOCK_ERROR_BEFORE_STREAM__" in prompt:
+        emit({"type": "error", "id": rid, "error": "prompt exceeds ctx"})
+        return
+
+    if "__MOCK_ERROR_MID_STREAM__" in prompt:
+        emit({"type": "delta", "id": rid, "text": "hello "})
+        time.sleep(0.01)
+        emit({"type": "error", "id": rid, "error": "prefill failed (rc=-32)"})
+        return
+
+    if "__MOCK_TOOL_CALL__" in prompt:
+        chunks = [
+            "<think>", "Need weather ", "for Cairo.", "</think>",
+            "Checking now. ",
+            '<tool_call>{"name":"get_weather","arguments":{"city":"Cairo"}}</tool_call>',
+        ]
+    elif "__MOCK_ARABIC__" in prompt:
+        chunks = ["مرحباً ", "من ", "محرك ", "هيكس ", "المحلي."]
+    elif "__MOCK_SLOW_STREAM__" in prompt:
+        chunks = [f"tok{i} " for i in range(max(40, max_tok))]
+    elif "__MOCK_THINK__" in prompt:
+        chunks = ["<think>", "Step 1: ", "verify cache.", "</think>", "Cache works in **O(1)**."]
+    else:
+        chunks = [f"Echo({power_mode}): ", "deterministic ", "reply."]
+
+    delay = 0.025 if "__MOCK_SLOW_STREAM__" in prompt else 0.002
+    active_count += 1
+    requests_seen += 1
+    sent = 0
+    try:
+        for ch in chunks:
+            with cancel_lock:
+                if rid in cancel_set:
+                    cancel_set.discard(rid)
+                    return
+            emit({"type": "delta", "id": rid, "text": ch})
+            sent += 1
+            generated_tokens += 1
+            if sent >= max_tok:
+                break
+            time.sleep(delay)
+        emit({
+            "type": "done",
+            "id": rid,
+            "finish_reason": "length" if sent >= max_tok and len(chunks) > max_tok else "stop",
+            "prompt_tokens": max(4, len(prompt.split())),
+            "completion_tokens": sent,
+            "ttft_ms": 8.5,
+            "prefill_ms": 6.2,
+            "queue_ms": 0.3,
+            "decode_tok_s": 185.0,
+            "total_ms": round(8.5 + sent * delay * 1000.0, 2),
+            "prefix_cached_tokens": 16 if "CACHE_PREFIX" in prompt else 0,
+            "kv_tier": "ram" if "CACHE_PREFIX" in prompt else "none",
+            "batch_peak": active_count,
+            "hmx_steps": sent,
+            "decode_steps": sent,
+            "nan_events": 0,
+        })
+    finally:
+        active_count -= 1
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except ValueError:
+        continue
+    if msg.get("quit"):
+        break
+    if msg.get("stats"):
+        emit({
+            "type": "stats",
+            "id": msg.get("id"),
+            "active": active_count,
+            "generated_tokens": generated_tokens,
+            "decode_steps": generated_tokens,
+            "hmx_decode_steps": generated_tokens,
+            "requests_seen": requests_seen,
+            "cancels_seen": cancels_seen,
+            "power_mode": power_mode,
+            "kv": {"ram_used_mb": 4.0, "ram_cap_mb": 256.0, "ram_hit_blocks": 2, "ssd_hit_blocks": 0, "ssd_writes": 1},
+        })
+        continue
+    if "cancel" in msg:
+        with cancel_lock:
+            cancel_set.add(msg["cancel"])
+            cancels_seen += 1
+        continue
+    threading.Thread(target=handle_request, args=(msg,), daemon=True).start()

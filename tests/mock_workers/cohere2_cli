@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Deterministic minimal-cut mock for `cohere2_cli`."""
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+wav = ""
+lang = "en"
+dec_q4 = False
+low_mem = False
+for i, a in enumerate(args):
+    if a == "--wav" and i + 1 < len(args):
+        wav = args[i + 1]
+    elif a == "--lang" and i + 1 < len(args):
+        lang = args[i + 1]
+    elif a == "--dec-q4":
+        dec_q4 = True
+    elif a == "--low-mem":
+        low_mem = True
+
+if not wav or not os.path.isfile(wav):
+    sys.stderr.write(f"FATAL: wav missing: {wav}\n")
+    sys.exit(2)
+
+data = open(wav, "rb").read()
+if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+    sys.stderr.write("FATAL: invalid WAV header\n")
+    sys.exit(3)
+
+if b"MOCK_FAIL_ASR" in data:
+    sys.stderr.write("mock asr forced error\n")
+    sys.exit(4)
+
+if b"MOCK_SLEEP_ASR" in data:
+    time.sleep(0.25)
+
+if lang == "ar":
+    text = "لا تجعل القماش يصبح ساخنا أو أكثر من اللازم."
+else:
+    flags = []
+    if dec_q4:
+        flags.append("q4")
+    if low_mem:
+        flags.append("lowmem")
+    suffix = (" [" + ",".join(flags) + "]") if flags else ""
+    text = f"Deterministic mock transcript ({len(data)} bytes){suffix}."
+
+print(f"TEXT: {text}")
+print("TOTAL_MS: 14.2")
