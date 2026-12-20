@@ -1,11 +1,15 @@
 build/
+dsp/build/
+dsp/out/
+host/hex2_main
+host/test_sampler
 models/
-runtime/dsp_out/
 __pycache__/
 *.o
 *.so
 *.pyc
 *.gguf
+*.hex2
 *.safetensors
 *.bin
 *.wav
