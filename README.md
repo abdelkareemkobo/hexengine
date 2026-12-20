@@ -34,7 +34,7 @@ Measured on the current `v0.2` build (`Q8_0` KV, `--ctx 4096`, `HEX2_CPU_FRAC=0.
 
 - `*` Qwen2.5-1.5B `pp512` was measured on `power-saver` (`57/55 °C`).
 - `¹` Default Qwen3-8B co-streamed prefill caps CPU GEMM at 7 cores to manage heat; `HEX2_CPU_GEMM_CORES=1-5,7-17` reaches **`708.7 tok/s`** (`4.28×`).
-- **About the `llama.cpp` CPU column:** Included as a familiar CPU-only reference ruler on the same laptop and GGUF files (`llama.cpp` does not target Hexagon v81 CDSP here). The `×` ratios show what adding the NPU + SME buys over CPU-only execution on this SoC — not a competition against `llama.cpp`.
+- **About the `llama.cpp` CPU column:** Included as a familiar CPU-only reference ruler on the same laptop and GGUF files. `llama.cpp` has its own Hexagon backend, but on this machine (build `8ebee8b`, Linux `7.3.8-23-omarchy`) it detects the v81 NPU as `HTP0` and then hangs before loading any model, even Llama-3.2-1B, so I couldn't measure it here. The `×` ratios show what adding the NPU + SME buys over CPU-only execution on this SoC — not a competition against `llama.cpp`.
 - **On `power-saver`:** Llama-1B `pp512` `5,111` / `tg64` `107–211 tok/s`; Qwen2.5-1.5B `tg64` `135–146 tok/s`; Qwen3-8B `pp512` `373.4` / `tg64` `31.8–34.8 tok/s`.
 - **LM-head & cold run 1:** Warm 2-bit sketch LM-head runs in `0.58–0.66 ms` (1B), `0.54–0.56 ms` (1.5B), and `1.30 ms` (8B); on a fresh process when Perf cores wake from `902 MHz` idle, run 1 can take `1.9–3.7 ms`.
 - **End-to-end sampled chat** (`hex2_cli.py run --chat`, `temp=0.7`, `top_p=0.9`, `min_p=0.05`, `repeat_penalty=1.1`): Llama-3.2-1B **`231.5 tok/s`** (`60` tok, `46`-tok prompt in `11.3 ms`); Qwen3-8B **`34.4 tok/s`** (Arabic UTF-8 + `<think>`).
