@@ -1,0 +1,232 @@
+#ifndef HEX2_FORMAT_H
+#define HEX2_FORMAT_H
+
+#include <stdint.h>
+
+/*
+ * HexEngine v2 - .hex2 model binary (version 3).
+ * All segments are 2 MiB aligned for zero-copy dma-buf sharing:
+ *   SEG_MANIFEST : layer-VM bytecode (hex2_vm_inst_t[]); model structure lives here, not in the DSP code
+ *   SEG_SRAM     : pinned in VTCM: FP32 RMSNorm gammas, QKV biases, q/k-norm gammas, RoPE inv_freq
+ *   SEG_TILES    : matmul weights in exact grouped formats (hex2_wfmt_t), 32-row tiles
+ *   SEG_VOCAB    : host LM head: INT8 per-row [vocab_rows/16][K/4][16][4] + FP32 row scales
+ *                  + FP16 token embeddings [vocab_size x dim]
+ *
+ * Weight formats keep the GGUF quantization grid byte-exact (codes and scale factors are copied,
+ * never re-quantized). A tile holds 32 output rows x K and is a sequence of superblocks (SB);
+ * every region is 128-byte aligned. "Code vector e" of a 32-k group holds, at byte 4*r + j,
+ * the code of row r at k = 4*e + j (e = 0..7), i.e. what one vrmpy(Vub, Rb) consumes.
+ *   PACK4: 4 vectors per group; vector c: low nibble = code vector 2c, high nibble = code vector 2c+1.
+ *   PACK6: PACK4 low 4 bits, then 2 vectors H0,H1; bits [2(e&3)+1 : 2(e&3)] of H[e>>2] = code bits 5:4.
+ *   PACK8: 8 vectors per group, one byte per code.
+ * Activations are quantized on the DSP to symmetric int8 with one scale per 32 k for legacy formats
+ * (llama.cpp Q8_0) and per 256 k for K-quants (llama.cpp Q8_K), plus per-16 sums for the offsets/mins.
+ * Prefill steps (M > 1, HEX2_STEP_PREFILL) instead dequantize the same tiles on HVX to FP16 HMX weight
+ * tiles in VTCM (32 k x 32 n, vector v = k pair (2v, 2v+1), halfword 2n + (k & 1)) and multiply FP16
+ * activation tiles (32 m x 32 k, vector p = rows (2p, 2p+1), halfword 2k + (m & 1)) on HMX.
+ *
+ * DSP image: the host does not hand the .hex2 file to the DSP. It builds an image from it (header,
+ * manifest, SEG_SRAM and the DSP's share of SEG_TILES) split over weight arenas (rpcmem buffers of
+ * <= HEX2_ARENA_MAX_BYTES, so they fit the holes of the DSP's 32-bit address space). In the image,
+ * a MATMUL's tiles live in arena `arena` at byte offset `w_off`. With CPU co-streaming the host
+ * removes the CPU's FFN neurons from the main program (gate/up rows, down K-columns) and inserts
+ * CPU_EXPORT / CPU_ADD instructions around each split FFN (see HEX2_OP_CPU_*). When the DSP can also map
+ * the CPU's neurons, the image adds a prefill program without CPU syncs: full-width gate/up (the CPU rows
+ * are stored right after the DSP rows of the same tiles) and ffn_down as two matmuls, the DSP K-prefix
+ * tiles plus K-suffix tiles holding the CPU's columns (aux1 = first input column).
+ */
+
+#define HEX2_MAGIC          0x32584548U /* "HEX2" */
+#define HEX2_VERSION        3U
+#define HEX2_SEG_ALIGN      (2U * 1024U * 1024U)
+#define HEX2_MAX_LAYERS     128U
+#define HEX2_MAX_TOKENS     64U   /* max M per step (HMX prefill); the GEMV path takes up to HEX2_GEMV_MAX_M */
+#define HEX2_GEMV_MAX_M     16U
+#define HEX2_MAX_SEQ        49152U
+#define HEX2_TILE_ROWS      32U
+#define HEX2_MAX_ARENAS     24U
+#define HEX2_HMX_TILE_BYTES 2048U /* 32 x 32 FP16 */
+#define HEX2_ARENA_MAX_BYTES (256U * 1024U * 1024U)
+
+typedef enum {
+    /* SB = 64 k:  PACK4 codes (2 groups, 1024 B) | f16 d[2][32] (128 B)                 w = d*(q-8)       */
+    HEX2_W4G32_Q4_0 = 1,
+    /* SB = 64 k:  PACK4 codes (1024 B) | f16 d[2][32] | f16 m[2][32]                     w = d*q + m       */
+    HEX2_W4G32_Q4_1 = 2,
+    /* SB = 256 k: PACK4 codes (8 groups, 4096 B) | f16 d[32],dmin[32] (128 B) | u8 sc[8][32] | u8 m[8][32]
+     *                                                                                    w = d*sc*q - dmin*m */
+    HEX2_W4G32_Q4_K = 3,
+    /* SB = 256 k: PACK6 codes (8 groups, 6144 B) | f16 d[32] + 64 B pad | i8 sc[16][32] (per 16 k)
+     *                                                                                    w = d*sc*(q-32)   */
+    HEX2_W6G16_Q6_K = 4,
+    /* SB = 64 k:  PACK8 codes (2 groups, 2048 B) | f16 d[2][32]                          w = d*(q-128)     */
+    HEX2_W8G32_Q8_0 = 5,
+} hex2_wfmt_t;
+
+typedef enum {
+    HEX2_OP_HALT        = 0,
+    HEX2_OP_RMSNORM     = 1, /* x -> xnorm (flags bit0: in place on x, used for output_norm); aux0 = gamma */
+    HEX2_OP_MATMUL      = 2, /* GEMV/GEMM over a weight tile stream, see HEX2_MM_* flags */
+    HEX2_OP_ATTENTION   = 3, /* [q/k RMSNorm] + RoPE + Q8_0 KV append + causal GQA softmax attention */
+    HEX2_OP_SWIGLU      = 4, /* SiLU(gate slot Q) * up slot K -> xnorm, width n */
+    HEX2_OP_CPU_EXPORT  = 5, /* copy slot HEX2_MM_SRC(flags) [M x n] to the workspace export buffer, publish dsp_evt */
+    HEX2_OP_CPU_ADD     = 6, /* wait for the next cpu_evt, slot HEX2_MM_DST(flags) [M x n] += workspace partial buffer */
+} hex2_vm_op_t;
+
+/* MATMUL flags */
+#define HEX2_MM_SRC(f)      ((f) & 0xFU)
+#define HEX2_MM_DST(f)      (((f) >> 4) & 0xFU)
+#define HEX2_MM_ADD_TO_DST  (1U << 8)  /* dst += W x (residual add) */
+#define HEX2_MM_BIAS        (1U << 9)  /* + FP32 bias[n] at SEG_SRAM offset aux0 */
+
+/* ATTENTION flags */
+#define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
+#define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */
+
+/* VTCM activation slot IDs (FP32, [M x width]) */
+#define HEX2_SLOT_X         0U /* residual stream, width dim */
+#define HEX2_SLOT_XNORM     1U /* normalized input / SwiGLU output, width max(dim, ffn) */
+#define HEX2_SLOT_Q         2U /* q / gate, width max(q_dim, ffn) */
+#define HEX2_SLOT_K         3U /* k / up, width max(kv_dim, ffn) */
+#define HEX2_SLOT_V         4U /* v, width kv_dim */
+#define HEX2_SLOT_OUT       5U /* attention output, width q_dim */
+#define HEX2_N_SLOTS        6U
+/* Prefill (HMX) steps keep X, Q, K, V, OUT as FP32 rows; XNORM exists only as FP16 HMX activation tiles
+ * (RMSNorm output or the SwiGLU result), and gate/up write FP16 tiles consumed by SWIGLU. */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_layers;
+    uint32_t dim;
+    uint32_t ffn_dim;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t vocab_size;
+    uint32_t max_seq;
+    float    rms_eps;
+    float    rope_theta;
+
+    uint64_t manifest_off, manifest_bytes;
+    uint64_t sram_off,     sram_bytes;
+    uint64_t tiles_off,    tiles_bytes;
+    uint64_t vocab_off,    vocab_bytes;
+
+    uint32_t n_instructions;
+    uint32_t rope_dim;                  /* rotated dims per head (<= head_dim) */
+    uint32_t sram_rope_freq_off;        /* FP32 inv_freq[rope_dim/2] in SEG_SRAM */
+    uint32_t vocab_scales_off;          /* FP32[vocab_rows] within SEG_VOCAB */
+    uint64_t vocab_emb_off;             /* FP16[vocab_size x dim] within SEG_VOCAB */
+    uint32_t vocab_rows;                /* LM-head rows (vocab_size padded to 64; pad rows are zero) */
+    int32_t  bos_id;
+    int32_t  eos_id;
+    int32_t  eot_id;                    /* second stop token (-1 if none) */
+    uint32_t max_k;                     /* largest matmul K (activation quant buffer width) */
+    uint32_t pf_n_instructions;         /* DSP image only: prefill program right after the main manifest (0: none,
+                                           prefill steps run the main program); 0 in .hex2 files */
+    uint32_t reserved[2];
+} hex2_header_t;
+
+typedef struct {
+    uint16_t op;            /* hex2_vm_op_t */
+    uint16_t layer;
+    uint16_t fmt;           /* MATMUL: hex2_wfmt_t */
+    uint16_t flags;         /* HEX2_MM_* / HEX2_ATT_* / RMSNORM bit0 */
+    uint32_t n;
+    uint32_t k;
+    uint64_t w_off;         /* MATMUL: SEG_TILES offset of the first tile (tiles are contiguous) */
+    uint32_t tile_bytes;    /* MATMUL: bytes per 32-row tile */
+    uint32_t aux0;          /* SEG_SRAM offset: RMSNORM gamma / MATMUL bias / ATTENTION q_norm gamma */
+    uint32_t aux1;          /* SEG_SRAM offset: ATTENTION k_norm gamma; MATMUL (prefill program): first input column */
+    uint32_t arena;         /* MATMUL (DSP image): weight arena holding the tiles; 0 in .hex2 files */
+} hex2_vm_inst_t;
+
+/*
+ * Workspace dma-buf layout (host <-> DSP). The buffer is cached on both sides; rpcmem is IO-coherent
+ * for DSP reads (DSP loads after dcinva see CPU stores without CPU cache maintenance) and DSP stores
+ * become visible to the CPU after dccleana (verified with a ping-pong probe: 0.5 us flag round trip).
+ * DMA (bypass) transfers read and write memory directly. Each [M x dim] FP32 buffer holds
+ * HEX2_WORK_ROWS_BYTES (M = 64 up to dim 8192).
+ */
+#define HEX2_WORK_ROWS_BYTES (2U * 1024U * 1024U)
+#define HEX2_WORK_STEP_OFF  0U                    /* hex2_step_desc_t */
+#define HEX2_WORK_MBOX_OFF  4096U                 /* hex2_mbox_t */
+#define HEX2_WORK_ARENA_OFF 8192U                 /* hex2_arena_table_t */
+#define HEX2_WORK_KV_TABLE_OFF 12288U             /* hex2_kv_table_t */
+#define HEX2_WORK_IN_OFF    (1U * 1024U * 1024U)  /* FP32 input hidden [M x dim] */
+#define HEX2_WORK_OUT_OFF   (3U * 1024U * 1024U)  /* FP32 output hidden [M x dim] (+ debug dump) */
+#define HEX2_WORK_EXP_OFF   (5U * 1024U * 1024U)  /* FP32 [M x n] DSP -> CPU (CPU_EXPORT) */
+#define HEX2_WORK_PART_OFF  (7U * 1024U * 1024U)  /* FP32 [M x n] CPU -> DSP partial sums (CPU_ADD) */
+#define HEX2_WORK_KV_OFF    (9U * 1024U * 1024U)  /* end of fixed workspace, KV in separate slabs */
+
+/* Mailbox: one 128-byte line per writer. Counters are monotonic for the whole session. */
+typedef struct {
+    /* host-written */
+    volatile uint32_t go_seq;   /* host posts step go_seq (descriptor at HEX2_WORK_STEP_OFF) */
+    volatile uint32_t stop;     /* host asks serve() to return */
+    volatile uint32_t cpu_evt;  /* CPU partial sums published (CPU_ADD waits for these) */
+    uint32_t _pad0[29];
+    /* DSP-written */
+    volatile uint32_t done_seq; /* last finished step */
+    volatile int32_t  status;   /* its result (AEE_SUCCESS or error) */
+    volatile uint32_t dsp_evt;  /* CPU_EXPORT buffers published */
+    volatile uint32_t serving;  /* 1 while serve() polls */
+    uint32_t _pad1[28];
+} hex2_mbox_t;
+
+typedef struct {
+    uint32_t n;                 /* arenas; arena 0 starts with the image header */
+    uint32_t _pad;
+    struct { int32_t fd; uint32_t _pad; uint64_t bytes; } a[HEX2_MAX_ARENAS];
+} hex2_arena_table_t;
+
+typedef struct {
+    hex2_arena_table_t slabs;
+    uint32_t arena[HEX2_MAX_LAYERS], off[HEX2_MAX_LAYERS];
+} hex2_kv_table_t;
+
+/* Q8_0 split planes in one layer (or one DMA window), each starting on a page.
+ * All offsets are slab-relative. Only the sum across slabs needs 64 bits. */
+static inline uint32_t hex2_kv_plane(uint32_t rows, uint32_t stride) {
+    return (rows * stride + 4095U) & ~4095U;
+}
+static inline uint32_t hex2_kv_layer_bytes(uint32_t rows, uint32_t dim) {
+    return 2U * (hex2_kv_plane(rows, dim) + hex2_kv_plane(rows, dim / 16U));
+}
+typedef struct { int8_t *kq, *vq; uint16_t *ks, *vs; } hex2_kv_t;
+static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
+    uint32_t q = hex2_kv_plane(rows, dim), s = hex2_kv_plane(rows, dim / 16U);
+    int8_t *k = (int8_t *)base, *v = k + q + s;
+    hex2_kv_t view = { k, v, (uint16_t *)(k + q), (uint16_t *)(v + q) };
+    return view;
+}
+
+/* run_step flags */
+#define HEX2_STEP_DUMP      (1U << 0)  /* stop after instruction dump_pc; copy its dst slot + quantized src to out */
+#define HEX2_STEP_PREFILL   (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
+
+typedef struct {
+    uint32_t m;                          /* tokens in this step, positions kv_len - m .. kv_len - 1 */
+    uint32_t kv_len;                     /* valid KV positions including this step's tokens */
+    uint32_t flags;
+    uint32_t dump_pc;
+    /* DSP -> host telemetry (QTimer ticks, 19.2 MHz) */
+    uint32_t t_norm, t_quant, t_mat, t_attn, t_swiglu;
+    uint32_t t_mat_wait;                 /* matmul time spent waiting for weight DMA */
+    uint32_t t_mat_hvx;                  /* matmul time in HVX GEMV jobs */
+    uint32_t t_first;                    /* first weight chunk wait (not overlapped) */
+    uint64_t weight_bytes;               /* weight bytes streamed this step */
+    uint32_t n_chunks;
+    uint32_t layers_executed;
+    uint32_t t_dma_idle;                 /* time the weight stream had nothing in flight while HVX jobs ran */
+    uint32_t t_sync_wait;                /* CPU_ADD time waiting for the CPU partial sums */
+    uint32_t t_sync_job;                 /* CPU_EXPORT + CPU_ADD HVX copy/add time */
+    uint32_t n_sync;                     /* CPU_EXPORT + CPU_ADD instructions executed */
+    uint32_t t_total;                    /* whole step on the DSP */
+    /* prefill (HMX) steps: t_quant = activation packing, t_mat_hvx = VM waiting for dequant jobs */
+    uint32_t t_hmx;                      /* HMX issue time (VM thread) */
+    uint32_t t_pf_out;                   /* FP16 C -> FP32 row conversion */
+} hex2_step_desc_t;
+
+#endif /* HEX2_FORMAT_H */

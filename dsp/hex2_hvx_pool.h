@@ -1,0 +1,117 @@
+#ifndef HEX2_HVX_POOL_H
+#define HEX2_HVX_POOL_H
+
+#include "hex2_format.h"
+
+#define HEX2_KV_TILE_POS 128U /* halve for wide KV rows to cap the double buffer */
+#define HEX2_PF_LT_BLK 16U
+
+#define HEX2_HVX_WORKERS 8U
+#define HEX2_GEMV_MAX_ITEMS 64U  /* split-K work items per chunk */
+
+typedef enum {
+    HEX2_JOB_NONE    = 0,
+    HEX2_JOB_RMSNORM = 1,
+    HEX2_JOB_QUANT   = 2, /* FP32 [M x K] -> per-32 int8 + scales + per-16 sums */
+    HEX2_JOB_GEMV    = 3, /* one weight chunk (whole 32-row tiles) x M tokens */
+    HEX2_JOB_SWIGLU  = 4,
+    HEX2_JOB_ATTN    = 5,
+    HEX2_JOB_EXPORT  = 6, /* src0 (VTCM) [M x N] -> dst (cached DDR shared with the CPU), cleaned to memory */
+    HEX2_JOB_ADD     = 7, /* dst (VTCM) [M x N] += src0 (cached DDR written by the CPU), invalidated first */
+    /* Prefill (HMX) steps; FP16 HMX tiles (hex2_format.h) for M_pad = roundup(M, 32) rows */
+    HEX2_JOB_PF_NORM = 8, /* RMSNorm rows of src0 [M x K] -> FP16 activation tiles a_out (or NULL) and/or FP32 dst
+                             (dst_clean: workspace export buffer, cleaned for the CPU) */
+    HEX2_JOB_PF_DEQ  = 10,/* exact tiles (fmt, ntiles, tile_bytes, K) -> FP16 weight tiles e_out */
+    HEX2_JOB_PF_OUT  = 11,/* FP16 output tiles c_in [M_pad x N] -> FP32 dst rows (stride dst_stride) (+bias, +=) */
+    HEX2_JOB_PF_SWIGLU = 12, /* FP16 tiles: g_io = SiLU(g_io) * u_in * s(row) over M_pad x N (see row_scale) */
+    /* Prefill attention on HMX (queries q = g * M_pad + r per KV head, g = head within the group) */
+    HEX2_JOB_PF_ATT_PREP = 13, /* q/k norm + RoPE + KV append (as ATTN), then scaled FP16 Q activation tiles att_qt */
+    HEX2_JOB_PF_ATT_KV   = 14, /* KV heads [att_kh0, +att_nb): K^T weight tiles att_kt, V weight tiles att_vt */
+    HEX2_JOB_PF_ATT_SOFTMAX = 15,
+    HEX2_JOB_PF_ATT_ACCUM = 16,
+    HEX2_JOB_ATTN_PREP = 17,
+    HEX2_JOB_ATTN_TILE = 18,
+    HEX2_JOB_QUIT    = 99,
+} hex2_hvx_job_kind_t;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t M;
+
+    /* RMSNORM / SWIGLU / QUANT / EXPORT / ADD */
+    uint32_t K;                 /* row width (RMSNORM dim, QUANT K) */
+    uint32_t N;                 /* SWIGLU / EXPORT / ADD width */
+    const float *src0;
+    const float *src1;
+    const float *gamma;
+    float       *dst;
+    float        eps;
+
+    /* Quantized activations (cached DDR: the GEMV reads them with scalar loads, which stall on VTCM):
+     * token m at aq + m*act_stride, as + m*act_stride/32, asum16 + m*act_stride/16 */
+    uint32_t     act_stride;
+    uint32_t     ablk;          /* activation scale block: 32 (legacy formats) or 256 (K-quants) */
+    int8_t      *aq;
+    float       *as;
+    int32_t     *asum16;
+
+    /* GEMV chunk */
+    uint32_t       fmt;
+    uint32_t       ntiles;
+    uint32_t       tile_bytes;
+    uint32_t       row0;
+    uint32_t       dst_stride;  /* floats between token rows of dst */
+    uint32_t       accumulate;  /* dst += y */
+    const uint8_t *tiles;
+    const float   *bias;        /* FP32 [N] (indexed by absolute row) or NULL */
+    uint32_t       ksplit;      /* > 1: each tile's superblocks are split over this many work items */
+    void          *part;        /* split-K partial sums: 128-byte vectors [HEX2_GEMV_MAX_ITEMS][M] */
+
+    /* Prefill */
+    uint8_t       *a_out;       /* FP16 activation tiles [M_pad/32][K/32][2048 B] */
+    uint32_t       dst_clean;   /* PF_NORM: dccleana every dst line (CPU reads it) */
+    uint8_t       *e_out;       /* PF_DEQ: FP16 weight tiles [ntiles][K/32][2048 B] */
+    const uint8_t *c_in;        /* PF_OUT: FP16 output tiles [M_pad/32][N/32][2048 B] */
+    uint16_t      *g_io;        /* PF_SWIGLU */
+    const uint16_t *u_in;
+    float         *row_scale;   /* PF_SWIGLU writes 1/s per row (FP16 h = SiLU(g) * u * s, s = 2^-n keeps |h| <= 2048);
+                                   PF_OUT (when non-NULL) multiplies output row r by row_scale[r]. Cached DDR. */
+    float         *att_acc;     /* [batch][mqt][hd / 32][32][32], FP32 */
+    float         *att_state;   /* (max, sum, alpha) per query, (max, sum) for decode */
+    uint32_t       att_online;
+    uint8_t       *att_qt;      /* [n_kv][rep * M_pad / 32][hd / 32][2048 B] */
+    uint8_t       *att_kt;      /* [att_nb][att_lt][hd / 32][2048 B] (weight tiles: k = dim, n = position) */
+    uint8_t       *att_vt;      /* [att_nb][hd / 32][att_lt][2048 B] (weight tiles: k = position, n = dim) */
+    uint8_t       *att_s;       /* [att_nb][rep * M_pad / 32][att_lt][2048 B] scores -> probabilities */
+    uint32_t       att_kh0, att_nb, att_lt, kv_len;
+
+    /* Attention */
+    uint32_t        n_heads, n_kv, hd, neox, qk_norm, group;
+    uint32_t        pos0;
+    const float    *rope_c;     /* [M][head_dim]: x' = x*rope_c + swap(x)*rope_s (swap = pair or half swap) */
+    const float    *rope_s;
+    const float    *q_gamma, *k_gamma;
+    float          *q_buf, *k_buf;
+    const float    *v_buf;
+    hex2_kv_t       kv;
+    uint32_t        append, tile_start, tile_rows;
+    float          *attn_out;   /* FP32 accumulator until the final tile */
+    float           partial_ss[HEX2_HVX_WORKERS] __attribute__((aligned(64)));
+
+    /* Lock-free epoch dispatch + conditional futex wakeup (separate cache lines to avoid ping-pong) */
+    volatile uint32_t epoch        __attribute__((aligned(64)));
+    volatile uint32_t done_cnt     __attribute__((aligned(64)));
+    volatile uint32_t running;
+    volatile uint32_t sleeping_cnt __attribute__((aligned(64)));
+    int               started;
+    uint32_t          tids[HEX2_HVX_WORKERS];
+} hex2_hvx_pool_t;
+
+int  hex2_hvx_pool_init(hex2_hvx_pool_t *p);
+void hex2_hvx_pool_destroy(hex2_hvx_pool_t *p);
+void hex2_hvx_pool_kick(hex2_hvx_pool_t *p, uint32_t kind);
+static inline int hex2_hvx_pool_busy(const hex2_hvx_pool_t *p) {
+    return __atomic_load_n(&p->running, __ATOMIC_ACQUIRE) != 0U;
+}
+
+#endif /* HEX2_HVX_POOL_H */

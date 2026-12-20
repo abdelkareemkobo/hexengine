@@ -1,0 +1,32 @@
+#ifndef HEX2_IDL
+#define HEX2_IDL
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+/*
+ * HexEngine v2 FastRPC interface: one persistent VTCM-resident layer-VM session. After init, one
+ * long-running serve() call executes every step the host posts through the workspace mailbox
+ * (hex2_mbox_t: go/done counters, CPU co-streaming events), so decoding needs no FastRPC per token.
+ */
+interface hex2 : remote_handle64 {
+    /* Map the workspace dma-buf and the weight arenas listed in its hex2_arena_table_t (arena 0 starts
+     * with the DSP image header), pin SEG_SRAM in VTCM, start the HVX pool.
+     * max_tokens: [7:0] max M per GEMV step, bit 8 = KV staged in VTCM, [15:12] weight ring slots, [31:16] slot KiB/64
+     * prefill_caps: [7:0] max M per HMX prefill step (0 = none), bit 8 = KV staged in VTCM, bit 9 = HMX granted,
+     *               bit 10 = program not supported by the prefill path, [31:16] FP16 weight buffer KiB/64 */
+    AEEResult init_session(
+        in int32 work_fd,
+        in uint64 work_bytes,
+        rout uint32 vtcm_granted_bytes,
+        rout uint32 max_tokens,
+        rout uint32 prefill_caps
+    );
+
+    /* Poll the mailbox and run posted steps until the host sets stop (or 10 s without a step) */
+    AEEResult serve(rout uint32 steps_done);
+
+    AEEResult release_session();
+};
+
+#endif /* HEX2_IDL */
