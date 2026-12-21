@@ -20,6 +20,7 @@
  * tokens, default 4, use HMX; HEX2_PREFILL=0 keeps GEMV steps). Benchmarks / checks on the first N ids of
  * HEX2_PROMPT_IDS: HEX2_BENCH_PP=N (llama-bench pp: N tokens from position 0 + LM head of the last one,
  * HEX2_BENCH_REPS=5 reps after a warm-up), HEX2_PF_CHECK=N (final hidden states, prefill vs M=1 steps).
+ * HEX2_PF_DETAIL=1 adds zero-based cosine and first disagreement positions to HEX2_PF_CHECK.
  *
  * Debug: HEX2_DUMP_PC=<pc> runs one step on the first min(prompt, max M) prompt tokens and stops after
  * instruction pc, writing its destination slot [M x width] and the quantized input of token 0 to
@@ -912,6 +913,8 @@ static int run_pf_check(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
     }
     double worst = 0.0, sum_rel = 0.0, worst_cos = 1.0;
     int worst_row = 0, agree = 0;
+    int min_cos_row = 0, first_diff = -1, first_hmx = -1, first_gemv = -1;
+    double initial_cos = 0.0;
     for (int r = 0; r < n; ++r) {
         const float *x = a + (size_t)r * dim, *y = b + (size_t)r * dim;
         double dmax = 0.0, ymax = 0.0, xy = 0.0, xx = 0.0, yy = 0.0;
@@ -932,15 +935,29 @@ static int run_pf_check(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
         }
         sum_rel += rel;
         if (rel > worst) { worst = rel; worst_row = r; }
-        if (cs < worst_cos) worst_cos = cs;
+        if (r == 0) initial_cos = cs;
+        if (cs < worst_cos) { worst_cos = cs; min_cos_row = r; }
         lm_prepare(lm, x);
         const int ta = lm_argmax(lm, 0, NULL);
         lm_prepare(lm, y);
-        if (lm_argmax(lm, 0, NULL) == ta) agree++;
+        const int tb = lm_argmax(lm, 0, NULL);
+        if (tb == ta) agree++;
+        else if (first_diff < 0) {
+            first_diff = r;
+            first_hmx = ta;
+            first_gemv = tb;
+        }
     }
     printf("\nPrefill check (%d tokens: HMX steps of M<=%u vs %d M=1 GEMV steps, final-norm hidden states):\n"
            "  max |a-b| / max |b| per row: worst %.3e (row %d), mean %.3e | worst cosine %.7f | INT8-head argmax agree %d/%d\n",
            n, d->pf_cap, n, worst, worst_row, sum_rel / n, worst_cos, agree, n);
+    const char *detail = getenv("HEX2_PF_DETAIL");
+    if (detail && !strcmp(detail, "1")) {
+        printf("  row 0 cosine %.7f | worst cosine row %d | ", initial_cos, min_cos_row);
+        if (first_diff < 0) printf("no INT8-head disagreement\n");
+        else printf("first INT8-head disagreement at row %d (HMX %d, GEMV %d)\n",
+                    first_diff, first_hmx, first_gemv);
+    }
     free(a);
     free(b);
     return 0;
