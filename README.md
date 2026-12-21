@@ -188,7 +188,7 @@ HEX2_PPL=ids.txt HEX2_PPL_CHUNKS=4 HEX2_PPL_PREFILL=1 \
   ./host/hex2_main model.hex2 model.gguf --ctx 4096
 ```
 
-Useful knobs: `--ctx` / `HEX2_CTX` (`128..49152`), `HEX2_CPU_FRAC` (`0.20`), `HEX2_LM_MODE=sketch|int8`, `HEX2_SAMPLER_FULL=1`, `HEX2_PF_FULL=0|1`, `HEX2_PREFILL=0|1`, `HEX2_CPU_GEMM_CORES`, `HEX2_CPU_GEMM`.
+Useful knobs: `--ctx` / `HEX2_CTX` (`128..49152`), `HEX2_CPU_FRAC` (`0.20`), `HEX2_LM_MODE=sketch|int8`, `HEX2_SAMPLER_FULL=1`, `HEX2_PF_FULL=0|1`, `HEX2_PREFILL=0|1`, `HEX2_PF_DETAIL=1` (per-row `PF_CHECK` cosine & first-diff), `HEX2_CPU_GEMM_CORES`, `HEX2_CPU_GEMM`.
 
 ---
 

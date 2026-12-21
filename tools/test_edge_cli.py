@@ -231,16 +231,25 @@ class TokenizerTests(unittest.TestCase):
 
 MOCK = r"""
 import json, os, sys
-assert len(sys.argv) in (4, 6) and sys.argv[3] == "--stdio-server"
+assert len(sys.argv) >= 4 and sys.argv[3] == "--stdio-server"
 ctx = int(os.environ.get("HEX2_CTX", "4096"))
-if len(sys.argv) == 6:
-    assert sys.argv[4] == "--ctx"
-    ctx = int(sys.argv[5])
+kv_type = os.environ.get("HEX2_KV_TYPE", "q8")
+i = 4
+while i < len(sys.argv):
+    assert i + 1 < len(sys.argv)
+    if sys.argv[i] == "--ctx":
+        ctx = int(sys.argv[i + 1])
+    elif sys.argv[i] == "--kv-type":
+        kv_type = sys.argv[i + 1]
+    else:
+        raise AssertionError(f"unexpected flag {sys.argv[i]}")
+    i += 2
+assert kv_type in ("q8", "q4")
 ctx = min(49152, max(128, (ctx + 31) // 32 * 32))
 assert os.environ["ADSP_LIBRARY_PATH"]
 def send(**event):
     print(json.dumps(event), flush=True)
-send(type="ready", vocab_size=259, max_seq=ctx, eos_id=257, eot_id=-1, dim=2048, n_layers=16)
+send(type="ready", vocab_size=259, max_seq=ctx, kv_type=kv_type, eos_id=257, eot_id=-1, dim=2048, n_layers=16)
 for n, line in enumerate(sys.stdin, 1):
     req = json.loads(line)
     assert req["id"] == n
@@ -280,6 +289,7 @@ class BridgeTests(unittest.TestCase):
         env = patch.dict(os.environ, HEX2_BIN=str(mock), HEX2_CACHE_DIR=str(self.root), REQUEST_LOG=str(self.log))
         env.start()
         os.environ.pop("HEX2_CTX", None)
+        os.environ.pop("HEX2_KV_TYPE", None)
         self.addCleanup(env.stop)
         self.tok = gguf.EdgeTokenizer(self.gguf)
 
@@ -300,6 +310,20 @@ class BridgeTests(unittest.TestCase):
         with patch.object(sys, "argv", args), patch.object(cli, "Hex2Server") as server, patch.object(sys, "stderr"):
             cli.main()
             self.assertEqual(server.call_args.args[1].ready["max_seq"], 32768)
+
+    def test_kv_type(self):
+        with cli.Hex2EngineClient(self.hex2, self.gguf) as engine:
+            self.assertEqual(engine.ready["kv_type"], "q8")
+        with patch.dict(os.environ, HEX2_KV_TYPE="q4"):
+            with cli.Hex2EngineClient(self.hex2, self.gguf) as engine:
+                self.assertEqual(engine.ready["kv_type"], "q4")
+            with cli.Hex2EngineClient(self.hex2, self.gguf, kv_type="q8") as engine:
+                self.assertEqual(engine.ready["kv_type"], "q8")
+        args = ["hex2", "serve", str(self.gguf), "--hex2", str(self.hex2), "--ctx", "32768", "--kv-type", "q4"]
+        with patch.object(sys, "argv", args), patch.object(cli, "Hex2Server") as server, patch.object(sys, "stderr"):
+            cli.main()
+            self.assertEqual(server.call_args.args[1].ready["max_seq"], 32768)
+            self.assertEqual(server.call_args.args[1].ready["kv_type"], "q4")
 
     def test_protocol(self):
         with cli.Hex2EngineClient(self.hex2, self.gguf) as engine:

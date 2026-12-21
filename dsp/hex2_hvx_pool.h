@@ -86,7 +86,7 @@ typedef struct {
     uint32_t       att_kh0, att_nb, att_lt, kv_len;
 
     /* Attention */
-    uint32_t        n_heads, n_kv, hd, neox, qk_norm, group;
+    uint32_t        n_heads, n_kv, hd, neox, qk_norm, group, kv_fmt;
     uint32_t        pos0;
     const float    *rope_c;     /* [M][head_dim]: x' = x*rope_c + swap(x)*rope_s (swap = pair or half swap) */
     const float    *rope_s;

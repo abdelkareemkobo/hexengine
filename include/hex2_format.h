@@ -67,7 +67,7 @@ typedef enum {
     HEX2_OP_HALT        = 0,
     HEX2_OP_RMSNORM     = 1, /* x -> xnorm (flags bit0: in place on x, used for output_norm); aux0 = gamma */
     HEX2_OP_MATMUL      = 2, /* GEMV/GEMM over a weight tile stream, see HEX2_MM_* flags */
-    HEX2_OP_ATTENTION   = 3, /* [q/k RMSNorm] + RoPE + Q8_0 KV append + causal GQA softmax attention */
+    HEX2_OP_ATTENTION   = 3, /* [q/k RMSNorm] + RoPE + Q8_0/Q4_0 KV append + causal GQA softmax attention */
     HEX2_OP_SWIGLU      = 4, /* SiLU(gate slot Q) * up slot K -> xnorm, width n */
     HEX2_OP_CPU_EXPORT  = 5, /* copy slot HEX2_MM_SRC(flags) [M x n] to the workspace export buffer, publish dsp_evt */
     HEX2_OP_CPU_ADD     = 6, /* wait for the next cpu_evt, slot HEX2_MM_DST(flags) [M x n] += workspace partial buffer */
@@ -125,8 +125,14 @@ typedef struct {
     uint32_t max_k;                     /* largest matmul K (activation quant buffer width) */
     uint32_t pf_n_instructions;         /* DSP image only: prefill program right after the main manifest (0: none,
                                            prefill steps run the main program); 0 in .hex2 files */
-    uint32_t reserved[2];
+    uint32_t runtime_flags;             /* v0.2 = 0 -> Q8_0 KV, dense decoder */
+    uint32_t ext_off;                   /* v0.2 = 0 -> no ext header */
 } hex2_header_t;
+
+/* Header runtime_flags (bits [1:0]: KV cache format) */
+#define HEX2_KV_Q8_0        0U
+#define HEX2_KV_Q4_0        1U
+#define HEX2_HDR_KV_FMT(f)  ((f) & 3U)
 
 typedef struct {
     uint16_t op;            /* hex2_vm_op_t */
@@ -186,20 +192,44 @@ typedef struct {
     uint32_t arena[HEX2_MAX_LAYERS], off[HEX2_MAX_LAYERS];
 } hex2_kv_table_t;
 
-/* Q8_0 split planes in one layer (or one DMA window), each starting on a page.
+/* KV split planes in one layer (or one DMA window), each starting on a page:
+ *   Q8_0: kq [rows x dim],     ks [rows x dim/16], vq [rows x dim],     vs [rows x dim/16] (1.0625 B/elem)
+ *   Q4_0: kq [rows x dim / 2], ks [rows x dim/16], vq [rows x dim / 2], vs [rows x dim/16] (0.5625 B/elem)
  * All offsets are slab-relative. Only the sum across slabs needs 64 bits. */
 static inline uint32_t hex2_kv_plane(uint32_t rows, uint32_t stride) {
     return (rows * stride + 4095U) & ~4095U;
 }
+static inline uint32_t hex2_kv_q_stride(uint32_t dim, uint32_t kv_fmt) {
+    return (kv_fmt == HEX2_KV_Q4_0) ? (dim >> 1) : dim;
+}
+static inline uint32_t hex2_kv_q_plane(uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    return hex2_kv_plane(rows, hex2_kv_q_stride(dim, kv_fmt));
+}
+static inline uint32_t hex2_kv_s_plane(uint32_t rows, uint32_t dim) {
+    return hex2_kv_plane(rows, dim >> 4);
+}
+static inline uint32_t hex2_kv_layer_bytes_fmt(uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    return 2U * (hex2_kv_q_plane(rows, dim, kv_fmt) + hex2_kv_s_plane(rows, dim));
+}
 static inline uint32_t hex2_kv_layer_bytes(uint32_t rows, uint32_t dim) {
-    return 2U * (hex2_kv_plane(rows, dim) + hex2_kv_plane(rows, dim / 16U));
+    return hex2_kv_layer_bytes_fmt(rows, dim, HEX2_KV_Q8_0);
+}
+typedef struct { uint32_t kq, ks, vq, vs; } hex2_kv_offsets_t;
+static inline hex2_kv_offsets_t hex2_kv_plane_offsets(uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    const uint32_t q = hex2_kv_q_plane(rows, dim, kv_fmt);
+    const uint32_t s = hex2_kv_s_plane(rows, dim);
+    const hex2_kv_offsets_t off = { 0U, q, q + s, 2U * q + s };
+    return off;
 }
 typedef struct { int8_t *kq, *vq; uint16_t *ks, *vs; } hex2_kv_t;
-static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
-    uint32_t q = hex2_kv_plane(rows, dim), s = hex2_kv_plane(rows, dim / 16U);
-    int8_t *k = (int8_t *)base, *v = k + q + s;
-    hex2_kv_t view = { k, v, (uint16_t *)(k + q), (uint16_t *)(v + q) };
+static inline hex2_kv_t hex2_kv_view_fmt(void *base, uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    const hex2_kv_offsets_t o = hex2_kv_plane_offsets(rows, dim, kv_fmt);
+    int8_t *b = (int8_t *)base;
+    hex2_kv_t view = { b + o.kq, b + o.vq, (uint16_t *)(b + o.ks), (uint16_t *)(b + o.vs) };
     return view;
+}
+static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
+    return hex2_kv_view_fmt(base, rows, dim, HEX2_KV_Q8_0);
 }
 
 /* run_step flags */

@@ -56,7 +56,7 @@ def compile_model(gguf, out=None):
 class Hex2EngineClient:
     """Serialize each complete request/reply exchange on one warm worker."""
 
-    def __init__(self, hex2, gguf, *, ctx=None, warmup=None):
+    def __init__(self, hex2, gguf, *, ctx=None, kv_type=None, warmup=None):
         env = os.environ.copy()
         env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
         binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
@@ -67,6 +67,8 @@ class Hex2EngineClient:
         command = [binary, hex2, gguf, "--stdio-server"]
         if ctx is not None:
             command.extend(["--ctx", str(ctx)])
+        if kv_type is not None:
+            command.extend(["--kv-type", str(kv_type)])
         self.proc = subprocess.Popen(
             command,
             env=env,
@@ -450,6 +452,11 @@ def main():
         p.add_argument(
             "--ctx", type=int, help="Session context in tokens (128–49152, rounded up to 32, default HEX2_CTX or 4096)"
         )
+        p.add_argument(
+            "--kv-type",
+            choices=("q8", "q4"),
+            help="KV cache quantization format (q8 or q4, default HEX2_KV_TYPE or q8)",
+        )
         p.add_argument("--tokenizer", type=Path)
         for key, value in DEFAULTS.items():
             p.add_argument("--" + key.replace("_", "-"), type=type(value), default=value)
@@ -477,7 +484,9 @@ def main():
     tok = edge.EdgeTokenizer(args.model, args.tokenizer)
     hex2 = args.hex2 or compile_model(args.model)
     # Load the cached HF model while the worker initializes its weights.
-    with Hex2EngineClient(hex2, args.model, ctx=args.ctx, warmup=lambda: tok.tokenizer) as engine:
+    with Hex2EngineClient(
+        hex2, args.model, ctx=args.ctx, kv_type=args.kv_type, warmup=lambda: tok.tokenizer
+    ) as engine:
         if args.cmd == "serve":
             with Hex2Server((args.host, args.port), engine, tok, args.model.stem, params) as server:
                 print(f"Listening on http://{args.host}:{server.server_port}", file=sys.stderr, flush=True)

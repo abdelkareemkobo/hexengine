@@ -2,7 +2,8 @@
 /*
  * HexEngine v2 - host driver: CDSP layer VM + 18-core SME LM head.
  *
- * --ctx N overrides HEX2_CTX (default 4096). Only the in-memory DSP header changes.
+ * --ctx N overrides HEX2_CTX (default 4096); --kv-type q8|q4 overrides HEX2_KV_TYPE (default q8).
+ * Only the in-memory DSP header changes (zero .hex2 recompilation).
  * Generation:
  *   HEX2_PROMPT_IDS=<ids.txt> ADSP_LIBRARY_PATH=dsp/out ./host/hex2_main <model.hex2> <model.gguf> [n_gen]
  *   ids.txt = `llama-tokenize -m <gguf> -p "<prompt>" --ids --log-disable` output (include BOS if the model uses one).
@@ -63,6 +64,7 @@
 
 #define QTIMER_HZ 19200000.0
 
+_Static_assert(sizeof(hex2_header_t) == 168U, "hex2_header_t ABI size must remain 168 bytes");
 _Static_assert(HEX2_WORK_ARENA_OFF + sizeof(hex2_arena_table_t) <= HEX2_WORK_KV_TABLE_OFF, "weight table overlap");
 _Static_assert(sizeof(hex2_kv_table_t) <= 4096, "KV table must fit in workspace page 3");
 #define SKETCH_TOP_K 256
@@ -432,21 +434,27 @@ static int place_tiles(tile_copy_t *c, uint64_t *fill, uint32_t *arena) {
 
 #define HEX2_PD_BYTES (3840ULL * 1024U * 1024U)
 
-static uint64_t kv_size(const hex2_header_t *h, uint32_t ctx) {
-    return (uint64_t)h->n_layers * hex2_kv_layer_bytes(ctx, h->n_kv_heads * h->head_dim);
+static const char *kv_fmt_name(uint32_t kv_fmt) {
+    return kv_fmt == HEX2_KV_Q4_0 ? "Q4_0" : "Q8_0";
+}
+
+static uint64_t kv_size(const hex2_header_t *h, uint32_t ctx, uint32_t kv_fmt) {
+    return (uint64_t)h->n_layers * hex2_kv_layer_bytes_fmt(ctx, h->n_kv_heads * h->head_dim, kv_fmt);
 }
 
 /* Check the actual packed and rounded image, including any prefill-only weights. */
-static int check_budget(const hex2_header_t *h, uint32_t ctx, uint64_t weights) {
-    const uint64_t fixed = weights + HEX2_WORK_KV_OFF, kv = kv_size(h, ctx);
+static int check_budget(const hex2_header_t *h, uint32_t ctx, uint32_t kv_fmt, uint64_t weights) {
+    const uint64_t fixed = weights + HEX2_WORK_KV_OFF, kv = kv_size(h, ctx, kv_fmt);
     if (fixed + kv <= HEX2_PD_BYTES) return 0;
     uint32_t fit = ctx;
-    while (fit >= 128U && fixed + kv_size(h, fit) > HEX2_PD_BYTES) fit -= 32U;
-    fprintf(stderr, "--ctx %u exceeds unsigned PD VA: weights %.6f MiB + Q8_0 KV %.6f MiB + workspace 9 MiB "
-            "= %.6f MiB (budget 3840 MiB). ", ctx, weights / 1048576., kv / 1048576., (fixed + kv) / 1048576.);
+    while (fit >= 128U && fixed + kv_size(h, fit, kv_fmt) > HEX2_PD_BYTES) fit -= 32U;
+    fprintf(stderr, "--ctx %u exceeds unsigned PD VA: weights %.6f MiB + %s KV %.6f MiB + workspace 9 MiB "
+            "= %.6f MiB (budget 3840 MiB). ", ctx, weights / 1048576., kv_fmt_name(kv_fmt),
+            kv / 1048576., (fixed + kv) / 1048576.);
     if (fit >= 128U) fprintf(stderr, "Maximum --ctx %u at this split. ", fit);
     else fprintf(stderr, "Even --ctx 128 exceeds this budget. ");
-    fprintf(stderr, "Raise HEX2_CPU_FRAC or disable full-FFN prefill (HEX2_PF_FULL=0).\n");
+    fprintf(stderr, "Raise HEX2_CPU_FRAC, %sdisable full-FFN prefill (HEX2_PF_FULL=0).\n",
+            kv_fmt == HEX2_KV_Q8_0 ? "use --kv-type q4, or " : "or ");
     return -1;
 }
 
@@ -456,7 +464,8 @@ static int check_budget(const hex2_header_t *h, uint32_t ctx, uint64_t weights) 
  * the DSP rows; ffn_down K-suffix tiles) and a prefill program that runs whole FFNs on the DSP: full-width
  * gate/up/SwiGLU and ffn_down as K-prefix + K-suffix matmuls (aux1 = first input column).
  * Tiles are packed into arenas of <= HEX2_ARENA_MAX_BYTES; arena 0 starts with the header. */
-static int build_image(const uint8_t *file, const uint32_t *f_dsp, int pf_full, uint32_t ctx_len, image_t *im) {
+static int build_image(const uint8_t *file, const uint32_t *f_dsp, int pf_full, uint32_t ctx_len,
+                       uint32_t kv_fmt, image_t *im) {
     const hex2_header_t *fh = (const hex2_header_t *)file;
     const hex2_vm_inst_t *fp = (const hex2_vm_inst_t *)(file + fh->manifest_off);
     const uint32_t ffn = fh->ffn_dim, dim = fh->dim, nl = fh->n_layers;
@@ -566,13 +575,14 @@ static int build_image(const uint8_t *file, const uint32_t *f_dsp, int pf_full, 
         im->bytes[a] = align_up64(fill[a], 65536U);
         im->mapped_bytes += im->bytes[a];
     }
-    if (check_budget(fh, ctx_len, im->mapped_bytes)) goto fail;
+    if (check_budget(fh, ctx_len, kv_fmt, im->mapped_bytes)) goto fail;
     for (uint32_t a = 0; a < im->n; ++a) {
         im->base[a] = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)im->bytes[a]);
         if (!im->base[a]) { fprintf(stderr, "rpcmem_alloc(%llu) failed for arena %u\n", (unsigned long long)im->bytes[a], a); goto fail; }
     }
     hex2_header_t h = *fh;
     h.max_seq = ctx_len;
+    h.runtime_flags = (h.runtime_flags & ~3U) | (kv_fmt & 3U);
     h.manifest_off = manifest_off;
     h.manifest_bytes = (uint64_t)(n + np) * sizeof(hex2_vm_inst_t);
     h.n_instructions = n;
@@ -901,14 +911,30 @@ static int run_pf_check(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
     if (!d->pf_cap) { fprintf(stderr, "check: no HMX prefill\n"); return 1; }
     const uint32_t dim = d->hdr->dim;
     float *a = (float *)malloc((size_t)n * dim * 4U), *b = (float *)malloc((size_t)n * dim * 4U);
+    if (!a || !b) {
+        fprintf(stderr, "check: allocation failed\n");
+        free(a);
+        free(b);
+        return 1;
+    }
     d->pf_min = 2U;
     for (int p0 = 0; p0 < n; p0 += (int)d->pf_cap) {
         const uint32_t m = (uint32_t)(n - p0) < d->pf_cap ? (uint32_t)(n - p0) : d->pf_cap;
-        if (dsp_step(d, ids + p0, m, (uint32_t)p0, 0U, 0U, NULL) != 0) { fprintf(stderr, "check: prefill step failed\n"); return 1; }
+        if (dsp_step(d, ids + p0, m, (uint32_t)p0, 0U, 0U, NULL) != 0) {
+            fprintf(stderr, "check: prefill step failed\n");
+            free(a);
+            free(b);
+            return 1;
+        }
         memcpy(a + (size_t)p0 * dim, out_hidden(d), (size_t)m * dim * 4U);
     }
     for (int r = 0; r < n; ++r) {
-        if (dsp_step(d, ids + r, 1U, (uint32_t)r, 0U, 0U, NULL) != 0) { fprintf(stderr, "check: M=1 step failed\n"); return 1; }
+        if (dsp_step(d, ids + r, 1U, (uint32_t)r, 0U, 0U, NULL) != 0) {
+            fprintf(stderr, "check: M=1 step failed\n");
+            free(a);
+            free(b);
+            return 1;
+        }
         memcpy(b + (size_t)r * dim, out_hidden(d), dim * 4U);
     }
     double worst = 0.0, sum_rel = 0.0, worst_cos = 1.0;
@@ -997,7 +1023,8 @@ typedef struct {
 /* Whole layers only. Workspace descriptors are published with the weight table. */
 static int map_kv(engine_t *e, const hex2_header_t *h) {
     hex2_kv_table_t *t = (hex2_kv_table_t *)(e->work + HEX2_WORK_KV_TABLE_OFF);
-    const uint32_t layer = hex2_kv_layer_bytes(h->max_seq, h->n_kv_heads * h->head_dim);
+    const uint32_t kv_fmt = HEX2_HDR_KV_FMT(h->runtime_flags);
+    const uint32_t layer = hex2_kv_layer_bytes_fmt(h->max_seq, h->n_kv_heads * h->head_dim, kv_fmt);
     const uint32_t per = HEX2_ARENA_MAX_BYTES / layer;
     if (!per || (h->n_layers + per - 1U) / per > HEX2_MAX_ARENAS) return -1;
     for (uint32_t l = 0; l < h->n_layers; ++l) {
@@ -1017,8 +1044,9 @@ static int map_kv(engine_t *e, const hex2_header_t *h) {
         if (fastrpc_mmap(CDSP_DOMAIN_ID, t->slabs.a[i].fd, base, 0, bytes, FASTRPC_MAP_FD_DELAYED)) return -1;
         e->kv_mapped++;
     }
-    printf("  Context %u | Q8_0 KV %.6f MiB (%u arenas) | DSP image %.6f MiB | workspace 9 MiB\n",
-           h->max_seq, kv_size(h, h->max_seq) / 1048576., t->slabs.n, e->im.mapped_bytes / 1048576.);
+    printf("  Context %u | KV: %s %.6f MiB (%u arenas) | DSP image %.6f MiB | workspace 9 MiB\n",
+           h->max_seq, kv_fmt_name(kv_fmt), kv_size(h, h->max_seq, kv_fmt) / 1048576.,
+           t->slabs.n, e->im.mapped_bytes / 1048576.);
     return 0;
 }
 
@@ -1077,9 +1105,10 @@ static int parse_int(const char *s, int *out) {
     return 0;
 }
 
-static int parse_options(int argc, char **argv, request_t *r, int *server, uint32_t *ctx_len) {
+static int parse_options(int argc, char **argv, request_t *r, int *server, uint32_t *ctx_len, uint32_t *kv_fmt) {
     hex2_sampler_params_t *p = &r->params;
     const char *context = getenv("HEX2_CTX");
+    const char *kv_type = getenv("HEX2_KV_TYPE");
     int steps = 32, positional = 0;
     for (int i = 3; i < argc; ++i) {
         const char *key = argv[i];
@@ -1095,6 +1124,8 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
         errno = 0;
         if (!strcmp(key, "--ctx")) {
             context = s;
+        } else if (!strcmp(key, "--kv-type")) {
+            kv_type = s;
         } else if (!strcmp(key, "--max-tokens")) {
             if (parse_int(s, &r->max_tokens) || r->max_tokens < 0) return -1;
         } else if (!strcmp(key, "--top-k")) {
@@ -1120,6 +1151,16 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
         return -1;
     }
     *ctx_len = ctx < 128 ? 128U : ctx > (int)HEX2_MAX_SEQ ? HEX2_MAX_SEQ : ((uint32_t)ctx + 31U) & ~31U;
+    if (!kv_type || !*kv_type || !strcmp(kv_type, "q8") || !strcmp(kv_type, "q8_0") ||
+        !strcmp(kv_type, "Q8") || !strcmp(kv_type, "Q8_0")) {
+        *kv_fmt = HEX2_KV_Q8_0;
+    } else if (!strcmp(kv_type, "q4") || !strcmp(kv_type, "q4_0") ||
+               !strcmp(kv_type, "Q4") || !strcmp(kv_type, "Q4_0")) {
+        *kv_fmt = HEX2_KV_Q4_0;
+    } else {
+        fprintf(stderr, "Invalid KV type: %s (expected q8 or q4)\n", kv_type);
+        return -1;
+    }
     /* The legacy CLI prints the prefill prediction plus n_gen decode steps.
      * Explicit --max-tokens and server requests count all output tokens. */
     if (r->max_tokens < 0) r->max_tokens = *server ? (positional ? steps : 128) : steps + 1;
@@ -1606,9 +1647,10 @@ done:
 
 static int stdio_server(dsp_t *dsp, lm_head_t *lm, const request_t *defaults, FILE *reply) {
     const hex2_header_t *hdr = dsp->hdr;
-    fprintf(reply, "{\"type\":\"ready\",\"vocab_size\":%u,\"max_seq\":%u,\"eos_id\":%d,\"eot_id\":%d,"
-            "\"dim\":%u,\"n_layers\":%u}\n", lm->V, hdr->max_seq, (int)hdr->eos_id, (int)hdr->eot_id,
-            lm->dim, hdr->n_layers);
+    fprintf(reply, "{\"type\":\"ready\",\"vocab_size\":%u,\"max_seq\":%u,\"kv_type\":\"%s\",\"eos_id\":%d,\"eot_id\":%d,"
+            "\"dim\":%u,\"n_layers\":%u}\n", lm->V, hdr->max_seq,
+            HEX2_HDR_KV_FMT(hdr->runtime_flags) == HEX2_KV_Q4_0 ? "q4" : "q8",
+            (int)hdr->eos_id, (int)hdr->eot_id, lm->dim, hdr->n_layers);
     fflush(reply);
     char *line = NULL;
     size_t cap = 0;
@@ -1632,9 +1674,9 @@ static int stdio_server(dsp_t *dsp, lm_head_t *lm, const request_t *defaults, FI
 int main(int argc, char **argv) {
     request_t req = { .params = HEX2_SAMPLER_DEFAULTS, .max_tokens = -1, .stream = 1 };
     int server = 0;
-    uint32_t ctx_len;
-    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len)) {
-        fprintf(stderr, "Usage: %s <model.hex2> <model.gguf> [n_gen] [--ctx N] [--stdio-server] [--max-tokens N]\n"
+    uint32_t ctx_len, kv_fmt;
+    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt)) {
+        fprintf(stderr, "Usage: %s <model.hex2> <model.gguf> [n_gen] [--ctx N] [--kv-type q8|q4] [--stdio-server] [--max-tokens N]\n"
                         "       [--temp F] [--top-k N] [--top-p F] [--min-p F]\n"
                         "       [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
                         "Set HEX2_PROMPT_IDS=<ids.txt> or HEX2_PPL=<ids.txt> outside server mode.\n", argv[0]);
@@ -1687,6 +1729,7 @@ int main(int argc, char **argv) {
     }
     hex2_header_t runtime = *hdr;
     runtime.max_seq = ctx_len;
+    runtime.runtime_flags = (runtime.runtime_flags & ~3U) | (kv_fmt & 3U);
     hdr = &runtime;
     const uint32_t dim = hdr->dim, ffn = hdr->ffn_dim, V = hdr->vocab_size;
 
@@ -1718,9 +1761,9 @@ int main(int argc, char **argv) {
     /* Full-FFN prefill program when the DSP can map the CPU's neurons too (HEX2_PF_FULL=0/1 overrides):
      * prefill then needs no CPU co-streaming. One DSP process maps ~3.75 GiB (incl. the workspace). */
     const char *pff_env = getenv("HEX2_PF_FULL");
-    const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len);
+    const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len, kv_fmt);
     const int pf_full = pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024;
-    if (build_image(file, f_dsp, pf_full, ctx_len, &E.im) != 0) return 1;
+    if (build_image(file, f_dsp, pf_full, ctx_len, kv_fmt, &E.im) != 0) return 1;
     if (R && build_cpu_share(gguf_path, &gguf, hdr, f_dsp, &E.share) != 0) { engine_close(&E); return 1; }
     uint64_t cpu_bytes = 0;
     for (uint32_t j = 0; j < E.share.n; ++j) {
@@ -1759,7 +1802,8 @@ int main(int argc, char **argv) {
     }
     if (map_rc) { fprintf(stderr, "fastrpc_mmap failed 0x%x\n", map_rc); engine_close(&E); return 1; }
     if (map_kv(&E, hdr)) {
-        fprintf(stderr, "KV allocation or mapping failed for --ctx %u (%.6f MiB)\n", ctx_len, kv_size(hdr, ctx_len) / 1048576.);
+        fprintf(stderr, "KV allocation or mapping failed for --ctx %u (%s %.6f MiB)\n",
+                ctx_len, kv_fmt_name(kv_fmt), kv_size(hdr, ctx_len, kv_fmt) / 1048576.);
         engine_close(&E);
         return 1;
     }
@@ -1768,9 +1812,10 @@ int main(int argc, char **argv) {
 
     uint32 vtcm_granted = 0, caps = 0, pf_caps = 0;
     rc = hex2_init_session(h, rpcmem_to_fd(E.work), E.work_bytes, &vtcm_granted, &caps, &pf_caps);
-    printf("  CDSP session rc=0x%x | VTCM %.2f MiB | SEG_SRAM %.1f KiB pinned | max M=%u | KV %s | ring %u x %u KiB\n",
+    printf("  CDSP session rc=0x%x | VTCM %.2f MiB | SEG_SRAM %.1f KiB pinned | max M=%u | KV: %s (%s) | ring %u x %u KiB\n",
            rc, vtcm_granted / 1048576.0, hdr->sram_bytes / 1024.0, caps & 0xFFU,
-           (caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled", (caps >> 12) & 0xFU, (caps >> 16) * 64U);
+           kv_fmt_name(kv_fmt), (caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled",
+           (caps >> 12) & 0xFU, (caps >> 16) * 64U);
     if (pf_caps & 0xFFU)
         printf("  HMX prefill: max M=%u per step | KV %s | FP16 weight buffers 2 x %u KiB\n", pf_caps & 0xFFU,
                (pf_caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled", (pf_caps >> 16) * 64U);
@@ -1779,8 +1824,10 @@ int main(int argc, char **argv) {
                : (pf_caps & 0x400U) ? "program structure" : "VTCM layout does not fit");
     if (rc != 0) {
         if ((rc & 0xFF) == AEE_ENOMEMORY)
-            fprintf(stderr, "init_session: out of DSP memory (image %.6f MiB + KV %.6f MiB + workspace 9 MiB). "
-                    "Reduce --ctx or raise HEX2_CPU_FRAC.\n", E.im.mapped_bytes / 1048576., kv_size(hdr, ctx_len) / 1048576.);
+            fprintf(stderr, "init_session: out of DSP memory (image %.6f MiB + %s KV %.6f MiB + workspace 9 MiB). "
+                    "Reduce --ctx, %sraise HEX2_CPU_FRAC.\n",
+                    E.im.mapped_bytes / 1048576., kv_fmt_name(kv_fmt), kv_size(hdr, ctx_len, kv_fmt) / 1048576.,
+                    kv_fmt == HEX2_KV_Q8_0 ? "use --kv-type q4, or " : "or ");
         engine_close(&E);
         return 1;
     }
