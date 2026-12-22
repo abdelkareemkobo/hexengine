@@ -65,19 +65,19 @@ enum {
     PIPE_SWIGLU,
     PIPE_MM_Q4_0_M1,
     PIPE_MM_Q4_0_M8,
-    PIPE_MM_Q4_0_M16,
+    PIPE_MM_Q4_0_M32,
     PIPE_MM_Q4_1_M1,
     PIPE_MM_Q4_1_M8,
-    PIPE_MM_Q4_1_M16,
+    PIPE_MM_Q4_1_M32,
     PIPE_MM_Q4_K_M1,
     PIPE_MM_Q4_K_M8,
-    PIPE_MM_Q4_K_M16,
+    PIPE_MM_Q4_K_M32,
     PIPE_MM_Q6_K_M1,
     PIPE_MM_Q6_K_M8,
-    PIPE_MM_Q6_K_M16,
+    PIPE_MM_Q6_K_M32,
     PIPE_MM_Q8_0_M1,
     PIPE_MM_Q8_0_M8,
-    PIPE_MM_Q8_0_M16,
+    PIPE_MM_Q8_0_M32,
     PIPE_COUNT
 };
 
@@ -446,9 +446,10 @@ static int setup_weight_chunks(hex2_vk_ctx_t *ctx, int hex2_fd,
     for (uint32_t i = 0; i < ctx->n_insts; ++i) {
         const hex2_vm_inst_t *ins = &ctx->insts[i];
         if (ins->op != HEX2_OP_MATMUL) continue;
-        if (ins->n == 0U || (ins->n % HEX2_TILE_ROWS) != 0U || ins->tile_bytes == 0U) {
-            fprintf(stderr, "[hex2_vk] invalid MATMUL inst %u: n=%u tile_bytes=%u\n",
-                    i, ins->n, ins->tile_bytes);
+        if (ins->n == 0U || (ins->n % HEX2_TILE_ROWS) != 0U || ins->tile_bytes == 0U ||
+            (ins->w_off & 15ULL) != 0ULL || (ins->tile_bytes & 15U) != 0U) {
+            fprintf(stderr, "[hex2_vk] invalid MATMUL inst %u: n=%u w_off=%llu tile_bytes=%u\n",
+                    i, ins->n, (unsigned long long)ins->w_off, ins->tile_bytes);
             free(ivs);
             return -1;
         }
@@ -583,7 +584,11 @@ static int setup_kv_chunks(hex2_vk_ctx_t *ctx) {
 
     for (uint32_t l = 0; l < n_layers; ++l) {
         const uint32_t sw = ctx->ext_cfg.sliding_window[l];
-        const uint32_t rows = (sw > 0U && sw < ctx->max_seq) ? sw : ctx->max_seq;
+        uint32_t rows = ctx->max_seq;
+        if (sw > 0U) {
+            const uint32_t ring_rows = sw + HEX2_MAX_TOKENS - 1U;
+            rows = (ring_rows < ctx->max_seq) ? ring_rows : ctx->max_seq;
+        }
         ctx->layer_kv_rows[l] = rows;
         const uint64_t layer_bytes = align_up_u64(2ULL * (uint64_t)rows * (uint64_t)ctx->kv_stride_u32 * 4ULL, 256ULL);
         if (layer_bytes > max_chunk) {
@@ -625,6 +630,10 @@ int hex2_vk_init_ext(hex2_vk_ctx_t **out, const hex2_header_t *hdr,
                      uint32_t max_seq, uint32_t kv_type,
                      const hex2_vk_ext_cfg_t *ext_cfg) {
     if (!out || !hdr || !insts || n_insts == 0U) return -1;
+    if (hdr->head_dim != 64U && hdr->head_dim != 128U && hdr->head_dim != 256U) {
+        fprintf(stderr, "[hex2_vk] unsupported head_dim %u (must be 64, 128, or 256)\n", hdr->head_dim);
+        return -1;
+    }
     *out = NULL;
 
     hex2_vk_ctx_t *ctx = (hex2_vk_ctx_t *)calloc(1, sizeof(*ctx));
@@ -695,6 +704,11 @@ int hex2_vk_init_ext(hex2_vk_ctx_t **out, const hex2_header_t *hdr,
     ctx->props = props2.properties;
     ctx->subgroup_size = sg_props.subgroupSize;
     ctx->dp4a_reported_accel = (dp_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE) ? 1 : 0;
+    if (ctx->subgroup_size < 64U) {
+        fprintf(stderr, "[hex2_vk] device subgroupSize=%u < 64 (64-lane subgroup required)\n",
+                ctx->subgroup_size);
+        goto fail;
+    }
 
     ctx->fn.GetPhysicalDeviceMemoryProperties(ctx->phys, &ctx->mem_props);
 
@@ -817,8 +831,8 @@ int hex2_vk_init_ext(hex2_vk_ctx_t **out, const hex2_header_t *hdr,
 
     if (create_vk_buf(ctx, &ctx->slots_buf, (VkDeviceSize)cur_f32 * 4ULL, 1, 1) != 0) goto fail;
     if (create_vk_buf(ctx, &ctx->aq_buf,    (VkDeviceSize)HEX2_MAX_TOKENS * ctx->act_stride, 0, 0) != 0) goto fail;
-    if (create_vk_buf(ctx, &ctx->as_buf,    (VkDeviceSize)HEX2_MAX_TOKENS * (ctx->act_stride >> 5) * 4ULL, 0, 0) != 0) goto fail;
-    if (create_vk_buf(ctx, &ctx->asum16_buf,(VkDeviceSize)HEX2_MAX_TOKENS * (ctx->act_stride >> 4) * 4ULL, 0, 0) != 0) goto fail;
+    if (create_vk_buf(ctx, &ctx->as_buf,    (VkDeviceSize)HEX2_MAX_TOKENS * (ctx->act_stride >> 5) * 8ULL, 0, 0) != 0) goto fail;
+    if (create_vk_buf(ctx, &ctx->asum16_buf,(VkDeviceSize)HEX2_MAX_TOKENS * (ctx->act_stride >> 5) * 16ULL, 0, 0) != 0) goto fail;
 
     ctx->gate_cap_floats = HEX2_MAX_TOKENS * umax32(q_dim, 64U);
     if (create_vk_buf(ctx, &ctx->gate_buf, (VkDeviceSize)ctx->gate_cap_floats * 4ULL, 1, 1) != 0) goto fail;
@@ -954,19 +968,19 @@ int hex2_vk_init_ext(hex2_vk_ctx_t **out, const hex2_header_t *hdr,
     if (create_compute_pipe(ctx, spv_swiglu,       spv_swiglu_size,       0, &ctx->pipes[PIPE_SWIGLU])     != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_0_m1,  spv_matmul_q4_0_m1_size,  0, &ctx->pipes[PIPE_MM_Q4_0_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_0_m8,  spv_matmul_q4_0_m8_size,  0, &ctx->pipes[PIPE_MM_Q4_0_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q4_0_m16, spv_matmul_q4_0_m16_size, 0, &ctx->pipes[PIPE_MM_Q4_0_M16]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q4_0_m32, spv_matmul_q4_0_m32_size, 0, &ctx->pipes[PIPE_MM_Q4_0_M32]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_1_m1,  spv_matmul_q4_1_m1_size,  0, &ctx->pipes[PIPE_MM_Q4_1_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_1_m8,  spv_matmul_q4_1_m8_size,  0, &ctx->pipes[PIPE_MM_Q4_1_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q4_1_m16, spv_matmul_q4_1_m16_size, 0, &ctx->pipes[PIPE_MM_Q4_1_M16]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q4_1_m32, spv_matmul_q4_1_m32_size, 0, &ctx->pipes[PIPE_MM_Q4_1_M32]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_k_m1,  spv_matmul_q4_k_m1_size,  0, &ctx->pipes[PIPE_MM_Q4_K_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_k_m8,  spv_matmul_q4_k_m8_size,  0, &ctx->pipes[PIPE_MM_Q4_K_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q4_k_m16, spv_matmul_q4_k_m16_size, 0, &ctx->pipes[PIPE_MM_Q4_K_M16]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q4_k_m32, spv_matmul_q4_k_m32_size, 0, &ctx->pipes[PIPE_MM_Q4_K_M32]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q6_k_m1,  spv_matmul_q6_k_m1_size,  0, &ctx->pipes[PIPE_MM_Q6_K_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q6_k_m8,  spv_matmul_q6_k_m8_size,  0, &ctx->pipes[PIPE_MM_Q6_K_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q6_k_m16, spv_matmul_q6_k_m16_size, 0, &ctx->pipes[PIPE_MM_Q6_K_M16]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q6_k_m32, spv_matmul_q6_k_m32_size, 0, &ctx->pipes[PIPE_MM_Q6_K_M32]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q8_0_m1,  spv_matmul_q8_0_m1_size,  0, &ctx->pipes[PIPE_MM_Q8_0_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q8_0_m8,  spv_matmul_q8_0_m8_size,  0, &ctx->pipes[PIPE_MM_Q8_0_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q8_0_m16, spv_matmul_q8_0_m16_size, 0, &ctx->pipes[PIPE_MM_Q8_0_M16]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q8_0_m32, spv_matmul_q8_0_m32_size, 0, &ctx->pipes[PIPE_MM_Q8_0_M32]) != 0) goto fail;
 
     /* Command pool, primary command buffer, fence, timestamp query pool */
     VkCommandPoolCreateInfo cpci = {
@@ -1113,7 +1127,7 @@ static void emit_compute_barrier(hex2_vk_ctx_t *ctx) {
 }
 
 static int matmul_pipe_id(uint32_t fmt, uint32_t m_tokens) {
-    const int mode = (m_tokens >= 16U) ? 2 : (m_tokens > 1U) ? 1 : 0;
+    const int mode = (m_tokens >= 17U) ? 2 : (m_tokens > 1U) ? 1 : 0;
     switch (fmt) {
         case HEX2_W4G32_Q4_0: return PIPE_MM_Q4_0_M1 + mode;
         case HEX2_W4G32_Q4_1: return PIPE_MM_Q4_1_M1 + mode;
@@ -1156,14 +1170,19 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
     uint32_t dirty_w = 0U; /* resources written since last barrier */
     uint32_t dirty_r = 0U; /* resources read since last barrier */
 
-    /* Cached activation quantization state */
-    int      quant_valid = 0;
-    uint32_t quant_slot  = 0U;
-    uint32_t quant_k     = 0U;
-    uint32_t quant_koff  = 0U;
+    /* Cached activation quantization state & dynamic per-slot producer widths */
+    int      quant_valid  = 0;
+    uint32_t quant_slot   = 0U;
+    uint32_t quant_k      = 0U;
+    uint32_t quant_koff   = 0U;
+    uint32_t quant_stride = 0U;
+    uint32_t slot_w[HEX2_N_SLOTS];
+    memset(slot_w, 0, sizeof(slot_w));
+    slot_w[HEX2_SLOT_X] = dim;
 
-    const uint32_t bm = (m_tokens >= 16U) ? 16U : (m_tokens > 1U) ? 8U : 1U;
+    const uint32_t bm = (m_tokens >= 17U) ? 32U : (m_tokens > 1U) ? 8U : 1U;
     const uint32_t gy_mm = (m_tokens + bm - 1U) / bm;
+    const uint32_t m_stride = (m_tokens == 1U) ? 1U : ((m_tokens + 3U) & ~3U);
 
     for (uint32_t pc = 0; pc < ctx->n_insts; ++pc) {
         const hex2_vm_inst_t *ins = &ctx->insts[pc];
@@ -1213,6 +1232,7 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
             ctx->fn.CmdDispatch(ctx->cmd, m_tokens, 1, 1);
             dirty_r |= rmask;
             dirty_w |= wmask;
+            slot_w[dst_s] = k_w;
             if (quant_valid && quant_slot == dst_s) quant_valid = 0;
 
         } else if (ins->op == HEX2_OP_MATMUL) {
@@ -1227,8 +1247,11 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                 return -1;
             }
 
-            /* Quantize activations if not already cached for (src_s, K, k_off) */
-            if (!quant_valid || quant_slot != src_s || quant_k != K || quant_koff != k_off) {
+            /* Quantize activations if not already cached for (src_s, K, k_off, src_stride) */
+            const uint32_t src_stride = slot_w[src_s] ? slot_w[src_s]
+                                      : ((k_off > 0U) ? ctx->slot_width[src_s] : K);
+            if (!quant_valid || quant_slot != src_s || quant_k != K ||
+                quant_koff != k_off || quant_stride != src_stride) {
                 const uint32_t q_rmask = RES_BIT_SLOT(src_s);
                 const uint32_t q_wmask = RES_BIT_ACTQ;
                 if ((dirty_w & (q_rmask | q_wmask)) || (dirty_r & q_wmask)) {
@@ -1240,8 +1263,6 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                     cur_pipe = ctx->pipes[PIPE_QUANT_Q8];
                     ctx->fn.CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pipe);
                 }
-                /* Row stride of src slot: for k_off > 0, use slot_width or K */
-                const uint32_t src_stride = (k_off > 0U) ? ctx->slot_width[src_s] : K;
                 struct {
                     uint32_t M, K, src_off, src_stride, k_off, act_stride;
                 } qp = {
@@ -1249,13 +1270,14 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                 };
                 ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                          0, sizeof(qp), &qp);
-                ctx->fn.CmdDispatch(ctx->cmd, K >> 6, m_tokens, 1);
+                ctx->fn.CmdDispatch(ctx->cmd, K >> 6, m_stride, 1);
                 dirty_r |= q_rmask;
                 dirty_w |= q_wmask;
-                quant_valid = 1;
-                quant_slot  = src_s;
-                quant_k     = K;
-                quant_koff  = k_off;
+                quant_valid  = 1;
+                quant_slot   = src_s;
+                quant_k      = K;
+                quant_koff   = k_off;
+                quant_stride = src_stride;
             }
 
             const uint32_t mm_rmask = RES_BIT_ACTQ | ((ins->flags & HEX2_MM_ADD_TO_DST) ? RES_BIT_SLOT(dst_s) : 0U);
@@ -1293,6 +1315,7 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
             ctx->fn.CmdDispatch(ctx->cmd, N / HEX2_TILE_ROWS, gy_mm, 1);
             dirty_r |= mm_rmask;
             dirty_w |= mm_wmask;
+            slot_w[dst_s] = N;
             if (quant_valid && quant_slot == dst_s) quant_valid = 0;
 
         } else if (ins->op == HEX2_OP_ATTENTION) {
@@ -1300,7 +1323,8 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
             if (l >= HEX2_MAX_LAYERS) return -1;
             const uint32_t sw = ctx->ext_cfg.sliding_window[l];
             const uint32_t kv_rows = ctx->layer_kv_rows[l];
-            if (sw == 0U && pos + m_tokens > kv_rows) {
+            const uint32_t use_ring = (sw > 0U && kv_rows < ctx->max_seq) ? 1U : 0U;
+            if (!use_ring && pos + m_tokens > kv_rows) {
                 fprintf(stderr, "[hex2_vk] sequence length %u exceeds max_seq %u\n",
                         pos + m_tokens, kv_rows);
                 return -1;
@@ -1325,7 +1349,7 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                 ctx->fn.CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pipe);
             }
             const uint32_t prep_flags = (ins->flags & 7U)
-                                      | ((sw > 0U) ? 8U : 0U)
+                                      | (use_ring ? 8U : 0U)
                                       | ((ctx->kv_type & 3U) << 4);
             struct {
                 uint32_t M, pos0, n_heads, n_kv, head_dim, rope_dim;
@@ -1357,8 +1381,12 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                 cur_pipe = ctx->pipes[PIPE_ATTENTION];
                 ctx->fn.CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pipe);
             }
+            const uint32_t rep = ctx->hdr.n_heads / ctx->hdr.n_kv_heads;
+            const uint32_t bq  = ((rep & 3U) == 0U) ? 4U : ((rep & 1U) == 0U) ? 2U : 1U;
             const uint32_t attn_flags = (ctx->kv_type & 3U)
-                                      | (ctx->ext_cfg.attn_gated[l] ? 4U : 0U);
+                                      | (ctx->ext_cfg.attn_gated[l] ? 4U : 0U)
+                                      | ((bq & 7U) << 3)
+                                      | (use_ring ? 64U : 0U);
             struct {
                 uint32_t M, pos0, n_heads, n_kv, head_dim;
                 uint32_t q_off, out_off;
@@ -1374,9 +1402,10 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
             };
             ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(ap), &ap);
-            ctx->fn.CmdDispatch(ctx->cmd, ctx->hdr.n_heads, m_tokens, 1);
+            ctx->fn.CmdDispatch(ctx->cmd, ctx->hdr.n_heads / bq, m_tokens, 1);
             dirty_r |= RES_BIT_SLOT(HEX2_SLOT_Q) | RES_BIT_KV;
             dirty_w |= RES_BIT_SLOT(HEX2_SLOT_OUT);
+            slot_w[HEX2_SLOT_OUT] = ctx->hdr.n_heads * ctx->hdr.head_dim;
             if (quant_valid && quant_slot == HEX2_SLOT_OUT) quant_valid = 0;
 
         } else if (ins->op == HEX2_OP_SWIGLU) {
@@ -1410,9 +1439,13 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
             };
             ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(sp), &sp);
-            ctx->fn.CmdDispatch(ctx->cmd, (m_tokens * N + 255U) / 256U, 1, 1);
+            const uint32_t swi_tot = m_tokens * N;
+            const uint32_t swi_n   = (mode != 3U && ((swi_tot | sp.src0_off | sp.src1_off | sp.dst_off) & 3U) == 0U)
+                                   ? (swi_tot >> 2) : swi_tot;
+            ctx->fn.CmdDispatch(ctx->cmd, (swi_n + 255U) / 256U, 1, 1);
             dirty_r |= rmask;
             dirty_w |= wmask;
+            slot_w[dst_s] = N;
             if (quant_valid && quant_slot == dst_s) quant_valid = 0;
 
         } else {

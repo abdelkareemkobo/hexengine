@@ -399,13 +399,14 @@ static int test_matmul_unit(uint32_t fmt, const char *name, int test_flags) {
 
     hex2_vk_ctx_t *ctx = NULL;
     if (hex2_vk_init(&ctx, &hdr, insts, 2, (const uint8_t *)bias, sizeof(bias),
-                     fd, 0, tiles_bytes, 16, HEX2_VK_KV_Q8_0) != 0) {
+                     fd, 0, tiles_bytes, 64, HEX2_VK_KV_Q8_0) != 0) {
         close(fd); free(w_f32); return -1;
     }
 
-    const uint32_t ms[2] = { 1U, 8U };
+    const uint32_t ms[7] = { 1U, 8U, 17U, 19U, 32U, 63U, 64U };
+    const int n_ms = test_flags ? 3 : 7;
     int ok = 1;
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < n_ms; ++mi) {
         const uint32_t M = ms[mi];
         float *x   = (float *)malloc((size_t)M * K * sizeof(float));
         float *pre = (float *)malloc((size_t)M * N * sizeof(float));
@@ -419,6 +420,10 @@ static int test_matmul_unit(uint32_t fmt, const char *name, int test_flags) {
         if (hex2_vk_step(ctx, x, dum, 0, M) != 0) ok = 0;
         hex2_vk_read_slot(ctx, HEX2_SLOT_OUT, got, M * N);
 
+        int nans = 0;
+        for (size_t i = 0; i < (size_t)M * N; ++i)
+            if (isnan(got[i]) || isinf(got[i])) nans++;
+
         for (uint32_t m = 0; m < M; ++m) {
             for (uint32_t r = 0; r < N; ++r) {
                 double s = 0.0;
@@ -430,13 +435,78 @@ static int test_matmul_unit(uint32_t fmt, const char *name, int test_flags) {
         }
         double cs, mx;
         compare_vec(ref, got, (size_t)M * N, &cs, &mx);
-        printf("  [UNIT] matmul_%-4s M=%u%s: cos=%.6f max_err=%.2e %s\n",
+        printf("  [UNIT] matmul_%-4s M=%2u%s: cos=%.6f max_err=%.2e nan=%d %s\n",
                name, M, test_flags ? " (ADD+BIAS+HALF)" : "                ",
-               cs, mx, (cs >= 0.9999) ? "PASS" : "FAIL");
-        if (cs < 0.9999) ok = 0;
+               cs, mx, nans, (cs >= 0.9999 && nans == 0) ? "PASS" : "FAIL");
+        if (cs < 0.9999 || nans != 0) ok = 0;
         free(x); free(pre); free(ref); free(got); free(dum);
     }
 
+    hex2_vk_free(ctx);
+    close(fd);
+    free(w_f32);
+    return ok ? 0 : -1;
+}
+
+static int test_matmul_outlier_unit(uint32_t fmt, const char *name) {
+    const uint32_t N = 64, K = 4096, M = 64;
+    uint8_t *tiles = NULL;
+    size_t tiles_bytes = 0;
+    uint32_t tb = 0;
+    float *w_f32 = (float *)malloc((size_t)N * K * sizeof(float));
+    build_synthetic_tiles(fmt, N, K, &tiles, &tiles_bytes, &tb, w_f32);
+    int fd = write_temp_file(tiles, tiles_bytes);
+    free(tiles);
+    if (fd < 0) { free(w_f32); return -1; }
+
+    hex2_header_t hdr = { .n_layers = 1, .dim = K, .ffn_dim = K, .n_heads = 4, .n_kv_heads = 2,
+                          .head_dim = 128, .max_seq = 64, .rms_eps = 1e-5f, .rope_dim = 128, .max_k = K };
+    hex2_vm_inst_t insts[2] = {
+        { .op = HEX2_OP_MATMUL, .fmt = (uint16_t)fmt,
+          .flags = (uint16_t)(HEX2_SLOT_X | (HEX2_SLOT_OUT << 4)),
+          .n = N, .k = K, .w_off = 0, .tile_bytes = tb, .aux0 = 0 },
+        { .op = HEX2_OP_HALT },
+    };
+
+    hex2_vk_ctx_t *ctx = NULL;
+    if (hex2_vk_init(&ctx, &hdr, insts, 2, NULL, 0, fd, 0, tiles_bytes, 64, HEX2_VK_KV_Q8_0) != 0) {
+        close(fd); free(w_f32); return -1;
+    }
+
+    float *x   = (float *)malloc((size_t)M * K * sizeof(float));
+    float *ref = (float *)malloc((size_t)M * N * sizeof(float));
+    float *got = (float *)malloc((size_t)M * N * sizeof(float));
+    float *dum = (float *)malloc((size_t)M * K * sizeof(float));
+    /* Post-SiLU heavy-tailed outlier activations (amax = 200) to stress accumulation range & cancellation */
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t k = 0; k < K; ++k) {
+            float v = frand();
+            float s = (v > 0.0f) ? (v * 30.0f) : (v * 2.0f);
+            if ((k & 255u) == (m & 255u)) s = ((k & 512u) ? 200.0f : -200.0f);
+            x[(size_t)m * K + k] = s;
+        }
+    }
+
+    int ok = (hex2_vk_step(ctx, x, dum, 0, M) == 0);
+    hex2_vk_read_slot(ctx, HEX2_SLOT_OUT, got, M * N);
+    int nans = 0;
+    for (size_t i = 0; i < (size_t)M * N; ++i)
+        if (isnan(got[i]) || isinf(got[i])) nans++;
+
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t r = 0; r < N; ++r) {
+            double s = 0.0;
+            for (uint32_t k = 0; k < K; ++k) s += (double)w_f32[(size_t)r * K + k] * x[(size_t)m * K + k];
+            ref[(size_t)m * N + r] = (float)s;
+        }
+    }
+    double cs, mx;
+    compare_vec(ref, got, (size_t)M * N, &cs, &mx);
+    printf("  [UNIT] matmul_%-4s M=64 K=4096 (amax=200): cos=%.6f max_err=%.2e nan=%d %s\n",
+           name, cs, mx, nans, (ok && cs >= 0.9999 && nans == 0) ? "PASS" : "FAIL");
+    if (cs < 0.9999 || nans != 0) ok = 0;
+
+    free(x); free(ref); free(got); free(dum);
     hex2_vk_free(ctx);
     close(fd);
     free(w_f32);
@@ -634,6 +704,104 @@ static int test_attention_case(const char *label, uint16_t att_flags, uint32_t k
     return (cs >= thresh) ? 0 : -1;
 }
 
+static int test_attention_swa_wrap_unit(void) {
+    /* SWA ring wraparound with M=8 and pos0 + M > kv_rows (sw=4, max_seq=128 -> kv_rows=67 < 128),
+     * plus hd=256 FP16 KV check to ensure sh_kv[16][128] has zero LDS OOB! */
+    const uint32_t n_heads = 4, n_kv = 2, hd = 256, rope_dim = 256;
+    const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
+    const uint32_t sw = 4, max_seq = 128, T = 72; /* 64 prefill + 8 wraparound across kv_rows=67 */
+
+    float sram[512];
+    memset(sram, 0, sizeof(sram));
+    for (uint32_t i = 0; i < rope_dim / 2U; ++i) {
+        sram[i] = powf(10000.0f, -2.0f * (float)i / (float)rope_dim);
+    }
+
+    hex2_header_t hdr = {
+        .n_layers = 1, .dim = q_dim, .ffn_dim = q_dim, .n_heads = n_heads, .n_kv_heads = n_kv,
+        .head_dim = hd, .max_seq = max_seq, .rms_eps = 1e-5f, .rope_dim = rope_dim,
+        .sram_rope_freq_off = 0U,
+    };
+    hex2_vm_inst_t insts[2] = {
+        { .op = HEX2_OP_ATTENTION, .layer = 0, .flags = HEX2_ATT_NEOX | HEX2_ATT_SWA,
+          .n = q_dim, .k = kv_dim, .aux0 = 0U, .aux1 = 0U },
+        { .op = HEX2_OP_HALT },
+    };
+    hex2_vk_ext_cfg_t ext = {0};
+    ext.sliding_window[0] = sw;
+
+    hex2_vk_ctx_t *ctx = NULL;
+    if (hex2_vk_init_ext(&ctx, &hdr, insts, 2, (const uint8_t *)sram, sizeof(sram),
+                         -1, 0, 0, max_seq, HEX2_VK_KV_FP16, &ext) != 0) return -1;
+
+    float *Q   = (float *)malloc((size_t)T * q_dim * sizeof(float));
+    float *K   = (float *)malloc((size_t)T * kv_dim * sizeof(float));
+    float *V   = (float *)malloc((size_t)T * kv_dim * sizeof(float));
+    float *got = (float *)malloc((size_t)8 * q_dim * sizeof(float));
+    float *ref = (float *)malloc((size_t)8 * q_dim * sizeof(float));
+    float *dum = (float *)calloc((size_t)64 * q_dim, sizeof(float));
+    for (size_t i = 0; i < (size_t)T * q_dim; ++i) Q[i] = frand();
+    for (size_t i = 0; i < (size_t)T * kv_dim; ++i) { K[i] = frand(); V[i] = frand(); }
+
+    /* Prefill pos=0..63 (M=64), then wrap around kv_rows=67 with M=8 at pos=64..71! */
+    hex2_vk_write_slot(ctx, HEX2_SLOT_Q, Q, 64 * q_dim);
+    hex2_vk_write_slot(ctx, HEX2_SLOT_K, K, 64 * kv_dim);
+    hex2_vk_write_slot(ctx, HEX2_SLOT_V, V, 64 * kv_dim);
+    if (hex2_vk_step(ctx, dum, dum, 0, 64) != 0) { hex2_vk_free(ctx); return -1; }
+
+    hex2_vk_write_slot(ctx, HEX2_SLOT_Q, Q + (size_t)64 * q_dim, 8 * q_dim);
+    hex2_vk_write_slot(ctx, HEX2_SLOT_K, K + (size_t)64 * kv_dim, 8 * kv_dim);
+    hex2_vk_write_slot(ctx, HEX2_SLOT_V, V + (size_t)64 * kv_dim, 8 * kv_dim);
+    if (hex2_vk_step(ctx, dum, dum, 64, 8) != 0) { hex2_vk_free(ctx); return -1; }
+    hex2_vk_read_slot(ctx, HEX2_SLOT_OUT, got, 8 * q_dim);
+    hex2_vk_free(ctx);
+
+    float *Qr = (float *)malloc((size_t)T * q_dim * sizeof(float));
+    float *Kr = (float *)malloc((size_t)T * kv_dim * sizeof(float));
+    memcpy(Qr, Q, (size_t)T * q_dim * sizeof(float));
+    memcpy(Kr, K, (size_t)T * kv_dim * sizeof(float));
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t h = 0; h < n_heads; ++h) ref_rope(Qr + (size_t)t * q_dim + h * hd, rope_dim, t, sram, 1);
+        for (uint32_t h = 0; h < n_kv; ++h)    ref_rope(Kr + (size_t)t * kv_dim + h * hd, rope_dim, t, sram, 1);
+    }
+
+    const uint32_t rep = n_heads / n_kv;
+    const float sc = 1.0f / sqrtf((float)hd);
+    for (uint32_t m = 0; m < 8; ++m) {
+        const uint32_t t = 64U + m;
+        const uint32_t t_end = t + 1U;
+        const uint32_t t_start = t_end - sw;
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            const uint32_t kh = h / rep;
+            const float *qh = Qr + (size_t)t * q_dim + h * hd;
+            float scores[8], mx = -1e30f;
+            for (uint32_t s = t_start; s < t_end; ++s) {
+                const float *khp = Kr + (size_t)s * kv_dim + kh * hd;
+                double d = 0.0;
+                for (uint32_t i = 0; i < hd; ++i) d += (double)qh[i] * khp[i];
+                scores[s - t_start] = (float)d * sc;
+                if (scores[s - t_start] > mx) mx = scores[s - t_start];
+            }
+            float sum = 0.0f;
+            for (uint32_t j = 0; j < sw; ++j) { scores[j] = expf(scores[j] - mx); sum += scores[j]; }
+            float *oh = ref + (size_t)m * q_dim + h * hd;
+            memset(oh, 0, hd * sizeof(float));
+            for (uint32_t j = 0; j < sw; ++j) {
+                float w = scores[j] / sum;
+                const float *vh = V + (size_t)(t_start + j) * kv_dim + kh * hd;
+                for (uint32_t i = 0; i < hd; ++i) oh[i] += w * vh[i];
+            }
+        }
+    }
+
+    double cs, mx;
+    compare_vec(ref, got, (size_t)8 * q_dim, &cs, &mx);
+    printf("  [UNIT] attn SWA wrap M=8 hd=256 FP16  : cos=%.6f max_err=%.2e %s\n",
+           cs, mx, (cs >= 0.9999) ? "PASS" : "FAIL");
+    free(Q); free(K); free(V); free(got); free(ref); free(dum); free(Qr); free(Kr);
+    return (cs >= 0.9999) ? 0 : -1;
+}
+
 /* ---------------------------------------------------------------- real model runner */
 
 static int run_model_bench(const char *path, uint32_t max_seq, uint32_t kv_type, int verify_cpu) {
@@ -795,6 +963,11 @@ int main(int argc, char **argv) {
     if (test_matmul_unit(HEX2_W4G32_Q4_K, "q4_k", 0) != 0) fail++;
     if (test_matmul_unit(HEX2_W6G16_Q6_K, "q6_k", 0) != 0) fail++;
     if (test_matmul_unit(HEX2_W8G32_Q8_0, "q8_0", 0) != 0) fail++;
+    if (test_matmul_outlier_unit(HEX2_W4G32_Q4_0, "q4_0") != 0) fail++;
+    if (test_matmul_outlier_unit(HEX2_W4G32_Q4_1, "q4_1") != 0) fail++;
+    if (test_matmul_outlier_unit(HEX2_W4G32_Q4_K, "q4_k") != 0) fail++;
+    if (test_matmul_outlier_unit(HEX2_W6G16_Q6_K, "q6_k") != 0) fail++;
+    if (test_matmul_outlier_unit(HEX2_W8G32_Q8_0, "q8_0") != 0) fail++;
     if (test_swiglu_unit() != 0) fail++;
     if (test_attention_case("Llama RoPE (Q8_0 KV)",     0, HEX2_VK_KV_Q8_0, 0, 0) != 0) fail++;
     if (test_attention_case("Llama RoPE (FP16 KV)",     0, HEX2_VK_KV_FP16, 0, 0) != 0) fail++;
@@ -803,6 +976,7 @@ int main(int argc, char **argv) {
     if (test_attention_case("NoPE (FP16 KV)",           HEX2_ATT_NO_ROPE, HEX2_VK_KV_FP16, 0, 0) != 0) fail++;
     if (test_attention_case("SWA win=4 ring (FP16 KV)", HEX2_ATT_NEOX, HEX2_VK_KV_FP16, 4, 0) != 0) fail++;
     if (test_attention_case("Gated Attn (FP16 KV)",     HEX2_ATT_NEOX, HEX2_VK_KV_FP16, 0, 1) != 0) fail++;
+    if (test_attention_swa_wrap_unit() != 0) fail++;
 
     if (fail) {
         fprintf(stderr, "\nUNIT TESTS FAILED (%d failures)\n", fail);

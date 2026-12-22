@@ -2601,9 +2601,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         E.dsp.hdr = hdr;
-        E.dsp.m_cap = HEX2_GEMV_MAX_M;
-        E.dsp.pf_cap = 0U;
-        E.dsp.pf_min = 0xFFFFFFFFU;
+        E.dsp.m_cap = HEX2_MAX_TOKENS;
+        E.dsp.pf_cap = HEX2_MAX_TOKENS;
+        E.dsp.pf_min = 1U;
         hex2_vk_info_t vki;
         hex2_vk_get_info(E.dsp.vk, &vki);
         printf("  Loaded %s in %.2fs | %uL D=%u FFN=%u H=%u/%u hd=%u V=%u", hex2_path, now_s() - t_ld,

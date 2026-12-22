@@ -47,7 +47,7 @@ done
 for fmt in q4_0 q4_1 q4_k q6_k q8_0; do
     emit_spv "matmul_${fmt}_m1"  "${SHADER_DIR}/matmul_${fmt}.comp" -DBM=1
     emit_spv "matmul_${fmt}_m8"  "${SHADER_DIR}/matmul_${fmt}.comp" -DBM=8
-    emit_spv "matmul_${fmt}_m16" "${SHADER_DIR}/matmul_${fmt}.comp" -DBM=16
+    emit_spv "matmul_${fmt}_m32" "${SHADER_DIR}/matmul_${fmt}.comp" -DBM=32
 done
 
 echo "#endif /* HEX2_VK_SHADERS_SPV_H */" >> "${OUT_HDR}"
