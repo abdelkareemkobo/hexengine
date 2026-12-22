@@ -1,0 +1,225 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Causal GQA attention with sliding window + optional gated output + Q8_0/Q4_0/FP16 KV cache.
+ * Grid: (n_heads, M, 1), local_size_x = 64 (1 Adreno subgroup).
+ * Phase 1: 64 lanes score 64 KV positions in parallel with subgroup online softmax.
+ * Phase 2: 64 lanes accumulate P * V coalesced across head_dim (<= 256). */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+layout(set = 0, binding = 5) readonly buffer GateBuf  { float gate[]; };
+layout(set = 1, binding = 0) readonly buffer KvBuf    { uint  kv[]; };
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  pos0;
+    uint  n_heads;
+    uint  n_kv;
+    uint  head_dim;
+    uint  q_off;
+    uint  out_off;
+    uint  kv_base_u32;
+    uint  kv_stride_u32;
+    uint  kv_rows;
+    uint  sliding_window; /* 0 = full causal, >0 = windowed causal */
+    uint  flags;          /* bits[1:0]: kv_type (0=Q8_0,1=Q4_0,2=FP16), bit2: gated */
+    uint  gate_off;
+    float scale;
+} pc;
+
+shared float sh_q[256];
+shared float sh_w[64];
+shared float sh_red[4];
+
+float reduce_max64(float v) {
+    float mx = subgroupMax(v);
+    if (gl_NumSubgroups == 1u) return mx;
+    if (gl_SubgroupInvocationID == 0u) sh_red[gl_SubgroupID] = mx;
+    barrier();
+    float tot = sh_red[0];
+    for (uint i = 1u; i < gl_NumSubgroups; ++i) tot = max(tot, sh_red[i]);
+    barrier();
+    return tot;
+}
+
+float reduce_sum64(float v) {
+    float s = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return s;
+    if (gl_SubgroupInvocationID == 0u) sh_red[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += sh_red[i];
+    barrier();
+    return tot;
+}
+
+float dot_qk(uint k_head_u32, uint kv_type, uint hd) {
+    float dot = 0.0;
+    if (kv_type == 2u) {
+        const uint n_pairs = hd >> 1;
+        for (uint i = 0u; i < n_pairs; ++i) {
+            vec2 kp = unpackHalf2x16(kv[k_head_u32 + i]);
+            dot += sh_q[2u * i] * kp.x + sh_q[2u * i + 1u] * kp.y;
+        }
+    } else if (kv_type == 1u) {
+        const uint n_blk = hd >> 5;
+        for (uint b = 0u; b < n_blk; ++b) {
+            const uint ob = k_head_u32 + b * 5u;
+            const float d = uintBitsToFloat(kv[ob]);
+            float bsum = 0.0;
+            const uint qb = b * 32u;
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint p = kv[ob + 1u + w];
+                const uint qi = qb + w * 8u;
+                bsum += sh_q[qi + 0u] * float(int(bitfieldExtract(p,  0, 4)) - 8);
+                bsum += sh_q[qi + 1u] * float(int(bitfieldExtract(p,  4, 4)) - 8);
+                bsum += sh_q[qi + 2u] * float(int(bitfieldExtract(p,  8, 4)) - 8);
+                bsum += sh_q[qi + 3u] * float(int(bitfieldExtract(p, 12, 4)) - 8);
+                bsum += sh_q[qi + 4u] * float(int(bitfieldExtract(p, 16, 4)) - 8);
+                bsum += sh_q[qi + 5u] * float(int(bitfieldExtract(p, 20, 4)) - 8);
+                bsum += sh_q[qi + 6u] * float(int(bitfieldExtract(p, 24, 4)) - 8);
+                bsum += sh_q[qi + 7u] * float(int(bitfieldExtract(p, 28, 4)) - 8);
+            }
+            dot += d * bsum;
+        }
+    } else {
+        const uint n_blk = hd >> 5;
+        for (uint b = 0u; b < n_blk; ++b) {
+            const uint ob = k_head_u32 + b * 9u;
+            const float d = uintBitsToFloat(kv[ob]);
+            float bsum = 0.0;
+            const uint qb = b * 32u;
+            for (uint w = 0u; w < 8u; ++w) {
+                const int p = int(kv[ob + 1u + w]);
+                const uint qi = qb + w * 4u;
+                bsum += sh_q[qi + 0u] * float(bitfieldExtract(p,  0, 8));
+                bsum += sh_q[qi + 1u] * float(bitfieldExtract(p,  8, 8));
+                bsum += sh_q[qi + 2u] * float(bitfieldExtract(p, 16, 8));
+                bsum += sh_q[qi + 3u] * float(bitfieldExtract(p, 24, 8));
+            }
+            dot += d * bsum;
+        }
+    }
+    return dot;
+}
+
+float load_v_elem(uint v_head_u32, uint kv_type, uint d) {
+    if (kv_type == 2u) {
+        vec2 vp = unpackHalf2x16(kv[v_head_u32 + (d >> 1)]);
+        return ((d & 1u) == 0u) ? vp.x : vp.y;
+    } else if (kv_type == 1u) {
+        const uint b  = d >> 5;
+        const uint inb = d & 31u;
+        const uint ob = v_head_u32 + b * 5u;
+        const float sc = uintBitsToFloat(kv[ob]);
+        const uint p  = kv[ob + 1u + (inb >> 3)];
+        const int  q  = int(bitfieldExtract(p, int((inb & 7u) * 4u), 4)) - 8;
+        return sc * float(q);
+    } else {
+        const uint b  = d >> 5;
+        const uint inb = d & 31u;
+        const uint ob = v_head_u32 + b * 9u;
+        const float sc = uintBitsToFloat(kv[ob]);
+        const int  p  = int(kv[ob + 1u + (inb >> 2)]);
+        const int  q  = bitfieldExtract(p, int((inb & 3u) * 8u), 8);
+        return sc * float(q);
+    }
+}
+
+void main() {
+    const uint h   = gl_WorkGroupID.x;
+    const uint m   = gl_WorkGroupID.y;
+    const uint lid = gl_LocalInvocationID.x;
+    if (m >= pc.M || h >= pc.n_heads) return;
+
+    const uint hd      = pc.head_dim;
+    const uint q_dim   = pc.n_heads * hd;
+    const uint rep     = pc.n_heads / pc.n_kv;
+    const uint kh      = h / rep;
+    const uint kv_type = pc.flags & 3u;
+    const bool gated   = (pc.flags & 4u) != 0u;
+    const uint head_u32 = (kv_type == 2u) ? (hd >> 1)
+                        : (kv_type == 1u) ? ((hd >> 5) * 5u)
+                                          : ((hd >> 5) * 9u);
+
+    const uint q_base = pc.q_off + m * q_dim + h * hd;
+    for (uint d = lid; d < hd; d += 64u) {
+        sh_q[d] = slots[q_base + d];
+    }
+    barrier();
+
+    const uint q_pos   = pc.pos0 + m;
+    const uint t_end   = q_pos + 1u;
+    const uint t_start = (pc.sliding_window > 0u && t_end > pc.sliding_window)
+                       ? (t_end - pc.sliding_window) : 0u;
+    const bool use_ring = (pc.sliding_window > 0u);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    float run_max = -1e30;
+    float run_sum = 0.0;
+
+    for (uint t0 = t_start; t0 < t_end; t0 += 64u) {
+        const uint t = t0 + lid;
+        float s = -1e30;
+        if (t < t_end) {
+            const uint slot = use_ring ? (t % pc.kv_rows) : t;
+            const uint k_head = pc.kv_base_u32 + slot * pc.kv_stride_u32 + kh * head_u32;
+            s = dot_qk(k_head, kv_type, hd) * pc.scale;
+        }
+        const float tile_max = reduce_max64(s);
+        const float new_max  = (t0 == t_start) ? tile_max : max(run_max, tile_max);
+        const float alpha    = (t0 == t_start) ? 0.0      : exp(run_max - new_max);
+        const float w        = (t < t_end) ? exp(s - new_max) : 0.0;
+        const float tile_sum = reduce_sum64(w);
+
+        run_sum = run_sum * alpha + tile_sum;
+        run_max = new_max;
+        sh_w[lid] = w;
+        barrier();
+
+        acc0 *= alpha;
+        acc1 *= alpha;
+        acc2 *= alpha;
+        acc3 *= alpha;
+
+        const uint cnt = min(64u, t_end - t0);
+        for (uint j = 0u; j < cnt; ++j) {
+            const float wj   = sh_w[j];
+            const uint  slot = use_ring ? ((t0 + j) % pc.kv_rows) : (t0 + j);
+            const uint  vh   = pc.kv_base_u32 + (pc.kv_rows + slot) * pc.kv_stride_u32 + kh * head_u32;
+            if (lid < hd)         acc0 += wj * load_v_elem(vh, kv_type, lid);
+            if (lid + 64u < hd)   acc1 += wj * load_v_elem(vh, kv_type, lid + 64u);
+            if (lid + 128u < hd)  acc2 += wj * load_v_elem(vh, kv_type, lid + 128u);
+            if (lid + 192u < hd)  acc3 += wj * load_v_elem(vh, kv_type, lid + 192u);
+        }
+        barrier();
+    }
+
+    const float inv_sum = (run_sum > 0.0) ? (1.0 / run_sum) : 0.0;
+    const uint out_base = pc.out_off + m * q_dim + h * hd;
+    const uint g_base   = pc.gate_off + m * q_dim + h * hd;
+    if (lid < hd) {
+        float y = acc0 * inv_sum;
+        if (gated) y *= 1.0 / (1.0 + exp(-gate[g_base + lid]));
+        slots[out_base + lid] = y;
+    }
+    if (lid + 64u < hd) {
+        float y = acc1 * inv_sum;
+        if (gated) y *= 1.0 / (1.0 + exp(-gate[g_base + lid + 64u]));
+        slots[out_base + lid + 64u] = y;
+    }
+    if (lid + 128u < hd) {
+        float y = acc2 * inv_sum;
+        if (gated) y *= 1.0 / (1.0 + exp(-gate[g_base + lid + 128u]));
+        slots[out_base + lid + 128u] = y;
+    }
+    if (lid + 192u < hd) {
+        float y = acc3 * inv_sum;
+        if (gated) y *= 1.0 / (1.0 + exp(-gate[g_base + lid + 192u]));
+        slots[out_base + lid + 192u] = y;
+    }
+}

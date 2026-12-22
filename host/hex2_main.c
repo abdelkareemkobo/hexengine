@@ -49,6 +49,7 @@
 #include "hex2_sampler.h"
 #include "hex2_spec.h"
 #include "hex2_thermal.h"
+#include "hex2_vk.h"
 
 #include <limits.h>
 
@@ -130,7 +131,15 @@ typedef struct {
     float *residual, *logits;
     int32_t *c;          /* [2][V64] */
     float a_scale[2];
+    float output_mult;   /* pre-softcap logit multiplier (default 1.0f) */
+    float softcap;       /* > 0.0f: cap * tanhf(logit / cap) */
 } lm_head_t;
+
+static inline float lm_postprocess_logit(const lm_head_t *lm, float z) {
+    if (lm->output_mult != 1.0f) z *= lm->output_mult;
+    if (lm->softcap > 0.0f) z = lm->softcap * tanhf(z / lm->softcap);
+    return z;
+}
 
 static float quant_i8(const float *x, uint32_t n, int8_t *q) {
     float amax = 0.0f;
@@ -183,12 +192,17 @@ static inline float lm_logit(const lm_head_t *lm, uint32_t v) {
         c0 = lm->c[2U * lm->V64 + 2U * (v - lm->V64)];
         c1 = lm->c[2U * lm->V64 + 2U * (v - lm->V64) + 1U];
     }
-    return lm->s8[v] * (lm->a_scale[0] * (float)c0 + lm->a_scale[1] * (float)c1) + (lm->bias ? lm->bias[v] : 0.0f);
+    const float raw = lm->s8[v] * (lm->a_scale[0] * (float)c0 + lm->a_scale[1] * (float)c1) + (lm->bias ? lm->bias[v] : 0.0f);
+    return lm_postprocess_logit(lm, raw);
 }
 
 static int lm_argmax(lm_head_t *lm, int mode, float *best_val) {
-    if (mode == 3)
-        return hex2_lmsk_argmax(lm->sk, lm->h, lm->a_raw, lm->a_scale, lm->threads, best_val);
+    if (mode == 3) {
+        float bv = 0.0f;
+        const int tok = hex2_lmsk_argmax(lm->sk, lm->h, lm->a_raw, lm->a_scale, lm->threads, &bv);
+        if (best_val) *best_val = lm_postprocess_logit(lm, bv);
+        return tok;
+    }
     lm_full(lm);
     int bi = 0;
     float bv = -INFINITY;
@@ -207,6 +221,10 @@ static int lm_sample(lm_head_t *lm, hex2_sampler_t *s, int full, float *logit) {
     if (!lm->verify && !full) {
         hex2_logit_pair_t pairs[SKETCH_TOP_K];
         int n = hex2_lmsk_topk_logits(lm->sk, lm->h, lm->a_raw, lm->a_scale, lm->threads, pairs, SKETCH_TOP_K);
+        if (lm->output_mult != 1.0f || lm->softcap > 0.0f) {
+            for (int i = 0; i < n; ++i)
+                pairs[i].logit = lm_postprocess_logit(lm, pairs[i].logit);
+        }
         int tok = hex2_sampler_sample(s, pairs, NULL, n);
         for (int i = 0; i < n; ++i) {
             if (pairs[i].id == tok) { *logit = pairs[i].logit; return tok; }
@@ -278,10 +296,15 @@ typedef struct {
     int serve_started;
     int serve_rc;
     hex2_cs_t *cs;              /* CPU co-streaming (NULL: NPU only) */
+    hex2_vk_ctx_t *vk;          /* Adreno Vulkan dp4acc backend (NULL: CDSP) */
+    float *vk_in;               /* [HEX2_MAX_TOKENS x dim] host input staging */
+    float *vk_out;              /* [HEX2_MAX_TOKENS x dim] host output staging */
+    int vk_fd;                  /* open .hex2 fd for Vulkan weight loading */
+    double last_vk_ms;          /* last GPU timestamp ms */
 } dsp_t;
 
 static hex2_step_desc_t *step_desc(dsp_t *d) { return (hex2_step_desc_t *)(d->work + HEX2_WORK_STEP_OFF); }
-static float *out_hidden(dsp_t *d) { return (float *)(d->work + HEX2_WORK_OUT_OFF); }
+static float *out_hidden(dsp_t *d) { return d->vk ? d->vk_out : (float *)(d->work + HEX2_WORK_OUT_OFF); }
 
 /* The DSP's DMA reads and writes memory directly (cache bypass): clean what the CPU wrote before the
  * DSP reads it, invalidate what the DSP wrote before the CPU reads it (64-byte lines, aligned ranges). */
@@ -337,6 +360,25 @@ static int serve_stop(dsp_t *d) {
 /* One CDSP step over tokens toks[0..m) at positions pos0.. ; *qt = DSP step time (QTimer ticks).
  * Steps with m >= pf_min run on the HMX prefill path. */
 static int dsp_step(dsp_t *d, const int *toks, uint32_t m, uint32_t pos0, uint32_t flags, uint32_t dump_pc, uint64 *qt) {
+    if (d->vk) {
+        if (m == 0U || m > d->m_cap) {
+            fprintf(stderr, "step of %u tokens exceeds the GPU's cap (%u)\n", m, d->m_cap);
+            return -1;
+        }
+        const uint32_t dim = d->hdr->dim;
+        for (uint32_t r = 0; r < m; ++r) {
+            const __fp16 *e = d->emb + (size_t)toks[r] * dim;
+            float *dst = d->vk_in + (size_t)r * dim;
+            for (uint32_t i = 0; i < dim; ++i) dst[i] = (float)e[i];
+        }
+        const int rc = hex2_vk_step(d->vk, d->vk_in, d->vk_out, pos0, m);
+        if (rc != 0) return rc;
+        hex2_vk_info_t vki;
+        hex2_vk_get_info(d->vk, &vki);
+        d->last_vk_ms = vki.last_gpu_ms;
+        if (qt) *qt = (uint64)(vki.last_gpu_ms * 1e-3 * QTIMER_HZ + 0.5);
+        return 0;
+    }
     if (!__atomic_load_n(&d->serve_alive, __ATOMIC_ACQUIRE) && serve_start(d) != 0) return -1;
     if (d->pf_cap && m >= d->pf_min) flags |= HEX2_STEP_PREFILL;
     if (m > ((flags & HEX2_STEP_PREFILL) ? d->pf_cap : d->m_cap)) {
@@ -1220,11 +1262,11 @@ static int run_ppl(dsp_t *d, lm_head_t *lm, const char *path, int ctx, int max_c
     printf("  Top-1 next-token accuracy (INT8 head): %.2f%%\n", 100.0 * (double)top1_hit / (double)cnt);
     if (lm->mode != 0)
         printf("  Fast LM-head argmax == exact INT8 argmax: %ld / %ld\n", lm_agree, cnt);
-    printf("  DSP step: %.2f ms/step over %ld steps (%.1f s wall)\n", dsp_ms / (double)steps, steps, now_s() - t0);
+    printf("  %s step: %.2f ms/step over %ld steps (%.1f s wall)\n", d->vk ? "GPU" : "DSP", dsp_ms / (double)steps, steps, now_s() - t0);
     if (pf_steps)
         printf("  Prefill: %ld steps, %.1f ms per %d-token half chunk (%.0f tok/s)\n", pf_steps, pf_ms / n_chunk, first,
                (double)first * n_chunk / (pf_ms * 1e-3));
-    print_phases(step_desc(d), "last step");
+    if (!d->vk) print_phases(step_desc(d), "last step");
     free(ids);
     return 0;
 }
@@ -1236,15 +1278,16 @@ static int run_bench_pp(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
     const int reps = r_env ? atoi(r_env) : 5;
     const uint32_t dim = d->hdr->dim;
     printf("\nBench pp%d: %d reps (+1 warm-up), steps of M<=%u (%s)\n", n, reps, d->pf_cap ? d->pf_cap : d->m_cap,
-           d->pf_cap ? "HMX prefill" : "GEMV");
+           d->vk ? "GPU Vulkan dp4acc" : d->pf_cap ? "HMX prefill" : "GEMV");
     double sum = 0.0, sum2 = 0.0;
     hex2_step_desc_t last;
+    memset(&last, 0, sizeof(last));
     for (int r = -1; r < reps; ++r) {
         (void)hex2_thermal_surf_check(&d->thermal, NULL, NULL);
         uint32_t last_m = 0, ns = 0;
         const double t0 = now_s();
         if (dsp_prefill(d, ids, (uint32_t)n, 0U, &last_m, &ns) != 0) { fprintf(stderr, "bench: prefill failed\n"); return 1; }
-        last = *step_desc(d);
+        if (!d->vk) last = *step_desc(d);
         lm_prepare(lm, out_hidden(d) + (size_t)(last_m - 1U) * dim);
         const int tok = lm_argmax(lm, lm->mode, NULL);
         const double dt = now_s() - t0;
@@ -1258,7 +1301,7 @@ static int run_bench_pp(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
     printf("pp%d: %.1f +/- %.1f tok/s\n", n, mean, sd);
     (void)hex2_thermal_poll(&d->thermal);
     printf("  temps after: CPU %d C, NPU %d C, GPU %d C\n", d->thermal.cpu_c, d->thermal.npu_c, d->thermal.gpu_c);
-    print_phases(&last, "last");
+    if (!d->vk) print_phases(&last, "last");
     return 0;
 }
 
@@ -1374,6 +1417,7 @@ typedef struct {
     void *kv[HEX2_MAX_ARENAS];
     uint32_t weights_mapped, kv_mapped;
     int opened, inited, work_mapped;
+    int use_gpu;
 } engine_t;
 
 /* Whole layers only. Workspace descriptors are published with the weight table. */
@@ -1410,6 +1454,13 @@ static int map_kv(engine_t *e, const hex2_header_t *h) {
 /* Tear down in dependency order; if the DSP never left serve(), keep its mappings (leak) */
 static void engine_close(engine_t *e) {
     hex2_thermal_close(&e->dsp.thermal);
+    if (e->use_gpu) {
+        if (e->dsp.vk) { hex2_vk_free(e->dsp.vk); e->dsp.vk = NULL; }
+        free(e->dsp.vk_in);  e->dsp.vk_in = NULL;
+        free(e->dsp.vk_out); e->dsp.vk_out = NULL;
+        if (e->dsp.vk_fd >= 0) { close(e->dsp.vk_fd); e->dsp.vk_fd = -1; }
+        return;
+    }
     if (e->dsp.cs) hex2_cs_destroy(e->dsp.cs);
     e->dsp.cs = NULL;
     if (serve_stop(&e->dsp) != 0) return;
@@ -1469,10 +1520,11 @@ static int parse_int(const char *s, int *out) {
 }
 
 static int parse_options(int argc, char **argv, request_t *r, int *server, uint32_t *ctx_len, uint32_t *kv_fmt,
-                         const char **asr_wav, const char **asr_lang, int *ctx_explicit) {
+                         const char **asr_wav, const char **asr_lang, int *ctx_explicit, int *use_gpu) {
     hex2_sampler_params_t *p = &r->params;
     const char *context = getenv("HEX2_CTX");
     const char *kv_type = getenv("HEX2_KV_TYPE");
+    const char *backend = getenv("HEX2_BACKEND");
     const char *spec_env = getenv("HEX2_SPEC");
     const char *speck_env = getenv("HEX2_SPEC_K");
     if (ctx_explicit) *ctx_explicit = (context != NULL);
@@ -1494,6 +1546,8 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
             if (ctx_explicit) *ctx_explicit = 1;
         } else if (!strcmp(key, "--kv-type")) {
             kv_type = s;
+        } else if (!strcmp(key, "--backend")) {
+            backend = s;
         } else if (!strcmp(key, "--spec")) {
             spec_env = s;
         } else if (!strcmp(key, "--spec-k")) {
@@ -1536,6 +1590,16 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
     } else {
         fprintf(stderr, "Invalid KV type: %s (expected q8 or q4)\n", kv_type);
         return -1;
+    }
+    if (use_gpu) {
+        if (!backend || !*backend || !strcmp(backend, "npu")) {
+            *use_gpu = 0;
+        } else if (!strcmp(backend, "gpu")) {
+            *use_gpu = 1;
+        } else {
+            fprintf(stderr, "Invalid backend: %s (expected npu or gpu)\n", backend);
+            return -1;
+        }
     }
     if (spec_env && hex2_spec_parse_mode(spec_env, &r->spec_mode) != 0) {
         fprintf(stderr, "Invalid spec mode: %s (expected none or suffix)\n", spec_env);
@@ -1946,8 +2010,10 @@ static int spec_cb_forward(void *vctx, const int *toks, int m, int pos0) {
     *c->dsp_ema_ms = *c->dsp_ema_ms == 0.0 ? tr_ms : 0.8 * (*c->dsp_ema_ms) + 0.2 * tr_ms;
     *c->rpc_tot_ms += tr_ms;
     *c->dsp_tot_ms += (double)qt * 1e3 / QTIMER_HZ;
-    *c->sync_wait_ms += step_desc(c->dsp)->t_sync_wait * 1e3 / QTIMER_HZ;
-    *c->sync_job_ms += step_desc(c->dsp)->t_sync_job * 1e3 / QTIMER_HZ;
+    if (!c->dsp->vk) {
+        *c->sync_wait_ms += step_desc(c->dsp)->t_sync_wait * 1e3 / QTIMER_HZ;
+        *c->sync_job_ms += step_desc(c->dsp)->t_sync_job * 1e3 / QTIMER_HZ;
+    }
     return 0;
 }
 
@@ -1978,6 +2044,10 @@ static int spec_cb_eval_logits(void *vctx, int row, const hex2_logit_pair_t **ca
     const double ts1 = now_s();
     if (!lm->verify && !c->full) {
         const int n = hex2_lmsk_topk_logits(lm->sk, lm->h, lm->a_raw, lm->a_scale, lm->threads, c->pairs, SKETCH_TOP_K);
+        if (lm->output_mult != 1.0f || lm->softcap > 0.0f) {
+            for (int i = 0; i < n; ++i)
+                c->pairs[i].logit = lm_postprocess_logit(lm, c->pairs[i].logit);
+        }
         const double end = now_s();
         *c->sme_tot_ms += (end - ts0) * 1e3;
         *c->sme_core_ms += (end - ts1) * 1e3;
@@ -2017,7 +2087,7 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
     int *history = NULL;
     hex2_drafter_t *drafter = NULL;
     hex2_spec_stats_t spec_stats = {0};
-    if (reply && r->max_tokens) {
+    if ((reply || !gguf) && r->max_tokens) {
         const uint32_t room = hdr->max_seq - n_prompt;
         const uint32_t count = (uint32_t)r->max_tokens < room ? (uint32_t)r->max_tokens : room;
         tokens = malloc((size_t)count * sizeof(int));
@@ -2051,7 +2121,9 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
     }
     cur_pos = n_prompt;
     const double prefill_ms = (now_s() - tp0) * 1e3;
-    const hex2_step_desc_t pf_desc = *step_desc(dsp);
+    hex2_step_desc_t pf_desc;
+    memset(&pf_desc, 0, sizeof(pf_desc));
+    if (!dsp->vk) pf_desc = *step_desc(dsp);
     const char *pw_env = getenv("HEX2_PREWAKE_US");
     const double prewake_margin_us = pw_env ? atof(pw_env) : 0.0;
     double dsp_tot_ms = 0.0, rpc_tot_ms = 0.0, sme_tot_ms = 0.0, sme_core_ms = 0.0;
@@ -2072,13 +2144,13 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
                 if (tok == r->stop[i]) { reason = "stop"; goto gen_finish; }
             hex2_sampler_accept(&sampler, tok);
             history[hist_len++] = tok;
+            if (tokens) tokens[generated] = tok;
             if (reply) {
-                tokens[generated] = tok;
                 if (r->stream) {
                     fprintf(reply, "{\"id\":%d,\"type\":\"token\",\"token_id\":%d,\"logit\":%.9g}\n", r->id, tok, logit);
                     fflush(reply);
                 }
-            } else if ((uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
+            } else if (gguf && (uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
             if (++generated == r->max_tokens) goto gen_finish;
             if ((uint32_t)cur_pos + 1 >= hdr->max_seq) { reason = "max_seq"; goto gen_finish; }
         }
@@ -2117,13 +2189,13 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
                 const int tok = sout.tokens[j];
                 const float logit = sout.logits[j];
                 if (hist_len < (int)hdr->max_seq) history[hist_len++] = tok;
+                if (tokens) tokens[generated] = tok;
                 if (reply) {
-                    tokens[generated] = tok;
                     if (r->stream) {
                         fprintf(reply, "{\"id\":%d,\"type\":\"token\",\"token_id\":%d,\"logit\":%.9g}\n", r->id, tok, logit);
                         fflush(reply);
                     }
-                } else if ((uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
+                } else if (gguf && (uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
                 ++generated;
             }
             cur_pos = sout.new_pos;
@@ -2150,13 +2222,13 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
             if (tok == r->stop[i]) { stop = 1; break; }
         if (stop) { reason = "stop"; break; }
         hex2_sampler_accept(&sampler, tok);
+        if (tokens) tokens[generated] = tok;
         if (reply) {
-            tokens[generated] = tok;
             if (r->stream) {
                 fprintf(reply, "{\"id\":%d,\"type\":\"token\",\"token_id\":%d,\"logit\":%.9g}\n", r->id, tok, logit);
                 fflush(reply);
             }
-        } else if ((uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
+        } else if (gguf && (uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
         if (++generated == r->max_tokens) break;
         if ((uint32_t)cur_pos + 1 >= hdr->max_seq) { reason = "max_seq"; break; }
 
@@ -2175,13 +2247,21 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
         dsp_ema_ms = dsp_ema_ms == 0.0 ? tr_ms : 0.8 * dsp_ema_ms + 0.2 * tr_ms;
         rpc_tot_ms += tr_ms;
         dsp_tot_ms += (double)qt * 1e3 / QTIMER_HZ;
-        sync_wait_ms += step_desc(dsp)->t_sync_wait * 1e3 / QTIMER_HZ;
-        sync_job_ms += step_desc(dsp)->t_sync_job * 1e3 / QTIMER_HZ;
+        if (!dsp->vk) {
+            sync_wait_ms += step_desc(dsp)->t_sync_wait * 1e3 / QTIMER_HZ;
+            sync_job_ms += step_desc(dsp)->t_sync_job * 1e3 / QTIMER_HZ;
+        }
         ++cur_pos;
         h = out_hidden(dsp);
     }
 
 gen_finish:
+    if (!reply && !gguf && tokens) {
+        printf("Tokens:");
+        for (int i = 0; i < generated; ++i) printf(" %d", tokens[i]);
+        printf("\n");
+        fflush(stdout);
+    }
     if (reply) {
         double dt = now_s() - start;
         fprintf(reply, "{\"id\":%d,\"type\":\"done\",\"finish_reason\":\"%s\",\"prompt_tokens\":%d,"
@@ -2208,19 +2288,30 @@ gen_finish:
         const double avg_sme = sme_tot_ms / (gen_cnt > 0 ? gen_cnt : 1);
         const double avg_tot = (rpc_tot_ms + sme_tot_ms) / (gen_cnt > 0 ? gen_cnt : 1);
         printf("\n\n=== HexEngine v2 telemetry (%d tokens generated) ===\n", gen_cnt);
-        printf("  Prefill (%d toks, %u steps, M<=%u) : %.2f ms (%.1f tok/s)\n", n_prompt, pf_steps,
-               dsp->pf_cap ? dsp->pf_cap : dsp->m_cap, prefill_ms, n_prompt / (prefill_ms * 1e-3));
-        print_phases(&pf_desc, "prefill last");
-        printf("  Decode layers          : %.2f ms DSP step (%.2f ms host wall: post -> done)\n", avg_dsp, avg_rpc);
-        print_phases(step_desc(dsp), "last token");
-        if (dsp->cs) {
-            double cw = 0.0, ck = 0.0;
-            hex2_cs_stats(dsp->cs, &cw, &ck);
-            const uint32_t ns = step_desc(dsp)->n_sync;
-            printf("  Co-stream syncs        : %u per token | DSP waits for CPU partials %.3f ms/tok, DSP export+add jobs %.3f ms/tok "
-                   "(%.2f us/sync) | CPU waits for exports %.3f ms/tok, CPU FFN share %.3f ms/tok (%.1f us/layer)\n",
-                   ns, sync_wait_ms / step_cnt, sync_job_ms / step_cnt, ns ? sync_job_ms / step_cnt / ns * 1e3 : 0.0,
-                   cw, ck, ns ? ck / (ns / 2U) * 1e3 : 0.0);
+        if (dsp->vk) {
+            hex2_vk_info_t vki;
+            hex2_vk_get_info(dsp->vk, &vki);
+            printf("  Backend                : Adreno X2-90 Vulkan dp4acc (%s, %u weight chunks, %.1f MiB)\n",
+                   vki.device_name, vki.n_weight_chunks, vki.total_weight_bytes / 1048576.0);
+            printf("  Prefill (%d toks, %u steps, M<=%u) : %.2f ms (%.1f tok/s)\n", n_prompt, pf_steps,
+                   dsp->m_cap, prefill_ms, n_prompt / (prefill_ms * 1e-3));
+            printf("  Decode layers          : %.2f ms GPU step (%.2f ms host wall: submit -> fence)\n",
+                   avg_dsp, avg_rpc);
+        } else {
+            printf("  Prefill (%d toks, %u steps, M<=%u) : %.2f ms (%.1f tok/s)\n", n_prompt, pf_steps,
+                   dsp->pf_cap ? dsp->pf_cap : dsp->m_cap, prefill_ms, n_prompt / (prefill_ms * 1e-3));
+            print_phases(&pf_desc, "prefill last");
+            printf("  Decode layers          : %.2f ms DSP step (%.2f ms host wall: post -> done)\n", avg_dsp, avg_rpc);
+            print_phases(step_desc(dsp), "last token");
+            if (dsp->cs) {
+                double cw = 0.0, ck = 0.0;
+                hex2_cs_stats(dsp->cs, &cw, &ck);
+                const uint32_t ns = step_desc(dsp)->n_sync;
+                printf("  Co-stream syncs        : %u per token | DSP waits for CPU partials %.3f ms/tok, DSP export+add jobs %.3f ms/tok "
+                       "(%.2f us/sync) | CPU waits for exports %.3f ms/tok, CPU FFN share %.3f ms/tok (%.1f us/layer)\n",
+                       ns, sync_wait_ms / step_cnt, sync_job_ms / step_cnt, ns ? sync_job_ms / step_cnt / ns * 1e3 : 0.0,
+                       cw, ck, ns ? ck / (ns / 2U) * 1e3 : 0.0);
+            }
         }
         printf("  Decode LM head         : %.2f ms (V=%u; core=%.2f ms, %d thr, prewake=%.0f us)\n",
                avg_sme, lm->V, sme_core_ms / (gen_cnt > 0 ? gen_cnt : 1), lm->threads, prewake_margin_us);
@@ -2363,12 +2454,12 @@ static int run_asr(dsp_t *dsp, lm_head_t *lm, const hex2_gguf_t *gguf, const cha
 int main(int argc, char **argv) {
     request_t req = { .params = HEX2_SAMPLER_DEFAULTS, .spec_mode = HEX2_SPEC_NONE, .spec_k = HEX2_SPEC_DEFAULT_K,
                       .max_tokens = -1, .stream = 1 };
-    int server = 0, ctx_explicit = 0;
+    int server = 0, ctx_explicit = 0, use_gpu = 0;
     uint32_t ctx_len, kv_fmt;
     const char *asr_wav = NULL, *asr_lang = "en";
-    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt, &asr_wav, &asr_lang, &ctx_explicit)) {
-        fprintf(stderr, "Usage: %s <model.hex2> <model.gguf> [n_gen] [--ctx N] [--kv-type q8|q4] [--stdio-server] [--max-tokens N]\n"
-                        "       [--spec none|suffix] [--spec-k N] [--asr <file.wav>] [--lang <code>]\n"
+    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt, &asr_wav, &asr_lang, &ctx_explicit, &use_gpu)) {
+        fprintf(stderr, "Usage: %s <model.hex2> <model.gguf|none> [n_gen] [--backend npu|gpu] [--ctx N] [--kv-type q8|q4]\n"
+                        "       [--stdio-server] [--max-tokens N] [--spec none|suffix] [--spec-k N] [--asr <file.wav>] [--lang <code>]\n"
                         "       [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
                         "Set HEX2_PROMPT_IDS=<ids.txt> or HEX2_PPL=<ids.txt> outside server/--asr mode.\n", argv[0]);
         return 1;
@@ -2394,18 +2485,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("=== HexEngine v2 (CDSP layer VM + CPU co-streaming + 18C SME LM head) ===\n");
-    rpcmem_init();
-    struct remote_rpc_control_unsigned_module umod = { .domain = CDSP_DOMAIN_ID, .enable = 1 };
-    (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &umod, sizeof(umod));
+    if (use_gpu) {
+        printf("=== HexEngine v2 (Adreno X2-90 Vulkan dp4acc + 18C SME LM head) ===\n");
+    } else {
+        printf("=== HexEngine v2 (CDSP layer VM + CPU co-streaming + 18C SME LM head) ===\n");
+        rpcmem_init();
+        struct remote_rpc_control_unsigned_module umod = { .domain = CDSP_DOMAIN_ID, .enable = 1 };
+        (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &umod, sizeof(umod));
+    }
 
     double t_ld = now_s();
     const int hfd = open(hex2_path, O_RDONLY);
     struct stat stt;
-    if (hfd < 0 || fstat(hfd, &stt) != 0) { perror("open hex2"); return 1; }
+    if (hfd < 0 || fstat(hfd, &stt) != 0) { perror("open hex2"); if (hfd >= 0) close(hfd); return 1; }
     const uint8_t *file = (const uint8_t *)mmap(NULL, (size_t)stt.st_size, PROT_READ, MAP_PRIVATE, hfd, 0);
-    close(hfd);
-    if (file == MAP_FAILED) { perror("mmap hex2"); return 1; }
+    if (!use_gpu) close(hfd);
+    if (file == MAP_FAILED) { perror("mmap hex2"); if (use_gpu) close(hfd); return 1; }
     const hex2_header_t *hdr = (const hex2_header_t *)file;
     if ((uint64_t)stt.st_size < sizeof(*hdr) || hdr->magic != HEX2_MAGIC || hdr->version != HEX2_VERSION ||
         hdr->vocab_off + hdr->vocab_bytes > (uint64_t)stt.st_size ||
@@ -2429,157 +2524,241 @@ int main(int argc, char **argv) {
     hdr = &runtime;
     const uint32_t dim = hdr->dim, ffn = hdr->ffn_dim, V = hdr->vocab_size;
 
-    /* The host keeps SEG_VOCAB (LM head + embeddings) in huge-page backed memory */
+    /* The host keeps SEG_VOCAB (LM head + scales, plus embeddings for small models) in huge-page backed memory.
+     * For large vocab segments (> 1 GiB), zero-copy mmap the FP16 embeddings directly from the .hex2 file. */
     const size_t huge = 2U * 1024U * 1024U;
-    const size_t vb = ((size_t)hdr->vocab_bytes + huge - 1U) & ~(huge - 1U);
+    const int vocab_mmap_emb = (!is_asr && hdr->vocab_bytes > 1024ULL * 1024U * 1024U &&
+                                hdr->vocab_emb_off > 0ULL && hdr->vocab_emb_off <= hdr->vocab_bytes &&
+                                (uint64_t)hdr->vocab_scales_off + (uint64_t)hdr->vocab_rows * sizeof(float) <= hdr->vocab_emb_off);
+    const size_t vocab_copy_bytes = vocab_mmap_emb ? (size_t)hdr->vocab_emb_off : (size_t)hdr->vocab_bytes;
+    const size_t vb = (vocab_copy_bytes + huge - 1U) & ~(huge - 1U);
     uint8_t *seg_vocab = (uint8_t *)aligned_alloc(huge, vb);
-    if (!seg_vocab) { fprintf(stderr, "vocab alloc failed\n"); return 1; }
+    if (!seg_vocab) { fprintf(stderr, "vocab alloc failed\n"); if (use_gpu) close(hfd); return 1; }
     (void)madvise(seg_vocab, vb, MADV_HUGEPAGE);
-    memcpy(seg_vocab, file + hdr->vocab_off, (size_t)hdr->vocab_bytes);
+    memcpy(seg_vocab, file + hdr->vocab_off, vocab_copy_bytes);
 
+    const int skip_gguf = use_gpu && (!strcmp(gguf_path, "none") || !strcmp(gguf_path, "-"));
     hex2_gguf_t gguf;
-    char gerr[256];
-    if (hex2_gguf_open(gguf_path, &gguf, gerr, sizeof(gerr)) != 0) { fprintf(stderr, "cannot read GGUF: %s\n", gerr); return 1; }
+    memset(&gguf, 0, sizeof(gguf));
+    int has_gguf = 0;
+    if (!skip_gguf) {
+        char gerr[256];
+        if (hex2_gguf_open(gguf_path, &gguf, gerr, sizeof(gerr)) != 0) {
+            fprintf(stderr, "cannot read GGUF: %s\n", gerr);
+            if (use_gpu) close(hfd);
+            return 1;
+        }
+        has_gguf = 1;
+    }
 
-    /* CPU co-streaming split (dense models), MoE Regime 1/2, or ASR */
     const int is_moe = ((hdr->runtime_flags & HEX2_HDR_MOE) != 0U && hdr->ext_off != 0U);
-    const int no_split = is_moe || is_asr;
-    const char *frac_env = getenv("HEX2_CPU_FRAC");
-    const double frac = no_split ? 0.0 : (frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT);
-    long r_l = no_split ? 0L : (lround(frac * (double)ffn / 256.0) * 256L);
-    if (r_l < 0) r_l = 0;
-    if (!no_split && r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
-    const uint32_t R = (uint32_t)r_l;
-    if (dump_env && R) { fprintf(stderr, "HEX2_DUMP_PC needs HEX2_CPU_FRAC=0\n"); return 1; }
-    uint32_t *f_dsp = (uint32_t *)malloc(hdr->n_layers * sizeof(uint32_t));
-    for (uint32_t l = 0; l < hdr->n_layers; ++l) f_dsp[l] = ffn - R;
-
+    uint32_t R = 0U;
+    uint32_t *f_dsp = NULL;
     engine_t E;
     memset(&E, 0, sizeof(E));
+    E.use_gpu = use_gpu;
+    E.dsp.vk_fd = use_gpu ? hfd : -1;
     hex2_thermal_init(&E.dsp.thermal);
-    const char *pff_env = getenv("HEX2_PF_FULL");
-    const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len, kv_fmt);
-    const int pf_full = no_split ? 0 : (pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024);
+    int rc = 0;
 
-    int moe_offload = 0;
-    if (is_moe) {
-        const char *moe_cpu_env = getenv("HEX2_MOE_CPU");
-        if (moe_cpu_env) {
-            moe_offload = atoi(moe_cpu_env) != 0;
-        } else {
-            /* Auto Regime 2 when total weights + KV exceed unsigned PD VA budget */
-            const uint64_t est = hdr->tiles_bytes + hdr->sram_bytes + hdr->manifest_bytes + kv_ws;
-            moe_offload = (est > HEX2_PD_BYTES);
+    if (use_gpu) {
+        if (is_asr || asr_wav || is_moe || dump_env) {
+            fprintf(stderr, "--backend gpu currently supports dense decoder models only (not --asr, MoE, or HEX2_DUMP_PC)\n");
+            engine_close(&E);
+            return 1;
         }
-        if (dump_env && moe_offload) { fprintf(stderr, "HEX2_DUMP_PC needs Regime 1 (HEX2_MOE_CPU=0)\n"); return 1; }
-        if (build_image(file, f_dsp, 0, moe_offload, ctx_len, kv_fmt, &E.im) != 0) {
-            if (!moe_cpu_env && !moe_offload) {
-                fprintf(stderr, "  MoE Regime 1 did not fit DSP PD budget; falling back to Regime 2 (host-pinned experts)\n");
-                moe_offload = 1;
-                if (build_image(file, f_dsp, 0, 1, ctx_len, kv_fmt, &E.im) != 0) return 1;
-            } else {
-                return 1;
+        const hex2_vm_inst_t *finsts = (const hex2_vm_inst_t *)(file + hdr->manifest_off);
+        hex2_vk_ext_cfg_t vk_ext;
+        memset(&vk_ext, 0, sizeof(vk_ext));
+        uint32_t n_swa = 0U;
+        if (fext && fext->magic == HEX2_EXT_MAGIC) {
+            vk_ext.post_norm_eps = fext->post_norm_eps;
+            if (fext->sliding_window > 0U) {
+                for (uint32_t pc = 0; pc < hdr->n_instructions; ++pc) {
+                    const hex2_vm_inst_t *ins = &finsts[pc];
+                    if (ins->op == HEX2_OP_ATTENTION && (ins->flags & HEX2_ATT_SWA) &&
+                        ins->layer < HEX2_MAX_LAYERS) {
+                        vk_ext.sliding_window[ins->layer] = fext->sliding_window;
+                        n_swa++;
+                    }
+                }
             }
         }
-        if (moe_offload && build_moe_cpu_share(gguf_path, &gguf, file, &E.share) != 0) { engine_close(&E); return 1; }
+        if (hex2_vk_init_ext(&E.dsp.vk, hdr, finsts, hdr->n_instructions,
+                             file + hdr->sram_off, (size_t)hdr->sram_bytes,
+                             E.dsp.vk_fd, hdr->tiles_off, hdr->tiles_bytes,
+                             ctx_len, kv_fmt, &vk_ext) != 0) {
+            fprintf(stderr, "hex2_vk_init_ext failed\n");
+            engine_close(&E);
+            return 1;
+        }
+        const size_t io_bytes = ((size_t)HEX2_MAX_TOKENS * dim * sizeof(float) + 63U) & ~(size_t)63U;
+        E.dsp.vk_in  = (float *)aligned_alloc(64, io_bytes);
+        E.dsp.vk_out = (float *)aligned_alloc(64, io_bytes);
+        if (!E.dsp.vk_in || !E.dsp.vk_out) {
+            fprintf(stderr, "GPU host staging buffer allocation failed\n");
+            engine_close(&E);
+            return 1;
+        }
+        E.dsp.hdr = hdr;
+        E.dsp.m_cap = HEX2_GEMV_MAX_M;
+        E.dsp.pf_cap = 0U;
+        E.dsp.pf_min = 0xFFFFFFFFU;
+        hex2_vk_info_t vki;
+        hex2_vk_get_info(E.dsp.vk, &vki);
+        printf("  Loaded %s in %.2fs | %uL D=%u FFN=%u H=%u/%u hd=%u V=%u", hex2_path, now_s() - t_ld,
+               hdr->n_layers, dim, ffn, hdr->n_heads, hdr->n_kv_heads, hdr->head_dim, V);
+        if (n_swa) printf(" | hybrid SWA=%u (%u/%uL)", fext->sliding_window, n_swa, hdr->n_layers);
+        if (fext && fext->magic == HEX2_EXT_MAGIC && fext->final_logit_softcap > 0.0f)
+            printf(" | softcap=%.1f", fext->final_logit_softcap);
+        printf("\n");
+        printf("  Adreno X2-90 Vulkan dp4acc (%s, sg=%u, dp4a=%s) | weights %.1f MiB (%u chunks) | KV %s %.1f MiB (%u chunks, ctx=%u)\n",
+               vki.device_name, vki.subgroup_size, vki.dp4a_ext_enabled ? "on" : "off",
+               vki.total_weight_bytes / 1048576.0, vki.n_weight_chunks,
+               kv_fmt_name(kv_fmt), vki.total_kv_bytes / 1048576.0, vki.n_kv_chunks, ctx_len);
+        printf("  Host LM head %.1f MiB (%s) | embeddings %.1f MiB (%s)\n",
+               vocab_copy_bytes / 1048576.0, vocab_mmap_emb ? "hugepage" : "hugepage+emb",
+               (hdr->vocab_bytes - hdr->vocab_emb_off) / 1048576.0,
+               vocab_mmap_emb ? "zero-copy mmap" : "copied");
     } else {
-        if (build_image(file, f_dsp, pf_full, 0, ctx_len, kv_fmt, &E.im) != 0) return 1;
-        if (R && build_cpu_share(gguf_path, &gguf, hdr, f_dsp, &E.share) != 0) { engine_close(&E); return 1; }
-    }
-    uint64_t cpu_bytes = 0;
-    for (uint32_t j = 0; j < E.share.n; ++j) {
-        const hex2_cs_layer_t *L = &E.share.layers[j];
-        const uint64_t per = (uint64_t)L->R * (hex2_q_row_size(L->type_gate, dim) + hex2_q_row_size(L->type_up, dim))
-                           + (uint64_t)dim * hex2_q_row_size(L->type_down, L->R);
-        cpu_bytes += (L->n_experts > 0U) ? (uint64_t)E.im.n_experts_used * per : per;
-    }
-    printf("  Loaded %s in %.2fs | %uL D=%u FFN=%u H=%u/%u hd=%u V=%u", hex2_path, now_s() - t_ld,
-           hdr->n_layers, dim, ffn, hdr->n_heads, hdr->n_kv_heads, hdr->head_dim, V);
-    if (is_moe)
-        printf(" | MoE %uL E=%u K=%u ffn_exp=%u (%s)", E.im.n_moe_layers, E.im.n_experts,
-               E.im.n_experts_used, E.im.expert_ffn_dim, moe_offload ? "Regime 2: host-pinned GGUF" : "Regime 1: DSP-resident");
-    printf("\n");
-    if (is_moe) {
-        printf("  MoE active weights/token: DSP %.1f MiB (%u arenas, %.1f MiB mapped) + CPU %.1f MiB | host LM head + emb %.1f MiB\n",
-               E.im.tile_bytes / 1048576.0, E.im.n, E.im.mapped_bytes / 1048576.0,
-               cpu_bytes / 1048576.0, hdr->vocab_bytes / 1048576.0);
-    } else {
-        printf("  Split: CPU owns %u/%u FFN neurons per layer (HEX2_CPU_FRAC=%.3f) | weights/token: DSP %.1f MiB (%u arenas) + CPU %.1f MiB (%.1f%%) | host LM head + emb %.1f MiB\n",
-               R, ffn, frac, E.im.tile_bytes / 1048576.0, E.im.n, cpu_bytes / 1048576.0,
-               100.0 * (double)cpu_bytes / (double)(cpu_bytes + E.im.tile_bytes), hdr->vocab_bytes / 1048576.0);
-    }
-    if (E.im.n_split)
-        printf("  Prefill program: %s\n", E.im.pf_full ? "whole FFNs on the DSP (CPU neurons also mapped to the DSP)" : "co-streamed like decode");
-    if (E.im.pf_full)
-        printf("  DSP also maps the CPU's FFN neurons for prefill: +%.1f MiB\n", E.im.pf_extra / 1048576.0);
+        /* CPU co-streaming split (dense models), MoE Regime 1/2, or ASR */
+        const int no_split = is_moe || is_asr;
+        const char *frac_env = getenv("HEX2_CPU_FRAC");
+        const double frac = no_split ? 0.0 : (frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT);
+        long r_l = no_split ? 0L : (lround(frac * (double)ffn / 256.0) * 256L);
+        if (r_l < 0) r_l = 0;
+        if (!no_split && r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
+        R = (uint32_t)r_l;
+        if (dump_env && R) { fprintf(stderr, "HEX2_DUMP_PC needs HEX2_CPU_FRAC=0\n"); return 1; }
+        f_dsp = (uint32_t *)malloc(hdr->n_layers * sizeof(uint32_t));
+        for (uint32_t l = 0; l < hdr->n_layers; ++l) f_dsp[l] = ffn - R;
 
-    E.work_bytes = HEX2_WORK_KV_OFF;
-    E.work = (uint8_t *)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)E.work_bytes);
-    if (!E.work) { fprintf(stderr, "workspace alloc failed\n"); engine_close(&E); return 1; }
-    memset(E.work, 0, (size_t)E.work_bytes);
-    remote_handle64 h = 0;
-    int rc = hex2_open(hex2_URI "&_dom=cdsp", &h);
-    if (rc != 0) { fprintf(stderr, "hex2_open failed 0x%x\n", rc); engine_close(&E); return 1; }
-    E.opened = 1;
-    E.dsp.h = h;
-    hex2_arena_table_t *at = (hex2_arena_table_t *)(E.work + HEX2_WORK_ARENA_OFF);
-    at->n = E.im.n;
-    int map_rc = fastrpc_mmap(CDSP_DOMAIN_ID, rpcmem_to_fd(E.work), E.work, 0, (size_t)E.work_bytes, FASTRPC_MAP_FD_DELAYED);
-    E.work_mapped = !map_rc;
-    for (uint32_t a = 0; a < E.im.n && !map_rc; ++a) {
-        at->a[a].fd = rpcmem_to_fd(E.im.base[a]);
-        at->a[a].bytes = E.im.bytes[a];
-        map_rc = fastrpc_mmap(CDSP_DOMAIN_ID, at->a[a].fd, E.im.base[a], 0, (size_t)E.im.bytes[a], FASTRPC_MAP_FD_DELAYED);
-        if (!map_rc) E.weights_mapped++;
-    }
-    if (map_rc) { fprintf(stderr, "fastrpc_mmap failed 0x%x\n", map_rc); engine_close(&E); return 1; }
-    if (map_kv(&E, hdr)) {
-        fprintf(stderr, "KV allocation or mapping failed for --ctx %u (%s %.6f MiB)\n",
-                ctx_len, kv_fmt_name(kv_fmt), kv_size(hdr, ctx_len, kv_fmt) / 1048576.);
-        engine_close(&E);
-        return 1;
-    }
-    dc_clean_range(E.work, HEX2_WORK_IN_OFF);
-    for (uint32_t a = 0; a < E.im.n; ++a) dc_clean_range(E.im.base[a], (size_t)E.im.bytes[a]);
+        const char *pff_env = getenv("HEX2_PF_FULL");
+        const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len, kv_fmt);
+        const int pf_full = no_split ? 0 : (pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024);
 
-    uint32 vtcm_granted = 0, caps = 0, pf_caps = 0;
-    rc = hex2_init_session(h, rpcmem_to_fd(E.work), E.work_bytes, &vtcm_granted, &caps, &pf_caps);
-    printf("  CDSP session rc=0x%x | VTCM %.2f MiB | SEG_SRAM %.1f KiB %s | max M=%u | KV: %s (%s) | ring %u x %u KiB\n",
-           rc, vtcm_granted / 1048576.0, hdr->sram_bytes / 1024.0,
-           (hdr->runtime_flags & HEX2_HDR_SRAM_STREAM) ? "streamed" : "pinned", caps & 0xFFU,
-           kv_fmt_name(kv_fmt), (caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled",
-           (caps >> 12) & 0xFU, (caps >> 16) * 64U);
-    if (pf_caps & 0xFFU)
-        printf("  HMX prefill: max M=%u per step | KV %s | FP16 weight buffers 2 x %u KiB\n", pf_caps & 0xFFU,
-               (pf_caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled", (pf_caps >> 16) * 64U);
-    else
-        printf("  HMX prefill: unavailable (%s)\n", !(pf_caps & 0x200U) ? "no HMX VTCM grant"
-               : (pf_caps & 0x400U) ? "program structure" : "VTCM layout does not fit");
-    if (rc != 0) {
-        if ((rc & 0xFF) == AEE_ENOMEMORY)
-            fprintf(stderr, "init_session: out of DSP memory (image %.6f MiB + %s KV %.6f MiB + workspace 9 MiB). "
-                    "Reduce --ctx, %sraise HEX2_CPU_FRAC.\n",
-                    E.im.mapped_bytes / 1048576., kv_fmt_name(kv_fmt), kv_size(hdr, ctx_len, kv_fmt) / 1048576.,
-                    kv_fmt == HEX2_KV_Q8_0 ? "use --kv-type q4, or " : "or ");
-        engine_close(&E);
-        return 1;
-    }
-    E.inited = 1;
-    E.dsp.work = E.work;
-    E.dsp.mb = (hex2_mbox_t *)(E.work + HEX2_WORK_MBOX_OFF);
-    E.dsp.hdr = hdr;
-    E.dsp.m_cap = caps & 0xFFU;
-    E.dsp.pf_cap = (dim * 4U * (pf_caps & 0xFFU) <= HEX2_WORK_ROWS_BYTES) ? (pf_caps & 0xFFU) : 0U;
-    E.dsp.pf_no_cpu = E.im.pf_full;
-    {
-        const char *pm = getenv("HEX2_PF_MIN_M");
-        E.dsp.pf_min = pm ? (uint32_t)atoi(pm) : HEX2_PF_MIN_M_DEFAULT;
-        if (E.dsp.pf_min < 2U) E.dsp.pf_min = 2U;
-        if (getenv("HEX2_PREFILL") && atoi(getenv("HEX2_PREFILL")) == 0) E.dsp.pf_cap = 0U;
+        int moe_offload = 0;
+        if (is_moe) {
+            const char *moe_cpu_env = getenv("HEX2_MOE_CPU");
+            if (moe_cpu_env) {
+                moe_offload = atoi(moe_cpu_env) != 0;
+            } else {
+                /* Auto Regime 2 when total weights + KV exceed unsigned PD VA budget */
+                const uint64_t est = hdr->tiles_bytes + hdr->sram_bytes + hdr->manifest_bytes + kv_ws;
+                moe_offload = (est > HEX2_PD_BYTES);
+            }
+            if (dump_env && moe_offload) { fprintf(stderr, "HEX2_DUMP_PC needs Regime 1 (HEX2_MOE_CPU=0)\n"); return 1; }
+            if (build_image(file, f_dsp, 0, moe_offload, ctx_len, kv_fmt, &E.im) != 0) {
+                if (!moe_cpu_env && !moe_offload) {
+                    fprintf(stderr, "  MoE Regime 1 did not fit DSP PD budget; falling back to Regime 2 (host-pinned experts)\n");
+                    moe_offload = 1;
+                    if (build_image(file, f_dsp, 0, 1, ctx_len, kv_fmt, &E.im) != 0) return 1;
+                } else {
+                    return 1;
+                }
+            }
+            if (moe_offload && build_moe_cpu_share(gguf_path, &gguf, file, &E.share) != 0) { engine_close(&E); return 1; }
+        } else {
+            if (build_image(file, f_dsp, pf_full, 0, ctx_len, kv_fmt, &E.im) != 0) return 1;
+            if (R && build_cpu_share(gguf_path, &gguf, hdr, f_dsp, &E.share) != 0) { engine_close(&E); return 1; }
+        }
+        uint64_t cpu_bytes = 0;
+        for (uint32_t j = 0; j < E.share.n; ++j) {
+            const hex2_cs_layer_t *L = &E.share.layers[j];
+            const uint64_t per = (uint64_t)L->R * (hex2_q_row_size(L->type_gate, dim) + hex2_q_row_size(L->type_up, dim))
+                               + (uint64_t)dim * hex2_q_row_size(L->type_down, L->R);
+            cpu_bytes += (L->n_experts > 0U) ? (uint64_t)E.im.n_experts_used * per : per;
+        }
+        printf("  Loaded %s in %.2fs | %uL D=%u FFN=%u H=%u/%u hd=%u V=%u", hex2_path, now_s() - t_ld,
+               hdr->n_layers, dim, ffn, hdr->n_heads, hdr->n_kv_heads, hdr->head_dim, V);
+        if (is_moe)
+            printf(" | MoE %uL E=%u K=%u ffn_exp=%u (%s)", E.im.n_moe_layers, E.im.n_experts,
+                   E.im.n_experts_used, E.im.expert_ffn_dim, moe_offload ? "Regime 2: host-pinned GGUF" : "Regime 1: DSP-resident");
+        printf("\n");
+        if (is_moe) {
+            printf("  MoE active weights/token: DSP %.1f MiB (%u arenas, %.1f MiB mapped) + CPU %.1f MiB | host LM head + emb %.1f MiB\n",
+                   E.im.tile_bytes / 1048576.0, E.im.n, E.im.mapped_bytes / 1048576.0,
+                   cpu_bytes / 1048576.0, hdr->vocab_bytes / 1048576.0);
+        } else {
+            printf("  Split: CPU owns %u/%u FFN neurons per layer (HEX2_CPU_FRAC=%.3f) | weights/token: DSP %.1f MiB (%u arenas) + CPU %.1f MiB (%.1f%%) | host LM head + emb %.1f MiB\n",
+                   R, ffn, frac, E.im.tile_bytes / 1048576.0, E.im.n, cpu_bytes / 1048576.0,
+                   100.0 * (double)cpu_bytes / (double)(cpu_bytes + E.im.tile_bytes), hdr->vocab_bytes / 1048576.0);
+        }
+        if (E.im.n_split)
+            printf("  Prefill program: %s\n", E.im.pf_full ? "whole FFNs on the DSP (CPU neurons also mapped to the DSP)" : "co-streamed like decode");
+        if (E.im.pf_full)
+            printf("  DSP also maps the CPU's FFN neurons for prefill: +%.1f MiB\n", E.im.pf_extra / 1048576.0);
+
+        E.work_bytes = HEX2_WORK_KV_OFF;
+        E.work = (uint8_t *)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)E.work_bytes);
+        if (!E.work) { fprintf(stderr, "workspace alloc failed\n"); engine_close(&E); return 1; }
+        memset(E.work, 0, (size_t)E.work_bytes);
+        remote_handle64 h = 0;
+        rc = hex2_open(hex2_URI "&_dom=cdsp", &h);
+        if (rc != 0) { fprintf(stderr, "hex2_open failed 0x%x\n", rc); engine_close(&E); return 1; }
+        E.opened = 1;
+        E.dsp.h = h;
+        hex2_arena_table_t *at = (hex2_arena_table_t *)(E.work + HEX2_WORK_ARENA_OFF);
+        at->n = E.im.n;
+        int map_rc = fastrpc_mmap(CDSP_DOMAIN_ID, rpcmem_to_fd(E.work), E.work, 0, (size_t)E.work_bytes, FASTRPC_MAP_FD_DELAYED);
+        E.work_mapped = !map_rc;
+        for (uint32_t a = 0; a < E.im.n && !map_rc; ++a) {
+            at->a[a].fd = rpcmem_to_fd(E.im.base[a]);
+            at->a[a].bytes = E.im.bytes[a];
+            map_rc = fastrpc_mmap(CDSP_DOMAIN_ID, at->a[a].fd, E.im.base[a], 0, (size_t)E.im.bytes[a], FASTRPC_MAP_FD_DELAYED);
+            if (!map_rc) E.weights_mapped++;
+        }
+        if (map_rc) { fprintf(stderr, "fastrpc_mmap failed 0x%x\n", map_rc); engine_close(&E); return 1; }
+        if (map_kv(&E, hdr)) {
+            fprintf(stderr, "KV allocation or mapping failed for --ctx %u (%s %.6f MiB)\n",
+                    ctx_len, kv_fmt_name(kv_fmt), kv_size(hdr, ctx_len, kv_fmt) / 1048576.);
+            engine_close(&E);
+            return 1;
+        }
+        dc_clean_range(E.work, HEX2_WORK_IN_OFF);
+        for (uint32_t a = 0; a < E.im.n; ++a) dc_clean_range(E.im.base[a], (size_t)E.im.bytes[a]);
+
+        uint32 vtcm_granted = 0, caps = 0, pf_caps = 0;
+        rc = hex2_init_session(h, rpcmem_to_fd(E.work), E.work_bytes, &vtcm_granted, &caps, &pf_caps);
+        printf("  CDSP session rc=0x%x | VTCM %.2f MiB | SEG_SRAM %.1f KiB %s | max M=%u | KV: %s (%s) | ring %u x %u KiB\n",
+               rc, vtcm_granted / 1048576.0, hdr->sram_bytes / 1024.0,
+               (hdr->runtime_flags & HEX2_HDR_SRAM_STREAM) ? "streamed" : "pinned", caps & 0xFFU,
+               kv_fmt_name(kv_fmt), (caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled",
+               (caps >> 12) & 0xFU, (caps >> 16) * 64U);
+        if (pf_caps & 0xFFU)
+            printf("  HMX prefill: max M=%u per step | KV %s | FP16 weight buffers 2 x %u KiB\n", pf_caps & 0xFFU,
+                   (pf_caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled", (pf_caps >> 16) * 64U);
+        else
+            printf("  HMX prefill: unavailable (%s)\n", !(pf_caps & 0x200U) ? "no HMX VTCM grant"
+                   : (pf_caps & 0x400U) ? "program structure" : "VTCM layout does not fit");
+        if (rc != 0) {
+            if ((rc & 0xFF) == AEE_ENOMEMORY)
+                fprintf(stderr, "init_session: out of DSP memory (image %.6f MiB + %s KV %.6f MiB + workspace 9 MiB). "
+                        "Reduce --ctx, %sraise HEX2_CPU_FRAC.\n",
+                        E.im.mapped_bytes / 1048576., kv_fmt_name(kv_fmt), kv_size(hdr, ctx_len, kv_fmt) / 1048576.,
+                        kv_fmt == HEX2_KV_Q8_0 ? "use --kv-type q4, or " : "or ");
+            engine_close(&E);
+            return 1;
+        }
+        E.inited = 1;
+        E.dsp.work = E.work;
+        E.dsp.mb = (hex2_mbox_t *)(E.work + HEX2_WORK_MBOX_OFF);
+        E.dsp.hdr = hdr;
+        E.dsp.m_cap = caps & 0xFFU;
+        E.dsp.pf_cap = (dim * 4U * (pf_caps & 0xFFU) <= HEX2_WORK_ROWS_BYTES) ? (pf_caps & 0xFFU) : 0U;
+        E.dsp.pf_no_cpu = E.im.pf_full;
+        {
+            const char *pm = getenv("HEX2_PF_MIN_M");
+            E.dsp.pf_min = pm ? (uint32_t)atoi(pm) : HEX2_PF_MIN_M_DEFAULT;
+            if (E.dsp.pf_min < 2U) E.dsp.pf_min = 2U;
+            if (getenv("HEX2_PREFILL") && atoi(getenv("HEX2_PREFILL")) == 0) E.dsp.pf_cap = 0U;
+        }
     }
     dsp_t *dsp = &E.dsp;
 
-    dsp->emb = (const __fp16 *)(seg_vocab + hdr->vocab_emb_off);
+    dsp->emb = vocab_mmap_emb
+        ? (const __fp16 *)(file + hdr->vocab_off + hdr->vocab_emb_off)
+        : (const __fp16 *)(seg_vocab + hdr->vocab_emb_off);
     if (is_asr && fext) {
         if (fext->vocab_pos_off) dsp->asr_pos_enc = (const float *)(seg_vocab + fext->vocab_pos_off);
         if (fext->vocab_emb_norm_w_off) dsp->asr_emb_nw = (const float *)(seg_vocab + fext->vocab_emb_norm_w_off);
@@ -2594,6 +2773,10 @@ int main(int argc, char **argv) {
     lm.threads = th_env ? atoi(th_env) : 18;
     lm.b8 = (const int8_t *)seg_vocab;
     lm.s8 = (const float *)(seg_vocab + hdr->vocab_scales_off);
+    lm.output_mult = (fext && fext->magic == HEX2_EXT_MAGIC && fext->output_multiplier > 0.0f)
+                   ? fext->output_multiplier : 1.0f;
+    lm.softcap     = (fext && fext->magic == HEX2_EXT_MAGIC && fext->final_logit_softcap > 0.0f)
+                   ? fext->final_logit_softcap : 0.0f;
     if (is_asr && fext && fext->vocab_bias_off) lm.bias = (const float *)(seg_vocab + fext->vocab_bias_off);
     lm.a_raw = aligned_alloc(64, 2U * dim);
     lm.a_pk = aligned_alloc(64, 16U * dim);
@@ -2671,8 +2854,8 @@ int main(int argc, char **argv) {
     }
 
     if (asr_wav) {
-        if (!is_asr || !fext) {
-            fprintf(stderr, "--asr requires an ASR .hex2 model (HEX2_HDR_ASR)\n");
+        if (!is_asr || !fext || !has_gguf) {
+            fprintf(stderr, "--asr requires an ASR .hex2 model (HEX2_HDR_ASR) and GGUF\n");
             rc = 1;
         } else {
             rc = run_asr(dsp, &lm, &gguf, gguf_path, asr_wav, asr_lang,
@@ -2680,7 +2863,7 @@ int main(int argc, char **argv) {
         }
         engine_close(&E);
         lm_free(&lm);
-        hex2_gguf_free(&gguf);
+        if (has_gguf) hex2_gguf_free(&gguf);
         free(f_dsp);
         free(seg_vocab);
         munmap((void *)file, (size_t)stt.st_size);
@@ -2691,7 +2874,7 @@ int main(int argc, char **argv) {
         engine_close(&E);
         fclose(reply);
         lm_free(&lm);
-        hex2_gguf_free(&gguf);
+        if (has_gguf) hex2_gguf_free(&gguf);
         free(f_dsp);
         free(seg_vocab);
         munmap((void *)file, (size_t)stt.st_size);
@@ -2704,6 +2887,11 @@ int main(int argc, char **argv) {
         rc = run_ppl(dsp, &lm, ppl_path, ctx_env ? atoi(ctx_env) : 512, nch_env ? atoi(nch_env) : 0,
                      ppf_env && atoi(ppf_env) != 0);
         engine_close(&E);
+        lm_free(&lm);
+        if (has_gguf) hex2_gguf_free(&gguf);
+        free(f_dsp);
+        free(seg_vocab);
+        munmap((void *)file, (size_t)stt.st_size);
         return rc;
     }
 
@@ -2781,16 +2969,24 @@ int main(int argc, char **argv) {
     }
 
     printf("\nPrompt (%d ids): ", n_prompt);
-    for (int i = 0; i < n_prompt; ++i) if ((uint32_t)prompt[i] < gguf.n_tokens) print_token(gguf.tokens[prompt[i]]);
+    if (has_gguf) {
+        for (int i = 0; i < n_prompt; ++i) if ((uint32_t)prompt[i] < gguf.n_tokens) print_token(gguf.tokens[prompt[i]]);
+    } else {
+        printf("[ids only; no GGUF]");
+    }
     printf("\n---\n");
     fflush(stdout);
 
     req.prompt = prompt;
     req.n_prompt = n_prompt;
-    const char *error = generate(dsp, &lm, &req, NULL, &gguf);
+    const char *error = generate(dsp, &lm, &req, NULL, has_gguf ? &gguf : NULL);
     if (error) fprintf(stderr, "%s\n", error);
     free(prompt);
     lm_free(&lm);
     engine_close(&E);
+    if (has_gguf) hex2_gguf_free(&gguf);
+    free(f_dsp);
+    free(seg_vocab);
+    munmap((void *)file, (size_t)stt.st_size);
     return error != NULL;
 }

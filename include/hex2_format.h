@@ -84,6 +84,9 @@ typedef enum {
 /* RMSNORM / LayerNorm flags */
 #define HEX2_NORM_INPLACE   (1U << 0)  /* write back to SLOT_X */
 #define HEX2_NORM_LAYERNORM (1U << 1)  /* LayerNorm(x, gamma=aux0, beta=aux1) instead of RMSNorm */
+#define HEX2_NORM_POST_EPS  (1U << 2)  /* use ext_hdr.post_norm_eps instead of hdr->rms_eps */
+#define HEX2_NORM_ADD_TO_X  (1U << 3)  /* residual add: SLOT_X += norm(SLOT_SRC) */
+#define HEX2_NORM_SRC(f)    (((f) >> 4) & 0xFU) /* source slot (0 = SLOT_X default) */
 
 /* MATMUL flags */
 #define HEX2_MM_SRC(f)      ((f) & 0xFU)
@@ -96,8 +99,9 @@ typedef enum {
 #define HEX2_SWIGLU_MODE(f) ((f) & 0xFU)
 #define HEX2_SWIGLU_SWIGLU  0U /* SiLU(Q) * K -> XNORM (default v0.2) */
 #define HEX2_SWIGLU_SILU    1U /* SiLU(Q) -> Q (in-place, Conformer FF) */
-#define HEX2_SWIGLU_RELU    2U /* ReLU(Q) -> XNORM (ASR decoder FFN) */
-#define HEX2_SWIGLU_GLU     3U /* Q[0..D) * sigmoid(Q[D..2D)) -> XNORM (Conformer conv) */
+#define HEX2_SWIGLU_RELU        2U /* ReLU(Q) -> XNORM (ASR decoder FFN) */
+#define HEX2_SWIGLU_GLU         3U /* Q[0..D) * sigmoid(Q[D..2D)) -> XNORM (Conformer conv) */
+#define HEX2_SWIGLU_SIGMOID_MUL 4U /* OUT[0..n) *= sigmoid(Q[0..n)) (gated attention) */
 
 /* CONV_DW flags */
 #define HEX2_CONV_SILU      (1U << 0)  /* apply SiLU after depthwise conv + folded BN */
@@ -126,6 +130,7 @@ typedef enum {
 #define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
 #define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */
 #define HEX2_ATT_NO_ROPE    (1U << 2)  /* skip RoPE (ASR decoder with additive sinusoidal/learned pos emb) */
+#define HEX2_ATT_SWA        (1U << 3)  /* sliding-window causal attention (window = ext_hdr.sliding_window) */
 
 /* VTCM / DDR activation slot IDs (FP32, [M x width]) */
 #define HEX2_SLOT_X         0U /* residual stream, width dim */
@@ -213,7 +218,12 @@ typedef struct {
     uint32_t vocab_pos_off;        /* FP32[max_seq x dim] dec.embed.pos_enc in SEG_VOCAB */
     uint32_t vocab_emb_norm_w_off; /* FP32[dim] dec.embed.norm.weight in SEG_VOCAB */
     uint32_t vocab_emb_norm_b_off; /* FP32[dim] dec.embed.norm.bias in SEG_VOCAB */
-    uint32_t _pad[11];
+    /* Generic hybrid-SWA / sandwich-norm / logit-cap decoder extensions (0 when unused) */
+    uint32_t sliding_window;       /* SWA window size for layers with HEX2_ATT_SWA */
+    float    post_norm_eps;        /* epsilon for HEX2_NORM_POST_EPS (0 -> hdr->rms_eps) */
+    float    output_multiplier;    /* pre-softcap logit multiplier (0 -> 1.0) */
+    float    final_logit_softcap;  /* T * tanh(z / T) softcap (0 -> disabled) */
+    uint32_t _pad[7];
 } hex2_ext_hdr_t;
 
 /* Per-(moe_layer, expert) tile location (24 B).

@@ -1,0 +1,91 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SramBuf  { float sram[]; };
+layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  K;
+    uint  src_off;
+    uint  dst_off;
+    uint  gamma_off;
+    uint  beta_off;
+    uint  flags;    /* bit 0: inplace, bit 1: layernorm, bit 2: pre-add res_off, bit 3: post-add to dst */
+    float eps;
+    uint  res_off;
+} pc;
+
+shared float sh_sum[16];
+shared float sh_sum2[16];
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint row_src = pc.src_off + m * pc.K;
+    const uint row_dst = pc.dst_off + m * pc.K;
+    const uint row_res = pc.res_off + m * pc.K;
+    const bool is_ln    = (pc.flags & 2u) != 0u;
+    const bool add_res  = (pc.flags & 4u) != 0u;
+    const bool post_add = (pc.flags & 8u) != 0u;
+
+    float sum  = 0.0;
+    float sum2 = 0.0;
+    for (uint i = lid; i < pc.K; i += 256u) {
+        float x = slots[row_src + i];
+        if (add_res) {
+            x += slots[row_res + i];
+            slots[row_src + i] = x;
+        }
+        if (is_ln) sum += x;
+        sum2 += x * x;
+    }
+
+    float sg_s  = is_ln ? subgroupAdd(sum) : 0.0;
+    float sg_s2 = subgroupAdd(sum2);
+    if (gl_SubgroupInvocationID == 0u) {
+        sh_sum[gl_SubgroupID]  = sg_s;
+        sh_sum2[gl_SubgroupID] = sg_s2;
+    }
+    barrier();
+
+    float tot_s  = 0.0;
+    float tot_s2 = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot_s  += sh_sum[s];
+        tot_s2 += sh_sum2[s];
+    }
+
+    const float inv_k = 1.0 / float(pc.K);
+    if (is_ln) {
+        const float mean = tot_s * inv_k;
+        /* Exact 2-pass variance for numerical stability */
+        float var = 0.0;
+        for (uint i = lid; i < pc.K; i += 256u) {
+            float d = slots[row_src + i] - mean;
+            var += d * d;
+        }
+        float sg_v = subgroupAdd(var);
+        if (gl_SubgroupInvocationID == 0u) sh_sum2[gl_SubgroupID] = sg_v;
+        barrier();
+        float tot_v = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot_v += sh_sum2[s];
+        const float inv = inversesqrt(tot_v * inv_k + pc.eps);
+        const bool has_beta = (pc.beta_off != 0u);
+        for (uint i = lid; i < pc.K; i += 256u) {
+            float y = (slots[row_src + i] - mean) * inv * sram[pc.gamma_off + i];
+            if (has_beta) y += sram[pc.beta_off + i];
+            slots[row_dst + i] = post_add ? (slots[row_dst + i] + y) : y;
+        }
+    } else {
+        const float inv = inversesqrt(tot_s2 * inv_k + pc.eps);
+        for (uint i = lid; i < pc.K; i += 256u) {
+            float y = slots[row_src + i] * inv * sram[pc.gamma_off + i];
+            slots[row_dst + i] = post_add ? (slots[row_dst + i] + y) : y;
+        }
+    }
+}

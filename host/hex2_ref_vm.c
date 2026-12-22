@@ -263,7 +263,7 @@ static void kv_load_head(const int8_t *q, const uint16_t *sc, uint32_t kv_fmt, u
 /* ---------------------------------------------------------------- core ops */
 
 static void apply_norm(const float *src, float *dst, uint32_t M, uint32_t K,
-                       const float *gamma, const float *beta, float eps, int is_ln) {
+                       const float *gamma, const float *beta, float eps, int is_ln, int add_to_dst) {
     for (uint32_t m = 0; m < M; ++m) {
         const float *x = src + (size_t)m * K;
         float *y = dst + (size_t)m * K;
@@ -274,7 +274,10 @@ static void apply_norm(const float *src, float *dst, uint32_t M, uint32_t K,
         }
         for (uint32_t i = 0; i < K; ++i) { const double d = (double)x[i] - mean; ss += d * d; }
         const float inv = (float)(1.0 / sqrt(ss / (double)K + (double)eps)), mf = (float)mean;
-        for (uint32_t i = 0; i < K; ++i) y[i] = (x[i] - mf) * inv * gamma[i] + (beta ? beta[i] : 0.0f);
+        for (uint32_t i = 0; i < K; ++i) {
+            const float v = (x[i] - mf) * inv * gamma[i] + (beta ? beta[i] : 0.0f);
+            y[i] = add_to_dst ? (y[i] + v) : v;
+        }
     }
 }
 
@@ -290,28 +293,31 @@ static void apply_rope(float *x, uint32_t rope_dim, uint32_t pos, const float *i
 }
 
 static int run_gqa_attn(const hex2_ref_vm_t *vm, hex2_kv_t kv, uint32_t n_heads, uint32_t n_kv, uint32_t hd,
-                        const float *q_buf, float *out_buf, uint32_t M, uint32_t pos0, uint32_t kv_len, int causal) {
+                        const float *q_buf, float *out_buf, uint32_t M, uint32_t pos0, uint32_t kv_len,
+                        int causal, uint32_t swa_window) {
     const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd, rep = n_heads / n_kv;
     const float scale = 1.0f / sqrtf((float)hd);
     float *scores = (float *)malloc((size_t)kv_len * sizeof(float)), *tmp = (float *)malloc((size_t)hd * sizeof(float));
     if (!scores || !tmp) { free(scores); free(tmp); return -1; }
     for (uint32_t r = 0; r < M; ++r) {
         const uint32_t t_end = causal ? (pos0 + r + 1U) : kv_len;
+        const uint32_t t_start = (causal && swa_window && t_end > swa_window) ? (t_end - swa_window) : 0U;
+        const uint32_t span = t_end - t_start;
         for (uint32_t h = 0; h < n_heads; ++h) {
             const uint32_t kh = h / rep;
             const float *qh = q_buf + (size_t)r * q_dim + h * hd;
-            for (uint32_t t = 0; t < t_end; ++t) {
+            for (uint32_t t = t_start; t < t_end; ++t) {
                 kv_load_head(kv.kq, kv.ks, vm->kv_fmt, t * kv_dim + kh * hd, hd, tmp);
                 float dot = 0.0f;
                 for (uint32_t d = 0; d < hd; ++d) dot += qh[d] * tmp[d];
-                scores[t] = dot * scale;
+                scores[t - t_start] = dot * scale;
             }
-            softmax_inplace(scores, t_end);
+            softmax_inplace(scores, span);
             float *oh = out_buf + (size_t)r * q_dim + h * hd;
             memset(oh, 0, (size_t)hd * sizeof(float));
-            for (uint32_t t = 0; t < t_end; ++t) {
+            for (uint32_t t = t_start; t < t_end; ++t) {
                 kv_load_head(kv.vq, kv.vs, vm->kv_fmt, t * kv_dim + kh * hd, hd, tmp);
-                for (uint32_t d = 0; d < hd; ++d) oh[d] += scores[t] * tmp[d];
+                for (uint32_t d = 0; d < hd; ++d) oh[d] += scores[t - t_start] * tmp[d];
             }
         }
     }
@@ -449,12 +455,16 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
         memcpy(&ins, prog + (size_t)pc * sizeof(ins), sizeof(ins));
         if (ins.op == HEX2_OP_HALT) break;
         if (ins.op == HEX2_OP_RMSNORM) {
-            const uint32_t d_id = (ins.flags & HEX2_NORM_INPLACE) ? HEX2_SLOT_X : HEX2_SLOT_XNORM;
+            const int add_x = (ins.flags & HEX2_NORM_ADD_TO_X) != 0U;
+            const uint32_t s_id = HEX2_NORM_SRC(ins.flags);
+            const uint32_t d_id = (add_x || (ins.flags & HEX2_NORM_INPLACE)) ? HEX2_SLOT_X : HEX2_SLOT_XNORM;
             const int is_ln = (ins.flags & HEX2_NORM_LAYERNORM) != 0U;
+            const float eps = ((ins.flags & HEX2_NORM_POST_EPS) && vm->has_ext && vm->ext.post_norm_eps > 0.0f)
+                              ? vm->ext.post_norm_eps : norm_eps;
             const uint32_t K = ins.k ? ins.k : norm_dim;
             const float *gm = sram_f32(vm, ins.aux0, K), *bt = (is_ln && ins.aux1) ? sram_f32(vm, ins.aux1, K) : NULL;
-            if (!gm || (is_ln && ins.aux1 && !bt)) return -1;
-            apply_norm(slots[HEX2_SLOT_X], slots[d_id], M, K, gm, bt, norm_eps, is_ln);
+            if (s_id >= 8U || !slots[s_id] || !gm || (is_ln && ins.aux1 && !bt)) return -1;
+            apply_norm(slots[s_id], slots[d_id], M, K, gm, bt, eps, is_ln, add_x);
             slot_w[d_id] = K;
         } else if (ins.op == HEX2_OP_MATMUL) {
             const uint32_t s_id = HEX2_MM_SRC(ins.flags), d_id = HEX2_MM_DST(ins.flags);
@@ -477,17 +487,18 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
             for (uint32_t r = 0; r < M; ++r) {
                 float *qr = slots[HEX2_SLOT_Q] + (size_t)r * q_dim, *kr = slots[HEX2_SLOT_K] + (size_t)r * kv_dim;
                 for (uint32_t h = 0; h < hdr->n_heads; ++h) {
-                    if (qkn) apply_norm(qr + h * hd, qr + h * hd, 1U, hd, qn, NULL, hdr->rms_eps, 0);
+                    if (qkn) apply_norm(qr + h * hd, qr + h * hd, 1U, hd, qn, NULL, hdr->rms_eps, 0, 0);
                     if (!no_rope) apply_rope(qr + h * hd, hdr->rope_dim, pos0 + r, rf, neox);
                 }
                 for (uint32_t h = 0; h < hdr->n_kv_heads; ++h) {
-                    if (qkn) apply_norm(kr + h * hd, kr + h * hd, 1U, hd, kn, NULL, hdr->rms_eps, 0);
+                    if (qkn) apply_norm(kr + h * hd, kr + h * hd, 1U, hd, kn, NULL, hdr->rms_eps, 0, 0);
                     if (!no_rope) apply_rope(kr + h * hd, hdr->rope_dim, pos0 + r, rf, neox);
                 }
                 kv_store_row(vm->kv[ins.layer], vm->kv_fmt, pos0 + r, kv_dim, kr, slots[HEX2_SLOT_V] + (size_t)r * kv_dim);
             }
+            const uint32_t swa = ((ins.flags & HEX2_ATT_SWA) && vm->has_ext) ? vm->ext.sliding_window : 0U;
             if (run_gqa_attn(vm, vm->kv[ins.layer], hdr->n_heads, hdr->n_kv_heads, hd,
-                             slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, pos0, pos0 + M, 1) != 0) return -1;
+                             slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, pos0, pos0 + M, 1, swa) != 0) return -1;
             slot_w[HEX2_SLOT_OUT] = q_dim;
         } else if (ins.op == HEX2_OP_SWIGLU) {
             const uint32_t mode = HEX2_SWIGLU_MODE(ins.flags), N = ins.n;
@@ -503,6 +514,9 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
                     for (uint32_t i = 0; i < N; ++i)
                         slots[HEX2_SLOT_XNORM][(size_t)r * N + i] = q[(size_t)r * 2U * N + i] * sigmoid_f(q[(size_t)r * 2U * N + N + i]);
                 slot_w[HEX2_SLOT_XNORM] = N;
+            } else if (mode == HEX2_SWIGLU_SIGMOID_MUL) {
+                for (size_t i = 0; i < (size_t)M * N; ++i) slots[HEX2_SLOT_OUT][i] *= sigmoid_f(q[i]);
+                slot_w[HEX2_SLOT_OUT] = N;
             } else {
                 for (size_t i = 0; i < (size_t)M * N; ++i) slots[HEX2_SLOT_XNORM][i] = silu_f(q[i]) * k[i];
                 slot_w[HEX2_SLOT_XNORM] = N;
@@ -547,7 +561,7 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
                 vm->enc_len = M;
             } else {
                 if (!vm->enc_len || run_gqa_attn(vm, vm->cross_kv[ins.layer], hdr->n_heads, hdr->n_kv_heads, hdr->head_dim,
-                                                 slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, 0U, vm->enc_len, 0) != 0) return -1;
+                                                 slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, 0U, vm->enc_len, 0, 0U) != 0) return -1;
                 slot_w[HEX2_SLOT_OUT] = hdr->n_heads * hdr->head_dim;
             }
         } else {
@@ -641,7 +655,7 @@ int hex2_ref_vm_embed(const hex2_ref_vm_t *vm, int32_t token_id, uint32_t pos, f
         for (uint32_t i = 0; i < dim; ++i) out[i] += pe[i];
         apply_norm(out, out, 1U, dim, (const float *)(vb + vm->ext.vocab_emb_norm_w_off),
                    vm->ext.vocab_emb_norm_b_off ? (const float *)(vb + vm->ext.vocab_emb_norm_b_off) : NULL,
-                   vm->hdr.rms_eps, 1);
+                   vm->hdr.rms_eps, 1, 0);
     }
     return 0;
 }
@@ -713,7 +727,12 @@ int32_t hex2_ref_vm_lmhead(const hex2_ref_vm_t *vm, const float *hidden, float *
             const float *x4 = hidden + kb * 4U;
             dot += (float)w4[0] * x4[0] + (float)w4[1] * x4[1] + (float)w4[2] * x4[2] + (float)w4[3] * x4[3];
         }
-        const float lg = dot * sc[v] + (bias ? bias[v] : 0.0f);
+        float lg = dot * sc[v] + (bias ? bias[v] : 0.0f);
+        if (vm->has_ext && vm->ext.output_multiplier > 0.0f) lg *= vm->ext.output_multiplier;
+        if (vm->has_ext && vm->ext.final_logit_softcap > 0.0f) {
+            const float cap = vm->ext.final_logit_softcap;
+            lg = cap * tanhf(lg / cap);
+        }
         if (logits_out) logits_out[v] = lg;
         if (lg > best_v) { best_v = lg; best_id = (int32_t)v; }
     }

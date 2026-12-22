@@ -1,0 +1,67 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+/* Quantize FP32 [M x K] -> packed 4xint8 + per-32 FP32 scale + per-16 int32 sum.
+ * Each 64-lane workgroup quantizes 2 consecutive 32-element groups with zero shared memory. */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) readonly  buffer SlotsBuf    { float slots[]; };
+layout(set = 0, binding = 2) writeonly buffer ActQBuf     { int   aq[]; };
+layout(set = 0, binding = 3) writeonly buffer ActSBuf     { float as[]; };
+layout(set = 0, binding = 4) writeonly buffer ActSum16Buf { int   asum16[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;          /* multiple of 64 */
+    uint src_off;    /* float offset in slots[] */
+    uint src_stride; /* row stride in slots[] */
+    uint k_off;      /* starting k column in slots[] */
+    uint act_stride; /* row stride in aq/as/asum16 (elements, multiple of 64) */
+} pc;
+
+void main() {
+    const uint m   = gl_WorkGroupID.y;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint k   = gl_WorkGroupID.x * 64u + lid;
+    if (m >= pc.M || k >= pc.K) return;
+
+    const float val = slots[pc.src_off + m * pc.src_stride + pc.k_off + k];
+    float amax = abs(val);
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+
+    const float d     = amax * (1.0 / 127.0);
+    const float inv_d = (amax > 1e-12) ? (127.0 / amax) : 0.0;
+    const int   q     = clamp(int(round(val * inv_d)), -127, 127);
+
+    /* Pack 4 consecutive int8 values into 1 int32 word */
+    const int q1 = subgroupShuffleXor(q, 1u);
+    const int q2 = subgroupShuffleXor(q, 2u);
+    const int q3 = subgroupShuffleXor(q, 3u);
+    if ((lid & 3u) == 0u) {
+        const uint word = (uint(q)  & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8)
+                        | ((uint(q2) & 0xFFu) << 16)
+                        | ((uint(q3) & 0xFFu) << 24);
+        aq[m * (pc.act_stride >> 2) + (k >> 2)] = int(word);
+    }
+
+    /* Per-16 int32 sum */
+    int s16 = q;
+    s16 += subgroupShuffleXor(s16, 8u);
+    s16 += subgroupShuffleXor(s16, 4u);
+    s16 += subgroupShuffleXor(s16, 2u);
+    s16 += subgroupShuffleXor(s16, 1u);
+    if ((lid & 15u) == 0u) {
+        asum16[m * (pc.act_stride >> 4) + (k >> 4)] = s16;
+    }
+
+    /* Per-32 FP32 scale */
+    if ((lid & 31u) == 0u) {
+        as[m * (pc.act_stride >> 5) + (k >> 5)] = d;
+    }
+}
