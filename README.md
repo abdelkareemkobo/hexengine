@@ -2,11 +2,11 @@
   <img src="assets/hexengine-banner.png" alt="HexEngine — Snapdragon-native AI inference" width="820" />
 </p>
 
-# HexEngine `v0.2`
+# HexEngine `v0.3`
 
-HexEngine is a research inference runtime for running standard GGUF language models directly on **Snapdragon X2 Elite** under Linux (`Hexagon v81` CDSP + `18-Core Oryon` ARMv9.2 SME), written in standalone C (~3,040 lines of DSP code, zero `libggml` or external JSON dependencies).
+HexEngine is a research inference runtime for running standard GGUF and BF16 safetensors models directly on **Snapdragon X2 Elite** (`Hexagon v81` CDSP + `Adreno X2-90` Vulkan `dp4acc` GPU + `18-Core Oryon` ARMv9.2 SME), written in standalone C with zero `libggml`, external JSON, or Vulkan SDK header dependencies.
 
-**Expect anything to change.** This is an early `v0.2` research project, not a stable `1.0` library. Formats, flags, and kernels will move or get replaced as I measure more of the silicon. I still have a lot of ideas to test and a lot to learn about maintaining and maturing an open-source project that could change how Linux AI inference works on Snapdragon — and eventually mobile.
+**Expect anything to change.** This is an early `v0.3` research project, not a stable `1.0` library. Formats, flags, and kernels will move or get replaced as I measure more of the silicon. I still have a lot of ideas to test and a lot to learn about maintaining and maturing an open-source project that could change how AI inference works on Snapdragon laptops — and eventually mobile.
 
 **This is not a race against [llama.cpp](https://github.com/ggml-org/llama.cpp).** `llama.cpp` is a mature, battle-tested project built with years of real engineering to run everywhere reliably. I respect it deeply, learn from it constantly, and rely on its GGUF format, quantization specs, and perplexity protocol to check my own work. I have no interest in holding up an early hobby/research experiment and claiming it is "better" than something like `llama.cpp` — our goals are completely different. If you want dependable inference across devices today, use `llama.cpp`. HexEngine is simply walking a different road: a Snapdragon-only lab exploring what happens when you program Hexagon DSP, its on-chip VTCM, and Oryon SME directly from first principles.
 
@@ -14,30 +14,51 @@ HexEngine is a research inference runtime for running standard GGUF language mod
 
 ---
 
-## Measured Results (`v0.2`, Same Binary, Default Flags)
+## Measured Results (`v0.3`, Same Binary)
 
-Measured on the current `v0.2` build (`Q8_0` KV, `--ctx 4096`, `HEX2_CPU_FRAC=0.20`, 2-bit sketch LM-head) on **Snapdragon X2 Elite Extreme (`X2E-96-100`)**, ASUS Zenbook A16, 48 GB LPDDR5X, Linux `7.3.8-23-omarchy`.
+Measured on **Snapdragon X2 Elite Extreme (`X2E-96-100`)**, ASUS Zenbook A16, 48 GB LPDDR5X, Linux `7.3.8-23-omarchy`.
 
 <p align="center">
-  <img src="assets/hexengine-demo.gif" alt="HexEngine v0.2 vs llama.cpp CPU (-t 12) — 1.0x real-time sequential capture" width="820" />
+  <img src="assets/hexengine-demo.gif" alt="HexEngine vs llama.cpp CPU (-t 12) — 1.0x real-time sequential capture" width="820" />
   <br />
   <sub><em>1.0× real-time replay of sequential runs on identical GGUFs &amp; prompts (<code>performance</code> profile, no contention): Act 1 Llama-3.2-1B (2,836 prompt tok → 180 gen) and Act 2 Qwen3-8B (2,261 prompt tok → 180 gen).</em></sub>
 </p>
 
-### Throughput (`--ctx 4096`, `performance` profile)
+### 1. Hexagon v81 NPU + 18C SME — Dense LLMs (`--ctx 4096`, `performance` profile)
 
-| Model (GGUF) | Prefill `pp512` (`v0.2`) | `llama.cpp` CPU `-t 12` | Decode `tg64` (`v0.2`, warm) | `llama.cpp` CPU `-t 12` |
+| Model (GGUF) | Prefill `pp512` (`HexEngine`) | `llama.cpp` CPU `-t 12` | Decode `tg64` (`M=1`) | `llama.cpp` CPU `-t 12` |
 | :--- | :---: | :---: | :---: | :---: |
-| **Llama-3.2-1B** (`Q4_0`) | **`5,155 tok/s`** (`3.15×`) | `1,635 tok/s` | **`247–254 tok/s`** (`1.49–1.53×`) | `165.8 tok/s` |
-| **Qwen2.5-1.5B** (`Q4_K_M`) | **`3,251 tok/s`** (`3.55×`)* | `916 tok/s` | **`179–181 tok/s`** (`1.50–1.51×`) | `119.6 tok/s` |
+| **Llama-3.2-1B** (`Q4_0`) | **`5,155 tok/s`** (`3.15×`) | `1,635 tok/s` | **`252.4 tok/s`** (`1.52×`) | `165.8 tok/s` |
+| **Qwen2.5-1.5B** (`Q4_K_M`) | **`3,251 tok/s`** (`3.55×`)* | `916 tok/s` | **`179–181 tok/s`** (`1.50×`) | `119.6 tok/s` |
 | **Qwen3-8B** (`Q4_K_M`, `4.68 GiB`) | **`516.5 tok/s`** (`3.12×`)¹ | `165.6 tok/s` | **`36.1 tok/s`** (`1.38×`) | `26.1 tok/s` |
 
 - `*` Qwen2.5-1.5B `pp512` was measured on `power-saver` (`57/55 °C`).
 - `¹` Default Qwen3-8B co-streamed prefill caps CPU GEMM at 7 cores to manage heat; `HEX2_CPU_GEMM_CORES=1-5,7-17` reaches **`708.7 tok/s`** (`4.28×`).
 - **About the `llama.cpp` CPU column:** Included as a familiar CPU-only reference ruler on the same laptop and GGUF files. `llama.cpp` has its own Hexagon backend, but on this machine (build `8ebee8b`, Linux `7.3.8-23-omarchy`) it detects the v81 NPU as `HTP0` and then hangs before loading any model, even Llama-3.2-1B, so I couldn't measure it here. The `×` ratios show what adding the NPU + SME buys over CPU-only execution on this SoC — not a competition against `llama.cpp`.
-- **On `power-saver`:** Llama-1B `pp512` `5,111` / `tg64` `107–211 tok/s`; Qwen2.5-1.5B `tg64` `135–146 tok/s`; Qwen3-8B `pp512` `373.4` / `tg64` `31.8–34.8 tok/s`.
-- **LM-head & cold run 1:** Warm 2-bit sketch LM-head runs in `0.58–0.66 ms` (1B), `0.54–0.56 ms` (1.5B), and `1.30 ms` (8B); on a fresh process when Perf cores wake from `902 MHz` idle, run 1 can take `1.9–3.7 ms`.
-- **End-to-end sampled chat** (`hex2_cli.py run --chat`, `temp=0.7`, `top_p=0.9`, `min_p=0.05`, `repeat_penalty=1.1`): Llama-3.2-1B **`231.5 tok/s`** (`60` tok, `46`-tok prompt in `11.3 ms`); Qwen3-8B **`34.4 tok/s`** (Arabic UTF-8 + `<think>`).
+- **Cold run-1 LM-head (fixed in `v0.3`):** `2 MiB` THP sketch buffers (`MADV_HUGEPAGE`) + Perf/tail chunking brought `Llama-3.2-1B` cold run-1 LM-head down to **`0.59 ms` (`252.4 tok/s`)**; warm `V=152K` `Qwen3-8B` runs in `~1.3 ms`, and `V=202K` `Muse-Glimmer-30B` runs in `5.8–7.0 ms`.
+- **On `power-saver`:** Llama-1B `pp512` `5,111` / `tg64` `191–211 tok/s`; Qwen2.5-1.5B `tg64` `135–146 tok/s`; Qwen3-8B `pp512` `373.4` / `tg64` `27–34.8 tok/s`.
+- **End-to-end sampled chat** (`hex2_cli.py run --chat`, `temp=0.7`, `top_p=0.9`, `min_p=0.05`, `repeat_penalty=1.1`): Llama-3.2-1B **`231.5 tok/s`**; Qwen3-8B **`34.4 tok/s`** (Arabic UTF-8 + `<think>`).
+
+### 2. Adreno X2-90 Vulkan `dp4acc` Backend (`--backend gpu`, `34.9 GiB` UMA, `simple_ondemand`)
+
+Zero weight repacking (streams the exact same `.hex2` tiles across `<= 1 GiB` SSBO chunks), zero Vulkan SDK header dependencies (`gpu/vk_min.h` + `dlopen`), and `0` lines of DSP code. Bypasses Mesa Turnip's false `integerDotProduct*Accelerated=false` report (`IR3_SHADER_DEBUG=disasm` confirms native `dp4acc.mixed.high`).
+
+| Model | Weight Size (Chunks) | `M=1` Decode (`power-saver`) | `Suffix64` (`--spec suffix -k 7`) | Parity (`none` vs `suffix`) | GPU / CPU °C |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Qwen3-8B** (`Q4_K_M`, 36L) | `3.97 GiB` (`5`) | **`18.6–24.9 tok/s`** (`108.8 GB/s`) | **`36.3 tok/s`** (`1.95×`, `5.90 tok/step`) | **`64 / 64`** exact | `57–58 / 59 °C` |
+| **Muse-Glimmer-1.5-30B** (`Q4_0`, 52L, `V=202K`) | `13.18 GiB` (`14`) | **`6.4–6.7 tok/s`** (`96.6 GB/s`) | **`8.6 tok/s`** (`1.34×`, `3.86 tok/step`) | **`96 / 96`** exact | `57 / 56 °C` |
+
+- `Muse-Glimmer-1.5-30B` is streamed directly from `58 GB` BF16 `safetensors` into a `16.95 GiB` `.hex2` at `368 MiB` peak RSS (`tools/hex2_compile_safetensors.py`), running hybrid `39×` SWA-2048 + `13×` full NoPE, gated attention, 4-norm sandwich blocks, and `202K` SME LM-head (`7.0 ms/tok`, `73.1 MiB` Q8_0 KV, `0 W` NPU).
+- **Adreno hardware probes (`gpu/probe_gmem_dmabuf.c`):** `VK_KHR_dynamic_rendering_local_read` verified **`1,281.6 GB/s`** across `16 MiB` inside Adreno's `21 MiB` on-chip `GMEM` (pixel-exact); `VK_EXT_external_memory_dma_buf` + `VK_KHR_external_semaphore_fd` zero-copy round-trip PASS.
+
+### 3. Speculative Decode (`--spec suffix`), Sparse MoE & Encoder–Decoder ASR
+
+| Workload | Backend | Result | Parity / Fidelity |
+| :--- | :--- | :--- | :--- |
+| **Qwen3-8B `Suffix64`** (code-repeat, `--spec suffix --spec-k 7`) | Hexagon v81 NPU | **`81.4 tok/s`** (`perf`) · **`72.0 tok/s`** (`power-saver`, `2.67×`, `6.65 tok/step`) | **`100%`** bit-exact (`127/127` tok) |
+| **Cohere Transcribe 2.0** (`48L` Conformer + `8L` dec, `11.0s` Arabic) | Hexagon v81 NPU | **`1.49–1.50 s`** (**`7.3–7.4×` RT**, `55–65 ms` 63-tok decode) | Exact Arabic transcript |
+| **Cohere Transcribe 2.0** (`10.56s` English FLEURS) | Hexagon v81 NPU | **`1.69 s`** (**`6.2×` RT**, `26.2 ms` 26-tok decode) | Exact English transcript |
+| **Sparse MoE** (`OP_ROUTER_TOPK` + `OP_EXPERT_FFN`, Regimes 1 & 2) | Hexagon v81 + Host | `0.63 ms` 16-tok prefill (Regime 1) · `0.95 µs/sync` (Regime 2) | **`9 / 9`** bit-exact (R1, R2 & ref VM) |
 
 ### Quality & Parity (`Q8_0` KV + 2-bit Sketch)
 
@@ -59,10 +80,12 @@ Needle retrieval and repeated-corpus execution tests are listed separately:
 | **Llama-3.2-1B** | `49,152` | Repeated-corpus `pp16384` | **`966.7 tok/s`** (`16.95 s`) | `816 MiB` (`4`) | `63 / 58 °C` |
 | **Llama-3.2-1B** | `49,152` | Repeated-corpus **`48K`** (`pp49135 + tg16`) | **`364.7`** prefill · **`13.7 tok/s`** decode | `816 MiB` (`4`) | `60 / 59 °C` |
 | **Qwen2.5-1.5B** | `49,152` | Repeated-corpus `pp535 + tg4` | **`3,132.6`** prefill · **`130.6 tok/s`** decode | `714 MiB` (`3`) | `59 / 56 °C` |
-| **Qwen3-8B** | `4,096` | Repeated-corpus `pp2048` (`CPU_FRAC=0.20`) | **`326.6 tok/s`** (`6.27 s`) | `306 MiB` (`2`) | `61 / 59 °C` |
+| **Qwen3-8B** | `4,096` | Repeated-corpus `pp2048` (`CPU_FRAC=0.20`, `Q8_0` KV) | **`326.6 tok/s`** (`6.27 s`) | `306 MiB` (`2`) | `61 / 59 °C` |
+| **Qwen3-8B** | `16,384` | Repeated-corpus `pp512` (`CPU_FRAC=0.30`, **`Q4_0` KV**) | **`418.2 tok/s`** | `648 MiB` (`3`) | `<= 70 °C` |
+| **Qwen3-8B** | `49,152` | **`48K`** live (`CPU_FRAC=0.76`, **`--kv-type q4`**) | **`29.3 tok/s`** (`perf`) · `14.3` (`power-saver`) | `1,944 MiB` (`9`) | `<= 72 °C` |
 
 - ² Thermal guard paused briefly between prefill steps when CPU co-streaming warmed above `83 °C` during back-to-back runs; NPU stayed `<= 72 °C`.
-- **Qwen3-8B VA limits:** Default `HEX2_CPU_FRAC=0.20` fits up to `--ctx 5824` (`3,710 MiB` mapped). `16K` (`1,224 MiB` KV) runs with `HEX2_CPU_FRAC=0.45`; `32K` (`2,448 MiB` KV) runs with `HEX2_CPU_FRAC=1.0`; `48K` (`3,672 MiB` KV) exceeds the `3.75 GiB` unsigned PD VA budget and is rejected upfront with an exact MiB breakdown.
+- **Qwen3-8B VA limits & `Q4_0` KV (`--kv-type q4`):** Planar `Q4_0` KV (`0.5625 B/elem`, `-47.1%` vs `Q8_0`, zero `.hex2` recompile) fits **`48K`** inside Hexagon's `3.75 GiB` unsigned PD VA ceiling on `Qwen3-8B` (`1,944 MiB` KV + `1,655 MiB` DSP image at `HEX2_CPU_FRAC=0.76`) at `+0.84` PPL (`24.66` vs `Q8_0` `23.82`). `Q8_0` remains the default.
 - **Repeated-corpus caveat:** The `16K` and `48K` runs repeated a 13,374-token corpus to verify multi-arena KV allocation, `DMA64` tiling, and online FlashDecoding/FlashAttention execution; needle retrieval has only been verified at `~3.1K` so far.
 
 ---
@@ -130,14 +153,20 @@ ldd host/hex2_main
 ```
 You should only see `libcdsprpc.so`, `libm.so`, `libc.so`, and FastRPC's own runtime deps (`libyaml`/`libbsd`/`libmd`).
 
-### 3. Pure-CPU self-tests (no CDSP required)
+### 3. Pure-CPU self-tests (no CDSP or GPU required; runs in GitHub Actions CI)
 ```bash
+# Portable pure-C .hex2 v3 reference VM (all opcodes 0..11, all 5 tile formats, MoE, ASR)
+clang -O3 -Wall -Werror -Iinclude host/hex2_ref_vm.c host/test_ref_vm.c -lm -o /tmp/test_ref_vm && /tmp/test_ref_vm
+
+# Generic verify(M=K) speculative decoding + Suffix64 + cached-fd thermal controller
+clang -O3 -Wall -Wextra -Werror -Iinclude host/test_spec.c host/hex2_spec.c host/hex2_sampler.c host/hex2_thermal.c -lm -o /tmp/test_spec && /tmp/test_spec
+
 # Sampler + 2-bit sketch exact Top-256 fidelity
 clang -O3 -Wall -Werror -march=armv8.6-a+dotprod+i8mm+lse+rcpc+bf16 \
   host/test_sampler.c host/hex2_sampler.c host/hex2_sme_lmhead.c \
   -pthread -lm -o host/test_sampler && ./host/test_sampler
 
-# Edge tokenizer (token-ID parity against llama.cpp) + CLI + OpenAI SSE server (mock engine)
+# Edge tokenizer + GGUF quant up-normalization + CLI + OpenAI SSE server (mock engine)
 uv run --with tokenizers --with jinja2 --with numpy python tools/test_edge_cli.py
 ```
 
@@ -186,9 +215,21 @@ HEX2_PROMPT_IDS=ids.txt HEX2_PF_CHECK=64 \
 ADSP_LIBRARY_PATH=$PWD/dsp/out \
 HEX2_PPL=ids.txt HEX2_PPL_CHUNKS=4 HEX2_PPL_PREFILL=1 \
   ./host/hex2_main model.hex2 model.gguf --ctx 4096
+
+# Speculative decoding (Suffix64, zero drafter weights) & 4-bit planar KV
+ADSP_LIBRARY_PATH=$PWD/dsp/out \
+HEX2_PROMPT_IDS=ids.txt ./host/hex2_main model.hex2 model.gguf --spec suffix --spec-k 7 --kv-type q4
+
+# Adreno X2-90 Vulkan dp4acc backend (no CDSP, 34.9 GiB UMA — runs 30B models!)
+uv run --with numpy python tools/hex2_compile_safetensors.py /path/to/Muse-Glimmer-1.5-30B -o muse30b.hex2
+HEX2_PROMPT_IDS=ids.txt ./host/hex2_main muse30b.hex2 none --backend gpu --ctx 4096 --spec suffix --spec-k 7
+
+# Encoder-Decoder ASR (Cohere Transcribe 2.0 on Hexagon v81 CDSP)
+ADSP_LIBRARY_PATH=$PWD/dsp/out \
+  ./host/hex2_main cohere_asr.hex2 cohere.gguf --asr sample.wav --lang ar
 ```
 
-Useful knobs: `--ctx` / `HEX2_CTX` (`128..49152`), `HEX2_CPU_FRAC` (`0.20`), `HEX2_LM_MODE=sketch|int8`, `HEX2_SAMPLER_FULL=1`, `HEX2_PF_FULL=0|1`, `HEX2_PREFILL=0|1`, `HEX2_PF_DETAIL=1` (per-row `PF_CHECK` cosine & first-diff), `HEX2_CPU_GEMM_CORES`, `HEX2_CPU_GEMM`.
+Useful knobs: `--backend npu|gpu` (`HEX2_BACKEND`), `--kv-type q8|q4` (`HEX2_KV_TYPE`), `--spec none|suffix` (`HEX2_SPEC`), `--spec-k 1..15` (`HEX2_SPEC_K`), `--ctx` (`HEX2_CTX`, `128..49152`), `HEX2_CPU_FRAC` (`0.20`), `HEX2_THERMAL_SURF=1|0`, `HEX2_MOE_CPU=0|1`, `HEX2_LM_MODE=sketch|int8`, `HEX2_PF_DETAIL=1`.
 
 ---
 
@@ -196,24 +237,28 @@ Useful knobs: `--ctx` / `HEX2_CTX` (`128..49152`), `HEX2_CPU_FRAC` (`0.20`), `HE
 
 | Path | Role |
 | :--- | :--- |
-| `include/hex2_format.h` | `.hex2` v3 format, VM bytecode ISA, `Q8_0` KV layout, mailbox & multi-arena descriptors |
-| `dsp/hex2_vm.c` | VTCM layer VM, `DMA64` streaming ring, HMX prefill scheduler (`-fno-vectorize -mhmx`, zero HVX) |
-| `dsp/hex2_hvx_pool.c` | `8× HVX` pool: exact GGUF GEMV, FP16 HMX tile dequant, online tiled FlashDecoding / FlashAttention |
+| `include/hex2_format.h` | `.hex2` v3 format, VM bytecode ISA (`0..11`), `Q8_0`/`Q4_0` KV, MoE/ASR/SWA extended header |
+| `dsp/hex2_vm.c` | VTCM layer VM, `DMA64` streaming ring, HMX prefill, Sparse MoE, Encoder–Decoder ASR (`0` HVX) |
+| `dsp/hex2_hvx_pool.c` | `8× HVX` pool: exact GGUF GEMV, FP16 HMX tile dequant, `Q8_0`/`Q4_0` FlashDecoding, Conformer ops |
 | `dsp/hex2_dma.h` | `DMA64` `dmlink`/`dmpoll` queue (`BYPASS=1`, `ORDER`) & `DCVS_v3` max-clock voting |
-| `host/hex2_main.c` | Host driver, multi-arena weight & KV slab builder, benchmark/PPL harness, pure-C `--stdio-server` |
-| `host/hex2_sme_lmhead.c` | All-18-core `512-bit SME` LM-Head (exact INT8 + 2-bit FWHT sketch + exact Top-256 rescoring) |
-| `host/hex2_sampler.c` | Standalone `xoshiro256**` sampler (`temp`, `top_k`, `top_p`, `min_p`, `repeat_penalty`) |
-| `host/hex2_quant.c`, `hex2_gguf.c`, `hex2_costream.c` | Standalone ARMv8.6-A (`dotprod`+`i8mm`) GGUF kernels, reader, and NPU+CPU FFN co-streaming |
-| `tools/hex2_compile.py`, `gguf_to_tokenizer.py`, `hex2_cli.py` | GGUF→`.hex2` compiler, edge tokenizer, and CLI / Chat / OpenAI SSE server |
+| `gpu/hex2_vk.{h,c}`, `gpu/shaders/*.comp` | Standalone Adreno X2-90 Vulkan `dp4acc` compute backend, `vk_min.h` (`dlopen`), `GMEM` & `dma-buf` probes |
+| `host/hex2_main.c` | Unified NPU/GPU host driver, multi-arena builder, `--spec suffix`, `--asr`, `--stdio-server` |
+| `host/hex2_ref_vm.{h,c}`, `test_ref_vm.c` | Portable pure-C `.hex2` v3 reference executor (all opcodes `0..11`, runs on any CPU/CI) |
+| `host/hex2_spec.{h,c}`, `hex2_thermal.{h,c}` | Generic `verify(M=K)` + `Suffix64` speculative decoding and cached-fd thermal-surfing controller |
+| `host/hex2_asr.{h,c}` | Standalone WAV→Mel→Conv2D subsampling ASR frontend (zero `libggml`/`libicuuc`) |
+| `host/hex2_sme_lmhead.c` | All-18-core `512-bit SME` LM-Head (`2 MiB` THP 2-bit FWHT sketch + exact Top-256 INT8 rescoring) |
+| `host/hex2_sampler.c`, `hex2_quant.c`, `hex2_gguf.c`, `hex2_costream.c` | Standalone `xoshiro256**` sampler, ARMv8.6-A GGUF kernels, reader, and NPU+CPU / MoE Regime 2 co-streaming |
+| `tools/hex2_compile.py`, `hex2_compile_safetensors.py` | GGUF compiler (with automatic quant up-normalization) + streaming BF16 safetensors→`.hex2` compiler |
+| `tools/gguf_to_tokenizer.py`, `hex2_cli.py` | Edge tokenizer and CLI / Chat / OpenAI SSE server |
+| `.github/workflows/ci.yml` | Portable CPU CI (`clang`, `gcc`, ASan/UBSan, MoE `9/9` parity, Python up-normalization & CLI tests) |
 | `DESIGN.md` | Architecture notes, anti-bloat rules, and parked pass-plugin design |
 
 ---
 
 ## Current Limits & What's Next
 
-- **Supported architectures right now:** Dense `Llama`, `Qwen2/2.5`, and `Qwen3` GGUFs (`Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`). MoE (VTCM router), Encoder–Decoder ASR (Cohere Transcribe 2.0), and hybrid SWA/SSM are next.
-- **Snapdragon portability:** Currently tuned and tested on `Hexagon v81` + `Oryon Gen-3` Linux. Runtime capability detection (`hex2_hw_caps_t`) to cover `v73–v81` laptops and Android/Linux mobile devices without `#ifdef` branches is planned.
-- **8B+ beyond `16K`:** Tiering KV across VTCM, LPDDR5X, and Adreno's `21 MiB` on-chip GMEM (or `4-bit` KV) to break the `3.75 GiB` unsigned PD VA ceiling on `8B` models at `48K`.
-- **Cold Perf-core LM-Head jitter:** Adding `MADV_HUGEPAGE` on the sketch buffer and tightening Perf-core chunk sizing to eliminate the cold run-1 dip.
+- **Supported architectures in `v0.3`:** Dense `Llama`, `Qwen2/2.5`, `Qwen3` GGUFs (native `Q4_0`/`Q4_1`/`Q4_K`/`Q6_K`/`Q8_0` plus automatic up-normalization for `F32`/`F16`/`BF16`/`Q5_*`/`Q3_K`/`Q2_K`/`IQ4_*`), Sparse MoE (`qwen3moe`/`qwen2moe`/`mixtral`/`olmoe`), Encoder–Decoder ASR (`Cohere Transcribe 2.0`), and hybrid SWA/NoPE/gated-attention models (`Muse-Glimmer-1.5-30B` via BF16 safetensors on Adreno X2-90).
+- **Snapdragon portability (`v0.4`):** Currently tuned and tested on `Hexagon v81` + `Adreno X2-90` + `Oryon Gen-3`. Runtime capability detection (`hex2_hw_caps_t`) to cover `v73–v81` laptops and Android/Linux mobile devices without `#ifdef` branches is parked for the next milestone.
+- **Neural drafters (`DFlash-2` / `EAGLE-3`) & GMEM KV wiring:** `host/hex2_spec.h` already exposes the pluggable `hex2_drafter_t` vtable, and `gpu/probe_gmem_dmabuf.c` already proved `1,281.6 GB/s` on-chip GMEM + zero-copy DMA-BUF handoff; wiring SWA KV directly into GMEM and adding a neural drafter are next.
 
 If you are hacking on Snapdragon Linux, Hexagon DSP, ARM SME, or mobile inference and spot a bug, a bad assumption, or a cleaner way to structure this, open an issue or PR.
