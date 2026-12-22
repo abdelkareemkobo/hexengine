@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cpu-ref-vm-and-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy tokenizers jinja2
+
+      - name: Build and test pure-C ref VM (clang -O3 -Wall -Werror)
+        run: |
+          clang -O3 -Wall -Werror -Iinclude host/hex2_ref_vm.c host/test_ref_vm.c -lm -o /tmp/test_ref_vm
+          /tmp/test_ref_vm
+
+      - name: Build and test pure-C ref VM (ASan + UBSan)
+        run: |
+          clang -O1 -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -fno-omit-frame-pointer -Iinclude host/hex2_ref_vm.c host/test_ref_vm.c -lm -o /tmp/test_ref_vm_san
+          /tmp/test_ref_vm_san
+
+      - name: Compile-check portable C sources with gcc
+        run: |
+          gcc -O3 -Wall -Werror -Iinclude host/hex2_ref_vm.c host/test_ref_vm.c -lm -o /tmp/test_ref_vm_gcc
+          /tmp/test_ref_vm_gcc
+          clang -O3 -Wall -Werror -Iinclude -c host/hex2_sampler.c -o /tmp/hex2_sampler.o
+
+      - name: End-to-end Sparse MoE GGUF -> .hex2 -> ref VM parity (9/9 exact)
+        run: |
+          python3 tools/gen_synth_moe_gguf.py \
+            --out /tmp/synth_moe.gguf --prompt-out /tmp/synth_moe_prompt.txt
+          python3 tools/hex2_compile.py \
+            --in /tmp/synth_moe.gguf --out /tmp/synth_moe.hex2
+          /tmp/test_ref_vm --expect 406,22,167,124,200,180,337,53,215 \
+            /tmp/synth_moe.hex2 /tmp/synth_moe_prompt.txt 8
+          /tmp/test_ref_vm_san --expect 406,22,167,124,200,180,337,53,215 \
+            /tmp/synth_moe.hex2 /tmp/synth_moe_prompt.txt 8
+
+      - name: Run Python CLI and tokenizer tests
+        run: python3 tools/test_edge_cli.py
+
+      - name: Run arch-specific host sampler/SME tests (aarch64 only)
+        if: runner.arch == 'ARM64'
+        run: |
+          clang -O3 -Wall -Werror -march=armv8.6-a+dotprod+i8mm+lse+rcpc+bf16 -Iinclude \
+            host/test_sampler.c host/hex2_sampler.c host/hex2_sme_lmhead.c -lpthread -lm -o /tmp/test_sampler
+          /tmp/test_sampler

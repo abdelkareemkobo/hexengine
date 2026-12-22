@@ -47,6 +47,8 @@
 #include "hex2_gguf.h"
 #include "hex2_quant.h"
 #include "hex2_sampler.h"
+#include "hex2_spec.h"
+#include "hex2_thermal.h"
 
 #include <limits.h>
 
@@ -270,6 +272,7 @@ typedef struct {
     uint32_t pf_no_cpu;         /* the image's prefill program runs whole FFNs on the DSP (no co-streaming) */
     uint32_t go;
     double next_thermal_check;
+    hex2_thermal_t thermal;
     pthread_t serve_th;
     volatile int serve_alive;
     int serve_started;
@@ -330,8 +333,6 @@ static int serve_stop(dsp_t *d) {
     __atomic_store_n(&d->mb->stop, 0U, __ATOMIC_RELEASE);
     return 0;
 }
-
-static void thermal_guard(void);
 
 /* One CDSP step over tokens toks[0..m) at positions pos0.. ; *qt = DSP step time (QTimer ticks).
  * Steps with m >= pf_min run on the HMX prefill path. */
@@ -435,7 +436,7 @@ static int dsp_prefill(dsp_t *d, const int *toks, uint32_t n, uint32_t pos0, uin
     const uint32_t cap = d->pf_cap ? d->pf_cap : d->m_cap;
     for (uint32_t p = 0; p < n;) {
         if (n >= 1024U && p > 0U && now_s() >= d->next_thermal_check) {
-            thermal_guard();
+            (void)hex2_thermal_surf_check(&d->thermal, NULL, NULL);
             d->next_thermal_check = now_s() + 2.0;
         }
         uint32_t m = (n - p < cap) ? n - p : cap;
@@ -1146,40 +1147,6 @@ static void print_phases(const hex2_step_desc_t *st, const char *label) {
            mat_ms > 0.0 ? st->weight_bytes / (mat_ms * 1e-3) / 1e9 : 0.0);
 }
 
-/* Hottest CPU and NPU thermal zones (deg C); -1 if unreadable */
-static void read_temps(int *cpu, int *nsp) {
-    *cpu = *nsp = -1;
-    char path[96], type[64];
-    for (int z = 0; z < 256; ++z) {
-        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/type", z);
-        FILE *f = fopen(path, "r");
-        if (!f) break;
-        const int ok = fscanf(f, "%63s", type) == 1;
-        fclose(f);
-        if (!ok) continue;
-        int *dst = !strncmp(type, "cpu-", 4) ? cpu : !strncmp(type, "nsp", 3) ? nsp : NULL;
-        if (!dst) continue;
-        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", z);
-        f = fopen(path, "r");
-        long mc = 0;
-        if (f && fscanf(f, "%ld", &mc) == 1 && mc / 1000 > *dst) *dst = (int)(mc / 1000);
-        if (f) fclose(f);
-    }
-}
-
-/* Hardware thermal safety guard (<85 C CPU / <75 C NPU) for multi-minute PPL / long prefill / bench runs. */
-static void thermal_guard(void) {
-    int cpu, nsp;
-    read_temps(&cpu, &nsp);
-    if (cpu < 83 && nsp < 73) return;
-    fprintf(stderr, "(cooling: CPU %d C, NPU %d C) ", cpu, nsp);
-    fflush(stderr);
-    for (int i = 0; i < 300 && (cpu >= 78 || nsp >= 68); ++i) {
-        usleep(200000);
-        read_temps(&cpu, &nsp);
-    }
-}
-
 /* llama-perplexity protocol: chunk i = ids[i*ctx, (i+1)*ctx), first token -> BOS,
  * logits at positions ctx/2 .. ctx-2 scored against the next token.
  * prefill: the unscored first half of each chunk runs as chunked prefill steps (HMX path). */
@@ -1243,7 +1210,7 @@ static int run_ppl(dsp_t *d, lm_head_t *lm, const char *path, int ctx, int max_c
         }
         printf("[%d]%.4f ", ci + 1, exp(nll / (double)cnt));
         fflush(stdout);
-        thermal_guard();
+        (void)hex2_thermal_surf_check(&d->thermal, NULL, NULL);
     }
     free(head);
     const double mean = nll / (double)cnt;
@@ -1273,7 +1240,7 @@ static int run_bench_pp(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
     double sum = 0.0, sum2 = 0.0;
     hex2_step_desc_t last;
     for (int r = -1; r < reps; ++r) {
-        thermal_guard();
+        (void)hex2_thermal_surf_check(&d->thermal, NULL, NULL);
         uint32_t last_m = 0, ns = 0;
         const double t0 = now_s();
         if (dsp_prefill(d, ids, (uint32_t)n, 0U, &last_m, &ns) != 0) { fprintf(stderr, "bench: prefill failed\n"); return 1; }
@@ -1289,9 +1256,8 @@ static int run_bench_pp(dsp_t *d, lm_head_t *lm, const int *ids, int n) {
     }
     const double mean = sum / reps, sd = reps > 1 ? sqrt((sum2 - sum * sum / reps) / (reps - 1)) : 0.0;
     printf("pp%d: %.1f +/- %.1f tok/s\n", n, mean, sd);
-    int cpu, nsp;
-    read_temps(&cpu, &nsp);
-    printf("  temps after: CPU %d C, NPU %d C\n", cpu, nsp);
+    (void)hex2_thermal_poll(&d->thermal);
+    printf("  temps after: CPU %d C, NPU %d C, GPU %d C\n", d->thermal.cpu_c, d->thermal.npu_c, d->thermal.gpu_c);
     print_phases(&last, "last");
     return 0;
 }
@@ -1443,6 +1409,7 @@ static int map_kv(engine_t *e, const hex2_header_t *h) {
 
 /* Tear down in dependency order; if the DSP never left serve(), keep its mappings (leak) */
 static void engine_close(engine_t *e) {
+    hex2_thermal_close(&e->dsp.thermal);
     if (e->dsp.cs) hex2_cs_destroy(e->dsp.cs);
     e->dsp.cs = NULL;
     if (serve_stop(&e->dsp) != 0) return;
@@ -1486,6 +1453,8 @@ static int parse_cores(const char *s, int *out, int max) {
 
 typedef struct {
     hex2_sampler_params_t params;
+    hex2_spec_mode_t spec_mode;
+    int spec_k;
     int id, max_tokens, stream;
     int *prompt, n_prompt, *stop, n_stop;
 } request_t;
@@ -1504,6 +1473,8 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
     hex2_sampler_params_t *p = &r->params;
     const char *context = getenv("HEX2_CTX");
     const char *kv_type = getenv("HEX2_KV_TYPE");
+    const char *spec_env = getenv("HEX2_SPEC");
+    const char *speck_env = getenv("HEX2_SPEC_K");
     if (ctx_explicit) *ctx_explicit = (context != NULL);
     int steps = 32, positional = 0;
     for (int i = 3; i < argc; ++i) {
@@ -1523,6 +1494,10 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
             if (ctx_explicit) *ctx_explicit = 1;
         } else if (!strcmp(key, "--kv-type")) {
             kv_type = s;
+        } else if (!strcmp(key, "--spec")) {
+            spec_env = s;
+        } else if (!strcmp(key, "--spec-k")) {
+            speck_env = s;
         } else if (!strcmp(key, "--asr")) {
             if (asr_wav) *asr_wav = s;
         } else if (!strcmp(key, "--lang")) {
@@ -1561,6 +1536,16 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
     } else {
         fprintf(stderr, "Invalid KV type: %s (expected q8 or q4)\n", kv_type);
         return -1;
+    }
+    if (spec_env && hex2_spec_parse_mode(spec_env, &r->spec_mode) != 0) {
+        fprintf(stderr, "Invalid spec mode: %s (expected none or suffix)\n", spec_env);
+        return -1;
+    }
+    if (speck_env) {
+        if (parse_int(speck_env, &r->spec_k) || r->spec_k < 1 || r->spec_k > HEX2_SPEC_MAX_DRAFT) {
+            fprintf(stderr, "Invalid spec-k: %s (expected 1..%d)\n", speck_env, HEX2_SPEC_MAX_DRAFT);
+            return -1;
+        }
     }
     /* The legacy CLI prints the prefill prediction plus n_gen decode steps.
      * Explicit --max-tokens and server requests count all output tokens. */
@@ -1892,6 +1877,23 @@ static const char *parse_request_line(const char *line, size_t len, request_t *r
                     if (jskip_val(&c, 0)) return "invalid JSON";
                     if (!semantic_err) semantic_err = "invalid stream";
                 }
+            } else if (!ktrunc && !strcmp(key, "spec")) {
+                char sm[32] = {0};
+                int strunc = 0;
+                if (jread_str(&c, sm, sizeof(sm), &strunc) || strunc || hex2_spec_parse_mode(sm, &r->spec_mode) != 0) {
+                    c.p = val_start;
+                    if (jskip_val(&c, 0)) return "invalid JSON";
+                    if (!semantic_err) semantic_err = "invalid spec";
+                }
+            } else if (!ktrunc && !strcmp(key, "spec_k")) {
+                int sk = 0;
+                if (jread_int(&c, &sk) || sk < 1 || sk > HEX2_SPEC_MAX_DRAFT) {
+                    c.p = val_start;
+                    if (jskip_val(&c, 0)) return "invalid JSON";
+                    if (!semantic_err) semantic_err = "invalid spec_k";
+                } else {
+                    r->spec_k = sk;
+                }
             } else {
                 if (jskip_val(&c, 0)) return "invalid JSON";
             }
@@ -1913,6 +1915,98 @@ static const char *parse_request_line(const char *line, size_t len, request_t *r
     return NULL;
 }
 
+typedef struct {
+    dsp_t *dsp;
+    lm_head_t *lm;
+    int full;
+    double prewake_margin_us;
+    double *dsp_ema_ms;
+    double *dsp_tot_ms;
+    double *rpc_tot_ms;
+    double *sme_tot_ms;
+    double *sme_core_ms;
+    double *sync_wait_ms;
+    double *sync_job_ms;
+    hex2_logit_pair_t pairs[SKETCH_TOP_K];
+} spec_target_ctx_t;
+
+static int spec_cb_forward(void *vctx, const int *toks, int m, int pos0) {
+    spec_target_ctx_t *c = (spec_target_ctx_t *)vctx;
+    double tr0 = now_s();
+    if (c->prewake_margin_us > 0.0 && *c->dsp_ema_ms > 0.0)
+        hex2_sme_prewake((uint64_t)(*c->dsp_ema_ms * 1e6), (uint64_t)(c->prewake_margin_us * 1e3));
+    uint64 qt = 0;
+    const int rc = dsp_step(c->dsp, toks, (uint32_t)m, (uint32_t)pos0, 0U, 0U, &qt);
+    const double tr_ms = (now_s() - tr0) * 1e3;
+    if (rc != 0) {
+        if (c->prewake_margin_us > 0.0) hex2_sme_prewake(0, 0);
+        fprintf(stderr, "spec decode step failed 0x%x\n", rc);
+        return -1;
+    }
+    *c->dsp_ema_ms = *c->dsp_ema_ms == 0.0 ? tr_ms : 0.8 * (*c->dsp_ema_ms) + 0.2 * tr_ms;
+    *c->rpc_tot_ms += tr_ms;
+    *c->dsp_tot_ms += (double)qt * 1e3 / QTIMER_HZ;
+    *c->sync_wait_ms += step_desc(c->dsp)->t_sync_wait * 1e3 / QTIMER_HZ;
+    *c->sync_job_ms += step_desc(c->dsp)->t_sync_job * 1e3 / QTIMER_HZ;
+    return 0;
+}
+
+static int spec_cb_eval_greedy(void *vctx, int row, hex2_sampler_t *sampler, int *tok_out, float *logit_out) {
+    spec_target_ctx_t *c = (spec_target_ctx_t *)vctx;
+    const float *h = out_hidden(c->dsp) + (size_t)row * c->lm->dim;
+    const double ts0 = now_s();
+    lm_prepare(c->lm, h);
+    const double ts1 = now_s();
+    float logit = 0.0f;
+    const int tok = lm_sample(c->lm, sampler, c->full, &logit);
+    const double end = now_s();
+    *c->sme_tot_ms += (end - ts0) * 1e3;
+    *c->sme_core_ms += (end - ts1) * 1e3;
+    if (tok < 0) return -1;
+    *tok_out = tok;
+    *logit_out = logit;
+    return 0;
+}
+
+static int spec_cb_eval_logits(void *vctx, int row, const hex2_logit_pair_t **cands_out,
+                               const float **dense_out, int *n_out) {
+    spec_target_ctx_t *c = (spec_target_ctx_t *)vctx;
+    lm_head_t *lm = c->lm;
+    const float *h = out_hidden(c->dsp) + (size_t)row * lm->dim;
+    const double ts0 = now_s();
+    lm_prepare(lm, h);
+    const double ts1 = now_s();
+    if (!lm->verify && !c->full) {
+        const int n = hex2_lmsk_topk_logits(lm->sk, lm->h, lm->a_raw, lm->a_scale, lm->threads, c->pairs, SKETCH_TOP_K);
+        const double end = now_s();
+        *c->sme_tot_ms += (end - ts0) * 1e3;
+        *c->sme_core_ms += (end - ts1) * 1e3;
+        if (n <= 0) return -1;
+        *cands_out = c->pairs;
+        *dense_out = NULL;
+        *n_out = n;
+        return 0;
+    }
+    if (!lm->logits) lm->logits = malloc(lm->V * sizeof(float));
+    if (!lm->logits) return -1;
+    lm_full(lm);
+    for (uint32_t v = 0; v < lm->V; ++v) lm->logits[v] = lm_logit(lm, v);
+    if (lm->verify) {
+        int best = 0;
+        for (uint32_t v = 1; v < lm->V; ++v)
+            if (lm->logits[v] > lm->logits[best]) best = (int)v;
+        ++lm->checked;
+        lm->mismatch += best != lm_argmax(lm, 3, NULL);
+    }
+    const double end = now_s();
+    *c->sme_tot_ms += (end - ts0) * 1e3;
+    *c->sme_core_ms += (end - ts1) * 1e3;
+    *cands_out = NULL;
+    *dense_out = lm->logits;
+    *n_out = (int)lm->V;
+    return 0;
+}
+
 /* The CLI and JSON server use the same prefill, selection and decode loop.
  * Only the CLI prints text and the per-phase telemetry. */
 static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE *reply,
@@ -1920,6 +2014,9 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
     const hex2_header_t *hdr = dsp->hdr;
     const int n_prompt = r->n_prompt;
     int *tokens = NULL;
+    int *history = NULL;
+    hex2_drafter_t *drafter = NULL;
+    hex2_spec_stats_t spec_stats = {0};
     if (reply && r->max_tokens) {
         const uint32_t room = hdr->max_seq - n_prompt;
         const uint32_t count = (uint32_t)r->max_tokens < room ? (uint32_t)r->max_tokens : room;
@@ -1931,7 +2028,16 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
     hex2_sampler_params_t p = r->params;
     if (p.repeat_last_n > (int)hdr->max_seq) p.repeat_last_n = (int)hdr->max_seq;
     if (hex2_sampler_init(&sampler, &p)) { free(tokens); return "sampler allocation failed"; }
-    for (int i = 0; i < n_prompt; ++i) hex2_sampler_accept(&sampler, r->prompt[i]);
+    if (r->spec_mode == HEX2_SPEC_SUFFIX) {
+        history = (int *)malloc((size_t)hdr->max_seq * sizeof(int));
+        drafter = hex2_drafter_suffix_create(HEX2_SUFFIX_MIN_N, HEX2_SUFFIX_MAX_N, HEX2_SUFFIX_WINDOW);
+        if (!history || !drafter) { error = "spec allocation failed"; goto done; }
+    }
+    for (int i = 0; i < n_prompt; ++i) {
+        hex2_sampler_accept(&sampler, r->prompt[i]);
+        if (history) history[i] = r->prompt[i];
+    }
+    int hist_len = n_prompt;
     const int full = !lm->mode || hex2_sampler_needs_full_vocab(&p);
     lm->checked = lm->mismatch = 0;
     int cur_pos = 0, generated = 0;
@@ -1954,7 +2060,79 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
 
     double start = now_s();
     const float *h = out_hidden(dsp) + (size_t)(last_m - 1U) * lm->dim;
-    while (generated < r->max_tokens) {
+    if (drafter) {
+        /* First token predicted directly from prefill's last hidden state. */
+        if (generated < r->max_tokens) {
+            lm_prepare(lm, h);
+            float logit = 0.0f;
+            const int tok = lm_sample(lm, &sampler, full, &logit);
+            if (tok < 0 || (uint32_t)tok >= lm->V || !isfinite(logit)) { error = "sampling failed"; goto done; }
+            if (tok == hdr->eos_id || tok == hdr->eot_id) { reason = "eos"; goto gen_finish; }
+            for (int i = 0; i < r->n_stop; ++i)
+                if (tok == r->stop[i]) { reason = "stop"; goto gen_finish; }
+            hex2_sampler_accept(&sampler, tok);
+            history[hist_len++] = tok;
+            if (reply) {
+                tokens[generated] = tok;
+                if (r->stream) {
+                    fprintf(reply, "{\"id\":%d,\"type\":\"token\",\"token_id\":%d,\"logit\":%.9g}\n", r->id, tok, logit);
+                    fflush(reply);
+                }
+            } else if ((uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
+            if (++generated == r->max_tokens) goto gen_finish;
+            if ((uint32_t)cur_pos + 1 >= hdr->max_seq) { reason = "max_seq"; goto gen_finish; }
+        }
+
+        spec_target_ctx_t sctx = {
+            .dsp = dsp, .lm = lm, .full = full, .prewake_margin_us = prewake_margin_us,
+            .dsp_ema_ms = &dsp_ema_ms, .dsp_tot_ms = &dsp_tot_ms, .rpc_tot_ms = &rpc_tot_ms,
+            .sme_tot_ms = &sme_tot_ms, .sme_core_ms = &sme_core_ms,
+            .sync_wait_ms = &sync_wait_ms, .sync_job_ms = &sync_job_ms,
+        };
+        const hex2_spec_target_t starget = {
+            .ctx = &sctx,
+            .forward = spec_cb_forward,
+            .eval_greedy = spec_cb_eval_greedy,
+            .eval_logits = spec_cb_eval_logits,
+        };
+        const int max_step_m = (dsp->pf_cap && dsp->pf_min <= dsp->m_cap + 1U) ? (int)dsp->pf_cap : (int)dsp->m_cap;
+        const hex2_spec_cfg_t scfg = {
+            .eos_id = (int)hdr->eos_id,
+            .eot_id = (int)hdr->eot_id,
+            .stop_ids = r->stop,
+            .n_stop = r->n_stop,
+            .vocab_size = (int)lm->V,
+            .max_seq = (int)hdr->max_seq,
+            .spec_k = r->spec_k,
+            .max_step_m = max_step_m,
+        };
+        while (generated < r->max_tokens && (uint32_t)cur_pos + 1 < hdr->max_seq) {
+            hex2_spec_step_out_t sout;
+            if (hex2_spec_step(drafter, &starget, &sampler, &scfg, history, hist_len,
+                               cur_pos, r->max_tokens - generated, &spec_stats, &sout) != 0) {
+                error = "decode failed";
+                goto done;
+            }
+            for (int j = 0; j < sout.n_emitted; ++j) {
+                const int tok = sout.tokens[j];
+                const float logit = sout.logits[j];
+                if (hist_len < (int)hdr->max_seq) history[hist_len++] = tok;
+                if (reply) {
+                    tokens[generated] = tok;
+                    if (r->stream) {
+                        fprintf(reply, "{\"id\":%d,\"type\":\"token\",\"token_id\":%d,\"logit\":%.9g}\n", r->id, tok, logit);
+                        fflush(reply);
+                    }
+                } else if ((uint32_t)tok < gguf->n_tokens) print_token(gguf->tokens[tok]);
+                ++generated;
+            }
+            cur_pos = sout.new_pos;
+            if (sout.stop_hit == HEX2_SPEC_STOP_EOS) { reason = "eos"; break; }
+            if (sout.stop_hit == HEX2_SPEC_STOP_ID) { reason = "stop"; break; }
+            if (sout.stop_hit == HEX2_SPEC_STOP_MAX_TOKENS) { reason = "length"; break; }
+            if (sout.stop_hit == HEX2_SPEC_STOP_MAX_SEQ) { reason = "max_seq"; break; }
+        }
+    } else while (generated < r->max_tokens) {
         double ts0 = now_s();
         lm_prepare(lm, h);
         double ts1 = now_s();
@@ -2003,6 +2181,7 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
         h = out_hidden(dsp);
     }
 
+gen_finish:
     if (reply) {
         double dt = now_s() - start;
         fprintf(reply, "{\"id\":%d,\"type\":\"done\",\"finish_reason\":\"%s\",\"prompt_tokens\":%d,"
@@ -2012,13 +2191,22 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
         fputs("]}\n", reply);
         fflush(reply);
         if (lm->verify) fprintf(stderr, "LM verify: %d / %d argmax mismatches vs full INT8\n", lm->mismatch, lm->checked);
+        if (drafter) {
+            fprintf(stderr, "Spec (%s): %llu/%llu accepted (%.2f tok/step, %llu verify calls)\n",
+                    drafter->name,
+                    (unsigned long long)spec_stats.accepted_tokens,
+                    (unsigned long long)spec_stats.drafted_tokens,
+                    spec_stats.verify_calls ? (double)spec_stats.emitted_tokens / (double)spec_stats.verify_calls : 0.0,
+                    (unsigned long long)spec_stats.verify_calls);
+        }
     }
-    const int gen_cnt = cur_pos - n_prompt;
-    if (!reply && gen_cnt > 0) {
-        const double avg_dsp = dsp_tot_ms / gen_cnt;
-        const double avg_rpc = rpc_tot_ms / gen_cnt;
-        const double avg_sme = sme_tot_ms / gen_cnt;
-        const double avg_tot = avg_rpc + avg_sme;
+    const int gen_cnt = drafter ? (generated > 0 ? generated - 1 : 0) : (cur_pos - n_prompt);
+    const int step_cnt = drafter ? (int)(spec_stats.verify_calls + spec_stats.fallback_calls) : gen_cnt;
+    if (!reply && step_cnt > 0) {
+        const double avg_dsp = dsp_tot_ms / step_cnt;
+        const double avg_rpc = rpc_tot_ms / step_cnt;
+        const double avg_sme = sme_tot_ms / (gen_cnt > 0 ? gen_cnt : 1);
+        const double avg_tot = (rpc_tot_ms + sme_tot_ms) / (gen_cnt > 0 ? gen_cnt : 1);
         printf("\n\n=== HexEngine v2 telemetry (%d tokens generated) ===\n", gen_cnt);
         printf("  Prefill (%d toks, %u steps, M<=%u) : %.2f ms (%.1f tok/s)\n", n_prompt, pf_steps,
                dsp->pf_cap ? dsp->pf_cap : dsp->m_cap, prefill_ms, n_prompt / (prefill_ms * 1e-3));
@@ -2031,16 +2219,34 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
             const uint32_t ns = step_desc(dsp)->n_sync;
             printf("  Co-stream syncs        : %u per token | DSP waits for CPU partials %.3f ms/tok, DSP export+add jobs %.3f ms/tok "
                    "(%.2f us/sync) | CPU waits for exports %.3f ms/tok, CPU FFN share %.3f ms/tok (%.1f us/layer)\n",
-                   ns, sync_wait_ms / gen_cnt, sync_job_ms / gen_cnt, ns ? sync_job_ms / gen_cnt / ns * 1e3 : 0.0,
+                   ns, sync_wait_ms / step_cnt, sync_job_ms / step_cnt, ns ? sync_job_ms / step_cnt / ns * 1e3 : 0.0,
                    cw, ck, ns ? ck / (ns / 2U) * 1e3 : 0.0);
         }
         printf("  Decode LM head         : %.2f ms (V=%u; core=%.2f ms, %d thr, prewake=%.0f us)\n",
-               avg_sme, lm->V, sme_core_ms / gen_cnt, lm->threads, prewake_margin_us);
+               avg_sme, lm->V, sme_core_ms / (gen_cnt > 0 ? gen_cnt : 1), lm->threads, prewake_margin_us);
         if (lm->verify) printf("  LM 2-stage verify      : %d / %d argmax mismatches vs full INT8\n", lm->mismatch, lm->checked);
-        printf("  TOTAL M=1 decode       : %.2f ms/tok -> %.1f tok/s\n", avg_tot, 1000.0 / avg_tot);
+        if (drafter) {
+            printf("  Spec (%s): %llu/%llu accepted (%.2f tok/step, %llu verify calls)\n",
+                   drafter->name,
+                   (unsigned long long)spec_stats.accepted_tokens,
+                   (unsigned long long)spec_stats.drafted_tokens,
+                   spec_stats.verify_calls ? (double)spec_stats.emitted_tokens / (double)spec_stats.verify_calls : 0.0,
+                   (unsigned long long)spec_stats.verify_calls);
+        }
+        printf("  TOTAL %s decode    : %.2f ms/tok -> %.1f tok/s\n",
+               drafter ? "spec" : "M=1", avg_tot, 1000.0 / avg_tot);
+    } else if (!reply && drafter) {
+        printf("\n\n  Spec (%s): %llu/%llu accepted (%.2f tok/step, %llu verify calls)\n",
+               drafter->name,
+               (unsigned long long)spec_stats.accepted_tokens,
+               (unsigned long long)spec_stats.drafted_tokens,
+               spec_stats.verify_calls ? (double)spec_stats.emitted_tokens / (double)spec_stats.verify_calls : 0.0,
+               (unsigned long long)spec_stats.verify_calls);
     }
 
 done:
+    if (drafter && drafter->free) drafter->free(drafter);
+    free(history);
     hex2_sampler_free(&sampler);
     free(tokens);
     return error;
@@ -2155,14 +2361,15 @@ static int run_asr(dsp_t *dsp, lm_head_t *lm, const hex2_gguf_t *gguf, const cha
 }
 
 int main(int argc, char **argv) {
-    request_t req = { .params = HEX2_SAMPLER_DEFAULTS, .max_tokens = -1, .stream = 1 };
+    request_t req = { .params = HEX2_SAMPLER_DEFAULTS, .spec_mode = HEX2_SPEC_NONE, .spec_k = HEX2_SPEC_DEFAULT_K,
+                      .max_tokens = -1, .stream = 1 };
     int server = 0, ctx_explicit = 0;
     uint32_t ctx_len, kv_fmt;
     const char *asr_wav = NULL, *asr_lang = "en";
     if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt, &asr_wav, &asr_lang, &ctx_explicit)) {
         fprintf(stderr, "Usage: %s <model.hex2> <model.gguf> [n_gen] [--ctx N] [--kv-type q8|q4] [--stdio-server] [--max-tokens N]\n"
-                        "       [--asr <file.wav>] [--lang <code>] [--temp F] [--top-k N] [--top-p F] [--min-p F]\n"
-                        "       [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
+                        "       [--spec none|suffix] [--spec-k N] [--asr <file.wav>] [--lang <code>]\n"
+                        "       [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
                         "Set HEX2_PROMPT_IDS=<ids.txt> or HEX2_PPL=<ids.txt> outside server/--asr mode.\n", argv[0]);
         return 1;
     }
@@ -2249,6 +2456,7 @@ int main(int argc, char **argv) {
 
     engine_t E;
     memset(&E, 0, sizeof(E));
+    hex2_thermal_init(&E.dsp.thermal);
     const char *pff_env = getenv("HEX2_PF_FULL");
     const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len, kv_fmt);
     const int pf_full = no_split ? 0 : (pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024);

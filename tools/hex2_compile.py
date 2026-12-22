@@ -48,7 +48,40 @@ ACT_SWIGLU, ACT_GEGLU, ACT_RELU = 0, 1, 2
 W_FP32, W_FP16 = 6, 7
 
 # GGUF type -> (hex2 format id, superblock k, superblock bytes per 32-row tile)
-GGML_Q4_0, GGML_Q4_1, GGML_Q8_0, GGML_Q4_K, GGML_Q6_K = 2, 3, 8, 12, 14
+GGML_F32, GGML_F16 = 0, 1
+GGML_Q4_0, GGML_Q4_1 = 2, 3
+GGML_Q5_0, GGML_Q5_1 = 6, 7
+GGML_Q8_0 = 8
+GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K = 10, 11, 12, 13, 14
+GGML_IQ4_NL, GGML_IQ4_XS = 20, 23
+GGML_BF16 = 30
+
+GGML_TYPE_NAMES = {
+    GGML_F32: "F32",
+    GGML_F16: "F16",
+    GGML_Q4_0: "Q4_0",
+    GGML_Q4_1: "Q4_1",
+    GGML_Q5_0: "Q5_0",
+    GGML_Q5_1: "Q5_1",
+    GGML_Q8_0: "Q8_0",
+    GGML_Q2_K: "Q2_K",
+    GGML_Q3_K: "Q3_K",
+    GGML_Q4_K: "Q4_K",
+    GGML_Q5_K: "Q5_K",
+    GGML_Q6_K: "Q6_K",
+    GGML_IQ4_NL: "IQ4_NL",
+    GGML_IQ4_XS: "IQ4_XS",
+    GGML_BF16: "BF16",
+}
+HEX2_FMT_NAMES = {
+    1: "W4G32_Q4_0",
+    2: "W4G32_Q4_1",
+    3: "W4G32_Q4_K",
+    4: "W6G16_Q6_K",
+    5: "W8G32_Q8_0",
+    6: "W_FP32",
+    7: "W_FP16",
+}
 FORMATS = {
     GGML_Q4_0: (1, 64, 2 * 512 + 128),
     GGML_Q4_1: (2, 64, 2 * 512 + 256),
@@ -56,10 +89,158 @@ FORMATS = {
     GGML_Q6_K: (4, 256, 8 * 768 + 128 + 512),
     GGML_Q8_0: (5, 64, 2 * 1024 + 128),
 }
-BLOCK = {0: (1, 4), 1: (1, 2), GGML_Q4_0: (32, 18), GGML_Q4_1: (32, 20), GGML_Q8_0: (32, 34),
-         GGML_Q4_K: (256, 144), GGML_Q6_K: (256, 210)}
+UPNORM_FLOAT_TYPES = (GGML_F32, GGML_F16, GGML_BF16)
+UPNORM_QUANT_TYPES = (GGML_Q5_0, GGML_Q5_1, GGML_Q5_K, GGML_Q3_K, GGML_Q2_K, GGML_IQ4_NL, GGML_IQ4_XS)
+UPNORM_TYPES = set(UPNORM_FLOAT_TYPES) | set(UPNORM_QUANT_TYPES)
+KVALUES_IQ4NL = np.array(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
+    dtype=np.float32,
+)
+BLOCK = {
+    GGML_F32: (1, 4),
+    GGML_F16: (1, 2),
+    GGML_BF16: (1, 2),
+    GGML_Q4_0: (32, 18),
+    GGML_Q4_1: (32, 20),
+    GGML_Q5_0: (32, 22),
+    GGML_Q5_1: (32, 24),
+    GGML_Q8_0: (32, 34),
+    GGML_Q2_K: (256, 84),
+    GGML_Q3_K: (256, 110),
+    GGML_Q4_K: (256, 144),
+    GGML_Q5_K: (256, 176),
+    GGML_Q6_K: (256, 210),
+    GGML_IQ4_NL: (32, 18),
+    GGML_IQ4_XS: (256, 136),
+}
 SUPPORTED_ARCHS = ("llama", "qwen2", "qwen3", "qwen3moe", "qwen2moe", "mixtral", "olmoe", "cohere_asr")
 ROPE_NEOX_ARCHS = {"qwen2", "qwen3", "qwen2moe", "qwen3moe", "olmoe"}  # llama.cpp llama_model_rope_type()
+
+
+def resolve_target_ggml_type(name: str, typ: int, K: int) -> int:
+    """Return native GGML format for a matmul weight: identity for native types, up-normalized otherwise."""
+    if typ in FORMATS:
+        return typ
+    if typ in UPNORM_FLOAT_TYPES:
+        if K % 64 != 0:
+            raise ValueError(f"{name}: K={K} must be a multiple of 64 for Q8_0 up-normalization")
+        return GGML_Q8_0
+    if typ in UPNORM_QUANT_TYPES:
+        if K % 256 == 0:
+            return GGML_Q6_K
+        if K % 64 == 0:
+            return GGML_Q8_0
+        raise ValueError(f"{name}: K={K} must be a multiple of 64 for up-normalization")
+    raise ValueError(f"{name}: GGUF type {typ} has no exact or up-normalized hex2 format")
+
+
+def format_upnorm_summary(stats: dict[tuple[int, int], list[int]]) -> str:
+    """Format one crisp summary line describing up-normalized tensors and MiB delta."""
+    total_tensors = sum(v[0] for v in stats.values())
+    total_orig = sum(v[1] for v in stats.values())
+    total_norm = sum(v[2] for v in stats.values())
+    parts = []
+    for (src_typ, dst_typ), (cnt, _, _) in sorted(stats.items()):
+        src_name = GGML_TYPE_NAMES.get(src_typ, f"T{src_typ}")
+        dst_name = HEX2_FMT_NAMES[FORMATS[dst_typ][0]]
+        parts.append(f"{src_name}->{dst_name} ({cnt})")
+    orig_mib = total_orig / 2**20
+    norm_mib = total_norm / 2**20
+    delta_mib = norm_mib - orig_mib
+    sign = "+" if delta_mib >= 0 else ""
+    return (f"[hex2_compile] Up-normalized {total_tensors} tensors: {', '.join(parts)} | "
+            f"{orig_mib:.2f} -> {norm_mib:.2f} MiB ({sign}{delta_mib:.2f} MiB)")
+
+
+def _unpack_k4_scales_mins(sc12: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """llama.cpp get_scale_min_k4 vectorized over [N, nb, 12] -> (sc [N, nb, 8], mn [N, nb, 8])."""
+    N, nb, _ = sc12.shape
+    sc = np.empty((N, nb, 8), np.uint8)
+    mn = np.empty((N, nb, 8), np.uint8)
+    for j in range(4):
+        sc[:, :, j] = sc12[:, :, j] & 63
+        mn[:, :, j] = sc12[:, :, j + 4] & 63
+    for j in range(4, 8):
+        sc[:, :, j] = (sc12[:, :, j + 4] & 0x0F) | ((sc12[:, :, j - 4] >> 6) << 4)
+        mn[:, :, j] = (sc12[:, :, j + 4] >> 4) | ((sc12[:, :, j] >> 6) << 4)
+    return sc, mn
+
+
+def dequantize_ggml_blocks(b: np.ndarray, typ: int) -> np.ndarray:
+    """Vectorized exact GGML dequantization for unsupported block quant formats [N, nb, bb] -> FP32 [N, K]."""
+    N, nb, _ = b.shape
+    f16_f32 = lambda x: np.ascontiguousarray(x).view("<f2")[..., 0].astype(np.float32)
+    if typ == GGML_Q5_0:
+        d = f16_f32(b[:, :, 0:2])
+        qh = np.unpackbits(b[:, :, 2:6], axis=2, bitorder="little")
+        qs = b[:, :, 6:22]
+        ql = np.concatenate([qs & 0x0F, qs >> 4], axis=2)
+        q = (ql | (qh << 4)).astype(np.float32) - 16.0
+        return (d[..., None] * q).reshape(N, nb * 32)
+    if typ == GGML_Q5_1:
+        d = f16_f32(b[:, :, 0:2])
+        m = f16_f32(b[:, :, 2:4])
+        qh = np.unpackbits(b[:, :, 4:8], axis=2, bitorder="little")
+        qs = b[:, :, 8:24]
+        ql = np.concatenate([qs & 0x0F, qs >> 4], axis=2)
+        q = (ql | (qh << 4)).astype(np.float32)
+        return (d[..., None] * q + m[..., None]).reshape(N, nb * 32)
+    if typ == GGML_Q5_K:
+        d = f16_f32(b[:, :, 0:2])
+        dmin = f16_f32(b[:, :, 2:4])
+        sc, mn = _unpack_k4_scales_mins(b[:, :, 4:16].astype(np.uint8))
+        qh = np.unpackbits(b[:, :, 16:48, None], axis=3, bitorder="little").swapaxes(2, 3)
+        qs = b[:, :, 48:176].reshape(N, nb, 4, 32)
+        ql = np.stack([qs & 0x0F, qs >> 4], axis=3).reshape(N, nb, 8, 32)
+        q = (ql | (qh << 4)).astype(np.float32)
+        w = (d[..., None] * sc.astype(np.float32))[..., None] * q \
+            - (dmin[..., None] * mn.astype(np.float32))[..., None]
+        return w.reshape(N, nb * 256)
+    if typ == GGML_Q3_K:
+        hm = np.unpackbits(b[:, :, 0:32, None], axis=3, bitorder="little").swapaxes(2, 3)
+        qs = b[:, :, 32:96].reshape(N, nb, 2, 32)
+        shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 1, 4, 1)
+        q2 = ((qs[:, :, :, None, :] >> shifts) & 3).reshape(N, nb, 8, 32)
+        q = ((q2 | (hm << 2)).astype(np.int16) - 4).reshape(N, nb, 16, 16).astype(np.float32)
+        sc12 = b[:, :, 96:108]
+        s0, s1, s2 = sc12[:, :, 0:4], sc12[:, :, 4:8], sc12[:, :, 8:12]
+        sc = np.concatenate([
+            (s0 & 0x0F) | (((s2 >> 0) & 3) << 4),
+            (s1 & 0x0F) | (((s2 >> 2) & 3) << 4),
+            (s0 >> 4) | (((s2 >> 4) & 3) << 4),
+            (s1 >> 4) | (((s2 >> 6) & 3) << 4),
+        ], axis=2).astype(np.int16) - 32
+        d = f16_f32(b[:, :, 108:110])
+        return ((d[..., None] * sc.astype(np.float32))[..., None] * q).reshape(N, nb * 256)
+    if typ == GGML_Q2_K:
+        scales = b[:, :, 0:16]
+        sc = (scales & 0x0F).astype(np.float32)
+        mn = (scales >> 4).astype(np.float32)
+        qs = b[:, :, 16:80].reshape(N, nb, 2, 32)
+        shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 1, 4, 1)
+        q = ((qs[:, :, :, None, :] >> shifts) & 3).reshape(N, nb, 16, 16).astype(np.float32)
+        d = f16_f32(b[:, :, 80:82])
+        dmin = f16_f32(b[:, :, 82:84])
+        w = (d[..., None] * sc)[..., None] * q - (dmin[..., None] * mn)[..., None]
+        return w.reshape(N, nb * 256)
+    if typ == GGML_IQ4_NL:
+        d = f16_f32(b[:, :, 0:2])
+        qs = b[:, :, 2:18]
+        idx = np.concatenate([qs & 0x0F, qs >> 4], axis=2)
+        return (d[..., None] * KVALUES_IQ4NL[idx]).reshape(N, nb * 32)
+    if typ == GGML_IQ4_XS:
+        d = f16_f32(b[:, :, 0:2])
+        sh = np.ascontiguousarray(b[:, :, 2:4]).view("<u2")[..., 0]
+        sl = b[:, :, 4:8]
+        sl_u = np.stack([sl & 0x0F, sl >> 4], axis=3).reshape(N, nb, 8)
+        sh_shifts = np.arange(0, 16, 2, dtype=np.uint16).reshape(1, 1, 8)
+        sh_u = ((sh[..., None] >> sh_shifts) & 3).astype(np.uint8)
+        ls = (sl_u | (sh_u << 4)).astype(np.int16) - 32
+        dl = d[..., None] * ls.astype(np.float32)
+        qs = b[:, :, 8:136].reshape(N, nb, 8, 16)
+        idx = np.concatenate([qs & 0x0F, qs >> 4], axis=3)
+        return (dl[..., None] * KVALUES_IQ4NL[idx]).reshape(N, nb * 256)
+    raise ValueError(f"unsupported GGML block type {typ}")
 
 
 def align_up(x: int, a: int) -> int:
@@ -153,15 +334,7 @@ class GGUFReader:
             c = (b[:, :, 2:34].view(np.int8).astype(np.int16) + 128).astype(np.uint8).reshape(N, nb * 32)
             return typ, c, {"d": f16(b[:, :, 0:2])}
         if typ == GGML_Q4_K:
-            sc12 = b[:, :, 4:16].astype(np.uint8)
-            sc = np.empty((N, nb, 8), np.uint8)
-            mn = np.empty((N, nb, 8), np.uint8)
-            for j in range(4):  # llama.cpp get_scale_min_k4
-                sc[:, :, j] = sc12[:, :, j] & 63
-                mn[:, :, j] = sc12[:, :, j + 4] & 63
-            for j in range(4, 8):
-                sc[:, :, j] = (sc12[:, :, j + 4] & 0x0F) | ((sc12[:, :, j - 4] >> 6) << 4)
-                mn[:, :, j] = (sc12[:, :, j + 4] >> 4) | ((sc12[:, :, j] >> 6) << 4)
+            sc, mn = _unpack_k4_scales_mins(b[:, :, 4:16].astype(np.uint8))
             qs = b[:, :, 16:144].reshape(N, nb, 4, 32)
             c = np.stack([qs & 0x0F, qs >> 4], axis=3).reshape(N, nb * 256)  # group 2j = low, 2j+1 = high nibbles
             return typ, c, {"d": f16(b[:, :, 0:2]), "dmin": f16(b[:, :, 2:4]), "sc": sc, "m": mn}
@@ -178,14 +351,22 @@ class GGUFReader:
             return typ, c, {"d": f16(b[:, :, 208:210]), "sc": np.ascontiguousarray(sc)}
         raise ValueError(f"{name}: unsupported tensor type {typ}")
 
-    def load_f32(self, name: str) -> np.ndarray:
+    def load_f32(self, name: str, row0: int = 0, nrows: int = -1) -> np.ndarray:
         dims, typ, off = self.t[name]
-        nrow, ncol = self.shape(name)
-        if typ in (0, 1):
-            bb = 4 if typ == 0 else 2
-            raw = np.asarray(self.mm[self.base + off: self.base + off + nrow * ncol * bb])
-            return raw.view("<f4" if typ == 0 else "<f2").astype(np.float32).reshape(nrow, ncol)
-        typ, c, p = self.codes(name)
+        tot_rows, ncol = self.shape(name)
+        nrow = (tot_rows - row0) if nrows < 0 else nrows
+        if typ in (GGML_F32, GGML_F16, GGML_BF16):
+            bb = 4 if typ == GGML_F32 else 2
+            start = self.base + off + row0 * ncol * bb
+            raw = np.asarray(self.mm[start: start + nrow * ncol * bb])
+            if typ == GGML_BF16:
+                u16 = np.ascontiguousarray(raw).view("<u2")
+                return (u16.astype(np.uint32) << 16).view("<f4").reshape(nrow, ncol)
+            return np.ascontiguousarray(raw).view("<f4" if typ == GGML_F32 else "<f2").astype(np.float32).reshape(nrow, ncol)
+        if typ in UPNORM_QUANT_TYPES:
+            b, _ = self.blocks(name, row0, nrow)
+            return dequantize_ggml_blocks(b, typ)
+        typ, c, p = self.codes(name, row0, nrow)
         h = lambda x: x.view(np.float16).astype(np.float32)
         q = c.astype(np.float32)
         if typ in (GGML_Q4_0, GGML_Q4_1, GGML_Q8_0):
@@ -229,12 +410,17 @@ def _u8(x):
 
 
 def pack_tiles(g: GGUFReader, name: str, row0: int = 0, nrows: int = -1):
-    """Returns (fmt, tile_bytes, bytes) for a [N, K] matmul weight (or row slice) in its exact grouped format."""
+    """Returns (fmt, tile_bytes, bytes) for a [N, K] matmul weight (or row slice).
+    Native formats are packed byte-exactly without requantization; unsupported types are up-normalized."""
     tot_N, K = g.shape(name)
     N = (tot_N - row0) if nrows < 0 else nrows
     typ = g.t[name][1]
     if typ not in FORMATS:
-        raise ValueError(f"{name}: GGUF type {typ} has no exact hex2 format")
+        target = resolve_target_ggml_type(name, typ, K)
+        W = g.load_f32(name, row0, N)
+        if target == GGML_Q6_K:
+            return pack_f32_as_q6_k_tiles(W)
+        return pack_f32_as_q8_0_tiles(W)
     fmt, sbk, sbb = FORMATS[typ]
     assert N % TILE_ROWS == 0 and K % 128 == 0 and K % sbk == 0, (name, N, K)
     typ, c, p = g.codes(name, row0, N)
@@ -349,15 +535,17 @@ def pack_inst(op, layer=0, fmt=0, flags=0, n=0, k=0, w_off=0, tile_bytes=0, aux0
 
 
 def pack_f32_as_q8_0_tiles(W: np.ndarray):
-    """Symmetric per-32 Q8_0 tile packing for FP16/FP32 conv pointwise weights -> W8G32_Q8_0."""
+    """Symmetric per-32 Q8_0 tile packing for FP32/FP16/BF16 (or K%256!=0 up-norm) -> W8G32_Q8_0."""
     N, K = W.shape
     assert N % TILE_ROWS == 0 and K % 64 == 0, (N, K)
     G = K // 32
     w_g = W.astype(np.float32, copy=False).reshape(N, G, 32)
     amax = np.max(np.abs(w_g), axis=2)
-    d_f16 = (amax / 127.0).astype(np.float16)
+    min_sub = np.float32(np.finfo(np.float16).smallest_subnormal)
+    d_raw = np.where(amax > 0.0, np.maximum(amax / 127.0, min_sub), 0.0)
+    d_f16 = np.minimum(d_raw, np.float32(65504.0)).astype(np.float16)
     d_eff = d_f16.astype(np.float32)
-    inv = np.where(d_eff > 0.0, 1.0 / d_eff, 0.0)
+    inv = np.divide(1.0, d_eff, out=np.zeros_like(d_eff), where=d_eff > 0.0)
     q = np.clip(np.rint(w_g * inv[..., None]), -127, 127).astype(np.int16)
     c = (q + 128).astype(np.uint8).reshape(N, K)
     T, S = N // 32, K // 64
@@ -368,6 +556,41 @@ def pack_f32_as_q8_0_tiles(W: np.ndarray):
     sbb = 2 * 1024 + 128
     assert sb.shape[2] == sbb, (sb.shape, sbb)
     return 5, S * sbb, np.ascontiguousarray(sb).tobytes()
+
+
+def pack_f32_as_q6_k_tiles(W: np.ndarray):
+    """Per-16 symmetric Q6_K tile packing for up-normalized quantized weights -> W6G16_Q6_K."""
+    N, K = W.shape
+    assert N % TILE_ROWS == 0 and K % 256 == 0, (N, K)
+    T, G, S = N // 32, K // 32, K // 256
+    w_sb = W.astype(np.float32, copy=False).reshape(N, S, 16, 16)
+    w_max = np.maximum(np.max(w_sb, axis=3), 0.0)
+    w_min = np.maximum(-np.min(w_sb, axis=3), 0.0)
+    s_ideal = np.maximum(w_max / 31.0, w_min / 32.0)  # [N, S, 16]
+    max_s = np.max(s_ideal, axis=2)                   # [N, S]
+    min_sub = np.float32(np.finfo(np.float16).smallest_subnormal)
+    d_raw = np.where(max_s > 0.0, np.maximum(max_s / 127.0, min_sub), 0.0)
+    d_f16 = np.minimum(d_raw, np.float32(65504.0)).astype(np.float16)
+    d_eff = d_f16.astype(np.float32)                  # [N, S]
+    inv_d = np.divide(1.0, d_eff, out=np.zeros_like(d_eff), where=d_eff > 0.0)
+    sc = np.clip(np.ceil(s_ideal * inv_d[..., None]), 0.0, 127.0).astype(np.int8)  # [N, S, 16]
+    eff_s = d_eff[..., None] * sc.astype(np.float32)  # [N, S, 16]
+    inv_s = np.divide(1.0, eff_s, out=np.zeros_like(eff_s), where=eff_s > 0.0)
+    q_s = np.clip(np.rint(w_sb * inv_s[..., None]), -32, 31).astype(np.int16)
+    c = (q_s + 32).astype(np.uint8).reshape(N, K)
+
+    cv = _code_vectors(c, N, K)
+    lo = _pack4(cv & 0x0F)
+    hb = ((cv >> 4) & 3).reshape(T, G, 2, 4, 128)
+    hv = (hb[:, :, :, 0] | (hb[:, :, :, 1] << 2) | (hb[:, :, :, 2] << 4) | (hb[:, :, :, 3] << 6)).astype(np.uint8)
+    codes = np.concatenate([lo, hv], axis=2).reshape(T, S, 8 * 768)
+    d_tile = np.zeros((T, S, 64), np.uint16)
+    d_tile[:, :, :32] = _per_tile(d_f16.view(np.uint16), N)
+    parts = [codes, _u8(d_tile).reshape(T, S, 128), _u8(_per_tile(sc, N)).reshape(T, S, 512)]
+    sb = np.concatenate([np.ascontiguousarray(x).reshape(T, S, -1).view(np.uint8) for x in parts], axis=2)
+    sbb = 8 * 768 + 128 + 512
+    assert sb.shape[2] == sbb, (sb.shape, sbb)
+    return 4, S * sbb, np.ascontiguousarray(sb).tobytes()
 
 
 def compile_cohere_asr(g: GGUFReader, args, t0: float):
@@ -413,29 +636,49 @@ def compile_cohere_asr(g: GGUFReader, args, t0: float):
 
     tiles_plan = []
     tiles_size = 0
+    upnorm_stats: dict[tuple[int, int], list[int]] = {}
+
+    def upnorm_record(src_typ: int, dst_typ: int, orig_b: int, norm_b: int):
+        st = upnorm_stats.setdefault((src_typ, dst_typ), [0, 0, 0])
+        st[0] += 1
+        st[1] += orig_b
+        st[2] += norm_b
 
     def plan_mat(name):
         nonlocal tiles_size
         dims, typ, _ = g.t[name]
-        if typ == 1:
-            # FP16 conv pointwise weights: dims=(1, K, N) -> squeeze leading 1 -> (N, K), pack as Q8_0
-            if len(dims) == 3 and dims[0] == 1:
-                K, N = int(dims[1]), int(dims[2])
-            else:
-                N, K = g.shape(name)
-            fmt, sbk, sbb = FORMATS[GGML_Q8_0]
+        if typ in UPNORM_FLOAT_TYPES and len(dims) == 3 and dims[0] == 1:
+            # FP16/FP32/BF16 conv pointwise weights: dims=(1, K, N) -> squeeze leading 1 -> (N, K), pack as Q8_0
+            K, N = int(dims[1]), int(dims[2])
+            try:
+                target = resolve_target_ggml_type(name, typ, K)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
+            fmt, sbk, sbb = FORMATS[target]
             off = align_up(tiles_size, 1024)
             tb = (K // sbk) * sbb
-            tiles_size = off + (N // TILE_ROWS) * tb
-            tiles_plan.append(("f16_q8", name, off, N, K))
+            nbytes = (N // TILE_ROWS) * tb
+            tiles_size = off + nbytes
+            bk, bb = BLOCK[typ]
+            upnorm_record(typ, target, N * (K // bk) * bb, nbytes)
+            tiles_plan.append(("float_q8", name, off, N, K))
             return fmt, N, K, off, tb
         N, K = g.shape(name)
-        if typ not in FORMATS:
-            raise SystemExit(f"{name}: GGUF type {typ} has no exact hex2 format")
-        fmt, sbk, sbb = FORMATS[typ]
+        if typ in FORMATS:
+            target = typ
+        else:
+            try:
+                target = resolve_target_ggml_type(name, typ, K)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
+        fmt, sbk, sbb = FORMATS[target]
         off = align_up(tiles_size, 1024)
         tb = (K // sbk) * sbb
-        tiles_size = off + (N // TILE_ROWS) * tb
+        nbytes = (N // TILE_ROWS) * tb
+        tiles_size = off + nbytes
+        if target != typ:
+            bk, bb = BLOCK[typ]
+            upnorm_record(typ, target, N * (K // bk) * bb, nbytes)
         tiles_plan.append(("tiles", name, off, 0, N))
         return fmt, N, K, off, tb
 
@@ -603,12 +846,9 @@ def compile_cohere_asr(g: GGUFReader, args, t0: float):
         f.seek(sram_off)
         f.write(sram)
         for kind, name, off, a, b in tiles_plan:
-            if kind == "f16_q8":
+            if kind == "float_q8":
                 N, K = a, b
-                _, typ, toff = g.t[name]
-                assert typ == 1
-                raw = np.asarray(g.mm[g.base + toff: g.base + toff + N * K * 2])
-                W = raw.view("<f2").astype(np.float32).reshape(N, K)
+                W = g.load_f32(name).reshape(N, K)
                 fmt, tb, data = pack_f32_as_q8_0_tiles(W)
             else:
                 fmt, tb, data = pack_tiles(g, name, a, b)
@@ -630,9 +870,9 @@ def compile_cohere_asr(g: GGUFReader, args, t0: float):
         f.seek(vocab_off + vocab_emb_nb_off)
         f.write(emb_nb)
 
-    names = {1: "W4G32_Q4_0", 2: "W4G32_Q4_1", 3: "W4G32_Q4_K", 4: "W6G16_Q6_K", 5: "W8G32_Q8_0",
-             6: "W_FP32", 7: "W_FP16"}
-    mix = ", ".join(f"{names[k]} {v / 2**20:.1f} MiB" for k, v in sorted(fmt_bytes.items()))
+    if upnorm_stats:
+        print(format_upnorm_summary(upnorm_stats))
+    mix = ", ".join(f"{HEX2_FMT_NAMES[k]} {v / 2**20:.1f} MiB" for k, v in sorted(fmt_bytes.items()))
     print(f"[hex2_compile] Wrote {args.out_path} ({os.path.getsize(args.out_path) / 2**20:.1f} MiB) in "
           f"{time.time() - t0:.1f}s | SRAM {len(sram) / 2**20:.2f} MiB"
           f"{' (SRAM_STREAM)' if (runtime_flags & HEX2_HDR_SRAM_STREAM) else ''} | "
@@ -717,18 +957,32 @@ def main():
     # entries: (kind, name, off, row0, nrows)
     tiles_plan = []
     tiles_size = 0
+    upnorm_stats: dict[tuple[int, int], list[int]] = {}
 
     def plan(name, row0: int = 0, nrows: int = -1):
         nonlocal tiles_size
         tot_N, K = g.shape(name)
         N = (tot_N - row0) if nrows < 0 else nrows
         typ = g.t[name][1]
-        if typ not in FORMATS:
-            raise SystemExit(f"{name}: GGUF type {typ} has no exact hex2 format")
-        fmt, sbk, sbb = FORMATS[typ]
+        if typ in FORMATS:
+            target = typ
+        else:
+            try:
+                target = resolve_target_ggml_type(name, typ, K)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
+        fmt, sbk, sbb = FORMATS[target]
         off = align_up(tiles_size, 1024)
         tb = (K // sbk) * sbb
-        tiles_size = off + (N // TILE_ROWS) * tb
+        nbytes = (N // TILE_ROWS) * tb
+        tiles_size = off + nbytes
+        if target != typ:
+            bk, bb = BLOCK[typ]
+            orig_bytes = N * (K // bk) * bb
+            st = upnorm_stats.setdefault((typ, target), [0, 0, 0])
+            st[0] += 1
+            st[1] += orig_bytes
+            st[2] += nbytes
         tiles_plan.append(("tiles", name, off, row0, N))
         return fmt, N, K, off, tb
 
@@ -929,9 +1183,9 @@ def main():
         f.seek(vocab_off + vocab_emb_off)
         f.write(emb_b)
 
-    names = {1: "W4G32_Q4_0", 2: "W4G32_Q4_1", 3: "W4G32_Q4_K", 4: "W6G16_Q6_K", 5: "W8G32_Q8_0",
-             6: "W_FP32", 7: "W_FP16"}
-    mix = ", ".join(f"{names[k]} {v / 2**20:.1f} MiB" for k, v in sorted(fmt_bytes.items()))
+    if upnorm_stats:
+        print(format_upnorm_summary(upnorm_stats))
+    mix = ", ".join(f"{HEX2_FMT_NAMES[k]} {v / 2**20:.1f} MiB" for k, v in sorted(fmt_bytes.items()))
     print(f"[hex2_compile] Wrote {args.out_path} ({os.path.getsize(args.out_path) / 2**20:.1f} MiB) in "
           f"{time.time() - t0:.1f}s | SRAM {len(sram) / 1024:.1f} KiB | TILES {tiles_size / 2**20:.1f} MiB ({mix}) | "
           f"VOCAB {vocab_bytes / 2**20:.1f} MiB | {len(insts)} instructions, max_k={max_k}"
