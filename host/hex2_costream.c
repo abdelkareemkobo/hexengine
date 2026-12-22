@@ -67,11 +67,19 @@ typedef struct {
 typedef struct cs_pool cs_pool_t;
 
 typedef struct {
+    uint16_t exp_id;
+    uint16_t count;
+    uint8_t  tok[HEX2_MAX_TOKENS];
+    float    weight[HEX2_MAX_TOKENS];
+} cs_moe_grp_t;
+
+typedef struct {
     hex2_cs_t *cs;
     cs_pool_t *pool;
     int tid;
     int cpu;
     uint8_t *xq_g, *xq_u, *hq;   /* per-row path: per-thread quantized activations [m_cap rows] */
+    cs_moe_grp_t *moe_grp;       /* Regime 2 MoE: thread-private active expert groups */
     void *scratch;               /* GEMM path: unpacked weight tile */
     float *g, *u;                /* GEMM path: [m_cap][CS_GEMM_CHUNK] gate / up results */
     pthread_t th;
@@ -108,6 +116,7 @@ struct hex2_cs {
     volatile uint32_t quit;
     cs_pool_t rows, gemm;        /* per-row pool (decode) and GEMM pool (M > 1) */
     int use_gemm;
+    int has_moe;
 
     /* telemetry: CPU wait for the DSP export (thread 0), CPU compute span per layer (publisher) */
     double t_wait_ns, t_work_ns;
@@ -124,6 +133,24 @@ static inline uint64_t now_ns(void) {
 static inline void cpu_relax(void) { __asm__ volatile("yield" ::: "memory"); }
 
 static inline float silu_mul(float g, float u) { return g / (1.0f + expf(-g)) * u; }
+
+static inline float act_mul(uint32_t act, float g, float u) {
+    if (act == HEX2_ACT_GEGLU) {
+        const float z = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+        return 0.5f * g * (1.0f + tanhf(z)) * u;
+    }
+    if (act == HEX2_ACT_RELU) return (g > 0.0f ? g : 0.0f) * u;
+    return silu_mul(g, u);
+}
+
+static inline uint32_t claim_range(volatile uint32_t *c, uint32_t end, uint32_t step) {
+    uint32_t cur = __atomic_load_n(c, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur >= end) return end;
+        const uint32_t nxt = (cur + step < end) ? (cur + step) : end;
+        if (__atomic_compare_exchange_n(c, &cur, nxt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return cur;
+    }
+}
 
 static int act_kind(int act_type) { return act_type == HEX2_T_Q8_0 ? 0 : act_type == HEX2_T_Q8_1 ? 1 : 2; }
 
@@ -269,9 +296,141 @@ static int cs_layer_gemm(hex2_cs_t *cs, cs_worker_t *w, uint32_t j) {
     return 0;
 }
 
+/* Regime 2 MoE offload: read exported activations + moe_route[0..M-1], execute K_exp routed experts
+ * directly from mmap'd GGUF using exact host quant kernels, accumulate weighted sums into part_buf,
+ * and publish cpu_evt. Groups tokens by unique active expert across M > 1. */
+static int cs_layer_moe(hex2_cs_t *cs, cs_worker_t *w, uint32_t j) {
+    const hex2_cs_layer_t *L = &cs->layers[j];
+    const cs_kern_t *k = &cs->kern[j];
+    cs_sync_t *sy = &cs->sync[j];
+    const uint32_t M = cs->M, dim = cs->dim, R = L->R, E = L->n_experts;
+    const uint32_t want = cs->evt_base + j + 1U;
+    if (wait_export(cs, w, want) != 0) return -1;
+
+    const hex2_moe_route_t *routes =
+        (const hex2_moe_route_t *)((const uint8_t *)cs->exp_buf + hex2_exp_route_off(M, dim));
+    cs_moe_grp_t *grps = w->moe_grp;
+    const uint32_t max_grps = cs->m_cap * HEX2_MOE_MAX_TOPK;
+    uint32_t n_active = 0U;
+    for (uint32_t m = 0U; m < M; ++m) {
+        uint32_t nu = routes[m].n_used;
+        if (nu > HEX2_MOE_MAX_TOPK) nu = HEX2_MOE_MAX_TOPK;
+        for (uint32_t ki = 0U; ki < nu; ++ki) {
+            const uint16_t eid = routes[m].exp_id[ki];
+            if (eid >= E) continue;
+            uint32_t g = 0U;
+            while (g < n_active && grps[g].exp_id != eid) ++g;
+            if (g == n_active) {
+                if (n_active >= max_grps) continue;
+                grps[g].exp_id = eid;
+                grps[g].count = 0U;
+                n_active++;
+            }
+            if (grps[g].count < HEX2_MAX_TOKENS) {
+                const uint32_t idx = grps[g].count++;
+                grps[g].tok[idx] = (uint8_t)m;
+                grps[g].weight[idx] = routes[m].weight[ki];
+            }
+        }
+    }
+    if (n_active == 0U) {
+        if (w->tid == 0) {
+            memset(cs->part_buf, 0, (size_t)M * dim * sizeof(float));
+            __asm__ volatile("dmb osh" ::: "memory");
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_store_n(&cs->mbox->cpu_evt, want, __ATOMIC_RELEASE);
+            cs->t_work_ns += (double)(now_ns() - cs->t_layer0);
+        }
+        return 0;
+    }
+
+    int xq_ready = 0;
+    const uint8_t *xu = (k->au != k->ag) ? w->xq_u : w->xq_g;
+    const uint32_t total_dn = n_active * dim;
+
+    for (uint32_t ei = 0U; ei < n_active; ++ei) {
+        const uint32_t eid = grps[ei].exp_id;
+        const uint32_t mc = grps[ei].count;
+        const uint8_t *g_base = L->gate_exps ? (const uint8_t *)L->gate_exps[eid]
+                                             : (const uint8_t *)L->gate + (size_t)eid * R * k->grb;
+        const uint8_t *u_base = L->up_exps ? (const uint8_t *)L->up_exps[eid]
+                                           : (const uint8_t *)L->up + (size_t)eid * R * k->urb;
+        const uint8_t *d_base = L->down_exps ? (const uint8_t *)L->down_exps[eid]
+                                             : (const uint8_t *)L->down + (size_t)eid * dim * k->drb;
+        const uint32_t gu_base = ei * R, gu_end = (ei + 1U) * R;
+        for (;;) {
+            const uint32_t g0 = claim_range(&sy->claim_gu, gu_end, CS_GU_CHUNK);
+            if (g0 >= gu_end) break;
+            if (!xq_ready) {
+                for (uint32_t m = 0U; m < M; ++m) {
+                    hex2_q_quantize(k->ag, cs->exp_buf + (size_t)m * dim, w->xq_g + (size_t)m * k->xrow_g, dim);
+                    if (k->au != k->ag)
+                        hex2_q_quantize(k->au, cs->exp_buf + (size_t)m * dim, w->xq_u + (size_t)m * k->xrow_u, dim);
+                }
+                xq_ready = 1;
+            }
+            const uint32_t r0 = g0 - gu_base;
+            const uint32_t r1 = (r0 + CS_GU_CHUNK < R) ? (r0 + CS_GU_CHUNK) : R;
+            for (uint32_t r = r0; r < r1; ++r) {
+                const uint8_t *gr = g_base + (size_t)r * k->grb;
+                const uint8_t *ur = u_base + (size_t)r * k->urb;
+                for (uint32_t mi = 0U; mi < mc; ++mi) {
+                    const uint32_t tm = grps[ei].tok[mi];
+                    float g, u;
+                    hex2_q_vec_dot(L->type_gate, (int)dim, &g, gr, w->xq_g + (size_t)tm * k->xrow_g);
+                    hex2_q_vec_dot(L->type_up, (int)dim, &u, ur, xu + (size_t)tm * k->xrow_u);
+                    cs->h[(size_t)mi * R + r] = act_mul(L->act, g, u);
+                }
+            }
+            __atomic_add_fetch(&sy->done_gu, r1 - r0, __ATOMIC_ACQ_REL);
+        }
+        wait_count(&sy->done_gu, gu_end);
+
+        const uint32_t dn_base = ei * dim, dn_end = (ei + 1U) * dim;
+        int hq_ready = 0;
+        for (;;) {
+            const uint32_t g0 = claim_range(&sy->claim_dn, dn_end, CS_DN_CHUNK);
+            if (g0 >= dn_end) break;
+            /* Quantize lazily after holding a live claim so cs->h cannot be overwritten by ei + 1 */
+            if (!hq_ready) {
+                for (uint32_t mi = 0U; mi < mc; ++mi)
+                    hex2_q_quantize(k->ad, cs->h + (size_t)mi * R, w->hq + (size_t)mi * k->hrow, R);
+                hq_ready = 1;
+            }
+            const uint32_t d0 = g0 - dn_base;
+            const uint32_t d1 = (d0 + CS_DN_CHUNK < dim) ? (d0 + CS_DN_CHUNK) : dim;
+            if (ei == 0U) {
+                for (uint32_t m = 0U; m < M; ++m)
+                    for (uint32_t d = d0; d < d1; ++d) cs->part_buf[(size_t)m * dim + d] = 0.0f;
+            }
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint8_t *dr = d_base + (size_t)d * k->drb;
+                for (uint32_t mi = 0U; mi < mc; ++mi) {
+                    float v;
+                    hex2_q_vec_dot(L->type_down, (int)R, &v, dr, w->hq + (size_t)mi * k->hrow);
+                    cs->part_buf[(size_t)grps[ei].tok[mi] * dim + d] += grps[ei].weight[mi] * v;
+                }
+            }
+            __asm__ volatile("dmb osh" ::: "memory");
+            if (__atomic_add_fetch(&sy->done_dn, d1 - d0, __ATOMIC_ACQ_REL) == total_dn) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                __atomic_store_n(&cs->mbox->cpu_evt, want, __ATOMIC_RELEASE);
+                cs->t_work_ns += (double)(now_ns() - cs->t_layer0);
+            }
+        }
+        if (ei + 1U < n_active) wait_count(&sy->done_dn, dn_end);
+    }
+    return 0;
+}
+
 static int cs_run_step(hex2_cs_t *cs, cs_worker_t *w) {
-    for (uint32_t j = 0; j < cs->n_split; ++j)
-        if ((w->pool->gemm ? cs_layer_gemm(cs, w, j) : cs_layer_rows(cs, w, j)) != 0) return -1;
+    for (uint32_t j = 0; j < cs->n_split; ++j) {
+        int rc;
+        if (cs->layers[j].n_experts > 0U) rc = cs_layer_moe(cs, w, j);
+        else if (w->pool->gemm) rc = cs_layer_gemm(cs, w, j);
+        else rc = cs_layer_rows(cs, w, j);
+        if (rc != 0) return -1;
+    }
     return 0;
 }
 
@@ -351,6 +510,10 @@ static int pool_init(hex2_cs_t *cs, cs_pool_t *pool, uint32_t n, const int *cpus
             w->xq_u = (uint8_t *)alloc64(cs->m_cap * xu);
             w->hq = (uint8_t *)alloc64(cs->m_cap * hr);
             if (!w->xq_g || !w->xq_u || !w->hq) return -1;
+            if (cs->has_moe) {
+                w->moe_grp = (cs_moe_grp_t *)alloc64((size_t)cs->m_cap * HEX2_MOE_MAX_TOPK * sizeof(cs_moe_grp_t));
+                if (!w->moe_grp) return -1;
+            }
         }
     }
     for (uint32_t t = 1; t < n; ++t)
@@ -386,7 +549,9 @@ hex2_cs_t *hex2_cs_create(uint32_t n_threads, const int *cpus, uint32_t dim, uin
             return NULL;
         }
         if (layers[j].R > cs->max_r) cs->max_r = layers[j].R;
+        if (layers[j].n_experts > 0U) cs->has_moe = 1;
     }
+    if (cs->has_moe) gemm_threads = 0;
     cs->h = (float *)alloc64((size_t)m_cap * cs->max_r * sizeof(float));
     if (!cs->h) { hex2_cs_destroy(cs); return NULL; }
     /* the caller is worker 0 of both pools: pin it, so no spinning worker ever shares its core */
@@ -472,7 +637,7 @@ static void pool_destroy(hex2_cs_t *cs, cs_pool_t *pool) {
     for (uint32_t t = 1; t < pool->n; ++t) if (pool->w[t].th) pthread_join(pool->w[t].th, NULL);
     for (uint32_t t = 0; t < pool->n; ++t) {
         cs_worker_t *w = &pool->w[t];
-        free(w->xq_g); free(w->xq_u); free(w->hq); free(w->scratch); free(w->g); free(w->u);
+        free(w->xq_g); free(w->xq_u); free(w->hq); free(w->moe_grp); free(w->scratch); free(w->g); free(w->u);
     }
     (void)cs;
 }

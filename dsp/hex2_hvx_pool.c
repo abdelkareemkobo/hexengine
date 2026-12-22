@@ -59,14 +59,32 @@ static inline HVX_Vector hvx_rcp(HVX_Vector d) {
     return r;
 }
 
-/* SiLU(x) = x / (1 + exp(-x)) via exp(-|x|) */
-static inline HVX_Vector hvx_silu(HVX_Vector x) {
-    const HVX_Vector neg_abs = Q6_V_vor_VV(x, Q6_V_vsplat_R((int32_t)0x80000000U));
+/* sigmoid(z) = 1 / (1 + exp(-z)) via exp(-|z|) */
+static inline HVX_Vector hvx_sigmoid(HVX_Vector z) {
+    const HVX_Vector neg_abs = Q6_V_vor_VV(z, Q6_V_vsplat_R((int32_t)0x80000000U));
     const HVX_Vector e = hvx_exp_neg(neg_abs);
     const HVX_Vector inv = hvx_rcp(Q6_Vsf_vadd_VsfVsf(splat_f32(1.0f), e));
     const HVX_Vector sig_neg = Q6_Vsf_vmpy_VsfVsf(e, inv);
-    const HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), x);
-    return Q6_Vsf_vmpy_VsfVsf(x, Q6_V_vmux_QVV(is_neg, sig_neg, inv));
+    const HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), z);
+    return Q6_V_vmux_QVV(is_neg, sig_neg, inv);
+}
+
+/* SiLU(x) = x / (1 + exp(-x)) via exp(-|x|) */
+static inline HVX_Vector hvx_silu(HVX_Vector x) {
+    return Q6_Vsf_vmpy_VsfVsf(x, hvx_sigmoid(x));
+}
+
+/* GELU_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+ *              = x * sigmoid(2 * sqrt(2/pi) * x * (1 + 0.044715 * x^2)) */
+static inline HVX_Vector hvx_gelu(HVX_Vector x) {
+    const HVX_Vector x2 = Q6_Vsf_vmpy_VsfVsf(x, x);
+    const HVX_Vector inner = Q6_Vsf_vadd_VsfVsf(splat_f32(1.0f), Q6_Vsf_vmpy_VsfVsf(splat_f32(0.044715f), x2));
+    const HVX_Vector z = Q6_Vsf_vmpy_VsfVsf(splat_f32(1.5957691216f), Q6_Vsf_vmpy_VsfVsf(x, inner));
+    return Q6_Vsf_vmpy_VsfVsf(x, hvx_sigmoid(z));
+}
+
+static inline HVX_Vector hvx_relu(HVX_Vector x) {
+    return Q6_Vsf_vmax_VsfVsf(x, Q6_V_vzero());
 }
 
 static inline HVX_Vector hsum_splat(HVX_Vector v) {
@@ -388,7 +406,9 @@ static inline HVX_Vector dot_fmt(uint32_t fmt, const HVX_Vector *t, uint32_t K, 
 
 static inline void gemv_store(hex2_hvx_pool_t *p, uint32_t m, uint32_t row, HVX_Vector y) {
     if (p->bias) y = VADD(y, *(const HVX_Vector *)(p->bias + row));
-    HVX_Vector *out = (HVX_Vector *)(p->dst + (size_t)m * p->dst_stride + row);
+    if (p->out_scale) y = VMPY(y, splat_f32(p->out_scale[m]));
+    const uint32_t dm = p->dst_tok ? p->dst_tok[m] : m;
+    HVX_Vector *out = (HVX_Vector *)(p->dst + (size_t)dm * p->dst_stride + row);
     *out = p->accumulate ? VADD(*out, y) : y;
 }
 
@@ -401,10 +421,11 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
             const HVX_Vector *tile = (const HVX_Vector *)(p->tiles + (size_t)ti * p->tile_bytes);
             const uint32_t row = p->row0 + HEX2_TILE_ROWS * ti;
             for (uint32_t m = 0U; m < M; ++m) {
+                const uint32_t sm = p->src_tok ? p->src_tok[m] : m;
                 const act_t a = {
-                    (const int32_t *)(p->aq + (size_t)m * st),
-                    p->as + (size_t)m * (st >> 5),
-                    p->asum16 + (size_t)m * (st >> 4),
+                    (const int32_t *)(p->aq + (size_t)sm * st),
+                    p->as + (size_t)sm * (st >> 5),
+                    p->asum16 + (size_t)sm * (st >> 4),
                 };
                 gemv_store(p, m, row, dot_fmt(fmt, tile, K, &a));
             }
@@ -420,10 +441,11 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
         const HVX_Vector *t = (const HVX_Vector *)(p->tiles + (size_t)ti * p->tile_bytes) + sb0 * sbv;
         const uint32_t k0 = sb0 * sbk;
         for (uint32_t m = 0U; m < M; ++m) {
+            const uint32_t sm = p->src_tok ? p->src_tok[m] : m;
             const act_t a = {
-                (const int32_t *)(p->aq + (size_t)m * st + k0),
-                p->as + (size_t)m * (st >> 5) + (k0 >> 5),
-                p->asum16 + (size_t)m * (st >> 4) + (k0 >> 4),
+                (const int32_t *)(p->aq + (size_t)sm * st + k0),
+                p->as + (size_t)sm * (st >> 5) + (k0 >> 5),
+                p->asum16 + (size_t)sm * (st >> 4) + (k0 >> 4),
             };
             ((HVX_Vector *)p->part)[(size_t)i * M + m] = dot_fmt(fmt, t, (sb1 - sb0) * sbk, &a);
         }
@@ -445,9 +467,135 @@ static void worker_swiglu(hex2_hvx_pool_t *p, uint32_t tid) {
     const HVX_Vector *vg = (const HVX_Vector *)p->src0;
     const HVX_Vector *vu = (const HVX_Vector *)p->src1;
     HVX_Vector *vd       = (HVX_Vector *)p->dst;
-    for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) {
-        vd[i] = Q6_Vsf_vmpy_VsfVsf(hvx_silu(vg[i]), vu[i]);
+    if (p->act == HEX2_ACT_GEGLU) {
+        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS)
+            vd[i] = Q6_Vsf_vmpy_VsfVsf(hvx_gelu(vg[i]), vu[i]);
+    } else if (p->act == HEX2_ACT_RELU) {
+        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS)
+            vd[i] = Q6_Vsf_vmpy_VsfVsf(hvx_relu(vg[i]), vu[i]);
+    } else {
+        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS)
+            vd[i] = Q6_Vsf_vmpy_VsfVsf(hvx_silu(vg[i]), vu[i]);
     }
+}
+
+/* MoE router: exact FP32 dot products of [M x K] activations in VTCM against DMA-streamed router
+ * weights [ne x K] (FP32 or FP16) in VTCM, followed on the final chunk by softmax/sigmoid +
+ * deterministic Top-K (lowest expert index wins ties) + optional renorm + scale -> moe_route[M]
+ * in cached DDR (cleaned to memory with dccleana + syncht for VM / host visibility). */
+static void worker_router_topk(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
+    const uint32_t M = p->M, K = p->K, E = p->router_E, e0 = p->router_e0, ne = p->ntiles;
+    const uint32_t nv32 = K >> 5;
+    const uint32_t total = M * ne;
+    for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+        const uint32_t m = it / ne, el = it - m * ne;
+        const HVX_Vector *vx = (const HVX_Vector *)(p->src0 + (size_t)m * K);
+        HVX_Vector acc = Q6_V_vzero();
+        if (p->fmt == HEX2_W_FP16) {
+            const HVX_Vector *vw = (const HVX_Vector *)(p->tiles + (size_t)el * p->tile_bytes);
+            const uint32_t nv64 = K >> 6;
+            for (uint32_t j = 0U; j < nv64; ++j) {
+                const HVX_VectorPair wp = hf_to_sf(vw[j]);
+                acc = QADD(acc, QMPY(vx[2U * j], Q6_V_lo_W(wp)));
+                acc = QADD(acc, QMPY(vx[2U * j + 1U], Q6_V_hi_W(wp)));
+            }
+        } else {
+            const HVX_Vector *vw = (const HVX_Vector *)(p->tiles + (size_t)el * p->tile_bytes);
+            for (uint32_t j = 0U; j < nv32; ++j) {
+                acc = QADD(acc, QMPY(vx[j], vw[j]));
+            }
+        }
+        p->router_logits[(size_t)m * E + e0 + el] = hsum_f32_vec(Q2SF(acc));
+    }
+    if (!p->router_finalize) return;
+    pool_barrier(sense);
+
+    const uint32_t flags = p->router_flags;
+    const uint32_t is_sigmoid = (flags & HEX2_RTR_SIGMOID) != 0U;
+    const uint32_t do_renorm = (flags & HEX2_RTR_RENORM) != 0U;
+    const uint32_t topk_first = (flags & HEX2_RTR_TOPK_FIRST) != 0U;
+    uint32_t k_exp = p->router_topk;
+    if (k_exp > HEX2_MOE_MAX_TOPK) k_exp = HEX2_MOE_MAX_TOPK;
+    if (k_exp > E) k_exp = E;
+    const float rscale = p->router_scale;
+
+    for (uint32_t m = tid; m < M; m += HEX2_HVX_WORKERS) {
+        float *z = p->router_logits + (size_t)m * E;
+        if (!topk_first) {
+            if (!is_sigmoid) {
+                float mx = z[0];
+                for (uint32_t e = 1U; e < E; ++e) if (z[e] > mx) mx = z[e];
+                float sum = 0.0f;
+                for (uint32_t e = 0U; e < E; ++e) {
+                    z[e] = expf(z[e] - mx);
+                    sum += z[e];
+                }
+                const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                for (uint32_t e = 0U; e < E; ++e) z[e] *= inv;
+            } else {
+                for (uint32_t e = 0U; e < E; ++e) z[e] = 1.0f / (1.0f + expf(-z[e]));
+            }
+        }
+        uint16_t chosen[HEX2_MOE_MAX_TOPK];
+        float vals[HEX2_MOE_MAX_TOPK];
+        for (uint32_t ki = 0U; ki < k_exp; ++ki) {
+            uint32_t best_e = 0U;
+            float best_v = -INFINITY;
+            int found = 0;
+            for (uint32_t e = 0U; e < E; ++e) {
+                int used = 0;
+                for (uint32_t j = 0U; j < ki; ++j) if (chosen[j] == (uint16_t)e) { used = 1; break; }
+                if (used) continue;
+                /* Strict > guarantees deterministic lowest-index tie breaking */
+                if (!found || z[e] > best_v) {
+                    best_v = z[e];
+                    best_e = e;
+                    found = 1;
+                }
+            }
+            chosen[ki] = (uint16_t)best_e;
+            vals[ki] = best_v;
+        }
+        if (topk_first) {
+            if (!is_sigmoid) {
+                const float mx = vals[0];
+                float sum = 0.0f;
+                for (uint32_t ki = 0U; ki < k_exp; ++ki) {
+                    vals[ki] = expf(vals[ki] - mx);
+                    sum += vals[ki];
+                }
+                const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                for (uint32_t ki = 0U; ki < k_exp; ++ki) vals[ki] *= inv;
+            } else {
+                for (uint32_t ki = 0U; ki < k_exp; ++ki) vals[ki] = 1.0f / (1.0f + expf(-vals[ki]));
+                if (do_renorm) {
+                    float sum = 0.0f;
+                    for (uint32_t ki = 0U; ki < k_exp; ++ki) sum += vals[ki];
+                    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                    for (uint32_t ki = 0U; ki < k_exp; ++ki) vals[ki] *= inv;
+                }
+            }
+        } else if (do_renorm) {
+            float sum = 0.0f;
+            for (uint32_t ki = 0U; ki < k_exp; ++ki) sum += vals[ki];
+            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            for (uint32_t ki = 0U; ki < k_exp; ++ki) vals[ki] *= inv;
+        }
+        if (rscale != 1.0f) {
+            for (uint32_t ki = 0U; ki < k_exp; ++ki) vals[ki] *= rscale;
+        }
+        hex2_moe_route_t *rt = &p->moe_route[m];
+        memset(rt, 0, sizeof(*rt));
+        rt->n_used = k_exp;
+        for (uint32_t ki = 0U; ki < k_exp; ++ki) {
+            rt->exp_id[ki] = chosen[ki];
+            rt->weight[ki] = vals[ki];
+        }
+        for (uint32_t l = 0U; l < sizeof(hex2_moe_route_t); l += 32U) {
+            __asm__ volatile("dccleana(%0)" :: "r"((uint8_t *)rt + l) : "memory");
+        }
+    }
+    __asm__ volatile("syncht" ::: "memory");
 }
 
 /* CPU co-streaming exchange. HVX stores land in L2: dccleana pushes each line to memory, where the
@@ -1423,6 +1571,7 @@ static void hvx_worker_entry(void *arg) {
             case HEX2_JOB_PF_ATT_KV: worker_pf_att_kv(p, tid); break;
             case HEX2_JOB_PF_ATT_ACCUM: worker_pf_att_accum(p, tid); break;
             case HEX2_JOB_PF_ATT_SOFTMAX: worker_pf_att_softmax(p, tid); break;
+            case HEX2_JOB_ROUTER_TOPK: worker_router_topk(p, tid, &local_sense); break;
             default: break;
         }
 

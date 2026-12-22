@@ -31,6 +31,7 @@ typedef enum {
     HEX2_JOB_PF_ATT_ACCUM = 16,
     HEX2_JOB_ATTN_PREP = 17,
     HEX2_JOB_ATTN_TILE = 18,
+    HEX2_JOB_ROUTER_TOPK = 21,
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -66,6 +67,20 @@ typedef struct {
     const float   *bias;        /* FP32 [N] (indexed by absolute row) or NULL */
     uint32_t       ksplit;      /* > 1: each tile's superblocks are split over this many work items */
     void          *part;        /* split-K partial sums: 128-byte vectors [HEX2_GEMV_MAX_ITEMS][M] */
+
+    /* Sparse MoE extensions (NULL / 0 on dense fast path) */
+    uint32_t          act;          /* SWIGLU activation: HEX2_ACT_SWIGLU / GEGLU / RELU */
+    const uint32_t   *src_tok;      /* GEMV: optional token indirection for quantized src [M] (cached DDR) */
+    const uint32_t   *dst_tok;      /* GEMV: optional token indirection for FP32 dst [M] (cached DDR) */
+    const float      *out_scale;    /* GEMV: optional per-token output scale [M] (cached DDR) */
+    uint32_t          router_E;     /* total experts */
+    uint32_t          router_e0;    /* first expert row in this DMA chunk */
+    uint32_t          router_topk;
+    uint32_t          router_flags;
+    uint32_t          router_finalize;
+    float             router_scale;
+    float            *router_logits;/* cached DDR [M x E] */
+    hex2_moe_route_t *moe_route;    /* cached DDR [M] (128-B aligned per token) */
 
     /* Prefill */
     uint8_t       *a_out;       /* FP16 activation tiles [M_pad/32][K/32][2048 B] */

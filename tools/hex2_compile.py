@@ -22,15 +22,22 @@ import time
 import numpy as np
 
 HEX2_MAGIC = 0x32584548
+HEX2_EXT_MAGIC = 0x33584548
 HEX2_VERSION = 3
+HEX2_EXT_OFF_STD = 192
+HEX2_HDR_MOE = 1 << 4
 SEG_ALIGN = 2 * 1024 * 1024
 MAX_SEQ = 1024
 TILE_ROWS = 32
 
 OP_HALT, OP_RMSNORM, OP_MATMUL, OP_ATTENTION, OP_SWIGLU = 0, 1, 2, 3, 4
+OP_ROUTER_TOPK, OP_EXPERT_FFN = 7, 8
 SLOT_X, SLOT_XNORM, SLOT_Q, SLOT_K, SLOT_V, SLOT_OUT = 0, 1, 2, 3, 4, 5
 MM_ADD_TO_DST, MM_BIAS = 1 << 8, 1 << 9
 ATT_NEOX, ATT_QK_NORM = 1 << 0, 1 << 1
+RTR_SIGMOID, RTR_RENORM, RTR_TOPK_FIRST = 1 << 4, 1 << 5, 1 << 6
+ACT_SWIGLU, ACT_GEGLU, ACT_RELU = 0, 1, 2
+W_FP32, W_FP16 = 6, 7
 
 # GGUF type -> (hex2 format id, superblock k, superblock bytes per 32-row tile)
 GGML_Q4_0, GGML_Q4_1, GGML_Q8_0, GGML_Q4_K, GGML_Q6_K = 2, 3, 8, 12, 14
@@ -43,7 +50,8 @@ FORMATS = {
 }
 BLOCK = {0: (1, 4), 1: (1, 2), GGML_Q4_0: (32, 18), GGML_Q4_1: (32, 20), GGML_Q8_0: (32, 34),
          GGML_Q4_K: (256, 144), GGML_Q6_K: (256, 210)}
-ROPE_NEOX_ARCHS = {"qwen2", "qwen3"}  # llama.cpp llama_model_rope_type(): NEOX for these, NORM for llama
+SUPPORTED_ARCHS = ("llama", "qwen2", "qwen3", "qwen3moe", "qwen2moe", "mixtral", "olmoe")
+ROPE_NEOX_ARCHS = {"qwen2", "qwen3", "qwen2moe", "qwen3moe", "olmoe"}  # llama.cpp llama_model_rope_type()
 
 
 def align_up(x: int, a: int) -> int:
@@ -107,18 +115,22 @@ class GGUFReader:
         nrow = int(np.prod(dims[1:])) if len(dims) > 1 else 1
         return nrow, ncol
 
-    def blocks(self, name):
-        """Raw blocks [nrow, nblk, block_bytes] (uint8)."""
+    def blocks(self, name, row0: int = 0, nrows: int = -1):
+        """Raw blocks [nrows, nblk, block_bytes] (uint8); optional row slice for 3D MoE tensors."""
         dims, typ, off = self.t[name]
-        nrow, ncol = self.shape(name)
+        tot_rows, ncol = self.shape(name)
+        if nrows < 0:
+            nrows = tot_rows - row0
         bk, bb = BLOCK[typ]
         nblk = ncol // bk
-        raw = self.mm[self.base + off: self.base + off + nrow * nblk * bb]
-        return np.asarray(raw).reshape(nrow, nblk, bb), typ
+        rb = nblk * bb
+        start = self.base + off + row0 * rb
+        raw = self.mm[start: start + nrows * rb]
+        return np.asarray(raw).reshape(nrows, nblk, bb), typ
 
-    def codes(self, name):
+    def codes(self, name, row0: int = 0, nrows: int = -1):
         """Integer view of a quantized tensor: (typ, codes u8 [N, K] in natural k order, params dict)."""
-        b, typ = self.blocks(name)
+        b, typ = self.blocks(name, row0, nrows)
         N, nb, _ = b.shape
         f16 = lambda x: np.ascontiguousarray(x).view("<u2")[..., 0]  # raw half bits
         if typ in (GGML_Q4_0, GGML_Q4_1):
@@ -208,15 +220,16 @@ def _u8(x):
     return np.ascontiguousarray(x).view(np.uint8)
 
 
-def pack_tiles(g: GGUFReader, name: str):
-    """Returns (fmt, tile_bytes, bytes) for a [N, K] matmul weight in its exact grouped format."""
-    N, K = g.shape(name)
+def pack_tiles(g: GGUFReader, name: str, row0: int = 0, nrows: int = -1):
+    """Returns (fmt, tile_bytes, bytes) for a [N, K] matmul weight (or row slice) in its exact grouped format."""
+    tot_N, K = g.shape(name)
+    N = (tot_N - row0) if nrows < 0 else nrows
     typ = g.t[name][1]
     if typ not in FORMATS:
         raise ValueError(f"{name}: GGUF type {typ} has no exact hex2 format")
     fmt, sbk, sbb = FORMATS[typ]
     assert N % TILE_ROWS == 0 and K % 128 == 0 and K % sbk == 0, (name, N, K)
-    typ, c, p = g.codes(name)
+    typ, c, p = g.codes(name, row0, N)
     T, G, S = N // 32, K // 32, K // sbk
     cv = _code_vectors(c, N, K)
     if typ in (GGML_Q4_0, GGML_Q4_1, GGML_Q8_0):
@@ -337,14 +350,24 @@ def main():
     t0 = time.time()
     g = GGUFReader(args.in_path)
     arch = g.kv["general.architecture"]
-    if arch not in ("llama", "qwen2", "qwen3"):
+    if arch not in SUPPORTED_ARCHS:
         raise SystemExit(f"unsupported architecture {arch}")
     kv = lambda k, d=None: g.kv.get(f"{arch}.{k}", d)
     n_layers = int(kv("block_count"))
     if args.layers:
         n_layers = min(n_layers, args.layers)
     dim = int(kv("embedding_length"))
-    ffn_dim = int(kv("feed_forward_length"))
+    ffn_dim = int(kv("feed_forward_length", 0))
+    n_experts = int(kv("expert_count", 0))
+    n_experts_used = int(kv("expert_used_count", 0))
+    expert_ffn_dim = int(kv("expert_feed_forward_length", ffn_dim)) if n_experts else 0
+    shared_ffn_dim = int(kv("expert_shared_feed_forward_length", 0))
+    gating_func = int(kv("expert_gating_func", 0))
+    w_norm_default = arch in ("qwen3moe", "mixtral")
+    weights_norm = bool(kv("expert_weights_norm", w_norm_default))
+    weights_scale = float(kv("expert_weights_scale", 1.0))
+    if not ffn_dim:
+        ffn_dim = max(expert_ffn_dim, shared_ffn_dim)
     n_heads = int(kv("attention.head_count"))
     n_kv = int(kv("attention.head_count_kv"))
     hd = int(kv("attention.key_length", dim // n_heads))
@@ -370,7 +393,11 @@ def main():
             if s in tokens and tokens.index(s) != eos:
                 eot = tokens.index(s)
                 break
-    print(f"[hex2_compile] {arch} {n_layers}L D={dim} FFN={ffn_dim} H={n_heads}/{n_kv} hd={hd} rope={rope_dim}"
+    moe_desc = (f" MoE E={n_experts} K={n_experts_used} ffn_exp={expert_ffn_dim}"
+                f"{f' shexp={shared_ffn_dim}' if shared_ffn_dim else ''}"
+                f"{' sigmoid' if gating_func == 2 else ' softmax'}"
+                f"{' renorm' if weights_norm else ''}") if n_experts else ""
+    print(f"[hex2_compile] {arch} {n_layers}L D={dim} FFN={ffn_dim}{moe_desc} H={n_heads}/{n_kv} hd={hd} rope={rope_dim}"
           f"{' neox' if neox else ''} theta={theta:g} bias={has_bias} qk_norm={has_qk_norm} V={vocab_size}"
           f" tied={'output.weight' not in g.t} bos={bos} eos={eos} eot={eot}")
 
@@ -383,13 +410,15 @@ def main():
         sram.extend(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
         return off
 
-    # SEG_TILES plan: every matmul weight gets a 1 KiB aligned tile stream
+    # SEG_TILES plan: every matmul / router / expert weight gets a 1 KiB aligned tile stream
+    # entries: (kind, name, off, row0, nrows)
     tiles_plan = []
     tiles_size = 0
 
-    def plan(name):
+    def plan(name, row0: int = 0, nrows: int = -1):
         nonlocal tiles_size
-        N, K = g.shape(name)
+        tot_N, K = g.shape(name)
+        N = (tot_N - row0) if nrows < 0 else nrows
         typ = g.t[name][1]
         if typ not in FORMATS:
             raise SystemExit(f"{name}: GGUF type {typ} has no exact hex2 format")
@@ -397,11 +426,27 @@ def main():
         off = align_up(tiles_size, 1024)
         tb = (K // sbk) * sbb
         tiles_size = off + (N // TILE_ROWS) * tb
-        tiles_plan.append((name, off))
+        tiles_plan.append(("tiles", name, off, row0, N))
         return fmt, N, K, off, tb
+
+    def plan_router(name):
+        nonlocal tiles_size
+        E, K = g.shape(name)
+        typ = g.t[name][1]
+        if typ == 1:
+            fmt, eb = W_FP16, 2
+        else:
+            fmt, eb = W_FP32, 4
+        off = align_up(tiles_size, 1024)
+        rb = K * eb
+        tiles_size = off + align_up(E * rb, 128)
+        tiles_plan.append(("router", name, off, 0, E))
+        return fmt, E, K, off, rb
 
     insts = []
     max_k = 0
+    moe_table = bytearray()
+    n_moe_layers = 0
 
     def matmul(layer, name, src, dst, add=False, bias=None):
         nonlocal max_k
@@ -414,7 +459,10 @@ def main():
             aux0 = sram_add(g.load_f32(bias).ravel())
         insts.append(pack_inst(OP_MATMUL, layer, fmt, flags, N, K, off, tb, aux0))
 
+    rtr_scale_u32 = 0 if abs(weights_scale - 1.0) < 1e-9 else struct.unpack("<I", struct.pack("<f", weights_scale))[0]
+    rtr_flags_base = SLOT_XNORM | (RTR_SIGMOID if gating_func == 2 else 0) | (RTR_RENORM if weights_norm else 0)
     att_flags = (ATT_NEOX if neox else 0) | (ATT_QK_NORM if has_qk_norm else 0)
+    hdr_ffn_dim = ffn_dim
     for l in range(n_layers):
         p = f"blk.{l}."
         insts.append(pack_inst(OP_RMSNORM, l, aux0=sram_add(g.load_f32(p + "attn_norm.weight").ravel())))
@@ -426,10 +474,68 @@ def main():
         insts.append(pack_inst(OP_ATTENTION, l, flags=att_flags, n=q_dim, k=kv_dim, aux0=qn, aux1=kn))
         matmul(l, p + "attn_output.weight", SLOT_OUT, SLOT_X, add=True)
         insts.append(pack_inst(OP_RMSNORM, l, aux0=sram_add(g.load_f32(p + "ffn_norm.weight").ravel())))
-        matmul(l, p + "ffn_gate.weight", SLOT_XNORM, SLOT_Q)
-        matmul(l, p + "ffn_up.weight", SLOT_XNORM, SLOT_K)
-        insts.append(pack_inst(OP_SWIGLU, l, n=ffn_dim, k=ffn_dim))
-        matmul(l, p + "ffn_down.weight", SLOT_XNORM, SLOT_X, add=True)
+        if p + "ffn_gate_inp.weight" in g.t:
+            rfmt, rE, rK, roff, rrb = plan_router(p + "ffn_gate_inp.weight")
+            assert rE == n_experts and rK == dim, (p, rE, n_experts, rK, dim)
+            insts.append(pack_inst(OP_ROUTER_TOPK, l, rfmt, rtr_flags_base, rE, rK, roff, rrb,
+                                   aux0=n_experts_used, aux1=rtr_scale_u32))
+            layer_tbl_off = len(moe_table)
+            has_3d = (p + "ffn_gate_exps.weight") in g.t
+            gu_fmt = dn_fmt = gu_tb = dn_tb = 0
+            effn = expert_ffn_dim
+            if has_3d:
+                g_name, u_name, d_name = p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", p + "ffn_down_exps.weight"
+                g_dims = g.t[g_name][0]
+                u_dims = g.t[u_name][0]
+                d_dims = g.t[d_name][0]
+                assert len(g_dims) == 3 and g_dims[0] == dim and g_dims[2] == n_experts, (g_name, g_dims)
+                assert len(u_dims) == 3 and u_dims == g_dims, (u_name, u_dims, g_dims)
+                effn = int(g_dims[1])
+                assert len(d_dims) == 3 and d_dims[0] == effn and d_dims[1] == dim and d_dims[2] == n_experts, (d_name, d_dims)
+                for e in range(n_experts):
+                    gf, _, _, goff, gtb = plan(g_name, e * effn, effn)
+                    uf, _, _, uoff, utb = plan(u_name, e * effn, effn)
+                    df, _, _, doff, dtb = plan(d_name, e * dim, dim)
+                    assert gf == uf and gtb == utb, f"{p}: gate/up expert quant mismatch ({gf} vs {uf})"
+                    gu_fmt, dn_fmt, gu_tb, dn_tb = gf, df, gtb, dtb
+                    moe_table.extend(struct.pack("<6I", goff >> 32, goff & 0xFFFFFFFF,
+                                                 uoff >> 32, uoff & 0xFFFFFFFF,
+                                                 doff >> 32, doff & 0xFFFFFFFF))
+            else:
+                for e in range(n_experts):
+                    gf, gn, gk, goff, gtb = plan(p + f"ffn_gate.{e}.weight")
+                    uf, un, uk, uoff, utb = plan(p + f"ffn_up.{e}.weight")
+                    df, dn, dk, doff, dtb = plan(p + f"ffn_down.{e}.weight")
+                    assert gf == uf and gtb == utb and gn == un and gk == dim and uk == dim and dn == dim and dk == gn
+                    if e == 0:
+                        effn, gu_fmt, dn_fmt, gu_tb, dn_tb = gn, gf, df, gtb, dtb
+                    else:
+                        assert gn == effn and gf == gu_fmt and df == dn_fmt and gtb == gu_tb and dtb == dn_tb
+                    moe_table.extend(struct.pack("<6I", goff >> 32, goff & 0xFFFFFFFF,
+                                                 uoff >> 32, uoff & 0xFFFFFFFF,
+                                                 doff >> 32, doff & 0xFFFFFFFF))
+            if not expert_ffn_dim:
+                expert_ffn_dim = effn
+            assert effn == expert_ffn_dim
+            hdr_ffn_dim = max(hdr_ffn_dim, effn)
+            max_k = max(max_k, dim, effn)
+            effn_fmt = gu_fmt | (dn_fmt << 8)
+            effn_flags = SLOT_XNORM | (SLOT_X << 4) | MM_ADD_TO_DST | (ACT_SWIGLU << 10)
+            insts.append(pack_inst(OP_EXPERT_FFN, l, effn_fmt, effn_flags, effn, dim, layer_tbl_off, gu_tb,
+                                   aux0=dn_tb, aux1=n_experts))
+            n_moe_layers += 1
+            if p + "ffn_gate_shexp.weight" in g.t:
+                sh_n, _ = g.shape(p + "ffn_gate_shexp.weight")
+                hdr_ffn_dim = max(hdr_ffn_dim, sh_n)
+                matmul(l, p + "ffn_gate_shexp.weight", SLOT_XNORM, SLOT_Q)
+                matmul(l, p + "ffn_up_shexp.weight", SLOT_XNORM, SLOT_K)
+                insts.append(pack_inst(OP_SWIGLU, l, n=sh_n, k=sh_n))
+                matmul(l, p + "ffn_down_shexp.weight", SLOT_XNORM, SLOT_X, add=True)
+        else:
+            matmul(l, p + "ffn_gate.weight", SLOT_XNORM, SLOT_Q)
+            matmul(l, p + "ffn_up.weight", SLOT_XNORM, SLOT_K)
+            insts.append(pack_inst(OP_SWIGLU, l, n=ffn_dim, k=ffn_dim))
+            matmul(l, p + "ffn_down.weight", SLOT_XNORM, SLOT_X, add=True)
     insts.append(pack_inst(OP_RMSNORM, n_layers, flags=1, aux0=sram_add(g.load_f32("output_norm.weight").ravel())))
     insts.append(pack_inst(OP_HALT))
     rope_off = sram_add(rope_inv_freq(g, arch, rope_dim))
@@ -448,33 +554,71 @@ def main():
     vocab_bytes = vocab_emb_off + len(emb_b)
 
     manifest_off = 4096
-    sram_off = align_up(manifest_off + len(manifest), SEG_ALIGN)
+    is_moe = n_moe_layers > 0
+    runtime_flags = HEX2_HDR_MOE if is_moe else 0
+    ext_off = HEX2_EXT_OFF_STD if is_moe else 0
+    moe_table_off = align_up(manifest_off + len(manifest), 64) if is_moe else 0
+    manifest_end = (moe_table_off + len(moe_table)) if is_moe else (manifest_off + len(manifest))
+    sram_off = align_up(manifest_end, SEG_ALIGN)
     tiles_off = align_up(sram_off + len(sram), SEG_ALIGN)
     vocab_off = align_up(tiles_off + tiles_size, SEG_ALIGN)
 
     hdr = struct.pack(
         "<10I2f8Q4IQIiiiI3I",
-        HEX2_MAGIC, HEX2_VERSION, n_layers, dim, ffn_dim, n_heads, n_kv, hd, vocab_size, MAX_SEQ,
+        HEX2_MAGIC, HEX2_VERSION, n_layers, dim, hdr_ffn_dim, n_heads, n_kv, hd, vocab_size, MAX_SEQ,
         eps, theta,
         manifest_off, len(manifest), sram_off, len(sram), tiles_off, tiles_size, vocab_off, vocab_bytes,
         len(insts), rope_dim, rope_off, vocab_scales_off,
-        vocab_emb_off, vocab_rows, bos, eos, eot, max_k, 0, 0, 0,
+        vocab_emb_off, vocab_rows, bos, eos, eot, max_k, 0, runtime_flags, ext_off,
     )
     assert len(hdr) == 168
+    ext_hdr = b""
+    if is_moe:
+        ext_hdr = struct.pack(
+            "<16If15I",
+            HEX2_EXT_MAGIC, 128,
+            n_experts, n_experts_used, expert_ffn_dim, moe_table_off, n_moe_layers, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+            *([0] * 15),
+        )
+        assert len(ext_hdr) == 128
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out_path)), exist_ok=True)
     fmt_bytes = {}
     with open(args.out_path, "wb") as f:
         f.write(hdr)
+        if is_moe:
+            f.seek(ext_off)
+            f.write(ext_hdr)
         f.seek(manifest_off)
         f.write(manifest)
+        if is_moe:
+            f.seek(moe_table_off)
+            f.write(moe_table)
         f.seek(sram_off)
         f.write(sram)
-        for name, off in tiles_plan:
-            fmt, tb, data = pack_tiles(g, name)
-            fmt_bytes[fmt] = fmt_bytes.get(fmt, 0) + len(data)
-            f.seek(tiles_off + off)
-            f.write(data)
+        for kind, name, off, row0, nrows in tiles_plan:
+            if kind == "router":
+                typ = g.t[name][1]
+                if typ == 1:
+                    raw_off = g.base + g.t[name][2]
+                    data = np.asarray(g.mm[raw_off: raw_off + nrows * dim * 2]).tobytes()
+                    fmt = W_FP16
+                elif typ == 0:
+                    raw_off = g.base + g.t[name][2]
+                    data = np.asarray(g.mm[raw_off: raw_off + nrows * dim * 4]).tobytes()
+                    fmt = W_FP32
+                else:
+                    data = g.load_f32(name).astype(np.float32).tobytes()
+                    fmt = W_FP32
+                fmt_bytes[fmt] = fmt_bytes.get(fmt, 0) + len(data)
+                f.seek(tiles_off + off)
+                f.write(data)
+            else:
+                fmt, tb, data = pack_tiles(g, name, row0, nrows)
+                fmt_bytes[fmt] = fmt_bytes.get(fmt, 0) + len(data)
+                f.seek(tiles_off + off)
+                f.write(data)
         f.seek(vocab_off)
         f.write(lm_b)
         f.seek(vocab_off + vocab_scales_off)
@@ -482,11 +626,13 @@ def main():
         f.seek(vocab_off + vocab_emb_off)
         f.write(emb_b)
 
-    names = {1: "W4G32_Q4_0", 2: "W4G32_Q4_1", 3: "W4G32_Q4_K", 4: "W6G16_Q6_K", 5: "W8G32_Q8_0"}
+    names = {1: "W4G32_Q4_0", 2: "W4G32_Q4_1", 3: "W4G32_Q4_K", 4: "W6G16_Q6_K", 5: "W8G32_Q8_0",
+             6: "W_FP32", 7: "W_FP16"}
     mix = ", ".join(f"{names[k]} {v / 2**20:.1f} MiB" for k, v in sorted(fmt_bytes.items()))
     print(f"[hex2_compile] Wrote {args.out_path} ({os.path.getsize(args.out_path) / 2**20:.1f} MiB) in "
           f"{time.time() - t0:.1f}s | SRAM {len(sram) / 1024:.1f} KiB | TILES {tiles_size / 2**20:.1f} MiB ({mix}) | "
-          f"VOCAB {vocab_bytes / 2**20:.1f} MiB | {len(insts)} instructions, max_k={max_k}")
+          f"VOCAB {vocab_bytes / 2**20:.1f} MiB | {len(insts)} instructions, max_k={max_k}"
+          f"{f' | MoE table {len(moe_table)} B ({n_moe_layers}L x {n_experts}E)' if is_moe else ''}")
 
 
 if __name__ == "__main__":

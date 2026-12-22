@@ -4,13 +4,19 @@
 #include "hex2_format.h"
 #include <stdint.h>
 
-/* CPU share of one split FFN: neurons [f_dsp, ffn) as original GGUF blocks */
+/* CPU share of one split FFN: neurons [f_dsp, ffn) as original GGUF blocks,
+ * OR one Regime 2 offloaded MoE layer (n_experts > 0) reading directly from mmap'd GGUF. */
 typedef struct {
-    const void *gate;   /* [R rows][row(dim)] */
-    const void *up;     /* [R rows][row(dim)] */
-    const void *down;   /* [dim rows][row(R)]: K-columns [f_dsp, ffn) of ffn_down */
+    const void *gate;   /* dense: [R rows][row(dim)]; MoE 3D: base of expert 0 */
+    const void *up;     /* dense: [R rows][row(dim)]; MoE 3D: base of expert 0 */
+    const void *down;   /* dense: [dim rows][row(R)]; MoE 3D: base of expert 0 */
     int type_gate, type_up, type_down;  /* GGUF tensor types (hex2_quant.h): Q4_0, Q4_1, Q8_0, Q4_K, Q6_K */
-    uint32_t R;
+    uint32_t R;         /* dense: CPU FFN neurons; MoE: expert_ffn_dim */
+    uint32_t n_experts; /* 0: dense split FFN; >0: Regime 2 MoE offload */
+    uint32_t act;       /* MoE activation: HEX2_ACT_SWIGLU / GEGLU / RELU */
+    const void *const *gate_exps; /* optional 2D per-expert pointers [n_experts] (NULL -> contiguous 3D) */
+    const void *const *up_exps;
+    const void *const *down_exps;
 } hex2_cs_layer_t;
 
 typedef struct hex2_cs hex2_cs_t;

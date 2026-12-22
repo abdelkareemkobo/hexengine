@@ -61,6 +61,9 @@ typedef enum {
     HEX2_W6G16_Q6_K = 4,
     /* SB = 64 k:  PACK8 codes (2 groups, 2048 B) | f16 d[2][32]                          w = d*(q-128)     */
     HEX2_W8G32_Q8_0 = 5,
+    /* Unquantized row-major weights (e.g. exact MoE router gates [E x dim]) */
+    HEX2_W_FP32     = 6,
+    HEX2_W_FP16     = 7,
 } hex2_wfmt_t;
 
 typedef enum {
@@ -71,6 +74,8 @@ typedef enum {
     HEX2_OP_SWIGLU      = 4, /* SiLU(gate slot Q) * up slot K -> xnorm, width n */
     HEX2_OP_CPU_EXPORT  = 5, /* copy slot HEX2_MM_SRC(flags) [M x n] to the workspace export buffer, publish dsp_evt */
     HEX2_OP_CPU_ADD     = 6, /* wait for the next cpu_evt, slot HEX2_MM_DST(flags) [M x n] += workspace partial buffer */
+    HEX2_OP_ROUTER_TOPK = 7, /* DMA-streamed MoE router [E x dim] -> softmax/sigmoid + Top-K -> moe_route[M] */
+    HEX2_OP_EXPERT_FFN  = 8, /* On-DSP resident MoE FFN over routed experts (Regime 1) */
 } hex2_vm_op_t;
 
 /* MATMUL flags */
@@ -78,6 +83,23 @@ typedef enum {
 #define HEX2_MM_DST(f)      (((f) >> 4) & 0xFU)
 #define HEX2_MM_ADD_TO_DST  (1U << 8)  /* dst += W x (residual add) */
 #define HEX2_MM_BIAS        (1U << 9)  /* + FP32 bias[n] at SEG_SRAM offset aux0 */
+
+/* CPU_EXPORT flags (bits [3:0] = src slot) */
+#define HEX2_EXP_MOE_ROUTE  (1U << 8)  /* append moe_route[0..M-1] after FP32 activations (Regime 2) */
+
+/* ROUTER_TOPK flags (bits [3:0] = src slot) */
+#define HEX2_RTR_SIGMOID     (1U << 4) /* sigmoid gating instead of softmax */
+#define HEX2_RTR_RENORM      (1U << 5) /* renormalize top-K weights to sum to 1 */
+#define HEX2_RTR_TOPK_FIRST  (1U << 6) /* select top-K on logits before softmax/sigmoid */
+#define HEX2_RTR_CPU_OFFLOAD (1U << 7) /* Regime 2: host executes routed experts */
+
+/* EXPERT_FFN fmt & flags (flags[3:0]=src, [7:4]=dst, bit 8=ADD_TO_DST, [11:10]=act) */
+#define HEX2_EFFN_GU_FMT(f)  ((uint32_t)(f) & 0xFFU)
+#define HEX2_EFFN_DN_FMT(f)  (((uint32_t)(f) >> 8) & 0xFFU)
+#define HEX2_EFFN_ACT(f)     (((uint32_t)(f) >> 10) & 3U)
+#define HEX2_ACT_SWIGLU      0U
+#define HEX2_ACT_GEGLU       1U
+#define HEX2_ACT_RELU        2U
 
 /* ATTENTION flags */
 #define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
@@ -129,10 +151,61 @@ typedef struct {
     uint32_t ext_off;                   /* v0.2 = 0 -> no ext header */
 } hex2_header_t;
 
-/* Header runtime_flags (bits [1:0]: KV cache format) */
+/* Header runtime_flags (bits [1:0]: KV cache format; bit 4: MoE model) */
 #define HEX2_KV_Q8_0        0U
 #define HEX2_KV_Q4_0        1U
 #define HEX2_HDR_KV_FMT(f)  ((f) & 3U)
+#define HEX2_HDR_MOE        (1U << 4)
+
+/* Extended header (64-B aligned in arena 0 at hdr->ext_off; absent when ext_off == 0) */
+#define HEX2_EXT_MAGIC      0x33584548U /* "HEX3" */
+#define HEX2_EXT_OFF_STD    192U        /* standard 64-B aligned offset right after 168-B header */
+#define HEX2_MOE_MAX_TOPK   16U
+
+typedef struct {
+    uint32_t magic;            /* HEX2_EXT_MAGIC ("HEX3") */
+    uint32_t size;             /* sizeof(hex2_ext_hdr_t) == 128 */
+    /* Track B: Sparse MoE */
+    uint32_t n_experts;
+    uint32_t n_experts_used;
+    uint32_t expert_ffn_dim;
+    uint32_t moe_table_off;    /* byte offset of hex2_expert_loc_t[n_moe_layers * n_experts] in arena 0 / file */
+    uint32_t n_moe_layers;
+    uint32_t moe_flags;
+    /* Track C: Encoder / ASR (reserved, zero-initialized for MoE-only models) */
+    uint32_t enc_layers;
+    uint32_t enc_dim;
+    uint32_t enc_ffn_dim;
+    uint32_t enc_heads;
+    uint32_t enc_head_dim;
+    uint32_t enc_max_seq;
+    uint32_t enc_n_inst;
+    uint32_t enc_conv_kernel;
+    float    enc_ln_eps;
+    uint32_t _pad[15];
+} hex2_ext_hdr_t;
+
+/* Per-(moe_layer, expert) tile location (24 B).
+ * In .hex2 files: 64-bit SEG_TILES offset split as ((uint64_t)*_arena << 32) | *_off.
+ * In DSP images (arena 0): *_arena is the DSP arena index and *_off is the arena-relative byte offset. */
+typedef struct {
+    uint32_t gate_arena, gate_off;
+    uint32_t up_arena,   up_off;
+    uint32_t down_arena, down_off;
+} hex2_expert_loc_t;
+
+/* Compact per-token MoE routing result (100 B payload, padded to 128 B stride in DDR). */
+typedef struct {
+    uint16_t exp_id[HEX2_MOE_MAX_TOPK];
+    float    weight[HEX2_MOE_MAX_TOPK];
+    uint32_t n_used;
+    uint32_t _pad[7];
+} __attribute__((aligned(128))) hex2_moe_route_t;
+
+/* Byte offset of moe_route[0..m-1] inside HEX2_WORK_EXP_OFF after [m x n] FP32 activations (128-B aligned). */
+static inline uint32_t hex2_exp_route_off(uint32_t m, uint32_t n) {
+    return (m * n * 4U + 127U) & ~127U;
+}
 
 typedef struct {
     uint16_t op;            /* hex2_vm_op_t */

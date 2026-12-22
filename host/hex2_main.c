@@ -65,6 +65,10 @@
 #define QTIMER_HZ 19200000.0
 
 _Static_assert(sizeof(hex2_header_t) == 168U, "hex2_header_t ABI size must remain 168 bytes");
+_Static_assert(sizeof(hex2_vm_inst_t) == 40U, "hex2_vm_inst_t ABI size must remain 40 bytes");
+_Static_assert(sizeof(hex2_ext_hdr_t) == 128U, "hex2_ext_hdr_t ABI size must remain 128 bytes");
+_Static_assert(sizeof(hex2_expert_loc_t) == 24U, "hex2_expert_loc_t ABI size must remain 24 bytes");
+_Static_assert(sizeof(hex2_moe_route_t) == 128U, "hex2_moe_route_t ABI size must remain 128 bytes");
 _Static_assert(HEX2_WORK_ARENA_OFF + sizeof(hex2_arena_table_t) <= HEX2_WORK_KV_TABLE_OFF, "weight table overlap");
 _Static_assert(sizeof(hex2_kv_table_t) <= 4096, "KV table must fit in workspace page 3");
 #define SKETCH_TOP_K 256
@@ -407,6 +411,12 @@ typedef struct {
     uint64_t pf_extra;     /* bytes stored only for the full-FFN prefill program (CPU neurons) */
     uint32_t n_split;
     uint32_t pf_full;      /* the image has a prefill program without CPU syncs */
+    uint32_t is_moe;
+    uint32_t moe_offload;  /* Regime 2: routed experts run on host from mmap'd GGUF */
+    uint32_t n_moe_layers;
+    uint32_t n_experts;
+    uint32_t n_experts_used;
+    uint32_t expert_ffn_dim;
 } image_t;
 
 typedef struct {
@@ -464,12 +474,157 @@ static int check_budget(const hex2_header_t *h, uint32_t ctx, uint32_t kv_fmt, u
  * the DSP rows; ffn_down K-suffix tiles) and a prefill program that runs whole FFNs on the DSP: full-width
  * gate/up/SwiGLU and ffn_down as K-prefix + K-suffix matmuls (aux1 = first input column).
  * Tiles are packed into arenas of <= HEX2_ARENA_MAX_BYTES; arena 0 starts with the header. */
-static int build_image(const uint8_t *file, const uint32_t *f_dsp, int pf_full, uint32_t ctx_len,
-                       uint32_t kv_fmt, image_t *im) {
+static int build_image(const uint8_t *file, const uint32_t *f_dsp, int pf_full, int moe_offload,
+                       uint32_t ctx_len, uint32_t kv_fmt, image_t *im) {
     const hex2_header_t *fh = (const hex2_header_t *)file;
     const hex2_vm_inst_t *fp = (const hex2_vm_inst_t *)(file + fh->manifest_off);
     const uint32_t ffn = fh->ffn_dim, dim = fh->dim, nl = fh->n_layers;
     memset(im, 0, sizeof(*im));
+
+    const int is_moe = ((fh->runtime_flags & HEX2_HDR_MOE) != 0U && fh->ext_off != 0U);
+    if (is_moe) {
+        const hex2_ext_hdr_t *fext = (const hex2_ext_hdr_t *)(file + fh->ext_off);
+        if (fext->magic != HEX2_EXT_MAGIC || fext->size < sizeof(hex2_ext_hdr_t) ||
+            !fext->n_experts || !fext->n_experts_used || !fext->n_moe_layers) {
+            fprintf(stderr, "build_image: invalid MoE ext header\n");
+            return -1;
+        }
+        im->is_moe = 1U;
+        im->moe_offload = moe_offload ? 1U : 0U;
+        im->n_moe_layers = fext->n_moe_layers;
+        im->n_experts = fext->n_experts;
+        im->n_experts_used = fext->n_experts_used;
+        im->expert_ffn_dim = fext->expert_ffn_dim;
+        const uint32_t n_max = fh->n_instructions + (moe_offload ? fext->n_moe_layers : 0U);
+        const uint64_t tbl_entries = (uint64_t)fext->n_moe_layers * fext->n_experts;
+        const uint64_t tbl_bytes = moe_offload ? 0ULL : tbl_entries * sizeof(hex2_expert_loc_t);
+        const uint64_t max_cp = (uint64_t)fh->n_instructions + (moe_offload ? 0ULL : 3ULL * tbl_entries);
+        hex2_vm_inst_t *prog = (hex2_vm_inst_t *)calloc(n_max, sizeof(hex2_vm_inst_t));
+        tile_copy_t *cp = (tile_copy_t *)calloc((size_t)max_cp, sizeof(tile_copy_t));
+        hex2_expert_loc_t *moe_tbl = tbl_bytes ? (hex2_expert_loc_t *)calloc((size_t)tbl_entries, sizeof(hex2_expert_loc_t)) : NULL;
+        if (!prog || !cp || (tbl_bytes && !moe_tbl)) {
+            free(prog); free(cp); free(moe_tbl);
+            return -1;
+        }
+        const uint64_t manifest_off = 4096U;
+        const uint64_t sram_off = align_up64(manifest_off + (uint64_t)n_max * sizeof(hex2_vm_inst_t), 4096U);
+        const uint64_t moe_tbl_off = tbl_bytes ? align_up64(sram_off + fh->sram_bytes, 64U) : 0ULL;
+        uint64_t fill[HEX2_MAX_ARENAS] = { align_up64(tbl_bytes ? (moe_tbl_off + tbl_bytes) : (sram_off + fh->sram_bytes), 4096U) };
+        uint32_t arena = 0, n = 0;
+        uint64_t ncp = 0;
+        const uint8_t *file_tbl = file + fext->moe_table_off;
+        for (uint32_t pc = 0; pc < fh->n_instructions; ++pc) {
+            hex2_vm_inst_t in = fp[pc];
+            if (in.op == HEX2_OP_MATMUL) {
+                tile_copy_t c = { file + fh->tiles_off + in.w_off, in.tile_bytes, in.n / HEX2_TILE_ROWS, in.tile_bytes, 0, 0 };
+                if (place_tiles(&c, fill, &arena) != 0) goto moe_fail;
+                in.arena = c.arena;
+                in.w_off = c.off;
+                cp[ncp++] = c;
+                im->tile_bytes += (uint64_t)c.rows * c.row_bytes;
+                prog[n++] = in;
+            } else if (in.op == HEX2_OP_ROUTER_TOPK) {
+                tile_copy_t c = { file + fh->tiles_off + in.w_off, in.tile_bytes, in.n, in.tile_bytes, 0, 0 };
+                if (place_tiles(&c, fill, &arena) != 0) goto moe_fail;
+                in.arena = c.arena;
+                in.w_off = c.off;
+                if (moe_offload) in.flags |= HEX2_RTR_CPU_OFFLOAD;
+                cp[ncp++] = c;
+                im->tile_bytes += (uint64_t)c.rows * c.row_bytes;
+                prog[n++] = in;
+            } else if (in.op == HEX2_OP_EXPERT_FFN) {
+                if (moe_offload) {
+                    /* Regime 2: drop routed expert weights from DSP arenas and replace with CPU_EXPORT + CPU_ADD */
+                    prog[n++] = (hex2_vm_inst_t){
+                        .op = HEX2_OP_CPU_EXPORT,
+                        .layer = in.layer,
+                        .flags = (uint16_t)(HEX2_MM_SRC(in.flags) | HEX2_EXP_MOE_ROUTE),
+                        .n = in.k,
+                    };
+                    prog[n++] = (hex2_vm_inst_t){
+                        .op = HEX2_OP_CPU_ADD,
+                        .layer = in.layer,
+                        .flags = (uint16_t)(HEX2_MM_DST(in.flags) << 4),
+                        .n = in.k,
+                    };
+                    im->n_split++;
+                } else {
+                    const uint32_t E = in.aux1;
+                    const uint32_t gu_rows = in.n / HEX2_TILE_ROWS;
+                    const uint32_t dn_rows = in.k / HEX2_TILE_ROWS;
+                    const hex2_expert_loc_t *src_loc = (const hex2_expert_loc_t *)(file_tbl + in.w_off);
+                    hex2_expert_loc_t *dst_loc = (hex2_expert_loc_t *)((uint8_t *)moe_tbl + in.w_off);
+                    for (uint32_t e = 0; e < E; ++e) {
+                        const uint64_t g_off = ((uint64_t)src_loc[e].gate_arena << 32) | src_loc[e].gate_off;
+                        const uint64_t u_off = ((uint64_t)src_loc[e].up_arena   << 32) | src_loc[e].up_off;
+                        const uint64_t d_off = ((uint64_t)src_loc[e].down_arena << 32) | src_loc[e].down_off;
+                        tile_copy_t cg = { file + fh->tiles_off + g_off, in.tile_bytes, gu_rows, in.tile_bytes, 0, 0 };
+                        tile_copy_t cu = { file + fh->tiles_off + u_off, in.tile_bytes, gu_rows, in.tile_bytes, 0, 0 };
+                        tile_copy_t cd = { file + fh->tiles_off + d_off, in.aux0,       dn_rows, in.aux0,       0, 0 };
+                        if (place_tiles(&cg, fill, &arena) != 0 ||
+                            place_tiles(&cu, fill, &arena) != 0 ||
+                            place_tiles(&cd, fill, &arena) != 0) goto moe_fail;
+                        dst_loc[e].gate_arena = cg.arena; dst_loc[e].gate_off = (uint32_t)cg.off;
+                        dst_loc[e].up_arena   = cu.arena; dst_loc[e].up_off   = (uint32_t)cu.off;
+                        dst_loc[e].down_arena = cd.arena; dst_loc[e].down_off = (uint32_t)cd.off;
+                        cp[ncp++] = cg;
+                        cp[ncp++] = cu;
+                        cp[ncp++] = cd;
+                    }
+                    im->tile_bytes += (uint64_t)fext->n_experts_used *
+                        (2ULL * gu_rows * in.tile_bytes + (uint64_t)dn_rows * in.aux0);
+                    prog[n++] = in;
+                }
+            } else {
+                prog[n++] = in;
+            }
+        }
+        im->n = arena + 1U;
+        for (uint32_t a = 0; a < im->n; ++a) {
+            im->bytes[a] = align_up64(fill[a], 65536U);
+            im->mapped_bytes += im->bytes[a];
+        }
+        if (check_budget(fh, ctx_len, kv_fmt, im->mapped_bytes)) goto moe_fail;
+        for (uint32_t a = 0; a < im->n; ++a) {
+            im->base[a] = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)im->bytes[a]);
+            if (!im->base[a]) {
+                fprintf(stderr, "rpcmem_alloc(%llu) failed for arena %u\n", (unsigned long long)im->bytes[a], a);
+                goto moe_fail;
+            }
+        }
+        hex2_header_t h = *fh;
+        h.max_seq = ctx_len;
+        h.runtime_flags = (h.runtime_flags & ~3U) | (kv_fmt & 3U);
+        h.manifest_off = manifest_off;
+        h.manifest_bytes = (uint64_t)n * sizeof(hex2_vm_inst_t);
+        h.n_instructions = n;
+        h.pf_n_instructions = 0;
+        h.sram_off = sram_off;
+        h.tiles_off = 0;
+        h.tiles_bytes = im->tile_bytes;
+        h.vocab_off = 0;
+        h.vocab_bytes = 0;
+        hex2_ext_hdr_t ext_out = *fext;
+        ext_out.moe_table_off = (uint32_t)moe_tbl_off;
+        uint8_t *a0 = (uint8_t *)im->base[0];
+        memset(a0, 0, (size_t)fill[0]);
+        memcpy(a0, &h, sizeof(h));
+        memcpy(a0 + h.ext_off, &ext_out, sizeof(ext_out));
+        memcpy(a0 + manifest_off, prog, (size_t)n * sizeof(hex2_vm_inst_t));
+        memcpy(a0 + sram_off, file + fh->sram_off, (size_t)fh->sram_bytes);
+        if (tbl_bytes) memcpy(a0 + moe_tbl_off, moe_tbl, (size_t)tbl_bytes);
+        for (uint64_t i = 0; i < ncp; ++i) {
+            uint8_t *dst = (uint8_t *)im->base[cp[i].arena] + cp[i].off;
+            memcpy(dst, cp[i].src, (size_t)cp[i].rows * cp[i].row_bytes);
+        }
+        free(prog); free(cp); free(moe_tbl);
+        return 0;
+    moe_fail:
+        for (uint32_t a = 0; a < HEX2_MAX_ARENAS; ++a) if (im->base[a]) { rpcmem_free(im->base[a]); im->base[a] = NULL; }
+        free(prog); free(cp); free(moe_tbl);
+        return -1;
+    }
+
     for (uint32_t l = 0; l < nl; ++l) im->n_split += f_dsp[l] < ffn;
     if (!im->n_split) pf_full = 0;
     im->pf_full = (uint32_t)pf_full;
@@ -626,6 +781,10 @@ fail:
 typedef struct {
     uint8_t *mem;
     size_t bytes;
+    uint8_t *gguf_map;     /* Regime 2 MoE: zero-copy mmap of GGUF file */
+    size_t gguf_size;
+    const void ***exp_ptrs; /* optional 2D per-expert pointer arrays to free */
+    uint32_t n_exp_ptrs;
     hex2_cs_layer_t *layers;
     uint32_t n;
 } cpu_share_t;
@@ -634,6 +793,119 @@ static const hex2_gguf_tensor_t *gguf_tensor(const hex2_gguf_t *g, uint32_t l, c
     char name[96];
     snprintf(name, sizeof(name), "blk.%u.%s.weight", l, what);
     return hex2_gguf_find(g, name);
+}
+
+/* Regime 2 MoE: mmap GGUF directly and point each offloaded MoE layer at its expert weights (zero copy). */
+static int build_moe_cpu_share(const char *gguf_path, const hex2_gguf_t *g,
+                               const uint8_t *file, cpu_share_t *cs) {
+    const hex2_header_t *fh = (const hex2_header_t *)file;
+    const hex2_vm_inst_t *fp = (const hex2_vm_inst_t *)(file + fh->manifest_off);
+    const hex2_ext_hdr_t *fext = (const hex2_ext_hdr_t *)(file + fh->ext_off);
+    memset(cs, 0, sizeof(*cs));
+    cs->layers = (hex2_cs_layer_t *)calloc(fext->n_moe_layers, sizeof(hex2_cs_layer_t));
+    if (!cs->layers) return -1;
+
+    const int fd = open(gguf_path, O_RDONLY);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) != 0) {
+        if (fd >= 0) close(fd);
+        perror("open gguf");
+        return -1;
+    }
+    const size_t fsz = (size_t)sb.st_size;
+    uint8_t *map = (uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) { perror("mmap gguf"); return -1; }
+    cs->gguf_map = map;
+    cs->gguf_size = fsz;
+    const uint8_t *data = map + g->data_offset;
+    const uint64_t data_bytes = g->file_size - g->data_offset;
+
+    for (uint32_t pc = 0; pc < fh->n_instructions; ++pc) {
+        const hex2_vm_inst_t *in = &fp[pc];
+        if (in->op != HEX2_OP_EXPERT_FFN) continue;
+        const uint32_t l = in->layer, ffn_e = in->n, dim = in->k, E = in->aux1;
+        hex2_cs_layer_t *L = &cs->layers[cs->n++];
+        L->R = ffn_e;
+        L->n_experts = E;
+        L->act = HEX2_EFFN_ACT(in->flags);
+
+        const hex2_gguf_tensor_t *tg = gguf_tensor(g, l, "ffn_gate_exps");
+        const hex2_gguf_tensor_t *tu = gguf_tensor(g, l, "ffn_up_exps");
+        const hex2_gguf_tensor_t *td = gguf_tensor(g, l, "ffn_down_exps");
+        if (tg && tu && td) {
+            if (tg->ne[0] != dim || tg->ne[1] != ffn_e || tg->ne[2] != E ||
+                tu->ne[0] != dim || tu->ne[1] != ffn_e || tu->ne[2] != E ||
+                td->ne[0] != ffn_e || td->ne[1] != dim || td->ne[2] != E) {
+                fprintf(stderr, "GGUF MoE 3D expert tensors of layer %u do not match .hex2\n", l);
+                return -1;
+            }
+            const size_t grb = hex2_q_row_size(tg->type, dim);
+            const size_t urb = hex2_q_row_size(tu->type, dim);
+            const size_t drb = hex2_q_row_size(td->type, ffn_e);
+            if (hex2_q_act_type(tg->type) < 0 || hex2_q_act_type(tu->type) < 0 || hex2_q_act_type(td->type) < 0 ||
+                !grb || !urb || !drb ||
+                tg->offset + (uint64_t)E * ffn_e * grb > data_bytes ||
+                tu->offset + (uint64_t)E * ffn_e * urb > data_bytes ||
+                td->offset + (uint64_t)E * dim * drb > data_bytes) {
+                fprintf(stderr, "GGUF MoE layer %u: unsupported tensor type or truncated file\n", l);
+                return -1;
+            }
+            L->type_gate = tg->type; L->gate = data + tg->offset;
+            L->type_up   = tu->type; L->up   = data + tu->offset;
+            L->type_down = td->type; L->down = data + td->offset;
+            continue;
+        }
+
+        /* Fallback: 2D per-expert tensors blk.L.ffn_{gate,up,down}.e.weight */
+        const void **gp = (const void **)calloc(E, sizeof(void *));
+        const void **up = (const void **)calloc(E, sizeof(void *));
+        const void **dp = (const void **)calloc(E, sizeof(void *));
+        const void ***tmp = (const void ***)realloc(cs->exp_ptrs, (size_t)(cs->n_exp_ptrs + 3U) * sizeof(void **));
+        if (!gp || !up || !dp || !tmp) { free(gp); free(up); free(dp); return -1; }
+        cs->exp_ptrs = tmp;
+        cs->exp_ptrs[cs->n_exp_ptrs++] = gp;
+        cs->exp_ptrs[cs->n_exp_ptrs++] = up;
+        cs->exp_ptrs[cs->n_exp_ptrs++] = dp;
+        for (uint32_t e = 0; e < E; ++e) {
+            char ng[96], nu[96], nd[96];
+            snprintf(ng, sizeof(ng), "blk.%u.ffn_gate.%u.weight", l, e);
+            snprintf(nu, sizeof(nu), "blk.%u.ffn_up.%u.weight", l, e);
+            snprintf(nd, sizeof(nd), "blk.%u.ffn_down.%u.weight", l, e);
+            const hex2_gguf_tensor_t *eg = hex2_gguf_find(g, ng);
+            const hex2_gguf_tensor_t *eu = hex2_gguf_find(g, nu);
+            const hex2_gguf_tensor_t *ed = hex2_gguf_find(g, nd);
+            if (!eg || !eu || !ed || eg->ne[0] != dim || eg->ne[1] != ffn_e ||
+                eu->ne[0] != dim || eu->ne[1] != ffn_e || ed->ne[0] != ffn_e || ed->ne[1] != dim) {
+                fprintf(stderr, "GGUF MoE layer %u expert %u missing or shape mismatch\n", l, e);
+                return -1;
+            }
+            if (e == 0) {
+                L->type_gate = eg->type; L->type_up = eu->type; L->type_down = ed->type;
+            } else if (eg->type != L->type_gate || eu->type != L->type_up || ed->type != L->type_down) {
+                fprintf(stderr, "GGUF MoE layer %u expert %u quant type mismatch\n", l, e);
+                return -1;
+            }
+            const size_t grb = hex2_q_row_size(eg->type, dim);
+            const size_t urb = hex2_q_row_size(eu->type, dim);
+            const size_t drb = hex2_q_row_size(ed->type, ffn_e);
+            if (hex2_q_act_type(eg->type) < 0 || hex2_q_act_type(eu->type) < 0 || hex2_q_act_type(ed->type) < 0 ||
+                !grb || !urb || !drb ||
+                eg->offset + (uint64_t)ffn_e * grb > data_bytes ||
+                eu->offset + (uint64_t)ffn_e * urb > data_bytes ||
+                ed->offset + (uint64_t)dim * drb > data_bytes) {
+                fprintf(stderr, "GGUF MoE layer %u expert %u unsupported type or truncated\n", l, e);
+                return -1;
+            }
+            gp[e] = data + eg->offset;
+            up[e] = data + eu->offset;
+            dp[e] = data + ed->offset;
+        }
+        L->gate_exps = gp;
+        L->up_exps = up;
+        L->down_exps = dp;
+    }
+    return 0;
 }
 
 /* Copy every split layer's CPU neurons out of the GGUF: gate/up rows [f_dsp, ffn) and the K-columns
@@ -1072,6 +1344,9 @@ static void engine_close(engine_t *e) {
         rpcmem_free(e->work);
     }
     free(e->share.mem);
+    if (e->share.gguf_map) munmap(e->share.gguf_map, e->share.gguf_size);
+    for (uint32_t i = 0; i < e->share.n_exp_ptrs; ++i) free((void *)e->share.exp_ptrs[i]);
+    free(e->share.exp_ptrs);
     free(e->share.layers);
     rpcmem_deinit();
 }
@@ -1717,7 +1992,9 @@ int main(int argc, char **argv) {
     if (file == MAP_FAILED) { perror("mmap hex2"); return 1; }
     const hex2_header_t *hdr = (const hex2_header_t *)file;
     if ((uint64_t)stt.st_size < sizeof(*hdr) || hdr->magic != HEX2_MAGIC || hdr->version != HEX2_VERSION ||
-        hdr->vocab_off + hdr->vocab_bytes > (uint64_t)stt.st_size) {
+        hdr->vocab_off + hdr->vocab_bytes > (uint64_t)stt.st_size ||
+        (hdr->ext_off != 0U && ((hdr->ext_off & 63U) != 0U ||
+         (uint64_t)hdr->ext_off + sizeof(hex2_ext_hdr_t) > (uint64_t)stt.st_size))) {
         fprintf(stderr, "Bad HEX2 file (need version %u; recompile with tools/hex2_compile.py)\n", HEX2_VERSION);
         return 1;
     }
@@ -1745,12 +2022,13 @@ int main(int argc, char **argv) {
     char gerr[256];
     if (hex2_gguf_open(gguf_path, &gguf, gerr, sizeof(gerr)) != 0) { fprintf(stderr, "cannot read GGUF: %s\n", gerr); return 1; }
 
-    /* CPU co-streaming split: the CPU owns the last R neurons of every FFN */
+    /* CPU co-streaming split (dense models) or MoE Regime 1 vs Regime 2 selection */
+    const int is_moe = ((hdr->runtime_flags & HEX2_HDR_MOE) != 0U && hdr->ext_off != 0U);
     const char *frac_env = getenv("HEX2_CPU_FRAC");
-    const double frac = frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT;
-    long r_l = lround(frac * (double)ffn / 256.0) * 256L;
+    const double frac = is_moe ? 0.0 : (frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT);
+    long r_l = is_moe ? 0L : (lround(frac * (double)ffn / 256.0) * 256L);
     if (r_l < 0) r_l = 0;
-    if (r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
+    if (!is_moe && r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
     const uint32_t R = (uint32_t)r_l;
     if (dump_env && R) { fprintf(stderr, "HEX2_DUMP_PC needs HEX2_CPU_FRAC=0\n"); return 1; }
     uint32_t *f_dsp = (uint32_t *)malloc(hdr->n_layers * sizeof(uint32_t));
@@ -1758,24 +2036,57 @@ int main(int argc, char **argv) {
 
     engine_t E;
     memset(&E, 0, sizeof(E));
-    /* Full-FFN prefill program when the DSP can map the CPU's neurons too (HEX2_PF_FULL=0/1 overrides):
-     * prefill then needs no CPU co-streaming. One DSP process maps ~3.75 GiB (incl. the workspace). */
     const char *pff_env = getenv("HEX2_PF_FULL");
     const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len, kv_fmt);
-    const int pf_full = pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024;
-    if (build_image(file, f_dsp, pf_full, ctx_len, kv_fmt, &E.im) != 0) return 1;
-    if (R && build_cpu_share(gguf_path, &gguf, hdr, f_dsp, &E.share) != 0) { engine_close(&E); return 1; }
+    const int pf_full = is_moe ? 0 : (pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024);
+
+    int moe_offload = 0;
+    if (is_moe) {
+        const char *moe_cpu_env = getenv("HEX2_MOE_CPU");
+        if (moe_cpu_env) {
+            moe_offload = atoi(moe_cpu_env) != 0;
+        } else {
+            /* Auto Regime 2 when total weights + KV exceed unsigned PD VA budget */
+            const uint64_t est = hdr->tiles_bytes + hdr->sram_bytes + hdr->manifest_bytes + kv_ws;
+            moe_offload = (est > HEX2_PD_BYTES);
+        }
+        if (dump_env && moe_offload) { fprintf(stderr, "HEX2_DUMP_PC needs Regime 1 (HEX2_MOE_CPU=0)\n"); return 1; }
+        if (build_image(file, f_dsp, 0, moe_offload, ctx_len, kv_fmt, &E.im) != 0) {
+            if (!moe_cpu_env && !moe_offload) {
+                fprintf(stderr, "  MoE Regime 1 did not fit DSP PD budget; falling back to Regime 2 (host-pinned experts)\n");
+                moe_offload = 1;
+                if (build_image(file, f_dsp, 0, 1, ctx_len, kv_fmt, &E.im) != 0) return 1;
+            } else {
+                return 1;
+            }
+        }
+        if (moe_offload && build_moe_cpu_share(gguf_path, &gguf, file, &E.share) != 0) { engine_close(&E); return 1; }
+    } else {
+        if (build_image(file, f_dsp, pf_full, 0, ctx_len, kv_fmt, &E.im) != 0) return 1;
+        if (R && build_cpu_share(gguf_path, &gguf, hdr, f_dsp, &E.share) != 0) { engine_close(&E); return 1; }
+    }
     uint64_t cpu_bytes = 0;
     for (uint32_t j = 0; j < E.share.n; ++j) {
         const hex2_cs_layer_t *L = &E.share.layers[j];
-        cpu_bytes += (uint64_t)L->R * (hex2_q_row_size(L->type_gate, dim) + hex2_q_row_size(L->type_up, dim))
-                   + (uint64_t)dim * hex2_q_row_size(L->type_down, L->R);
+        const uint64_t per = (uint64_t)L->R * (hex2_q_row_size(L->type_gate, dim) + hex2_q_row_size(L->type_up, dim))
+                           + (uint64_t)dim * hex2_q_row_size(L->type_down, L->R);
+        cpu_bytes += (L->n_experts > 0U) ? (uint64_t)E.im.n_experts_used * per : per;
     }
-    printf("  Loaded %s in %.2fs | %uL D=%u FFN=%u H=%u/%u hd=%u V=%u\n", hex2_path, now_s() - t_ld,
+    printf("  Loaded %s in %.2fs | %uL D=%u FFN=%u H=%u/%u hd=%u V=%u", hex2_path, now_s() - t_ld,
            hdr->n_layers, dim, ffn, hdr->n_heads, hdr->n_kv_heads, hdr->head_dim, V);
-    printf("  Split: CPU owns %u/%u FFN neurons per layer (HEX2_CPU_FRAC=%.3f) | weights/token: DSP %.1f MiB (%u arenas) + CPU %.1f MiB (%.1f%%) | host LM head + emb %.1f MiB\n",
-           R, ffn, frac, E.im.tile_bytes / 1048576.0, E.im.n, cpu_bytes / 1048576.0,
-           100.0 * (double)cpu_bytes / (double)(cpu_bytes + E.im.tile_bytes), hdr->vocab_bytes / 1048576.0);
+    if (is_moe)
+        printf(" | MoE %uL E=%u K=%u ffn_exp=%u (%s)", E.im.n_moe_layers, E.im.n_experts,
+               E.im.n_experts_used, E.im.expert_ffn_dim, moe_offload ? "Regime 2: host-pinned GGUF" : "Regime 1: DSP-resident");
+    printf("\n");
+    if (is_moe) {
+        printf("  MoE active weights/token: DSP %.1f MiB (%u arenas, %.1f MiB mapped) + CPU %.1f MiB | host LM head + emb %.1f MiB\n",
+               E.im.tile_bytes / 1048576.0, E.im.n, E.im.mapped_bytes / 1048576.0,
+               cpu_bytes / 1048576.0, hdr->vocab_bytes / 1048576.0);
+    } else {
+        printf("  Split: CPU owns %u/%u FFN neurons per layer (HEX2_CPU_FRAC=%.3f) | weights/token: DSP %.1f MiB (%u arenas) + CPU %.1f MiB (%.1f%%) | host LM head + emb %.1f MiB\n",
+               R, ffn, frac, E.im.tile_bytes / 1048576.0, E.im.n, cpu_bytes / 1048576.0,
+               100.0 * (double)cpu_bytes / (double)(cpu_bytes + E.im.tile_bytes), hdr->vocab_bytes / 1048576.0);
+    }
     if (E.im.n_split)
         printf("  Prefill program: %s\n", E.im.pf_full ? "whole FFNs on the DSP (CPU neurons also mapped to the DSP)" : "co-streamed like decode");
     if (E.im.pf_full)
@@ -1886,7 +2197,7 @@ int main(int argc, char **argv) {
     }
     /* after the LM-head builds: the co-stream pins this thread, and threads it creates inherit that */
     int cs_threads = 0;
-    if (R) {
+    if (R || E.im.moe_offload) {
         const char *th = getenv("HEX2_CPU_THREADS");
         cs_threads = th ? atoi(th) : HEX2_CPU_THREADS_DEFAULT;
         int cores[18];
@@ -1914,7 +2225,7 @@ int main(int argc, char **argv) {
         int gw = 0;
         for (int i = 0; i < ngc; ++i) if (gcores[i] != pin[0]) gcores[gw++] = gcores[i]; /* main is thread 0 */
         const char *g_env = getenv("HEX2_CPU_GEMM");
-        int gemm_threads = (dsp->pf_cap && dsp->pf_no_cpu) ? 0 : g_env ? atoi(g_env) : gw + 1;
+        int gemm_threads = (E.im.moe_offload || (dsp->pf_cap && dsp->pf_no_cpu)) ? 0 : g_env ? atoi(g_env) : gw + 1;
         if (gemm_threads > gw + 1) gemm_threads = gw + 1;
         dsp->cs = hex2_cs_create((uint32_t)cs_threads, pin, dim, dsp->pf_cap > dsp->m_cap ? dsp->pf_cap : dsp->m_cap,
                                  (uint32_t)(gemm_threads > 0 ? gemm_threads : 0), gcores,
@@ -1996,6 +2307,7 @@ int main(int argc, char **argv) {
         const hex2_vm_inst_t *prog = (const hex2_vm_inst_t *)((const uint8_t *)E.im.base[0] + ih->manifest_off);
         const hex2_vm_inst_t *ins = prog + st->dump_pc;
         uint32_t width = ins->op == HEX2_OP_MATMUL ? ins->n : ins->op == HEX2_OP_SWIGLU ? ins->n
+                       : ins->op == HEX2_OP_EXPERT_FFN ? ins->k
                        : ins->op == HEX2_OP_ATTENTION ? hdr->n_heads * hdr->head_dim : dim;
         printf("  dump pc=%u op=%u M=%u width=%u rc=0x%x (%.3f ms)\n", st->dump_pc, ins->op, m, width, rc, qt * 1e3 / QTIMER_HZ);
         const uint32_t pc = st->dump_pc;
