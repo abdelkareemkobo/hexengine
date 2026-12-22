@@ -274,6 +274,8 @@ typedef struct {
 #define HEX2_WORK_MBOX_OFF  4096U                 /* hex2_mbox_t */
 #define HEX2_WORK_ARENA_OFF 8192U                 /* hex2_arena_table_t */
 #define HEX2_WORK_KV_TABLE_OFF 12288U             /* hex2_kv_table_t */
+#define HEX2_WORK_TAP_OFF   (64U * 1024U)         /* 3-layer hidden-state tap [3][M][dim] FP32 */
+#define HEX2_WORK_TAP_BYTES (960U * 1024U)        /* 64 KiB .. 1 MiB (0 extra workspace RAM) */
 #define HEX2_WORK_IN_OFF    (1U * 1024U * 1024U)  /* FP32 input hidden [M x dim] */
 #define HEX2_WORK_OUT_OFF   (3U * 1024U * 1024U)  /* FP32 output hidden [M x dim] (+ debug dump) */
 #define HEX2_WORK_EXP_OFF   (5U * 1024U * 1024U)  /* FP32 [M x n] DSP -> CPU (CPU_EXPORT) */
@@ -347,9 +349,10 @@ static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
 }
 
 /* run_step flags */
-#define HEX2_STEP_DUMP      (1U << 0)  /* stop after instruction dump_pc; copy its dst slot + quantized src to out */
-#define HEX2_STEP_PREFILL   (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
-#define HEX2_STEP_ENCODE    (1U << 2)  /* Track C ASR: run encoder program on [enc_len x enc_dim] input & populate cross_kv */
+#define HEX2_STEP_DUMP       (1U << 0)  /* stop after instruction dump_pc; copy its dst slot + quantized src to out */
+#define HEX2_STEP_PREFILL    (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
+#define HEX2_STEP_ENCODE     (1U << 2)  /* Track C ASR: run encoder program on [enc_len x enc_dim] input & populate cross_kv */
+#define HEX2_STEP_TAP_HIDDEN (1U << 3)  /* DMA SLOT_X at input to layers tap_layers[0..2] into HEX2_WORK_TAP_OFF */
 
 typedef struct {
     uint32_t m;                          /* tokens in this step, positions kv_len - m .. kv_len - 1 */
@@ -373,6 +376,17 @@ typedef struct {
     uint32_t t_hmx;                      /* HMX issue time (VM thread) */
     uint32_t t_pf_out;                   /* FP16 C -> FP32 row conversion */
     uint32_t enc_len;                    /* Track C ASR: encoder sequence length (frames in cross_kv) */
+    uint32_t tap_layers[3];              /* 0-indexed layer IDs whose input SLOT_X is tapped (when HEX2_STEP_TAP_HIDDEN) */
+    uint32_t n_taps;                     /* number of valid entries in tap_layers (0..3) */
 } hex2_step_desc_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(HEX2_WORK_KV_TABLE_OFF + sizeof(hex2_kv_table_t) <= HEX2_WORK_TAP_OFF,
+               "hex2_kv_table_t overlaps HEX2_WORK_TAP_OFF");
+_Static_assert(HEX2_WORK_TAP_OFF + HEX2_WORK_TAP_BYTES == HEX2_WORK_IN_OFF,
+               "HEX2_WORK_TAP buffer must fit inside [64 KiB, 1 MiB) before HEX2_WORK_IN_OFF");
+_Static_assert(sizeof(hex2_step_desc_t) <= HEX2_WORK_MBOX_OFF,
+               "hex2_step_desc_t overlaps HEX2_WORK_MBOX_OFF");
+#endif
 
 #endif /* HEX2_FORMAT_H */

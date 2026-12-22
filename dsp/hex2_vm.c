@@ -41,6 +41,10 @@ _Static_assert(sizeof(hex2_vm_inst_t) == 40U, "hex2_vm_inst_t ABI size");
 _Static_assert(sizeof(hex2_ext_hdr_t) == 128U, "hex2_ext_hdr_t ABI size");
 _Static_assert(sizeof(hex2_expert_loc_t) == 24U, "hex2_expert_loc_t ABI size");
 _Static_assert(sizeof(hex2_moe_route_t) == 128U, "hex2_moe_route_t ABI size");
+_Static_assert(HEX2_WORK_KV_TABLE_OFF + sizeof(hex2_kv_table_t) <= HEX2_WORK_TAP_OFF,
+               "hex2_kv_table_t overlaps HEX2_WORK_TAP_OFF");
+_Static_assert(HEX2_WORK_TAP_OFF + HEX2_WORK_TAP_BYTES == HEX2_WORK_IN_OFF,
+               "HEX2_WORK_TAP buffer must end at HEX2_WORK_IN_OFF");
 
 typedef struct {
     uint16_t exp_id;
@@ -1777,6 +1781,53 @@ static void step_telemetry(hex2_step_desc_t *step, const hex2_stream_t *s, const
     step->layers_executed = max_layer;
 }
 
+/* Generic 3-layer hidden-state tap (DMA SLOT_X on layer entry; lazy-wait before SLOT_X writes). */
+typedef struct {
+    uint32_t active;
+    uint32_t n_taps;
+    uint32_t plane_bytes;
+    uint32_t prev_layer;
+    uint32_t pending;
+    uint32_t seq[3];
+    uint32_t layers[3];
+} hex2_tap_t;
+
+static inline int tap_init(hex2_tap_t *t, const hex2_step_desc_t *step, uint32_t M, uint32_t dim) {
+    memset(t, 0, sizeof(*t));
+    t->prev_layer = 0xFFFFFFFFU;
+    if (!(step->flags & HEX2_STEP_TAP_HIDDEN) || step->n_taps == 0U) return 0;
+    const uint32_t n = step->n_taps;
+    const uint32_t pb = M * dim * 4U;
+    if (n > 3U || (uint64_t)n * (uint64_t)pb > HEX2_WORK_TAP_BYTES) return -1;
+    t->active = 1U;
+    t->n_taps = n;
+    t->plane_bytes = pb;
+    for (uint32_t i = 0U; i < n; ++i) t->layers[i] = step->tap_layers[i];
+    return 0;
+}
+
+static inline void tap_wait_x(hex2_tap_t *t, hex2_stream_t *s) {
+    for (uint32_t i = 0U; i < t->pending; ++i) stream_wait(s, t->seq[i]);
+    t->pending = 0U;
+}
+
+static inline void tap_on_layer(hex2_tap_t *__restrict t, hex2_stream_t *__restrict s, uint32_t layer,
+                                const float *__restrict X) {
+    if (!t->active || layer == t->prev_layer) return;
+    t->prev_layer = layer;
+    uint8_t *work = (uint8_t *)s->ctx->work_map;
+    for (uint32_t i = 0U; i < t->n_taps; ++i) {
+        if (t->layers[i] == layer) {
+            if (t->pending >= 3U) tap_wait_x(t, s);
+            t->seq[t->pending++] = hex2_dmaq_push(
+                &s->ctx->dmaq,
+                work + HEX2_WORK_TAP_OFF + i * t->plane_bytes,
+                X,
+                t->plane_bytes);
+        }
+    }
+}
+
 /* Prefill step: FP16 HMX matmuls on dequantized exact tiles, FP32 residual / attention (see the file
  * header). The tokens' FP32 output rows go to OUT like a decode step. */
 static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_step0) {
@@ -1785,6 +1836,8 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
     const uint32_t M = step->m, Mt = (M + 31U) / 32U, dim = hdr->dim;
     if (!ctx->pf.mp || !ctx->hmx_locked) return AEE_EUNSUPPORTED;
     if (M > ctx->pf.mp) return AEE_EBADPARM;
+    hex2_tap_t tap;
+    if (tap_init(&tap, step, M, dim) != 0) return AEE_EBADPARM;
     const uint8_t *sram = ctx->sram_base;
     const uint32_t dump = (step->flags & HEX2_STEP_DUMP) ? 1U : 0U;
     float *const *slot = ctx->pf_slot;
@@ -1812,12 +1865,14 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
         const hex2_vm_inst_t *ins = &s.prog[pc];
         if (ins->op == HEX2_OP_HALT) break;
         s.pf_layer = ins->layer;
+        tap_on_layer(&tap, &s, ins->layer, X);
         if (ins->layer < hdr->n_layers && ins->layer + 1U > max_layer) max_layer = ins->layer + 1U;
         uint64_t ts = HAP_perf_get_qtimer_count();
 
         if (ins->op == HEX2_OP_RMSNORM) {
             const int final = (ins->flags & 1U) != 0;
             const int exp = !final && pc + 1U < s.n_inst && s.prog[pc + 1U].op == HEX2_OP_CPU_EXPORT;
+            if (final) tap_wait_x(&tap, &s);
             pool->M = M;
             pool->K = dim;
             pool->src0 = X;
@@ -1850,6 +1905,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
             uint8_t *C = role == HEX2_PF_GATE ? ctx->pf_g : role == HEX2_PF_UP ? ctx->pf_u : ctx->pf_c;
             pf_matmul(&s, pc, ins, A, Mt, (a_k / 32U) * HEX2_HMX_TILE_BYTES, C, &mprof);
             if (role == HEX2_PF_FP32) {
+                if (d_id == HEX2_SLOT_X) tap_wait_x(&tap, &s);
                 const uint64_t to = HAP_perf_get_qtimer_count();
                 pool->M = M;
                 pool->N = ins->n;
@@ -1895,6 +1951,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
             n_sync++;
             tm[6] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_CPU_ADD) {
+            tap_wait_x(&tap, &s);
             run_cpu_add(&s, ins, X, &tm[5], &tm[6]);
             n_sync++;
         }
@@ -2174,6 +2231,8 @@ static int step_exec(hex2_ctx_t *ctx) {
     if (M > ctx->m_cap) return AEE_EBADPARM;
 
     const uint32_t dim = hdr->dim;
+    hex2_tap_t tap;
+    if (tap_init(&tap, step, M, dim) != 0) return AEE_EBADPARM;
     const uint8_t *sram = ctx->sram_base;
     const uint32_t dump = (step->flags & HEX2_STEP_DUMP) ? 1U : 0U;
 
@@ -2196,12 +2255,14 @@ static int step_exec(hex2_ctx_t *ctx) {
     for (pc = 0U; pc < s.n_inst; ++pc) {
         const hex2_vm_inst_t *ins = &s.prog[pc];
         if (ins->op == HEX2_OP_HALT) break;
+        tap_on_layer(&tap, &s, ins->layer, ctx->slot[HEX2_SLOT_X]);
         if (ins->layer < hdr->n_layers && ins->layer + 1U > max_layer) max_layer = ins->layer + 1U;
         uint64_t ts = HAP_perf_get_qtimer_count();
 
         if (ins->op == HEX2_OP_RMSNORM) {
             const uint32_t d_id = (ins->flags & HEX2_NORM_INPLACE) ? HEX2_SLOT_X : HEX2_SLOT_XNORM;
             const uint32_t is_ln = (ins->flags & HEX2_NORM_LAYERNORM) != 0U;
+            if (d_id == HEX2_SLOT_X) tap_wait_x(&tap, &s);
             pool->M = M;
             pool->K = dim;
             pool->src0 = ctx->slot[HEX2_SLOT_X];
@@ -2232,6 +2293,7 @@ static int step_exec(hex2_ctx_t *ctx) {
                 tm[1] += tq - ts;
                 ts = tq;
             }
+            if (d_id == HEX2_SLOT_X) tap_wait_x(&tap, &s);
             run_matmul(&s, pc, ins, ctx->slot[d_id], sram, &mprof);
             if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
             dump_slot = d_id; dump_width = ins->n;
@@ -2265,6 +2327,7 @@ static int step_exec(hex2_ctx_t *ctx) {
             run_router_topk(&s, pc, ins, &mprof);
             tm[2] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_EXPERT_FFN) {
+            if (HEX2_MM_DST(ins->flags) == HEX2_SLOT_X) tap_wait_x(&tap, &s);
             run_expert_ffn(&s, pc, ins, &qsrc, &mprof, tm);
             dump_slot = HEX2_MM_DST(ins->flags); dump_width = ins->k;
         } else if (ins->op == HEX2_OP_CPU_EXPORT) {
@@ -2293,6 +2356,7 @@ static int step_exec(hex2_ctx_t *ctx) {
             tm[6] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_CPU_ADD) {
             const uint32_t d_id = HEX2_MM_DST(ins->flags);
+            if (d_id == HEX2_SLOT_X) tap_wait_x(&tap, &s);
             run_cpu_add(&s, ins, ctx->slot[d_id], &tm[5], &tm[6]);
             if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
             n_sync++;
