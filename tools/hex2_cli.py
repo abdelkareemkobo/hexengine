@@ -25,7 +25,7 @@ else:
 
 V2 = Path(__file__).resolve().parents[1]
 BACKENDS = ("npu", "gpu")
-SPEC_MODES = ("none", "suffix")
+SPEC_MODES = ("none", "suffix", "eagle3")
 SPEC_MAX_K = 15
 DEFAULTS = {
     "max_tokens": 128,
@@ -59,7 +59,19 @@ def compile_model(gguf, out=None):
 class Hex2EngineClient:
     """Serialize each complete request/reply exchange on one warm worker."""
 
-    def __init__(self, hex2, gguf, *, ctx=None, kv_type=None, backend=None, spec=None, spec_k=None, warmup=None):
+    def __init__(
+        self,
+        hex2,
+        gguf,
+        *,
+        ctx=None,
+        kv_type=None,
+        backend=None,
+        spec=None,
+        spec_k=None,
+        draft_model=None,
+        warmup=None,
+    ):
         env = os.environ.copy()
         env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
         binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
@@ -78,6 +90,8 @@ class Hex2EngineClient:
             command.extend(["--spec", str(spec)])
         if spec_k is not None:
             command.extend(["--spec-k", str(spec_k)])
+        if draft_model is not None:
+            command.extend(["--draft-model", str(draft_model)])
         self.proc = subprocess.Popen(
             command,
             env=env,
@@ -500,6 +514,8 @@ def run_asr(model, audio, *, lang="en", hex2=None, gguf=None, ctx=None, max_toke
 
     env = os.environ.copy()
     env.pop("HEX2_BACKEND", None)
+    env.pop("HEX2_SPEC", None)
+    env.pop("HEX2_DRAFT_MODEL", None)
     env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
     binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
 
@@ -550,12 +566,17 @@ def main():
         p.add_argument(
             "--spec",
             choices=SPEC_MODES,
-            help="Speculative decoding mode (none or suffix, default HEX2_SPEC or none)",
+            help="Speculative decoding mode (none, suffix, or eagle3, default HEX2_SPEC or none)",
         )
         p.add_argument(
             "--spec-k",
             type=int,
             help=f"Speculative draft length (1–{SPEC_MAX_K}, default HEX2_SPEC_K or 7)",
+        )
+        p.add_argument(
+            "--draft-model",
+            type=Path,
+            help="EAGLE-3 draft model GGUF path (required for --spec eagle3, default HEX2_DRAFT_MODEL)",
         )
         p.add_argument("--tokenizer", type=Path)
         for key, value in DEFAULTS.items():
@@ -602,6 +623,19 @@ def main():
         return
     if args.cmd == "run" and args.raw and args.system:
         parser.error("--system requires chat mode")
+    effective_backend = args.backend or os.environ.get("HEX2_BACKEND") or "npu"
+    effective_spec = args.spec or os.environ.get("HEX2_SPEC") or "none"
+    draft_env = os.environ.get("HEX2_DRAFT_MODEL")
+    effective_draft = args.draft_model or (Path(draft_env) if draft_env else None)
+    if effective_draft is not None and not effective_draft.is_file():
+        raise FileNotFoundError(f"Draft model file not found: {effective_draft}")
+    if effective_spec == "eagle3":
+        if effective_draft is None:
+            raise ValueError("--spec eagle3 requires --draft-model <draft.gguf> (or HEX2_DRAFT_MODEL)")
+        if effective_backend != "npu":
+            raise ValueError("--spec eagle3 requires --backend npu")
+    if effective_draft is not None and effective_backend != "npu":
+        raise ValueError("--draft-model (EAGLE-3) requires --backend npu")
     params = _parameters(dict(vars(args), temperature=args.temp), DEFAULTS)
     tok = edge.EdgeTokenizer(args.model, args.tokenizer)
     hex2, gguf_arg = _resolve_model(args.model, args.hex2, args.backend)
@@ -615,6 +649,7 @@ def main():
         backend=args.backend,
         spec=args.spec,
         spec_k=args.spec_k,
+        draft_model=args.draft_model,
         warmup=lambda: tok.tokenizer,
     ) as engine:
         if args.cmd == "serve":

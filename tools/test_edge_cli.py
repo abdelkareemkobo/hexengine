@@ -439,7 +439,18 @@ if os.environ.get("ARGV_LOG"):
 if "--asr" in sys.argv[3:]:
     assert len(sys.argv) >= 5 and sys.argv[2] not in ("none", "-")
     with open(os.environ["REQUEST_LOG"], "a") as f:
-        f.write(json.dumps({"cmd": "asr", "argv": sys.argv[1:], "env_backend": os.environ.get("HEX2_BACKEND")}) + "\n")
+        f.write(
+            json.dumps(
+                {
+                    "cmd": "asr",
+                    "argv": sys.argv[1:],
+                    "env_backend": os.environ.get("HEX2_BACKEND"),
+                    "env_spec": os.environ.get("HEX2_SPEC"),
+                    "env_draft_model": os.environ.get("HEX2_DRAFT_MODEL"),
+                }
+            )
+            + "\n"
+        )
     print("Transcript: mock transcription", flush=True)
     sys.exit(0)
 assert len(sys.argv) >= 4 and sys.argv[3] == "--stdio-server"
@@ -448,6 +459,7 @@ kv_type = os.environ.get("HEX2_KV_TYPE", "q8")
 backend = os.environ.get("HEX2_BACKEND", "npu")
 spec = os.environ.get("HEX2_SPEC", "none")
 spec_k = int(os.environ.get("HEX2_SPEC_K", "7"))
+draft_model = os.environ.get("HEX2_DRAFT_MODEL")
 i = 4
 while i < len(sys.argv):
     assert i + 1 < len(sys.argv)
@@ -461,13 +473,17 @@ while i < len(sys.argv):
         spec = sys.argv[i + 1]
     elif sys.argv[i] == "--spec-k":
         spec_k = int(sys.argv[i + 1])
+    elif sys.argv[i] == "--draft-model":
+        draft_model = sys.argv[i + 1]
     else:
         raise AssertionError(f"unexpected flag {sys.argv[i]}")
     i += 2
 assert kv_type in ("q8", "q4")
 assert backend in ("npu", "gpu")
-assert spec in ("none", "suffix")
+assert spec in ("none", "suffix", "eagle3")
 assert 1 <= spec_k <= 15
+if spec == "eagle3":
+    assert draft_model and backend == "npu"
 ctx = min(49152, max(128, (ctx + 31) // 32 * 32))
 def send(**event):
     print(json.dumps(event), flush=True)
@@ -479,6 +495,7 @@ send(
     backend=backend,
     spec=spec,
     spec_k=spec_k,
+    draft_model=draft_model,
     hex2=sys.argv[1],
     gguf=sys.argv[2],
     eos_id=257,
@@ -495,7 +512,10 @@ for n, line in enumerate(sys.stdin, 1):
         sys.exit(0)
     assert req["cmd"] == "generate"
     if "spec" in req:
-        assert req["spec"] in ("none", "suffix")
+        assert req["spec"] in ("none", "suffix", "eagle3")
+        if req["spec"] == "eagle3" and not draft_model:
+            send(id=n, type="error", message="eagle3 requested without --draft-model")
+            continue
     if "spec_k" in req:
         assert type(req["spec_k"]) is int and 1 <= req["spec_k"] <= 15
     if req["seed"] == 666:
@@ -533,6 +553,7 @@ class BridgeTests(unittest.TestCase):
         os.environ.pop("HEX2_BACKEND", None)
         os.environ.pop("HEX2_SPEC", None)
         os.environ.pop("HEX2_SPEC_K", None)
+        os.environ.pop("HEX2_DRAFT_MODEL", None)
         self.addCleanup(env.stop)
         self.tok = gguf.EdgeTokenizer(self.gguf)
 
@@ -944,9 +965,9 @@ class BridgeTests(unittest.TestCase):
         compiled = self.root / "compiled_asr.hex2"
         compiled.write_bytes(b"mock-asr-hex2")
 
-        # 1. GGUF input compiles when --hex2 is omitted, enforces NPU even if HEX2_BACKEND=gpu, and passes --lang ar.
+        # 1. GGUF input compiles when --hex2 is omitted, enforces NPU & strips spec/draft env vars, and passes --lang ar.
         with (
-            patch.dict(os.environ, HEX2_BACKEND="gpu"),
+            patch.dict(os.environ, HEX2_BACKEND="gpu", HEX2_SPEC="eagle3", HEX2_DRAFT_MODEL=str(self.gguf)),
             patch.object(sys, "argv", ["hex2", "asr", str(self.gguf), str(wav), "--lang", "ar"]),
             patch.object(cli, "compile_model", return_value=compiled) as build,
         ):
@@ -958,6 +979,8 @@ class BridgeTests(unittest.TestCase):
                 "cmd": "asr",
                 "argv": [str(compiled), str(self.gguf), "--backend", "npu", "--asr", str(wav), "--lang", "ar"],
                 "env_backend": None,
+                "env_spec": None,
+                "env_draft_model": None,
             },
         )
 
@@ -973,6 +996,8 @@ class BridgeTests(unittest.TestCase):
                 "cmd": "asr",
                 "argv": [str(self.hex2), str(self.gguf), "--backend", "npu", "--asr", str(wav), "--lang", "en"],
                 "env_backend": None,
+                "env_spec": None,
+                "env_draft_model": None,
             },
         )
 
@@ -1021,6 +1046,8 @@ class BridgeTests(unittest.TestCase):
                     "128",
                 ],
                 "env_backend": None,
+                "env_spec": None,
+                "env_draft_model": None,
             },
         )
 
@@ -1034,6 +1061,200 @@ class BridgeTests(unittest.TestCase):
             self.assertRaises(FileNotFoundError),
         ):
             cli.run_asr(self.gguf, self.root / "missing.wav", lang="en")
+
+    def test_eagle3_cli_and_http(self):
+        draft_gguf = self.root / "draft-eagle3.gguf"
+        draft_gguf.write_bytes(b"GGUFmock")
+        argv_log = self.root / "eagle3_argv.log"
+
+        # 1. `run` with --spec eagle3 + --draft-model + --spec-k 5 passes exact flags to hex2_main.
+        run = subprocess.run(
+            [
+                sys.executable,
+                cli.__file__,
+                "run",
+                str(self.gguf),
+                "--hex2",
+                str(self.hex2),
+                "--spec",
+                "eagle3",
+                "--spec-k",
+                "5",
+                "--draft-model",
+                str(draft_gguf),
+                "-p",
+                "hello",
+                "--no-stream",
+            ],
+            env=dict(os.environ, ARGV_LOG=str(argv_log)),
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(run.stdout.strip(), "مرحباً 🚀STOPtail")
+        worker_argv = json.loads(argv_log.read_text().splitlines()[0])
+        self.assertEqual(
+            worker_argv,
+            [
+                str(self.hex2),
+                str(self.gguf),
+                "--stdio-server",
+                "--spec",
+                "eagle3",
+                "--spec-k",
+                "5",
+                "--draft-model",
+                str(draft_gguf),
+            ],
+        )
+        self.assertEqual(self.requests()[0]["spec"], "eagle3")
+        self.assertEqual(self.requests()[0]["spec_k"], 5)
+
+        # 2. `chat` with --spec eagle3 + --draft-model passes flags cleanly.
+        chat = subprocess.run(
+            [
+                sys.executable,
+                cli.__file__,
+                "chat",
+                str(self.gguf),
+                "--hex2",
+                str(self.hex2),
+                "--spec",
+                "eagle3",
+                "--draft-model",
+                str(draft_gguf),
+            ],
+            input="hi\n/quit\n",
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertIn("مرحباً 🚀STOPtail", chat.stdout)
+
+        # 3. `serve` with --spec eagle3 + --draft-model starts worker with draft_model and sets defaults.
+        serve_args = [
+            "hex2",
+            "serve",
+            str(self.gguf),
+            "--hex2",
+            str(self.hex2),
+            "--spec",
+            "eagle3",
+            "--spec-k",
+            "6",
+            "--draft-model",
+            str(draft_gguf),
+        ]
+        with patch.object(sys, "argv", serve_args), patch.object(cli, "Hex2Server") as server, patch.object(sys, "stderr"):
+            cli.main()
+            engine = server.call_args.args[1]
+            self.assertEqual(engine.ready["spec"], "eagle3")
+            self.assertEqual(engine.ready["spec_k"], 6)
+            self.assertEqual(engine.ready["draft_model"], str(draft_gguf))
+            self.assertEqual(server.call_args.args[4]["spec"], "eagle3")
+            self.assertEqual(server.call_args.args[4]["spec_k"], 6)
+
+        # 4. HTTP server: "spec": "eagle3" succeeds when draft model loaded, returns 500 error when not loaded.
+        def post_json(port, path, body):
+            http = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                http.request("POST", path, json.dumps(body))
+                resp = http.getresponse()
+                return resp.status, json.load(resp)
+            finally:
+                http.close()
+
+        with (
+            cli.Hex2EngineClient(self.hex2, self.gguf, ctx=1024, draft_model=draft_gguf) as engine,
+            cli.Hex2Server(("127.0.0.1", 0), engine, self.tok, "tiny") as server,
+        ):
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            try:
+                status, body = post_json(server.server_port, "/v1/completions", {"prompt": "hi", "spec": "eagle3", "spec_k": 4})
+                self.assertEqual(status, 200)
+                self.assertEqual(body["choices"][0]["text"], "مرحباً 🚀STOPtail")
+                self.assertEqual(self.requests()[-1]["spec"], "eagle3")
+                self.assertEqual(self.requests()[-1]["spec_k"], 4)
+            finally:
+                server.shutdown()
+                thread.join()
+
+        with (
+            cli.Hex2EngineClient(self.hex2, self.gguf, ctx=1024) as engine,
+            cli.Hex2Server(("127.0.0.1", 0), engine, self.tok, "tiny") as server,
+        ):
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            try:
+                status, body = post_json(server.server_port, "/v1/completions", {"prompt": "hi", "spec": "eagle3"})
+                self.assertEqual(status, 500)
+                self.assertIn("eagle3 requested without --draft-model", body["error"]["message"])
+            finally:
+                server.shutdown()
+                thread.join()
+
+        # 5. CLI validation guards: missing --draft-model, nonexistent file, and --backend gpu rejection.
+        for bad_args, expected_err in [
+            (["run", str(self.gguf), "--hex2", str(self.hex2), "--spec", "eagle3", "-p", "hi"], "--draft-model"),
+            (
+                [
+                    "run",
+                    str(self.gguf),
+                    "--hex2",
+                    str(self.hex2),
+                    "--spec",
+                    "eagle3",
+                    "--draft-model",
+                    str(self.root / "missing.gguf"),
+                    "-p",
+                    "hi",
+                ],
+                "Draft model file not found",
+            ),
+            (
+                [
+                    "run",
+                    str(self.gguf),
+                    "--hex2",
+                    str(self.hex2),
+                    "--backend",
+                    "gpu",
+                    "--spec",
+                    "eagle3",
+                    "--draft-model",
+                    str(draft_gguf),
+                    "-p",
+                    "hi",
+                ],
+                "--backend npu",
+            ),
+            (
+                [
+                    "run",
+                    str(self.gguf),
+                    "--hex2",
+                    str(self.hex2),
+                    "--backend",
+                    "gpu",
+                    "--draft-model",
+                    str(draft_gguf),
+                    "-p",
+                    "hi",
+                ],
+                "--backend npu",
+            ),
+        ]:
+            res = subprocess.run(
+                [sys.executable, cli.__file__, *bad_args],
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertNotEqual(res.returncode, 0, bad_args)
+            self.assertIn(expected_err, res.stderr)
 
 
 def _write_gguf(path: Path, kvs: list[bytes], tensors: list[tuple[str, tuple[int, ...], int, bytes]], align: int = 32):

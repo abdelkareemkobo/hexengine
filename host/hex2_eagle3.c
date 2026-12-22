@@ -537,6 +537,7 @@ static int parse_eagle3_kv(hex2_eagle3_t *ctx) {
                 for (int j = 0; j < 3; ++j)
                     ctx->info.tap_layers[j] = (et == E3_V_U32) ? cur_u32(&c) : (uint32_t)cur_i32(&c);
                 ctx->has_tap_layers_kv = 1;
+                ctx->info.has_tap_layers_kv = 1;
             } else {
                 const size_t sb = e3_scalar_bytes(et);
                 if (!sb || n > (uint64_t)(c.end - c.p) / sb) { c.bad = 1; break; }

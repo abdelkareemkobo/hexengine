@@ -13,6 +13,7 @@
 typedef enum {
     HEX2_SPEC_NONE   = 0,
     HEX2_SPEC_SUFFIX = 1,
+    HEX2_SPEC_EAGLE3 = 2,
 } hex2_spec_mode_t;
 
 typedef enum {
@@ -54,7 +55,7 @@ hex2_drafter_t *hex2_drafter_suffix_create(int min_n, int max_n, int window);
 int hex2_spec_suffix_propose(const hex2_spec_suffix_t *cfg, const int *history, int hist_len,
                              int *draft_out, float *draft_probs_out, int max_k);
 
-/* Parse spec mode string ("none" or "suffix"). Returns 0 on success, -1 if invalid. */
+/* Parse spec mode string ("none", "suffix", or "eagle3"). Returns 0 on success, -1 if invalid. */
 int hex2_spec_parse_mode(const char *s, hex2_spec_mode_t *out);
 const char *hex2_spec_mode_name(hex2_spec_mode_t mode);
 

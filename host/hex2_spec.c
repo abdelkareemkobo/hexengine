@@ -89,11 +89,14 @@ int hex2_spec_parse_mode(const char *s, hex2_spec_mode_t *out) {
     if (!s || !out) return -1;
     if (!*s || strcmp(s, "none") == 0) { *out = HEX2_SPEC_NONE; return 0; }
     if (strcmp(s, "suffix") == 0)      { *out = HEX2_SPEC_SUFFIX; return 0; }
+    if (strcmp(s, "eagle3") == 0)      { *out = HEX2_SPEC_EAGLE3; return 0; }
     return -1;
 }
 
 const char *hex2_spec_mode_name(hex2_spec_mode_t mode) {
-    return mode == HEX2_SPEC_SUFFIX ? "suffix" : "none";
+    if (mode == HEX2_SPEC_SUFFIX) return "suffix";
+    if (mode == HEX2_SPEC_EAGLE3) return "eagle3";
+    return "none";
 }
 
 /* ------------------------------------------------------------------ Lossless sampled verification */

@@ -44,6 +44,7 @@
 #include "rpcmem.h"
 
 #include "hex2_asr.h"
+#include "hex2_eagle3.h"
 #include "hex2_gguf.h"
 #include "hex2_quant.h"
 #include "hex2_sampler.h"
@@ -284,6 +285,8 @@ typedef struct {
     const float *asr_emb_nw;    /* Track C ASR: [dim] dec.embed.norm.weight */
     const float *asr_emb_nb;    /* Track C ASR: [dim] dec.embed.norm.bias */
     uint32_t asr_enc_len;       /* Track C ASR: T_enc of last HEX2_STEP_ENCODE */
+    uint32_t tap_layers[3];     /* EAGLE-3 hidden-state tap layer IDs (when HEX2_STEP_TAP_HIDDEN) */
+    uint32_t n_taps;            /* number of active tap layers (0 or 3) */
     uint32_t m_cap;             /* max M of a GEMV step */
     uint32_t pf_cap;            /* max M of an HMX prefill step (0: none) */
     uint32_t pf_min;            /* steps with M >= pf_min use the HMX path */
@@ -403,6 +406,10 @@ static int dsp_step(dsp_t *d, const int *toks, uint32_t m, uint32_t pos0, uint32
     st->flags = flags;
     st->dump_pc = dump_pc;
     st->enc_len = d->asr_enc_len;
+    if (flags & HEX2_STEP_TAP_HIDDEN) {
+        st->n_taps = d->n_taps;
+        for (uint32_t i = 0; i < 3U; ++i) st->tap_layers[i] = d->tap_layers[i];
+    }
     dc_clean_range(st, sizeof(*st));
     dc_clean_range(in_h, (size_t)m * dim * 4U);
 
@@ -427,6 +434,8 @@ static int dsp_step(dsp_t *d, const int *toks, uint32_t m, uint32_t pos0, uint32
     const int rc = d->mb->status;
     dc_inval_range(st, sizeof(*st));
     dc_inval_range(out_hidden(d), (flags & HEX2_STEP_DUMP) ? HEX2_WORK_ROWS_BYTES : (size_t)m * dim * 4U);
+    if (rc == 0 && (flags & HEX2_STEP_TAP_HIDDEN) && d->n_taps > 0U)
+        dc_inval_range(d->work + HEX2_WORK_TAP_OFF, (size_t)d->n_taps * m * dim * 4U);
     if (qt) *qt = st->t_total;
     if (rc == 0 && !cs_ok) {
         fprintf(stderr, "step %u: DSP finished before the CPU co-stream events (image/host mismatch)\n", go);
@@ -490,6 +499,76 @@ static int dsp_prefill(dsp_t *d, const int *toks, uint32_t n, uint32_t pos0, uin
         if (n_steps) (*n_steps)++;
     }
     return 0;
+}
+
+/* Interleave planar [3][m][dim] DSP tap buffer at HEX2_WORK_TAP_OFF into row-major h_3x[m][3*dim]. */
+static void dsp_gather_tap3(const dsp_t *d, uint32_t m, float *h_3x) {
+    const uint32_t dim = d->hdr->dim;
+    const float *tap = (const float *)(d->work + HEX2_WORK_TAP_OFF);
+    const size_t plane = (size_t)m * dim;
+    for (uint32_t r = 0; r < m; ++r) {
+        float *dst = h_3x + (size_t)r * (3U * dim);
+        memcpy(dst,            tap + (size_t)r * dim,              (size_t)dim * sizeof(float));
+        memcpy(dst + dim,      tap + plane + (size_t)r * dim,      (size_t)dim * sizeof(float));
+        memcpy(dst + 2U * dim, tap + 2U * plane + (size_t)r * dim, (size_t)dim * sizeof(float));
+    }
+}
+
+/* Prefill target on CDSP with 3-layer hidden-state tapping and stream-prefill EAGLE-3 KV cache.
+ * Caps chunk M <= HEX2_WORK_TAP_BYTES / (3 * dim * 4) so the DSP tap buffer never overflows.
+ * EAGLE-3 alignment: KV[i] pairs (toks[i + 1], h_3x[i]) for i in [0 .. n - 2],
+ * and last prompt token fuses h_3x[n - 1] into staged_g at kv_pos = n - 1. */
+static int dsp_prefill_eagle3(dsp_t *d, hex2_eagle3_t *e3, const int *toks, uint32_t n,
+                              uint32_t *last_m, uint32_t *n_steps) {
+    const uint32_t dim = d->hdr->dim;
+    const uint32_t tap_cap = HEX2_WORK_TAP_BYTES / (3U * dim * 4U);
+    if (tap_cap == 0U || n == 0U) return -1;
+    uint32_t cap = d->pf_cap ? d->pf_cap : d->m_cap;
+    if (cap > tap_cap) cap = tap_cap;
+
+    float *h_3x = (float *)malloc((size_t)cap * 3U * dim * sizeof(float));
+    float *g_last = (float *)malloc((size_t)dim * sizeof(float));
+    if (!h_3x || !g_last) {
+        free(g_last);
+        free(h_3x);
+        return -1;
+    }
+
+    int rc = 0;
+    for (uint32_t p = 0U; p < n;) {
+        if (n >= 1024U && p > 0U && now_s() >= d->next_thermal_check) {
+            (void)hex2_thermal_surf_check(&d->thermal, NULL, NULL);
+            d->next_thermal_check = now_s() + 2.0;
+        }
+        uint32_t m = (n - p < cap) ? (n - p) : cap;
+        if (d->pf_cap && m < d->pf_min && m > d->m_cap) m = d->m_cap;
+        rc = dsp_step(d, toks + p, m, p, HEX2_STEP_TAP_HIDDEN, 0U, NULL);
+        if (rc != 0) break;
+        dsp_gather_tap3(d, m, h_3x);
+
+        const uint32_t n_pair = (p + m < n) ? m : (m - 1U);
+        if (n_pair > 0U) {
+            if (hex2_eagle3_prefill(e3, toks + p + 1U, h_3x, n_pair, p) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+        if (p + m == n) {
+            const float *last_h = h_3x + (size_t)(m - 1U) * (3U * dim);
+            if (hex2_eagle3_fuse_hidden(e3, last_h, g_last, 1U) != 0 ||
+                hex2_eagle3_set_state(e3, g_last, n - 1U) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+
+        p += m;
+        *last_m = m;
+        if (n_steps) (*n_steps)++;
+    }
+    free(g_last);
+    free(h_3x);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ DSP image (weight arenas) */
@@ -1520,13 +1599,15 @@ static int parse_int(const char *s, int *out) {
 }
 
 static int parse_options(int argc, char **argv, request_t *r, int *server, uint32_t *ctx_len, uint32_t *kv_fmt,
-                         const char **asr_wav, const char **asr_lang, int *ctx_explicit, int *use_gpu) {
+                         const char **asr_wav, const char **asr_lang, const char **draft_model,
+                         int *ctx_explicit, int *use_gpu) {
     hex2_sampler_params_t *p = &r->params;
     const char *context = getenv("HEX2_CTX");
     const char *kv_type = getenv("HEX2_KV_TYPE");
     const char *backend = getenv("HEX2_BACKEND");
     const char *spec_env = getenv("HEX2_SPEC");
     const char *speck_env = getenv("HEX2_SPEC_K");
+    const char *draft_env = getenv("HEX2_DRAFT_MODEL");
     if (ctx_explicit) *ctx_explicit = (context != NULL);
     int steps = 32, positional = 0;
     for (int i = 3; i < argc; ++i) {
@@ -1552,6 +1633,8 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
             spec_env = s;
         } else if (!strcmp(key, "--spec-k")) {
             speck_env = s;
+        } else if (!strcmp(key, "--draft-model")) {
+            draft_env = s;
         } else if (!strcmp(key, "--asr")) {
             if (asr_wav) *asr_wav = s;
         } else if (!strcmp(key, "--lang")) {
@@ -1602,7 +1685,7 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
         }
     }
     if (spec_env && hex2_spec_parse_mode(spec_env, &r->spec_mode) != 0) {
-        fprintf(stderr, "Invalid spec mode: %s (expected none or suffix)\n", spec_env);
+        fprintf(stderr, "Invalid spec mode: %s (expected none, suffix, or eagle3)\n", spec_env);
         return -1;
     }
     if (speck_env) {
@@ -1611,6 +1694,7 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
             return -1;
         }
     }
+    if (draft_model) *draft_model = (draft_env && *draft_env) ? draft_env : NULL;
     /* The legacy CLI prints the prefill prediction plus n_gen decode steps.
      * Explicit --max-tokens and server requests count all output tokens. */
     if (r->max_tokens < 0) r->max_tokens = *server ? (positional ? steps : 128) : steps + 1;
@@ -1991,6 +2075,7 @@ typedef struct {
     double *sme_core_ms;
     double *sync_wait_ms;
     double *sync_job_ms;
+    float *h_3x_verify; /* non-NULL when EAGLE-3 tapping is active: [(HEX2_SPEC_MAX_DRAFT + 1) * 3 * dim] */
     hex2_logit_pair_t pairs[SKETCH_TOP_K];
 } spec_target_ctx_t;
 
@@ -2000,13 +2085,16 @@ static int spec_cb_forward(void *vctx, const int *toks, int m, int pos0) {
     if (c->prewake_margin_us > 0.0 && *c->dsp_ema_ms > 0.0)
         hex2_sme_prewake((uint64_t)(*c->dsp_ema_ms * 1e6), (uint64_t)(c->prewake_margin_us * 1e3));
     uint64 qt = 0;
-    const int rc = dsp_step(c->dsp, toks, (uint32_t)m, (uint32_t)pos0, 0U, 0U, &qt);
+    const int do_tap = (c->h_3x_verify != NULL && m > 1);
+    const uint32_t step_flags = do_tap ? HEX2_STEP_TAP_HIDDEN : 0U;
+    const int rc = dsp_step(c->dsp, toks, (uint32_t)m, (uint32_t)pos0, step_flags, 0U, &qt);
     const double tr_ms = (now_s() - tr0) * 1e3;
     if (rc != 0) {
         if (c->prewake_margin_us > 0.0) hex2_sme_prewake(0, 0);
         fprintf(stderr, "spec decode step failed 0x%x\n", rc);
         return -1;
     }
+    if (do_tap) dsp_gather_tap3(c->dsp, (uint32_t)m, c->h_3x_verify);
     *c->dsp_ema_ms = *c->dsp_ema_ms == 0.0 ? tr_ms : 0.8 * (*c->dsp_ema_ms) + 0.2 * tr_ms;
     *c->rpc_tot_ms += tr_ms;
     *c->dsp_tot_ms += (double)qt * 1e3 / QTIMER_HZ;
@@ -2079,12 +2167,18 @@ static int spec_cb_eval_logits(void *vctx, int row, const hex2_logit_pair_t **ca
 
 /* The CLI and JSON server use the same prefill, selection and decode loop.
  * Only the CLI prints text and the per-phase telemetry. */
-static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE *reply,
-                            const hex2_gguf_t *gguf) {
+static const char *generate(dsp_t *dsp, lm_head_t *lm, hex2_eagle3_t *eagle3, const request_t *r,
+                            FILE *reply, const hex2_gguf_t *gguf) {
     const hex2_header_t *hdr = dsp->hdr;
     const int n_prompt = r->n_prompt;
+    const int use_eagle3 = (r->spec_mode == HEX2_SPEC_EAGLE3);
+    if (use_eagle3) {
+        if (!eagle3) return "eagle3 requested without --draft-model";
+        if (dsp->vk) return "eagle3 requires npu backend";
+    }
     int *tokens = NULL;
     int *history = NULL;
+    float *h_3x_verify = NULL;
     hex2_drafter_t *drafter = NULL;
     hex2_spec_stats_t spec_stats = {0};
     if ((reply || !gguf) && r->max_tokens) {
@@ -2102,6 +2196,15 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
         history = (int *)malloc((size_t)hdr->max_seq * sizeof(int));
         drafter = hex2_drafter_suffix_create(HEX2_SUFFIX_MIN_N, HEX2_SUFFIX_MAX_N, HEX2_SUFFIX_WINDOW);
         if (!history || !drafter) { error = "spec allocation failed"; goto done; }
+    } else if (use_eagle3) {
+        history = (int *)malloc((size_t)hdr->max_seq * sizeof(int));
+        h_3x_verify = (float *)malloc((size_t)(HEX2_SPEC_MAX_DRAFT + 1) * 3U * lm->dim * sizeof(float));
+        hex2_eagle3_rollback(eagle3, 0U);
+        drafter = hex2_eagle3_as_drafter(eagle3);
+        if (!history || !h_3x_verify || !drafter) { error = "spec allocation failed"; goto done; }
+        /* Drive post-verify state exclusively via hex2_eagle3_accept_hidden() (avoids wasted
+         * 17-thread speculative E3_JOB_STEP in eagle3_vtable_on_accept on 100%-accept steps). */
+        drafter->on_accept = NULL;
     }
     for (int i = 0; i < n_prompt; ++i) {
         hex2_sampler_accept(&sampler, r->prompt[i]);
@@ -2113,7 +2216,9 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
     int cur_pos = 0, generated = 0;
     uint32_t last_m = 0, pf_steps = 0;
     double tp0 = now_s();
-    int rc = dsp_prefill(dsp, r->prompt, (uint32_t)n_prompt, 0, &last_m, &pf_steps);
+    int rc = use_eagle3
+           ? dsp_prefill_eagle3(dsp, eagle3, r->prompt, (uint32_t)n_prompt, &last_m, &pf_steps)
+           : dsp_prefill(dsp, r->prompt, (uint32_t)n_prompt, 0, &last_m, &pf_steps);
     if (rc) {
         fprintf(stderr, "prefill step failed 0x%x\n", rc);
         error = "prefill failed";
@@ -2127,7 +2232,7 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
     const char *pw_env = getenv("HEX2_PREWAKE_US");
     const double prewake_margin_us = pw_env ? atof(pw_env) : 0.0;
     double dsp_tot_ms = 0.0, rpc_tot_ms = 0.0, sme_tot_ms = 0.0, sme_core_ms = 0.0;
-    double dsp_ema_ms = 0.0, sync_wait_ms = 0.0, sync_job_ms = 0.0;
+    double dsp_ema_ms = 0.0, sync_wait_ms = 0.0, sync_job_ms = 0.0, dec_loop_ms = 0.0;
     if (dsp->cs) hex2_cs_reset_stats(dsp->cs);
 
     double start = now_s();
@@ -2160,6 +2265,7 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
             .dsp_ema_ms = &dsp_ema_ms, .dsp_tot_ms = &dsp_tot_ms, .rpc_tot_ms = &rpc_tot_ms,
             .sme_tot_ms = &sme_tot_ms, .sme_core_ms = &sme_core_ms,
             .sync_wait_ms = &sync_wait_ms, .sync_job_ms = &sync_job_ms,
+            .h_3x_verify = h_3x_verify,
         };
         const hex2_spec_target_t starget = {
             .ctx = &sctx,
@@ -2167,7 +2273,11 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
             .eval_greedy = spec_cb_eval_greedy,
             .eval_logits = spec_cb_eval_logits,
         };
-        const int max_step_m = (dsp->pf_cap && dsp->pf_min <= dsp->m_cap + 1U) ? (int)dsp->pf_cap : (int)dsp->m_cap;
+        int max_step_m = (dsp->pf_cap && dsp->pf_min <= dsp->m_cap + 1U) ? (int)dsp->pf_cap : (int)dsp->m_cap;
+        if (use_eagle3) {
+            const uint32_t tap_m_cap = HEX2_WORK_TAP_BYTES / (3U * lm->dim * 4U);
+            if ((int)tap_m_cap < max_step_m) max_step_m = (int)tap_m_cap;
+        }
         const hex2_spec_cfg_t scfg = {
             .eos_id = (int)hdr->eos_id,
             .eot_id = (int)hdr->eot_id,
@@ -2178,6 +2288,7 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
             .spec_k = r->spec_k,
             .max_step_m = max_step_m,
         };
+        const double dec_loop_t0 = now_s();
         while (generated < r->max_tokens && (uint32_t)cur_pos + 1 < hdr->max_seq) {
             hex2_spec_step_out_t sout;
             if (hex2_spec_step(drafter, &starget, &sampler, &scfg, history, hist_len,
@@ -2203,7 +2314,16 @@ static const char *generate(dsp_t *dsp, lm_head_t *lm, const request_t *r, FILE 
             if (sout.stop_hit == HEX2_SPEC_STOP_ID) { reason = "stop"; break; }
             if (sout.stop_hit == HEX2_SPEC_STOP_MAX_TOKENS) { reason = "length"; break; }
             if (sout.stop_hit == HEX2_SPEC_STOP_MAX_SEQ) { reason = "max_seq"; break; }
+            /* Replace EAGLE-3's speculative hidden states with exact 3-layer target taps before next step. */
+            if (use_eagle3 && sout.n_drafted > 0 &&
+                generated < r->max_tokens && (uint32_t)cur_pos + 1 < hdr->max_seq) {
+                if (hex2_eagle3_accept_hidden(eagle3, sout.tokens, h_3x_verify, sout.n_accepted) != 0) {
+                    error = "eagle3 accept failed";
+                    goto done;
+                }
+            }
         }
+        dec_loop_ms = (now_s() - dec_loop_t0) * 1e3;
     } else while (generated < r->max_tokens) {
         double ts0 = now_s();
         lm_prepare(lm, h);
@@ -2286,7 +2406,8 @@ gen_finish:
         const double avg_dsp = dsp_tot_ms / step_cnt;
         const double avg_rpc = rpc_tot_ms / step_cnt;
         const double avg_sme = sme_tot_ms / (gen_cnt > 0 ? gen_cnt : 1);
-        const double avg_tot = (rpc_tot_ms + sme_tot_ms) / (gen_cnt > 0 ? gen_cnt : 1);
+        const double tot_wall_ms = (drafter && dec_loop_ms > rpc_tot_ms + sme_tot_ms) ? dec_loop_ms : (rpc_tot_ms + sme_tot_ms);
+        const double avg_tot = tot_wall_ms / (gen_cnt > 0 ? gen_cnt : 1);
         printf("\n\n=== HexEngine v2 telemetry (%d tokens generated) ===\n", gen_cnt);
         if (dsp->vk) {
             hex2_vk_info_t vki;
@@ -2316,6 +2437,11 @@ gen_finish:
         printf("  Decode LM head         : %.2f ms (V=%u; core=%.2f ms, %d thr, prewake=%.0f us)\n",
                avg_sme, lm->V, sme_core_ms / (gen_cnt > 0 ? gen_cnt : 1), lm->threads, prewake_margin_us);
         if (lm->verify) printf("  LM 2-stage verify      : %d / %d argmax mismatches vs full INT8\n", lm->mismatch, lm->checked);
+        if (use_eagle3) {
+            const double draft_ms = tot_wall_ms - rpc_tot_ms - sme_tot_ms;
+            printf("  Decode EAGLE-3 draft   : %.2f ms/step (%.2f ms/tok)\n",
+                   draft_ms / step_cnt, draft_ms / (gen_cnt > 0 ? gen_cnt : 1));
+        }
         if (drafter) {
             printf("  Spec (%s): %llu/%llu accepted (%.2f tok/step, %llu verify calls)\n",
                    drafter->name,
@@ -2337,13 +2463,14 @@ gen_finish:
 
 done:
     if (drafter && drafter->free) drafter->free(drafter);
+    free(h_3x_verify);
     free(history);
     hex2_sampler_free(&sampler);
     free(tokens);
     return error;
 }
 
-static int stdio_server(dsp_t *dsp, lm_head_t *lm, const request_t *defaults, FILE *reply) {
+static int stdio_server(dsp_t *dsp, lm_head_t *lm, hex2_eagle3_t *eagle3, const request_t *defaults, FILE *reply) {
     const hex2_header_t *hdr = dsp->hdr;
     fprintf(reply, "{\"type\":\"ready\",\"vocab_size\":%u,\"max_seq\":%u,\"kv_type\":\"%s\",\"eos_id\":%d,\"eot_id\":%d,"
             "\"dim\":%u,\"n_layers\":%u}\n", lm->V, hdr->max_seq,
@@ -2357,7 +2484,7 @@ static int stdio_server(dsp_t *dsp, lm_head_t *lm, const request_t *defaults, FI
     while (!quit && (len = getline(&line, &cap, stdin)) >= 0) {
         request_t r = *defaults;
         const char *error = parse_request_line(line, (size_t)len, &r, lm->V, hdr->max_seq, &quit);
-        if (!error && !quit) error = generate(dsp, lm, &r, reply, NULL);
+        if (!error && !quit) error = generate(dsp, lm, eagle3, &r, reply, NULL);
         if (error) {
             fprintf(reply, "{\"id\":%d,\"type\":\"error\",\"message\":\"%s\"}\n", r.id, error);
             fflush(reply);
@@ -2456,12 +2583,22 @@ int main(int argc, char **argv) {
                       .max_tokens = -1, .stream = 1 };
     int server = 0, ctx_explicit = 0, use_gpu = 0;
     uint32_t ctx_len, kv_fmt;
-    const char *asr_wav = NULL, *asr_lang = "en";
-    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt, &asr_wav, &asr_lang, &ctx_explicit, &use_gpu)) {
+    const char *asr_wav = NULL, *asr_lang = "en", *draft_model = NULL;
+    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt, &asr_wav, &asr_lang,
+                                  &draft_model, &ctx_explicit, &use_gpu)) {
         fprintf(stderr, "Usage: %s <model.hex2> <model.gguf|none> [n_gen] [--backend npu|gpu] [--ctx N] [--kv-type q8|q4]\n"
-                        "       [--stdio-server] [--max-tokens N] [--spec none|suffix] [--spec-k N] [--asr <file.wav>] [--lang <code>]\n"
-                        "       [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
+                        "       [--stdio-server] [--max-tokens N] [--spec none|suffix|eagle3] [--spec-k N] [--draft-model <gguf>]\n"
+                        "       [--asr <file.wav>] [--lang <code>] [--temp F] [--top-k N] [--top-p F] [--min-p F]\n"
+                        "       [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
                         "Set HEX2_PROMPT_IDS=<ids.txt> or HEX2_PPL=<ids.txt> outside server/--asr mode.\n", argv[0]);
+        return 1;
+    }
+    if (req.spec_mode == HEX2_SPEC_EAGLE3 && !draft_model) {
+        fprintf(stderr, "--spec eagle3 requires --draft-model <draft.gguf> (or HEX2_DRAFT_MODEL)\n");
+        return 1;
+    }
+    if (use_gpu && (req.spec_mode == HEX2_SPEC_EAGLE3 || draft_model)) {
+        fprintf(stderr, "--spec eagle3 / --draft-model is currently supported on --backend npu only (requires DSP hidden-state tap)\n");
         return 1;
     }
     /* Reserve the original stdout for JSON before any library initialization.
@@ -2524,12 +2661,21 @@ int main(int argc, char **argv) {
     hdr = &runtime;
     const uint32_t dim = hdr->dim, ffn = hdr->ffn_dim, V = hdr->vocab_size;
 
-    /* The host keeps SEG_VOCAB (LM head + scales, plus embeddings for small models) in huge-page backed memory.
-     * For large vocab segments (> 1 GiB), zero-copy mmap the FP16 embeddings directly from the .hex2 file. */
+    /* The host keeps SEG_VOCAB (LM head + scales, plus embeddings for models up to 2 GiB) in huge-page backed memory.
+     * For very large vocab segments (> 2 GiB), zero-copy mmap the FP16 embeddings directly from the .hex2 file
+     * with MADV_RANDOM to avoid wasted 128 KiB sequential readahead per embedding lookup. */
     const size_t huge = 2U * 1024U * 1024U;
-    const int vocab_mmap_emb = (!is_asr && hdr->vocab_bytes > 1024ULL * 1024U * 1024U &&
+    const int vocab_mmap_emb = (!is_asr && hdr->vocab_bytes > 2048ULL * 1024U * 1024U &&
                                 hdr->vocab_emb_off > 0ULL && hdr->vocab_emb_off <= hdr->vocab_bytes &&
                                 (uint64_t)hdr->vocab_scales_off + (uint64_t)hdr->vocab_rows * sizeof(float) <= hdr->vocab_emb_off);
+    if (vocab_mmap_emb && hdr->vocab_bytes > hdr->vocab_emb_off) {
+        const long pg_raw = sysconf(_SC_PAGESIZE);
+        const uintptr_t pg = (pg_raw > 0) ? (uintptr_t)pg_raw : 4096U;
+        const uintptr_t emb_start = (uintptr_t)(file + hdr->vocab_off + hdr->vocab_emb_off);
+        const uintptr_t emb_aligned = emb_start & ~(pg - 1U);
+        const size_t emb_len = (size_t)(hdr->vocab_bytes - hdr->vocab_emb_off) + (size_t)(emb_start - emb_aligned);
+        (void)madvise((void *)emb_aligned, emb_len, MADV_RANDOM);
+    }
     const size_t vocab_copy_bytes = vocab_mmap_emb ? (size_t)hdr->vocab_emb_off : (size_t)hdr->vocab_bytes;
     const size_t vb = (vocab_copy_bytes + huge - 1U) & ~(huge - 1U);
     uint8_t *seg_vocab = (uint8_t *)aligned_alloc(huge, vb);
@@ -2853,6 +2999,58 @@ int main(int argc, char **argv) {
         printf("\n");
     }
 
+    hex2_eagle3_t *eagle3 = NULL;
+    if (draft_model) {
+        if (is_asr || asr_wav) {
+            fprintf(stderr, "--draft-model (EAGLE-3) is not supported with ASR models\n");
+            lm_free(&lm);
+            engine_close(&E);
+            if (has_gguf) hex2_gguf_free(&gguf);
+            free(f_dsp);
+            free(seg_vocab);
+            munmap((void *)file, (size_t)stt.st_size);
+            return 1;
+        }
+        double te = now_s();
+        eagle3 = hex2_eagle3_open(draft_model, dsp->emb, lm.V, hdr->max_seq);
+        if (!eagle3) {
+            fprintf(stderr, "Failed to open EAGLE-3 draft model: %s\n", draft_model);
+            lm_free(&lm);
+            engine_close(&E);
+            if (has_gguf) hex2_gguf_free(&gguf);
+            free(f_dsp);
+            free(seg_vocab);
+            munmap((void *)file, (size_t)stt.st_size);
+            return 1;
+        }
+        hex2_eagle3_info_t e3i;
+        hex2_eagle3_info(eagle3, &e3i);
+        uint32_t tap[3] = { e3i.tap_layers[0], e3i.tap_layers[1], e3i.tap_layers[2] };
+        if (!e3i.has_tap_layers_kv) hex2_eagle3_tap_layers(hdr->n_layers, tap);
+        int tap_ok = (e3i.target_hidden_size == dim && e3i.hidden_size == dim);
+        for (int i = 0; i < 3 && tap_ok; ++i)
+            if (tap[i] >= hdr->n_layers) tap_ok = 0;
+        if (!tap_ok) {
+            fprintf(stderr, "EAGLE-3 draft model mismatch: draft ths=%u dim=%u tap=[%u,%u,%u] vs target dim=%u n_layers=%u\n",
+                    e3i.target_hidden_size, e3i.hidden_size,
+                    tap[0], tap[1], tap[2],
+                    dim, hdr->n_layers);
+            hex2_eagle3_free(eagle3);
+            lm_free(&lm);
+            engine_close(&E);
+            if (has_gguf) hex2_gguf_free(&gguf);
+            free(f_dsp);
+            free(seg_vocab);
+            munmap((void *)file, (size_t)stt.st_size);
+            return 1;
+        }
+        dsp->n_taps = 3U;
+        for (int i = 0; i < 3; ++i) dsp->tap_layers[i] = tap[i];
+        printf("  Loaded EAGLE-3 draft %s in %.2fs | D=%u FFN=%u draft_V=%u tap=[%u,%u,%u] | %d CPU thr\n",
+               draft_model, now_s() - te, e3i.hidden_size, e3i.ffn_size, e3i.draft_vocab,
+               tap[0], tap[1], tap[2], e3i.n_threads);
+    }
+
     if (asr_wav) {
         if (!is_asr || !fext || !has_gguf) {
             fprintf(stderr, "--asr requires an ASR .hex2 model (HEX2_HDR_ASR) and GGUF\n");
@@ -2861,6 +3059,7 @@ int main(int argc, char **argv) {
             rc = run_asr(dsp, &lm, &gguf, gguf_path, asr_wav, asr_lang,
                          req.max_tokens > 33 ? req.max_tokens : 256, fext);
         }
+        hex2_eagle3_free(eagle3);
         engine_close(&E);
         lm_free(&lm);
         if (has_gguf) hex2_gguf_free(&gguf);
@@ -2870,7 +3069,8 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (server) {
-        rc = stdio_server(dsp, &lm, &req, reply);
+        rc = stdio_server(dsp, &lm, eagle3, &req, reply);
+        hex2_eagle3_free(eagle3);
         engine_close(&E);
         fclose(reply);
         lm_free(&lm);
@@ -2886,6 +3086,7 @@ int main(int argc, char **argv) {
         const char *ppf_env = getenv("HEX2_PPL_PREFILL");
         rc = run_ppl(dsp, &lm, ppl_path, ctx_env ? atoi(ctx_env) : 512, nch_env ? atoi(nch_env) : 0,
                      ppf_env && atoi(ppf_env) != 0);
+        hex2_eagle3_free(eagle3);
         engine_close(&E);
         lm_free(&lm);
         if (has_gguf) hex2_gguf_free(&gguf);
@@ -2904,13 +3105,20 @@ int main(int argc, char **argv) {
         const int n = atoi(bench_env ? bench_env : check_env);
         if (n < 1 || n > n_prompt || n > (int)hdr->max_seq) {
             fprintf(stderr, "need 1 <= N <= min(%d ids, max_seq %u)\n", n_prompt, hdr->max_seq);
+            hex2_eagle3_free(eagle3);
             engine_close(&E);
             return 1;
         }
         for (int i = 0; i < n; ++i)
-            if (prompt[i] < 0 || (uint32_t)prompt[i] >= V) { fprintf(stderr, "prompt id %d out of range\n", prompt[i]); engine_close(&E); return 1; }
+            if (prompt[i] < 0 || (uint32_t)prompt[i] >= V) {
+                fprintf(stderr, "prompt id %d out of range\n", prompt[i]);
+                hex2_eagle3_free(eagle3);
+                engine_close(&E);
+                return 1;
+            }
         rc = bench_env ? run_bench_pp(dsp, &lm, prompt, n) : run_pf_check(dsp, &lm, prompt, n);
         free(prompt);
+        hex2_eagle3_free(eagle3);
         lm_free(&lm);
         engine_close(&E);
         return rc;
@@ -2918,11 +3126,17 @@ int main(int argc, char **argv) {
     if (!prompt || n_prompt < 1 || (uint32_t)n_prompt >= hdr->max_seq ||
         (uint32_t)req.max_tokens > hdr->max_seq - (uint32_t)n_prompt) {
         fprintf(stderr, "bad prompt ids in %s (%d ids, max_seq %u)\n", prompt_path, n_prompt, hdr->max_seq);
+        hex2_eagle3_free(eagle3);
         engine_close(&E);
         return 1;
     }
     for (int i = 0; i < n_prompt; ++i) {
-        if (prompt[i] < 0 || (uint32_t)prompt[i] >= V) { fprintf(stderr, "prompt id %d out of range\n", prompt[i]); engine_close(&E); return 1; }
+        if (prompt[i] < 0 || (uint32_t)prompt[i] >= V) {
+            fprintf(stderr, "prompt id %d out of range\n", prompt[i]);
+            hex2_eagle3_free(eagle3);
+            engine_close(&E);
+            return 1;
+        }
     }
 
     if (dump_env) {
@@ -2957,13 +3171,15 @@ int main(int argc, char **argv) {
                                                               ((r % 32U) / 2U) * 64U + 2U * (k % 32U) + (r & 1U)];
             write_file("/tmp/hex2_dump_out.bin", rows, (size_t)m * width * 4U);
             free(rows);
+            hex2_eagle3_free(eagle3);
             engine_close(&E);
             return rc;
         }
         write_file("/tmp/hex2_dump_out.bin", E.work + HEX2_WORK_OUT_OFF, m * width * 4U);
-        if (pf) { engine_close(&E); return rc; }
+        if (pf) { hex2_eagle3_free(eagle3); engine_close(&E); return rc; }
         write_file("/tmp/hex2_dump_aq.bin", E.work + HEX2_WORK_OUT_OFF + 1024U * 1024U, hdr->max_k);
         write_file("/tmp/hex2_dump_as.bin", E.work + HEX2_WORK_OUT_OFF + 1536U * 1024U, hdr->max_k / 32U * 4U);
+        hex2_eagle3_free(eagle3);
         engine_close(&E);
         return rc;
     }
@@ -2979,9 +3195,10 @@ int main(int argc, char **argv) {
 
     req.prompt = prompt;
     req.n_prompt = n_prompt;
-    const char *error = generate(dsp, &lm, &req, NULL, has_gguf ? &gguf : NULL);
+    const char *error = generate(dsp, &lm, eagle3, &req, NULL, has_gguf ? &gguf : NULL);
     if (error) fprintf(stderr, "%s\n", error);
     free(prompt);
+    hex2_eagle3_free(eagle3);
     lm_free(&lm);
     engine_close(&E);
     if (has_gguf) hex2_gguf_free(&gguf);

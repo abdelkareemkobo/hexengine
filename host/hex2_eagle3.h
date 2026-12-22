@@ -33,6 +33,7 @@ typedef struct {
     int      norm_before_residual; /* 0: residual = raw g; 1: residual = attn_norm_2(g) */
     int      norm_before_fc;       /* 0: fc on raw 3x concat; 1: rmsnorm before fc */
     int      has_rope_freqs;       /* 1 if rope_freqs.weight tensor was loaded */
+    int      has_tap_layers_kv;    /* 1 if GGUF provided eagle3.target_layers, 0 if defaulted */
     int      d2t_was_delta;        /* 1 if GGUF d2t used delta encoding, 0 if direct IDs */
     int      n_threads;            /* active CPU worker threads (including caller) */
 } hex2_eagle3_info_t;

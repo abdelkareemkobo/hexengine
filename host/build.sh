@@ -48,7 +48,7 @@ fi
 # shellcheck disable=SC2086
 "$CC" -O3 -Wall -march=armv8.6-a+dotprod+i8mm+lse+rcpc+bf16 $COMPAT_INC \
     -I"$V/include" -I"$V/gpu" -I"$V/dsp/out" -I"$HEXSDK_INC" -I"$FASTRPC_DIR/include/fastrpc" \
-    "$V/host/hex2_main.c" "$V/host/hex2_sampler.c" "$V/host/hex2_spec.c" "$V/host/hex2_thermal.c" \
+    "$V/host/hex2_main.c" "$V/host/hex2_sampler.c" "$V/host/hex2_spec.c" "$V/host/hex2_eagle3.c" "$V/host/hex2_thermal.c" \
     "$V/host/hex2_costream.c" "$V/host/hex2_quant.c" \
     "$V/host/hex2_gguf.c" "$V/host/hex2_asr.c" "$V/host/hex2_sme_lmhead.c" \
     "$V/gpu/hex2_vk.c" "$V/dsp/out/hex2_stub.c" \
