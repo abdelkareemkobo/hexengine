@@ -11,6 +11,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Install clang and Python dependencies
         run: |
           sudo apt-get update
@@ -18,10 +23,12 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install numpy tokenizers jinja2
 
-      - name: Build and test pure-C ref VM (clang -O3 -Wall -Werror)
+      - name: Build and test pure-C ref VM and spec/thermal (clang -O3 -Wall -Werror)
         run: |
           clang -O3 -Wall -Werror -Iinclude host/hex2_ref_vm.c host/test_ref_vm.c -lm -o /tmp/test_ref_vm
           /tmp/test_ref_vm
+          clang -O3 -Wall -Wextra -Werror -Iinclude host/test_spec.c host/hex2_spec.c host/hex2_sampler.c host/hex2_thermal.c -lm -o /tmp/test_spec
+          /tmp/test_spec
 
       - name: Build and test pure-C ref VM (ASan + UBSan)
         run: |
