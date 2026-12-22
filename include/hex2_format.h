@@ -76,13 +76,34 @@ typedef enum {
     HEX2_OP_CPU_ADD     = 6, /* wait for the next cpu_evt, slot HEX2_MM_DST(flags) [M x n] += workspace partial buffer */
     HEX2_OP_ROUTER_TOPK = 7, /* DMA-streamed MoE router [E x dim] -> softmax/sigmoid + Top-K -> moe_route[M] */
     HEX2_OP_EXPERT_FFN  = 8, /* On-DSP resident MoE FFN over routed experts (Regime 1) */
+    HEX2_OP_REL_POS_ATTN = 9, /* Bidirectional Transformer-XL relative-position MHSA (enc_head_dim % 32 == 0) */
+    HEX2_OP_CONV_DW     = 10, /* 1D depthwise conv over [T x D] with folded BN (aux0 = w[k x D], aux1 = b[D]) */
+    HEX2_OP_CROSS_ATTN  = 11, /* bit0 WRITE_KV: encoder writes cross_kv[layer]; bit0=0: decoder cross-attn */
 } hex2_vm_op_t;
+
+/* RMSNORM / LayerNorm flags */
+#define HEX2_NORM_INPLACE   (1U << 0)  /* write back to SLOT_X */
+#define HEX2_NORM_LAYERNORM (1U << 1)  /* LayerNorm(x, gamma=aux0, beta=aux1) instead of RMSNorm */
 
 /* MATMUL flags */
 #define HEX2_MM_SRC(f)      ((f) & 0xFU)
 #define HEX2_MM_DST(f)      (((f) >> 4) & 0xFU)
 #define HEX2_MM_ADD_TO_DST  (1U << 8)  /* dst += W x (residual add) */
 #define HEX2_MM_BIAS        (1U << 9)  /* + FP32 bias[n] at SEG_SRAM offset aux0 */
+#define HEX2_MM_HALF_RES    (1U << 10) /* scale matmul (+ bias) output by 0.5f before store/add (Macaron FF) */
+
+/* SWIGLU flags[3:0] activation mode */
+#define HEX2_SWIGLU_MODE(f) ((f) & 0xFU)
+#define HEX2_SWIGLU_SWIGLU  0U /* SiLU(Q) * K -> XNORM (default v0.2) */
+#define HEX2_SWIGLU_SILU    1U /* SiLU(Q) -> Q (in-place, Conformer FF) */
+#define HEX2_SWIGLU_RELU    2U /* ReLU(Q) -> XNORM (ASR decoder FFN) */
+#define HEX2_SWIGLU_GLU     3U /* Q[0..D) * sigmoid(Q[D..2D)) -> XNORM (Conformer conv) */
+
+/* CONV_DW flags */
+#define HEX2_CONV_SILU      (1U << 0)  /* apply SiLU after depthwise conv + folded BN */
+
+/* CROSS_ATTN flags */
+#define HEX2_XATTN_WRITE_KV (1U << 0)  /* encoder tail: quantize K/V and write cross_kv[layer] */
 
 /* CPU_EXPORT flags (bits [3:0] = src slot) */
 #define HEX2_EXP_MOE_ROUTE  (1U << 8)  /* append moe_route[0..M-1] after FP32 activations (Regime 2) */
@@ -104,8 +125,9 @@ typedef enum {
 /* ATTENTION flags */
 #define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
 #define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */
+#define HEX2_ATT_NO_ROPE    (1U << 2)  /* skip RoPE (ASR decoder with additive sinusoidal/learned pos emb) */
 
-/* VTCM activation slot IDs (FP32, [M x width]) */
+/* VTCM / DDR activation slot IDs (FP32, [M x width]) */
 #define HEX2_SLOT_X         0U /* residual stream, width dim */
 #define HEX2_SLOT_XNORM     1U /* normalized input / SwiGLU output, width max(dim, ffn) */
 #define HEX2_SLOT_Q         2U /* q / gate, width max(q_dim, ffn) */
@@ -113,6 +135,8 @@ typedef enum {
 #define HEX2_SLOT_V         4U /* v, width kv_dim */
 #define HEX2_SLOT_OUT       5U /* attention output, width q_dim */
 #define HEX2_N_SLOTS        6U
+#define HEX2_SLOT_POS       6U /* encoder-only: sinusoidal pos_emb [(2*T-1) x enc_dim] */
+#define HEX2_SLOT_POS_P     7U /* encoder-only: projected pos_emb [(2*T-1) x enc_dim] */
 /* Prefill (HMX) steps keep X, Q, K, V, OUT as FP32 rows; XNORM exists only as FP16 HMX activation tiles
  * (RMSNorm output or the SwiGLU result), and gate/up write FP16 tiles consumed by SWIGLU. */
 
@@ -151,11 +175,13 @@ typedef struct {
     uint32_t ext_off;                   /* v0.2 = 0 -> no ext header */
 } hex2_header_t;
 
-/* Header runtime_flags (bits [1:0]: KV cache format; bit 4: MoE model) */
-#define HEX2_KV_Q8_0        0U
-#define HEX2_KV_Q4_0        1U
-#define HEX2_HDR_KV_FMT(f)  ((f) & 3U)
-#define HEX2_HDR_MOE        (1U << 4)
+/* Header runtime_flags (bits [1:0]: KV cache format; bit 2: ASR; bit 4: MoE; bit 5: stream SEG_SRAM) */
+#define HEX2_KV_Q8_0         0U
+#define HEX2_KV_Q4_0         1U
+#define HEX2_HDR_KV_FMT(f)   ((f) & 3U)
+#define HEX2_HDR_ASR         (1U << 2)
+#define HEX2_HDR_MOE         (1U << 4)
+#define HEX2_HDR_SRAM_STREAM (1U << 5)
 
 /* Extended header (64-B aligned in arena 0 at hdr->ext_off; absent when ext_off == 0) */
 #define HEX2_EXT_MAGIC      0x33584548U /* "HEX3" */
@@ -172,7 +198,7 @@ typedef struct {
     uint32_t moe_table_off;    /* byte offset of hex2_expert_loc_t[n_moe_layers * n_experts] in arena 0 / file */
     uint32_t n_moe_layers;
     uint32_t moe_flags;
-    /* Track C: Encoder / ASR (reserved, zero-initialized for MoE-only models) */
+    /* Track C: Encoder / ASR (zero-initialized for MoE-only models) */
     uint32_t enc_layers;
     uint32_t enc_dim;
     uint32_t enc_ffn_dim;
@@ -182,7 +208,12 @@ typedef struct {
     uint32_t enc_n_inst;
     uint32_t enc_conv_kernel;
     float    enc_ln_eps;
-    uint32_t _pad[15];
+    /* Host SEG_VOCAB extensions for ASR decoder (0 when absent) */
+    uint32_t vocab_bias_off;       /* FP32[vocab_rows] head.bias in SEG_VOCAB */
+    uint32_t vocab_pos_off;        /* FP32[max_seq x dim] dec.embed.pos_enc in SEG_VOCAB */
+    uint32_t vocab_emb_norm_w_off; /* FP32[dim] dec.embed.norm.weight in SEG_VOCAB */
+    uint32_t vocab_emb_norm_b_off; /* FP32[dim] dec.embed.norm.bias in SEG_VOCAB */
+    uint32_t _pad[11];
 } hex2_ext_hdr_t;
 
 /* Per-(moe_layer, expert) tile location (24 B).
@@ -308,6 +339,7 @@ static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
 /* run_step flags */
 #define HEX2_STEP_DUMP      (1U << 0)  /* stop after instruction dump_pc; copy its dst slot + quantized src to out */
 #define HEX2_STEP_PREFILL   (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
+#define HEX2_STEP_ENCODE    (1U << 2)  /* Track C ASR: run encoder program on [enc_len x enc_dim] input & populate cross_kv */
 
 typedef struct {
     uint32_t m;                          /* tokens in this step, positions kv_len - m .. kv_len - 1 */
@@ -330,6 +362,7 @@ typedef struct {
     /* prefill (HMX) steps: t_quant = activation packing, t_mat_hvx = VM waiting for dequant jobs */
     uint32_t t_hmx;                      /* HMX issue time (VM thread) */
     uint32_t t_pf_out;                   /* FP16 C -> FP32 row conversion */
+    uint32_t enc_len;                    /* Track C ASR: encoder sequence length (frames in cross_kv) */
 } hex2_step_desc_t;
 
 #endif /* HEX2_FORMAT_H */

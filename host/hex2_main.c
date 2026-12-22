@@ -43,6 +43,7 @@
 #include "remote.h"
 #include "rpcmem.h"
 
+#include "hex2_asr.h"
 #include "hex2_gguf.h"
 #include "hex2_quant.h"
 #include "hex2_sampler.h"
@@ -121,6 +122,7 @@ typedef struct {
     int threads;
     const int8_t *b8;
     const float *s8;
+    const float *bias;   /* optional FP32[V] output bias (Track C ASR head.bias) */
     int8_t *a_raw;       /* [2][dim]: q1 then residual q2 */
     int8_t *a_pk;
     float *residual, *logits;
@@ -179,7 +181,7 @@ static inline float lm_logit(const lm_head_t *lm, uint32_t v) {
         c0 = lm->c[2U * lm->V64 + 2U * (v - lm->V64)];
         c1 = lm->c[2U * lm->V64 + 2U * (v - lm->V64) + 1U];
     }
-    return lm->s8[v] * (lm->a_scale[0] * (float)c0 + lm->a_scale[1] * (float)c1);
+    return lm->s8[v] * (lm->a_scale[0] * (float)c0 + lm->a_scale[1] * (float)c1) + (lm->bias ? lm->bias[v] : 0.0f);
 }
 
 static int lm_argmax(lm_head_t *lm, int mode, float *best_val) {
@@ -258,6 +260,10 @@ typedef struct {
     hex2_mbox_t *mb;
     const hex2_header_t *hdr;   /* .hex2 file header: model shape and vocab */
     const __fp16 *emb;
+    const float *asr_pos_enc;   /* Track C ASR: [max_seq x dim] decoder pos_enc */
+    const float *asr_emb_nw;    /* Track C ASR: [dim] dec.embed.norm.weight */
+    const float *asr_emb_nb;    /* Track C ASR: [dim] dec.embed.norm.bias */
+    uint32_t asr_enc_len;       /* Track C ASR: T_enc of last HEX2_STEP_ENCODE */
     uint32_t m_cap;             /* max M of a GEMV step */
     uint32_t pf_cap;            /* max M of an HMX prefill step (0: none) */
     uint32_t pf_min;            /* steps with M >= pf_min use the HMX path */
@@ -342,12 +348,18 @@ static int dsp_step(dsp_t *d, const int *toks, uint32_t m, uint32_t pos0, uint32
     memset(st, 0, sizeof(*st));
     st->m = m;
     for (uint32_t r = 0; r < m; ++r) {
-        const __fp16 *e = d->emb + (size_t)toks[r] * dim;
-        for (uint32_t i = 0; i < dim; ++i) in_h[(size_t)r * dim + i] = (float)e[i];
+        if (d->asr_pos_enc) {
+            hex2_asr_embed_tok(in_h + (size_t)r * dim, d->emb, d->asr_pos_enc, d->asr_emb_nw, d->asr_emb_nb,
+                               dim, toks[r], pos0 + r, d->hdr->rms_eps);
+        } else {
+            const __fp16 *e = d->emb + (size_t)toks[r] * dim;
+            for (uint32_t i = 0; i < dim; ++i) in_h[(size_t)r * dim + i] = (float)e[i];
+        }
     }
     st->kv_len = pos0 + m;
     st->flags = flags;
     st->dump_pc = dump_pc;
+    st->enc_len = d->asr_enc_len;
     dc_clean_range(st, sizeof(*st));
     dc_clean_range(in_h, (size_t)m * dim * 4U);
 
@@ -377,6 +389,43 @@ static int dsp_step(dsp_t *d, const int *toks, uint32_t m, uint32_t pos0, uint32
         fprintf(stderr, "step %u: DSP finished before the CPU co-stream events (image/host mismatch)\n", go);
         return -1;
     }
+    return rc;
+}
+
+/* Track C ASR: run encoder program on CDSP with [T_enc x enc_dim] FP32 input and populate cross_kv. */
+static int dsp_encode_asr(dsp_t *d, const float *enc_in, uint32_t T_enc, uint32_t enc_dim, uint64 *qt) {
+    if (!__atomic_load_n(&d->serve_alive, __ATOMIC_ACQUIRE) && serve_start(d) != 0) return -1;
+    const size_t in_bytes = (size_t)T_enc * enc_dim * sizeof(float);
+    if (in_bytes > HEX2_WORK_KV_OFF - HEX2_WORK_IN_OFF) {
+        fprintf(stderr, "ASR encoder input (%zu B) exceeds workspace window\n", in_bytes);
+        return -1;
+    }
+    hex2_step_desc_t *st = step_desc(d);
+    float *in_h = (float *)(d->work + HEX2_WORK_IN_OFF);
+    memset(st, 0, sizeof(*st));
+    st->m = T_enc;
+    st->enc_len = T_enc;
+    st->flags = HEX2_STEP_ENCODE;
+    memcpy(in_h, enc_in, in_bytes);
+    dc_clean_range(st, sizeof(*st));
+    dc_clean_range(in_h, in_bytes);
+
+    const uint32_t go = ++d->go;
+    __atomic_store_n(&d->mb->go_seq, go, __ATOMIC_RELEASE);
+    const double t0 = now_s();
+    uint32_t spins = 0;
+    while (__atomic_load_n(&d->mb->done_seq, __ATOMIC_ACQUIRE) != go) {
+        __asm__ volatile("yield" ::: "memory");
+        if ((++spins & 0xFFFFU) == 0U &&
+            (!__atomic_load_n(&d->serve_alive, __ATOMIC_ACQUIRE) || now_s() - t0 > 60.0)) {
+            fprintf(stderr, "ASR encode step %u: no completion from DSP\n", go);
+            return -1;
+        }
+    }
+    const int rc = d->mb->status;
+    dc_inval_range(st, sizeof(*st));
+    if (qt) *qt = st->t_total;
+    if (rc == 0) d->asr_enc_len = T_enc;
     return rc;
 }
 
@@ -449,7 +498,8 @@ static const char *kv_fmt_name(uint32_t kv_fmt) {
 }
 
 static uint64_t kv_size(const hex2_header_t *h, uint32_t ctx, uint32_t kv_fmt) {
-    return (uint64_t)h->n_layers * hex2_kv_layer_bytes_fmt(ctx, h->n_kv_heads * h->head_dim, kv_fmt);
+    const uint32_t nl = (h->runtime_flags & HEX2_HDR_ASR) ? (2U * h->n_layers) : h->n_layers;
+    return (uint64_t)nl * hex2_kv_layer_bytes_fmt(ctx, h->n_kv_heads * h->head_dim, kv_fmt);
 }
 
 /* Check the actual packed and rounded image, including any prefill-only weights. */
@@ -480,6 +530,74 @@ static int build_image(const uint8_t *file, const uint32_t *f_dsp, int pf_full, 
     const hex2_vm_inst_t *fp = (const hex2_vm_inst_t *)(file + fh->manifest_off);
     const uint32_t ffn = fh->ffn_dim, dim = fh->dim, nl = fh->n_layers;
     memset(im, 0, sizeof(*im));
+
+    const int is_asr = ((fh->runtime_flags & HEX2_HDR_ASR) != 0U && fh->ext_off != 0U);
+    if (is_asr) {
+        const hex2_ext_hdr_t *fext = (const hex2_ext_hdr_t *)(file + fh->ext_off);
+        if (fext->magic != HEX2_EXT_MAGIC || fext->size < sizeof(hex2_ext_hdr_t) || !fext->enc_n_inst) {
+            fprintf(stderr, "build_image: invalid ASR ext header\n");
+            return -1;
+        }
+        const uint32_t total_inst = fh->n_instructions + fext->enc_n_inst;
+        hex2_vm_inst_t *prog = (hex2_vm_inst_t *)calloc(total_inst, sizeof(hex2_vm_inst_t));
+        tile_copy_t *cp = (tile_copy_t *)calloc(total_inst, sizeof(tile_copy_t));
+        if (!prog || !cp) { free(prog); free(cp); return -1; }
+        const uint64_t manifest_off = 4096U;
+        const uint64_t sram_off = align_up64(manifest_off + (uint64_t)total_inst * sizeof(hex2_vm_inst_t), 4096U);
+        uint64_t fill[HEX2_MAX_ARENAS] = { align_up64(sram_off + fh->sram_bytes, 4096U) };
+        uint32_t arena = 0, ncp = 0;
+        for (uint32_t pc = 0; pc < total_inst; ++pc) {
+            hex2_vm_inst_t in = fp[pc];
+            if (in.op == HEX2_OP_MATMUL) {
+                tile_copy_t c = { file + fh->tiles_off + in.w_off, in.tile_bytes, in.n / HEX2_TILE_ROWS, in.tile_bytes, 0, 0 };
+                if (place_tiles(&c, fill, &arena) != 0) goto asr_fail;
+                in.arena = c.arena;
+                in.w_off = c.off;
+                cp[ncp++] = c;
+                im->tile_bytes += (uint64_t)c.rows * c.row_bytes;
+            }
+            prog[pc] = in;
+        }
+        im->n = arena + 1U;
+        for (uint32_t a = 0; a < im->n; ++a) {
+            im->bytes[a] = align_up64(fill[a], 65536U);
+            im->mapped_bytes += im->bytes[a];
+        }
+        if (check_budget(fh, ctx_len, kv_fmt, im->mapped_bytes)) goto asr_fail;
+        for (uint32_t a = 0; a < im->n; ++a) {
+            im->base[a] = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)im->bytes[a]);
+            if (!im->base[a]) {
+                fprintf(stderr, "rpcmem_alloc(%llu) failed for arena %u\n", (unsigned long long)im->bytes[a], a);
+                goto asr_fail;
+            }
+        }
+        hex2_header_t h = *fh;
+        h.max_seq = ctx_len;
+        h.runtime_flags = (h.runtime_flags & ~3U) | (kv_fmt & 3U);
+        h.manifest_off = manifest_off;
+        h.manifest_bytes = (uint64_t)total_inst * sizeof(hex2_vm_inst_t);
+        h.n_instructions = fh->n_instructions;
+        h.pf_n_instructions = 0;
+        h.sram_off = sram_off;
+        h.tiles_off = 0;
+        h.tiles_bytes = im->tile_bytes;
+        h.vocab_off = 0;
+        h.vocab_bytes = 0;
+        uint8_t *a0 = (uint8_t *)im->base[0];
+        memset(a0, 0, (size_t)fill[0]);
+        memcpy(a0, &h, sizeof(h));
+        memcpy(a0 + h.ext_off, fext, sizeof(*fext));
+        memcpy(a0 + manifest_off, prog, (size_t)total_inst * sizeof(hex2_vm_inst_t));
+        memcpy(a0 + sram_off, file + fh->sram_off, (size_t)fh->sram_bytes);
+        for (uint32_t i = 0; i < ncp; ++i)
+            memcpy((uint8_t *)im->base[cp[i].arena] + cp[i].off, cp[i].src, (size_t)cp[i].rows * cp[i].row_bytes);
+        free(prog); free(cp);
+        return 0;
+    asr_fail:
+        for (uint32_t a = 0; a < HEX2_MAX_ARENAS; ++a) if (im->base[a]) { rpcmem_free(im->base[a]); im->base[a] = NULL; }
+        free(prog); free(cp);
+        return -1;
+    }
 
     const int is_moe = ((fh->runtime_flags & HEX2_HDR_MOE) != 0U && fh->ext_off != 0U);
     if (is_moe) {
@@ -1296,15 +1414,16 @@ typedef struct {
 static int map_kv(engine_t *e, const hex2_header_t *h) {
     hex2_kv_table_t *t = (hex2_kv_table_t *)(e->work + HEX2_WORK_KV_TABLE_OFF);
     const uint32_t kv_fmt = HEX2_HDR_KV_FMT(h->runtime_flags);
+    const uint32_t nl = (h->runtime_flags & HEX2_HDR_ASR) ? (2U * h->n_layers) : h->n_layers;
     const uint32_t layer = hex2_kv_layer_bytes_fmt(h->max_seq, h->n_kv_heads * h->head_dim, kv_fmt);
     const uint32_t per = HEX2_ARENA_MAX_BYTES / layer;
-    if (!per || (h->n_layers + per - 1U) / per > HEX2_MAX_ARENAS) return -1;
-    for (uint32_t l = 0; l < h->n_layers; ++l) {
+    if (!per || (nl + per - 1U) / per > HEX2_MAX_ARENAS) return -1;
+    for (uint32_t l = 0; l < nl; ++l) {
         t->arena[l] = l / per;
         t->off[l] = (l % per) * layer;
         t->slabs.a[l / per].bytes += layer;
     }
-    t->slabs.n = (h->n_layers + per - 1U) / per;
+    t->slabs.n = (nl + per - 1U) / per;
     for (uint32_t i = 0; i < t->slabs.n; ++i) {
         const size_t bytes = (size_t)t->slabs.a[i].bytes;
         void *base = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)bytes);
@@ -1380,10 +1499,12 @@ static int parse_int(const char *s, int *out) {
     return 0;
 }
 
-static int parse_options(int argc, char **argv, request_t *r, int *server, uint32_t *ctx_len, uint32_t *kv_fmt) {
+static int parse_options(int argc, char **argv, request_t *r, int *server, uint32_t *ctx_len, uint32_t *kv_fmt,
+                         const char **asr_wav, const char **asr_lang, int *ctx_explicit) {
     hex2_sampler_params_t *p = &r->params;
     const char *context = getenv("HEX2_CTX");
     const char *kv_type = getenv("HEX2_KV_TYPE");
+    if (ctx_explicit) *ctx_explicit = (context != NULL);
     int steps = 32, positional = 0;
     for (int i = 3; i < argc; ++i) {
         const char *key = argv[i];
@@ -1399,8 +1520,13 @@ static int parse_options(int argc, char **argv, request_t *r, int *server, uint3
         errno = 0;
         if (!strcmp(key, "--ctx")) {
             context = s;
+            if (ctx_explicit) *ctx_explicit = 1;
         } else if (!strcmp(key, "--kv-type")) {
             kv_type = s;
+        } else if (!strcmp(key, "--asr")) {
+            if (asr_wav) *asr_wav = s;
+        } else if (!strcmp(key, "--lang")) {
+            if (asr_lang) *asr_lang = s;
         } else if (!strcmp(key, "--max-tokens")) {
             if (parse_int(s, &r->max_tokens) || r->max_tokens < 0) return -1;
         } else if (!strcmp(key, "--top-k")) {
@@ -1946,15 +2072,98 @@ static int stdio_server(dsp_t *dsp, lm_head_t *lm, const request_t *defaults, FI
     return ferror(stdin) ? 1 : 0;
 }
 
+static int run_asr(dsp_t *dsp, lm_head_t *lm, const hex2_gguf_t *gguf, const char *gguf_path,
+                   const char *wav_path, const char *lang, int max_new, const hex2_ext_hdr_t *ext) {
+    const hex2_header_t *hdr = dsp->hdr;
+    float *enc_in = NULL;
+    uint32_t T_enc = 0, enc_dim = 0;
+    double audio_s = 0.0;
+    const double t_fe0 = now_s();
+    if (hex2_asr_frontend(gguf_path, gguf, wav_path, ext->enc_max_seq, &enc_in, &T_enc, &enc_dim, &audio_s) != 0)
+        return 1;
+    const double fe_ms = (now_s() - t_fe0) * 1e3;
+    if (enc_dim != ext->enc_dim) {
+        fprintf(stderr, "ASR frontend dim mismatch (%u vs %u)\n", enc_dim, ext->enc_dim);
+        free(enc_in);
+        return 1;
+    }
+
+    int prompt[16];
+    const int n_prompt = hex2_asr_build_prompt(gguf, lang, prompt, 16);
+    if (n_prompt <= 0) { free(enc_in); return 1; }
+
+    const double t_enc0 = now_s();
+    uint64 enc_qt = 0;
+    int rc = dsp_encode_asr(dsp, enc_in, T_enc, enc_dim, &enc_qt);
+    free(enc_in);
+    const double enc_wall_ms = (now_s() - t_enc0) * 1e3;
+    if (rc != 0) {
+        fprintf(stderr, "ASR CDSP encode failed rc=0x%x\n", rc);
+        return 1;
+    }
+    const hex2_step_desc_t enc_desc = *step_desc(dsp);
+
+    /* Decoder prompt (M = n_prompt <= m_cap, or chunked via dsp_prefill) + greedy M=1 decode */
+    const int cap = (int)hdr->max_seq - n_prompt;
+    if (max_new <= 0 || max_new > cap) max_new = cap > 512 ? 512 : cap;
+    int *out_ids = (int *)malloc((size_t)(max_new + 1) * sizeof(int));
+    if (!out_ids) return 1;
+
+    const double t_dec0 = now_s();
+    uint32_t last_m = 0, pf_steps = 0;
+    rc = dsp_prefill(dsp, prompt, (uint32_t)n_prompt, 0U, &last_m, &pf_steps);
+    if (rc != 0) {
+        fprintf(stderr, "ASR decoder prompt failed rc=0x%x\n", rc);
+        free(out_ids);
+        return 1;
+    }
+    int cur_pos = n_prompt, n_gen = 0;
+    const float *h = out_hidden(dsp) + (size_t)(last_m - 1U) * lm->dim;
+    while (n_gen < max_new) {
+        lm_prepare(lm, h);
+        const int tok = lm_argmax(lm, 0, NULL);
+        if (tok < 0 || (uint32_t)tok >= lm->V) break;
+        if (tok == hdr->eos_id) break;
+        out_ids[n_gen++] = tok;
+        if (n_gen == max_new || (uint32_t)cur_pos + 1U >= hdr->max_seq) break;
+        uint64 qt = 0;
+        rc = dsp_step(dsp, &tok, 1U, (uint32_t)cur_pos, 0U, 0U, &qt);
+        if (rc != 0) {
+            fprintf(stderr, "ASR decode step failed rc=0x%x\n", rc);
+            free(out_ids);
+            return 1;
+        }
+        ++cur_pos;
+        h = out_hidden(dsp);
+    }
+    const double dec_ms = (now_s() - t_dec0) * 1e3;
+    const double tot_ms = fe_ms + enc_wall_ms + dec_ms;
+
+    printf("\n=== HexEngine v3 ASR (%s, lang=%s, %.2fs audio, T_enc=%u) ===\n", wav_path, lang ? lang : "en", audio_s, T_enc);
+    printf("Tokens (%d):", n_gen);
+    for (int i = 0; i < n_gen; ++i) printf(" %d", out_ids[i]);
+    printf("\nTranscript: ");
+    hex2_asr_print_tokens(gguf, out_ids, n_gen);
+    printf("  Frontend (WAV->Mel->Sub): %.2f ms | CDSP encode (%uL): %.2f ms (DSP %.2f ms) | "
+           "CDSP decode (%d tok): %.2f ms | Total: %.2f ms (RTF %.4f, %.1fx RT)\n",
+           fe_ms, ext->enc_layers, enc_wall_ms, (double)enc_qt * 1e3 / QTIMER_HZ,
+           n_gen, dec_ms, tot_ms, audio_s > 0.0 ? (tot_ms * 1e-3 / audio_s) : 0.0,
+           tot_ms > 0.0 ? (audio_s / (tot_ms * 1e-3)) : 0.0);
+    print_phases(&enc_desc, "encoder");
+    free(out_ids);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     request_t req = { .params = HEX2_SAMPLER_DEFAULTS, .max_tokens = -1, .stream = 1 };
-    int server = 0;
+    int server = 0, ctx_explicit = 0;
     uint32_t ctx_len, kv_fmt;
-    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt)) {
+    const char *asr_wav = NULL, *asr_lang = "en";
+    if (argc < 3 || parse_options(argc, argv, &req, &server, &ctx_len, &kv_fmt, &asr_wav, &asr_lang, &ctx_explicit)) {
         fprintf(stderr, "Usage: %s <model.hex2> <model.gguf> [n_gen] [--ctx N] [--kv-type q8|q4] [--stdio-server] [--max-tokens N]\n"
-                        "       [--temp F] [--top-k N] [--top-p F] [--min-p F]\n"
+                        "       [--asr <file.wav>] [--lang <code>] [--temp F] [--top-k N] [--top-p F] [--min-p F]\n"
                         "       [--repeat-penalty F] [--repeat-last-n N] [--seed U64]\n"
-                        "Set HEX2_PROMPT_IDS=<ids.txt> or HEX2_PPL=<ids.txt> outside server mode.\n", argv[0]);
+                        "Set HEX2_PROMPT_IDS=<ids.txt> or HEX2_PPL=<ids.txt> outside server/--asr mode.\n", argv[0]);
         return 1;
     }
     /* Reserve the original stdout for JSON before any library initialization.
@@ -1973,8 +2182,8 @@ int main(int argc, char **argv) {
     const char *ppl_path = getenv("HEX2_PPL");
     const char *prompt_path = getenv("HEX2_PROMPT_IDS");
     const char *dump_env = server ? NULL : getenv("HEX2_DUMP_PC");
-    if (!server && !ppl_path && !prompt_path) {
-        fprintf(stderr, "Set HEX2_PROMPT_IDS=<llama-tokenize --ids output> (or HEX2_PPL=<ids.txt>)\n");
+    if (!server && !asr_wav && !ppl_path && !prompt_path) {
+        fprintf(stderr, "Set HEX2_PROMPT_IDS=<llama-tokenize --ids output> (or HEX2_PPL=<ids.txt>, or --asr <file.wav>)\n");
         return 1;
     }
 
@@ -2004,6 +2213,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Invalid attention dimensions\n");
         return 1;
     }
+    const int is_asr = ((hdr->runtime_flags & HEX2_HDR_ASR) != 0U && hdr->ext_off != 0U);
+    const hex2_ext_hdr_t *fext = hdr->ext_off ? (const hex2_ext_hdr_t *)(file + hdr->ext_off) : NULL;
+    if (is_asr && (!ctx_explicit || ctx_len > hdr->max_seq)) ctx_len = hdr->max_seq;
     hex2_header_t runtime = *hdr;
     runtime.max_seq = ctx_len;
     runtime.runtime_flags = (runtime.runtime_flags & ~3U) | (kv_fmt & 3U);
@@ -2022,13 +2234,14 @@ int main(int argc, char **argv) {
     char gerr[256];
     if (hex2_gguf_open(gguf_path, &gguf, gerr, sizeof(gerr)) != 0) { fprintf(stderr, "cannot read GGUF: %s\n", gerr); return 1; }
 
-    /* CPU co-streaming split (dense models) or MoE Regime 1 vs Regime 2 selection */
+    /* CPU co-streaming split (dense models), MoE Regime 1/2, or ASR */
     const int is_moe = ((hdr->runtime_flags & HEX2_HDR_MOE) != 0U && hdr->ext_off != 0U);
+    const int no_split = is_moe || is_asr;
     const char *frac_env = getenv("HEX2_CPU_FRAC");
-    const double frac = is_moe ? 0.0 : (frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT);
-    long r_l = is_moe ? 0L : (lround(frac * (double)ffn / 256.0) * 256L);
+    const double frac = no_split ? 0.0 : (frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT);
+    long r_l = no_split ? 0L : (lround(frac * (double)ffn / 256.0) * 256L);
     if (r_l < 0) r_l = 0;
-    if (!is_moe && r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
+    if (!no_split && r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
     const uint32_t R = (uint32_t)r_l;
     if (dump_env && R) { fprintf(stderr, "HEX2_DUMP_PC needs HEX2_CPU_FRAC=0\n"); return 1; }
     uint32_t *f_dsp = (uint32_t *)malloc(hdr->n_layers * sizeof(uint32_t));
@@ -2038,7 +2251,7 @@ int main(int argc, char **argv) {
     memset(&E, 0, sizeof(E));
     const char *pff_env = getenv("HEX2_PF_FULL");
     const uint64_t kv_ws = HEX2_WORK_KV_OFF + kv_size(hdr, ctx_len, kv_fmt);
-    const int pf_full = is_moe ? 0 : (pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024);
+    const int pf_full = no_split ? 0 : (pff_env ? atoi(pff_env) != 0 : hdr->tiles_bytes + kv_ws <= 3ULL * 1024 * 1024 * 1024);
 
     int moe_offload = 0;
     if (is_moe) {
@@ -2123,8 +2336,9 @@ int main(int argc, char **argv) {
 
     uint32 vtcm_granted = 0, caps = 0, pf_caps = 0;
     rc = hex2_init_session(h, rpcmem_to_fd(E.work), E.work_bytes, &vtcm_granted, &caps, &pf_caps);
-    printf("  CDSP session rc=0x%x | VTCM %.2f MiB | SEG_SRAM %.1f KiB pinned | max M=%u | KV: %s (%s) | ring %u x %u KiB\n",
-           rc, vtcm_granted / 1048576.0, hdr->sram_bytes / 1024.0, caps & 0xFFU,
+    printf("  CDSP session rc=0x%x | VTCM %.2f MiB | SEG_SRAM %.1f KiB %s | max M=%u | KV: %s (%s) | ring %u x %u KiB\n",
+           rc, vtcm_granted / 1048576.0, hdr->sram_bytes / 1024.0,
+           (hdr->runtime_flags & HEX2_HDR_SRAM_STREAM) ? "streamed" : "pinned", caps & 0xFFU,
            kv_fmt_name(kv_fmt), (caps & 0x100U) ? "staged in VTCM" : "DMA64 tiled",
            (caps >> 12) & 0xFU, (caps >> 16) * 64U);
     if (pf_caps & 0xFFU)
@@ -2158,6 +2372,11 @@ int main(int argc, char **argv) {
     dsp_t *dsp = &E.dsp;
 
     dsp->emb = (const __fp16 *)(seg_vocab + hdr->vocab_emb_off);
+    if (is_asr && fext) {
+        if (fext->vocab_pos_off) dsp->asr_pos_enc = (const float *)(seg_vocab + fext->vocab_pos_off);
+        if (fext->vocab_emb_norm_w_off) dsp->asr_emb_nw = (const float *)(seg_vocab + fext->vocab_emb_norm_w_off);
+        if (fext->vocab_emb_norm_b_off) dsp->asr_emb_nb = (const float *)(seg_vocab + fext->vocab_emb_norm_b_off);
+    }
     const char *th_env = getenv("HEX2_SME_THREADS");
 
     lm_head_t lm = {0};
@@ -2167,6 +2386,7 @@ int main(int argc, char **argv) {
     lm.threads = th_env ? atoi(th_env) : 18;
     lm.b8 = (const int8_t *)seg_vocab;
     lm.s8 = (const float *)(seg_vocab + hdr->vocab_scales_off);
+    if (is_asr && fext && fext->vocab_bias_off) lm.bias = (const float *)(seg_vocab + fext->vocab_bias_off);
     lm.a_raw = aligned_alloc(64, 2U * dim);
     lm.a_pk = aligned_alloc(64, 16U * dim);
     lm.residual = aligned_alloc(64, dim * sizeof(float));
@@ -2179,7 +2399,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *lm_env = getenv("HEX2_LM_MODE");
-    lm.mode = lm_env && strcmp(lm_env, "int8") == 0 ? 0 : 3;
+    lm.mode = (is_asr || (lm_env && strcmp(lm_env, "int8") == 0)) ? 0 : 3;
     lm.verify = getenv("HEX2_LM_VERIFY") != NULL;
     if (lm.mode == 3 || lm.verify) {
         double tb = now_s();
@@ -2242,6 +2462,22 @@ int main(int argc, char **argv) {
         printf("\n");
     }
 
+    if (asr_wav) {
+        if (!is_asr || !fext) {
+            fprintf(stderr, "--asr requires an ASR .hex2 model (HEX2_HDR_ASR)\n");
+            rc = 1;
+        } else {
+            rc = run_asr(dsp, &lm, &gguf, gguf_path, asr_wav, asr_lang,
+                         req.max_tokens > 33 ? req.max_tokens : 256, fext);
+        }
+        engine_close(&E);
+        lm_free(&lm);
+        hex2_gguf_free(&gguf);
+        free(f_dsp);
+        free(seg_vocab);
+        munmap((void *)file, (size_t)stt.st_size);
+        return rc;
+    }
     if (server) {
         rc = stdio_server(dsp, &lm, &req, reply);
         engine_close(&E);
