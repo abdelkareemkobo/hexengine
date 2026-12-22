@@ -232,12 +232,222 @@ class TokenizerTests(unittest.TestCase):
             adjacent.write_text("{}")
             self.assertEqual(gguf.EdgeTokenizer(path, extracted, cache=d).encode("abc"), [97, 98, 99])
 
+    def test_direct_hex2_and_directory_tokenizer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src_gguf = root / "seed.gguf"
+            fixture(src_gguf)
+            raw_tok = json.loads(gguf.EdgeTokenizer(src_gguf, cache=root / "seed_cache").path.read_text())
+            # Add <|eot|> and TemplateProcessing post-processor (mirrors HF models like Muse-Glimmer).
+            raw_tok["model"]["vocab"]["<|eot|>"] = 259
+            raw_tok["added_tokens"].append(
+                {
+                    "id": 259,
+                    "content": "<|eot|>",
+                    "normalized": False,
+                    "special": True,
+                    "single_word": False,
+                    "lstrip": False,
+                    "rstrip": False,
+                }
+            )
+            raw_tok["post_processor"] = {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "<bos>", "type_id": 1}},
+                    {"Sequence": {"id": "B", "type_id": 1}},
+                ],
+                "special_tokens": {"<bos>": {"id": "<bos>", "ids": [256], "tokens": ["<bos>"]}},
+            }
+            tok_dir = root / "hf-model-1.5"
+            tok_dir.mkdir()
+            tok_json = tok_dir / "tokenizer.json"
+            tok_json.write_text(json.dumps(raw_tok), encoding="utf-8")
+            (tok_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<bos>", "eos_token": "<eos>"}), encoding="utf-8"
+            )
+            (tok_dir / "chat_template.jinja").write_text(
+                "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+                "{{- bos_token -}}effort={{ reasoning_effort }}|"
+                "{%- for m in messages -%}"
+                "{%- if m.role == 'assistant' -%}{%- generation %}A:{{ m.content }}<|eot|>{%- endgeneration %}"
+                "{%- else -%}{{ m.role }}:{{ m.content }}<|eot|>{%- endif -%}"
+                "{%- endfor -%}"
+                "{%- if add_generation_prompt -%}A:{%- endif -%}",
+                encoding="utf-8",
+            )
+            hex2 = root / "weights.hex2"
+            hex2.write_bytes(b"HEX2fake")
+            cache = root / "cache"
+
+            with patch.object(gguf, "read_gguf_metadata", side_effect=AssertionError("must not parse GGUF")):
+                # 1. Directory input (reads tokenizer.json + tokenizer_config.json + chat_template.jinja).
+                tok = gguf.EdgeTokenizer(tok_dir, cache=cache)
+                self.assertEqual(tok.path, tok_json)
+                self.assertEqual(tok.bos_id, 256)
+                self.assertEqual(tok.eos_id, 257)
+                self.assertEqual(tok.eot_id, 259)
+                self.assertEqual(tok.stop_ids, [257, 259])
+                self.assertTrue(tok.meta["add_bos_token"])
+                for text in TEXTS:
+                    ids = tok.encode(text)
+                    self.assertEqual(ids[0], 256)
+                    self.assertEqual(tok.decode(ids), text)
+                    self.assert_stream(tok, ids, text)
+                msgs = [
+                    {"role": "user", "content": "مرحبا"},
+                    {"role": "assistant", "content": "أهلاً"},
+                    {"role": "user", "content": "int x = 1;"},
+                ]
+                rendered = tok.apply_chat_template(msgs)
+                self.assertEqual(rendered, "<bos>effort=xhigh|user:مرحبا<|eot|>A:أهلاً<|eot|>user:int x = 1;<|eot|>A:")
+                self.assertIn("effort=low|", tok.apply_chat_template(msgs, reasoning_effort="low"))
+                chat_ids = tok.encode(rendered)
+                self.assertEqual(chat_ids.count(256), 1)
+                self.assertEqual(tok.decode(chat_ids, skip_special_tokens=False), rendered)
+
+                # 2. Warm disk cache hit without recomputing _sidecar or reloading GGUF.
+                gguf._load.cache_clear()
+                with patch.object(gguf, "_sidecar", side_effect=AssertionError("must serve meta from disk")):
+                    cached = gguf.EdgeTokenizer(tok_dir, cache=cache)
+                self.assertEqual(cached.meta, tok.meta)
+
+                # 3. Direct .hex2 with --tokenizer <dir> and --tokenizer <tokenizer.json>.
+                tok_from_dir = gguf.EdgeTokenizer(hex2, tok_dir, cache=cache)
+                self.assertEqual(tok_from_dir.path, tok_json)
+                self.assertEqual(tok_from_dir.stop_ids, [257, 259])
+                tok_from_file = gguf.EdgeTokenizer(hex2, tok_json, cache=cache)
+                self.assertEqual(tok_from_file.path, tok_json)
+
+                # 4. Direct .hex2 without any tokenizer raises ValueError.
+                with self.assertRaisesRegex(ValueError, "Tokenizer required"):
+                    gguf.EdgeTokenizer(hex2, cache=cache)
+
+                # 5. bos_token == eos_token with BOS-only TemplateProcessing must NOT set add_eos_token=True.
+                same_dir = root / "same-bos-eos"
+                same_dir.mkdir()
+                (same_dir / "tokenizer.json").write_text(json.dumps(raw_tok), encoding="utf-8")
+                (same_dir / "tokenizer_config.json").write_text(
+                    json.dumps({"bos_token": "<bos>", "eos_token": "<bos>"}), encoding="utf-8"
+                )
+                tok_same = gguf.EdgeTokenizer(same_dir, cache=cache)
+                self.assertEqual(tok_same.bos_id, 256)
+                self.assertEqual(tok_same.eos_id, 256)
+                self.assertTrue(tok_same.meta["add_bos_token"])
+                self.assertFalse(tok_same.meta["add_eos_token"])
+                self.assertEqual(tok_same.encode("hi"), [256, ord("h"), ord("i")])
+
+                # 6. List-typed bos_token / eos_token (including dict without "content") must not leak BOS into stop_ids.
+                list_dir = root / "list-tokens"
+                list_dir.mkdir()
+                (list_dir / "tokenizer.json").write_text(json.dumps(raw_tok), encoding="utf-8")
+                (list_dir / "tokenizer_config.json").write_text(
+                    json.dumps(
+                        {
+                            "bos_token": [{"missing_content": True}, "<bos>"],
+                            "eos_token": [{"missing_content": True}, "<eos>", {"content": "<|eot|>"}],
+                            "add_bos_token": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                tok_list = gguf.EdgeTokenizer(list_dir, cache=cache)
+                self.assertEqual(tok_list.bos_id, 256)
+                self.assertEqual(tok_list.eos_id, 257)
+                self.assertNotIn(256, tok_list.stop_ids)
+                self.assertEqual(tok_list.stop_ids, [257, 259])
+
+                # 7. Explicit add_bos_token=false in tokenizer_config.json overrides TemplateProcessing.
+                (tok_dir / "tokenizer_config.json").write_text(
+                    json.dumps(
+                        {
+                            "bos_token": "<bos>",
+                            "eos_token": "<eos>",
+                            "add_bos_token": False,
+                            "chat_template": "{{ messages[0].content }}",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                tok_nobos = gguf.EdgeTokenizer(tok_dir, cache=cache)
+                self.assertFalse(tok_nobos.meta["add_bos_token"])
+                self.assertEqual(tok_nobos.encode("hi"), list(b"hi"))
+                self.assertEqual(tok_nobos.apply_chat_template([{"role": "user", "content": "hi"}]), "hi")
+
+    def test_real_muse_glimmer_tokenizer(self):
+        path = MODELS / "Muse-Glimmer-1.5-30B"
+        if not (path / "tokenizer.json").is_file():
+            self.skipTest(str(path))
+        with tempfile.TemporaryDirectory() as cache:
+            dummy_hex2 = Path(cache) / "muse.hex2"
+            dummy_hex2.write_bytes(b"HEX2")
+            with patch.object(gguf, "read_gguf_metadata", side_effect=AssertionError("must not parse GGUF")):
+                start = time.perf_counter()
+                tok = gguf.EdgeTokenizer(path, cache=cache)
+                cold_ms = (time.perf_counter() - start) * 1000
+                start = time.perf_counter()
+                cached = gguf.EdgeTokenizer(dummy_hex2, path, cache=cache)
+                warm_ms = (time.perf_counter() - start) * 1000
+                self.assertIs(cached.tokenizer, tok.tokenizer)
+                del cached
+                print(f"\nMuse-Glimmer-1.5-30B cold {cold_ms:.2f} ms, warm {warm_ms:.2f} ms")
+                self.assertLess(warm_ms, 20.0)
+                self.assertEqual(tok.bos_id, 200000)
+                self.assertEqual(tok.eos_id, 200001)
+                self.assertEqual(tok.eot_id, 200008)
+                self.assertTrue(tok.meta["add_bos_token"])
+                self.assertIn(200001, tok.stop_ids)
+                self.assertIn(200008, tok.stop_ids)
+                # <|eom|> (200007) closes private reasoning before the user answer and must not stop generation.
+                self.assertNotIn(200007, tok.stop_ids)
+                for text in TEXTS:
+                    ids = tok.encode(text)
+                    self.assertEqual(ids[0], 200000)
+                    self.assertEqual(tok.decode(ids), text)
+                    self.assert_stream(tok, ids, text)
+                msgs = [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": TEXTS[2]},
+                    {"role": "assistant", "content": "Hexagon NPU uses HVX and HMX."},
+                    {"role": "user", "content": TEXTS[1]},
+                ]
+                chat = tok.apply_chat_template(msgs)
+                self.assertTrue(chat.startswith("<|begin_of_text|><|start|>system<|message|>"))
+                self.assertTrue(chat.endswith("<|start|>assistant"))
+                self.assertIn("Reasoning strength: 512.", chat)
+                self.assertIn(TEXTS[2], chat)
+                self.assertIn("Hexagon NPU uses HVX and HMX.<|eot|>", chat)
+                low_chat = tok.apply_chat_template(msgs, reasoning_effort="low")
+                self.assertIn("Reasoning strength: 8.", low_chat)
+                chat_ids = tok.encode(chat)
+                self.assertEqual(chat_ids.count(tok.bos_id), 1)
+                self.assertEqual(tok.decode(chat_ids, skip_special_tokens=False), chat)
+
 
 MOCK = r"""
 import json, os, sys
+assert os.environ["ADSP_LIBRARY_PATH"]
+if os.environ.get("ARGV_LOG"):
+    with open(os.environ["ARGV_LOG"], "a") as f:
+        f.write(json.dumps(sys.argv[1:]) + "\n")
+if "--asr" in sys.argv[3:]:
+    assert len(sys.argv) >= 5 and sys.argv[2] not in ("none", "-")
+    with open(os.environ["REQUEST_LOG"], "a") as f:
+        f.write(json.dumps({"cmd": "asr", "argv": sys.argv[1:], "env_backend": os.environ.get("HEX2_BACKEND")}) + "\n")
+    print("Transcript: mock transcription", flush=True)
+    sys.exit(0)
 assert len(sys.argv) >= 4 and sys.argv[3] == "--stdio-server"
 ctx = int(os.environ.get("HEX2_CTX", "4096"))
 kv_type = os.environ.get("HEX2_KV_TYPE", "q8")
+backend = os.environ.get("HEX2_BACKEND", "npu")
+spec = os.environ.get("HEX2_SPEC", "none")
+spec_k = int(os.environ.get("HEX2_SPEC_K", "7"))
 i = 4
 while i < len(sys.argv):
     assert i + 1 < len(sys.argv)
@@ -245,15 +455,37 @@ while i < len(sys.argv):
         ctx = int(sys.argv[i + 1])
     elif sys.argv[i] == "--kv-type":
         kv_type = sys.argv[i + 1]
+    elif sys.argv[i] == "--backend":
+        backend = sys.argv[i + 1]
+    elif sys.argv[i] == "--spec":
+        spec = sys.argv[i + 1]
+    elif sys.argv[i] == "--spec-k":
+        spec_k = int(sys.argv[i + 1])
     else:
         raise AssertionError(f"unexpected flag {sys.argv[i]}")
     i += 2
 assert kv_type in ("q8", "q4")
+assert backend in ("npu", "gpu")
+assert spec in ("none", "suffix")
+assert 1 <= spec_k <= 15
 ctx = min(49152, max(128, (ctx + 31) // 32 * 32))
-assert os.environ["ADSP_LIBRARY_PATH"]
 def send(**event):
     print(json.dumps(event), flush=True)
-send(type="ready", vocab_size=259, max_seq=ctx, kv_type=kv_type, eos_id=257, eot_id=-1, dim=2048, n_layers=16)
+send(
+    type="ready",
+    vocab_size=259,
+    max_seq=ctx,
+    kv_type=kv_type,
+    backend=backend,
+    spec=spec,
+    spec_k=spec_k,
+    hex2=sys.argv[1],
+    gguf=sys.argv[2],
+    eos_id=257,
+    eot_id=-1,
+    dim=2048,
+    n_layers=16,
+)
 for n, line in enumerate(sys.stdin, 1):
     req = json.loads(line)
     assert req["id"] == n
@@ -262,6 +494,10 @@ for n, line in enumerate(sys.stdin, 1):
     if req["cmd"] == "quit":
         sys.exit(0)
     assert req["cmd"] == "generate"
+    if "spec" in req:
+        assert req["spec"] in ("none", "suffix")
+    if "spec_k" in req:
+        assert type(req["spec_k"]) is int and 1 <= req["spec_k"] <= 15
     if req["seed"] == 666:
         send(id=n, type="error", message="mock error")
         continue
@@ -294,6 +530,9 @@ class BridgeTests(unittest.TestCase):
         env.start()
         os.environ.pop("HEX2_CTX", None)
         os.environ.pop("HEX2_KV_TYPE", None)
+        os.environ.pop("HEX2_BACKEND", None)
+        os.environ.pop("HEX2_SPEC", None)
+        os.environ.pop("HEX2_SPEC_K", None)
         self.addCleanup(env.stop)
         self.tok = gguf.EdgeTokenizer(self.gguf)
 
@@ -420,6 +659,19 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("error", request(raw, {"prompt": "x", "max_tokens": 1 << 31}, 400))
         self.assertIn("error", request(raw, {"prompt": "x", "top_k": 1 << 31}, 400))
         self.assertIn("error", request(raw, {"prompt": "x", "seed": 1 << 64}, 400))
+        self.assertIn("error", request(raw, {"prompt": "x", "spec": "invalid"}, 400))
+        self.assertIn("error", request(raw, {"prompt": "x", "spec_k": 0}, 400))
+        self.assertIn("error", request(raw, {"prompt": "x", "spec_k": 16}, 400))
+        self.assertIn("error", request(raw, {"prompt": "x", "spec_k": True}, 400))
+        self.assertIn("error", request(raw, {"prompt": "x", "spec_k": 2.5}, 400))
+        spec_reply = request(chat, {"messages": [{"role": "user", "content": "hi"}], "spec": "suffix", "spec_k": 5})
+        self.assertEqual(spec_reply["choices"][0]["message"]["content"], "مرحباً 🚀STOPtail")
+        self.assertEqual(self.requests()[-1]["spec"], "suffix")
+        self.assertEqual(self.requests()[-1]["spec_k"], 5)
+        raw_spec = request(raw, {"prompt": "hi", "spec": "none", "spec_k": 3})
+        self.assertEqual(raw_spec["choices"][0]["text"], "مرحباً 🚀STOPtail")
+        self.assertEqual(self.requests()[-1]["spec"], "none")
+        self.assertEqual(self.requests()[-1]["spec_k"], 3)
         self.assertEqual(request("/health?probe=1")["status"], "ok")
         limited = request(raw, {"prompt": "x" * 1022})["choices"][0]
         self.assertEqual((limited["text"], limited["finish_reason"]), ("م", "length"))
@@ -526,6 +778,262 @@ class BridgeTests(unittest.TestCase):
                 cli.compile_model(self.gguf, path)
             self.assertEqual(path.read_bytes(), b"compiled")
             self.assertFalse(list(self.root.glob("*.tmp")))
+
+    def test_gpu_backend_spec_and_direct_hex2(self):
+        tok_dir = self.root / "glimmer-dir"
+        tok_dir.mkdir()
+        (tok_dir / "tokenizer.json").write_bytes(self.tok.path.read_bytes())
+        (tok_dir / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "bos_token": "<bos>",
+                    "eos_token": "<eos>",
+                    "add_bos_token": False,
+                    "chat_template": "U:{{ messages[0].content }}|A:",
+                }
+            ),
+            encoding="utf-8",
+        )
+        direct_hex2 = self.root / "standalone.hex2"
+        direct_hex2.write_bytes(b"mock-hex2")
+        argv_log = self.root / "argv.log"
+
+        # 1. `run` with direct .hex2 + --backend gpu + --spec suffix + --spec-k 7 skips compile_model and passes "none".
+        run = subprocess.run(
+            [
+                sys.executable,
+                cli.__file__,
+                "run",
+                str(direct_hex2),
+                "--backend",
+                "gpu",
+                "--tokenizer",
+                str(tok_dir),
+                "--spec",
+                "suffix",
+                "--spec-k",
+                "7",
+                "--kv-type",
+                "q4",
+                "--chat",
+                "-p",
+                "hello",
+                "--no-stream",
+            ],
+            env=dict(os.environ, ARGV_LOG=str(argv_log)),
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(run.stdout.strip(), "مرحباً 🚀STOPtail")
+        worker_argv = json.loads(argv_log.read_text().splitlines()[0])
+        self.assertEqual(
+            worker_argv,
+            [
+                str(direct_hex2),
+                "none",
+                "--stdio-server",
+                "--backend",
+                "gpu",
+                "--kv-type",
+                "q4",
+                "--spec",
+                "suffix",
+                "--spec-k",
+                "7",
+            ],
+        )
+        reqs = self.requests()
+        self.assertEqual(reqs[0]["spec"], "suffix")
+        self.assertEqual(reqs[0]["spec_k"], 7)
+        self.assertEqual(self.tok.decode(reqs[0]["prompt_ids"]), "U:hello|A:")
+
+        # 2. `serve` with direct .hex2 + --backend gpu + --spec suffix + --spec-k 7 passes exact flags & "none" GGUF.
+        args = [
+            "hex2",
+            "serve",
+            str(direct_hex2),
+            "--backend",
+            "gpu",
+            "--tokenizer",
+            str(tok_dir),
+            "--spec",
+            "suffix",
+            "--spec-k",
+            "7",
+        ]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(cli, "compile_model", side_effect=AssertionError("must not compile .hex2")),
+            patch.object(cli, "Hex2Server") as server,
+            patch.object(sys, "stderr"),
+        ):
+            cli.main()
+            engine = server.call_args.args[1]
+            self.assertEqual(engine.ready["backend"], "gpu")
+            self.assertEqual(engine.ready["spec"], "suffix")
+            self.assertEqual(engine.ready["spec_k"], 7)
+            self.assertEqual(engine.ready["hex2"], str(direct_hex2))
+            self.assertEqual(engine.ready["gguf"], "none")
+            self.assertEqual(server.call_args.args[3], "standalone")
+            self.assertEqual(server.call_args.args[4]["spec"], "suffix")
+            self.assertEqual(server.call_args.args[4]["spec_k"], 7)
+
+        # 3. Directory positional model (including relative ".") + --hex2 + --backend gpu passes "none" GGUF.
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tok_dir)
+            dir_args = [
+                "hex2",
+                "serve",
+                ".",
+                "--hex2",
+                str(direct_hex2),
+                "--backend",
+                "gpu",
+            ]
+            with (
+                patch.object(sys, "argv", dir_args),
+                patch.object(cli, "compile_model", side_effect=AssertionError("must not compile dir")),
+                patch.object(cli, "Hex2Server") as server,
+                patch.object(sys, "stderr"),
+            ):
+                cli.main()
+                engine = server.call_args.args[1]
+                self.assertEqual(engine.ready["backend"], "gpu")
+                self.assertEqual(engine.ready["gguf"], "none")
+                self.assertEqual(server.call_args.args[3], "glimmer-dir")
+        finally:
+            os.chdir(old_cwd)
+
+        # 4. Tokenizer .json positional model + --hex2 + --backend gpu passes "none" GGUF.
+        tok_json = tok_dir / "tokenizer.json"
+        json_args = ["hex2", "serve", str(tok_json), "--hex2", str(direct_hex2), "--backend", "gpu"]
+        with (
+            patch.object(sys, "argv", json_args),
+            patch.object(cli, "compile_model", side_effect=AssertionError("must not compile .json")),
+            patch.object(cli, "Hex2Server") as server,
+            patch.object(sys, "stderr"),
+        ):
+            cli.main()
+            engine = server.call_args.args[1]
+            self.assertEqual(engine.ready["backend"], "gpu")
+            self.assertEqual(engine.ready["hex2"], str(direct_hex2))
+            self.assertEqual(engine.ready["gguf"], "none")
+
+        # 5. HEX2_BACKEND=gpu env var allows direct .hex2 without explicit --backend flag.
+        with patch.dict(os.environ, HEX2_BACKEND="gpu"):
+            self.assertEqual(cli._resolve_model(direct_hex2, None, None), (direct_hex2, "none"))
+
+        # 6. Validation guards for direct .hex2 / dir / .json / missing --hex2.
+        with self.assertRaisesRegex(ValueError, "--backend gpu"):
+            cli._resolve_model(direct_hex2, None, None)
+        with self.assertRaisesRegex(ValueError, "--backend gpu"):
+            cli._resolve_model(tok_json, direct_hex2, None)
+        with self.assertRaisesRegex(ValueError, "--hex2"):
+            cli._resolve_model(tok_dir, None, "gpu")
+        with self.assertRaisesRegex(ValueError, "--hex2"):
+            cli._resolve_model(tok_json, None, "gpu")
+        with self.assertRaises(FileNotFoundError):
+            cli._resolve_model(tok_dir, self.root / "missing.hex2", "gpu")
+
+    def test_asr_command(self):
+        wav = self.root / "sample.wav"
+        wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        compiled = self.root / "compiled_asr.hex2"
+        compiled.write_bytes(b"mock-asr-hex2")
+
+        # 1. GGUF input compiles when --hex2 is omitted, enforces NPU even if HEX2_BACKEND=gpu, and passes --lang ar.
+        with (
+            patch.dict(os.environ, HEX2_BACKEND="gpu"),
+            patch.object(sys, "argv", ["hex2", "asr", str(self.gguf), str(wav), "--lang", "ar"]),
+            patch.object(cli, "compile_model", return_value=compiled) as build,
+        ):
+            cli.main()
+            build.assert_called_once_with(self.gguf)
+        self.assertEqual(
+            self.requests()[-1],
+            {
+                "cmd": "asr",
+                "argv": [str(compiled), str(self.gguf), "--backend", "npu", "--asr", str(wav), "--lang", "ar"],
+                "env_backend": None,
+            },
+        )
+
+        # 2. Precompiled .hex2 input skips compile_model and discovers adjacent .gguf.
+        with (
+            patch.object(sys, "argv", ["hex2", "asr", str(self.hex2), str(wav), "--lang", "en"]),
+            patch.object(cli, "compile_model", side_effect=AssertionError("must not compile .hex2")),
+        ):
+            cli.main()
+        self.assertEqual(
+            self.requests()[-1],
+            {
+                "cmd": "asr",
+                "argv": [str(self.hex2), str(self.gguf), "--backend", "npu", "--asr", str(wav), "--lang", "en"],
+                "env_backend": None,
+            },
+        )
+
+        # 3. Standalone .hex2 + explicit --gguf + optional --ctx / --max-tokens works cleanly.
+        solo_hex2 = self.root / "solo_asr.hex2"
+        solo_hex2.write_bytes(b"mock-asr")
+        res = subprocess.run(
+            [
+                sys.executable,
+                cli.__file__,
+                "asr",
+                str(solo_hex2),
+                str(wav),
+                "--gguf",
+                str(self.gguf),
+                "--lang",
+                "ar",
+                "--ctx",
+                "512",
+                "--max-tokens",
+                "128",
+            ],
+            env=dict(os.environ, HEX2_BACKEND="gpu"),
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertIn("Transcript: mock transcription", res.stdout)
+        self.assertEqual(
+            self.requests()[-1],
+            {
+                "cmd": "asr",
+                "argv": [
+                    str(solo_hex2),
+                    str(self.gguf),
+                    "--backend",
+                    "npu",
+                    "--asr",
+                    str(wav),
+                    "--lang",
+                    "ar",
+                    "--ctx",
+                    "512",
+                    "--max-tokens",
+                    "128",
+                ],
+                "env_backend": None,
+            },
+        )
+
+        # 4. Standalone .hex2 without companion GGUF raises ValueError instead of crashing in hex2_main.
+        with self.assertRaisesRegex(ValueError, "companion .gguf"):
+            cli.run_asr(solo_hex2, wav, lang="ar")
+
+        # 5. Missing audio file fails fast BEFORE calling compile_model.
+        with (
+            patch.object(cli, "compile_model", side_effect=AssertionError("must not compile on missing audio")),
+            self.assertRaises(FileNotFoundError),
+        ):
+            cli.run_asr(self.gguf, self.root / "missing.wav", lang="en")
 
 
 def _write_gguf(path: Path, kvs: list[bytes], tensors: list[tuple[str, tuple[int, ...], int, bytes]], align: int = 32):

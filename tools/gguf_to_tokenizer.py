@@ -13,8 +13,19 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer, decoders
+
+
+class _GenerationExtension(Extension):
+    """No-op Jinja2 extension for Hugging Face {% generation %}...{% endgeneration %} blocks."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
 class _Strings(Sequence):
@@ -108,7 +119,7 @@ def cache_stem(path):
         first = f.read(65536)
         f.seek(max(0, stat.st_size - 65536))
         digest = hashlib.sha256(first + f.read(65536)).hexdigest()
-    key = f"{stat.st_size}:{stat.st_mtime_ns}:{digest}:3"
+    key = f"{stat.st_size}:{stat.st_mtime_ns}:{digest}:4"
     return path.stem + "-" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
@@ -137,7 +148,7 @@ _TEKKEN = (
 )
 _LLAMA_PRE = {"llama-bpe", "llama3", "llama-v3"}
 _TEKKEN_PRE = {"tekken", "tekken-num3", "pixtral"}
-_STOP = ("<|eot_id|>", "<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<end_of_turn>")
+_STOP = ("<|eot_id|>", "<|im_end|>", "<|eot|>", "<|endoftext|>", "<|end_of_text|>", "<end_of_turn>")
 
 
 def _byte_bpe(meta, vocab):
@@ -272,28 +283,72 @@ def _load(path, mtime_ns):
     return tok.compile() if hasattr(tok, "compile") else tok
 
 
-def _sidecar(kv, meta, config, tok):
-    template = config.get("chat_template") or kv.get("tokenizer.chat_template")
+def _probe_special_affixes(tok):
+    """Return (prefix_ids, suffix_ids) added by tokenizer post-processor, or (empty_ids, None) fallback."""
+    plain = tok.encode("a", add_special_tokens=False).ids
+    full = tok.encode("a", add_special_tokens=True).ids
+    if plain:
+        for i in range(len(full) - len(plain) + 1):
+            if full[i : i + len(plain)] == plain:
+                return full[:i], full[i + len(plain) :]
+    return tok.encode("", add_special_tokens=True).ids, None
+
+
+def _sidecar(kv, meta, config, tok, template_text=None):
+    template = config.get("chat_template") or template_text or kv.get("tokenizer.chat_template")
     if isinstance(template, list):
         template = {t["name"]: t["template"] for t in template}
     if isinstance(template, dict):
         template = template.get("default")
     bos = meta.get("model") in ("llama", "gemma") or meta.get("pre") in _LLAMA_PRE | _TEKKEN_PRE
     result = {"chat_template": template, "architecture": kv.get("general.architecture")}
+    affixes = None
+    extra_stops = []
     for name in ("bos", "eos", "eot"):
         key = name + "_token"
         token = config.get(key)
-        if isinstance(token, dict):
-            token = token["content"]
+        if isinstance(token, list):
+            items = [
+                s
+                for item in token
+                if isinstance((s := item.get("content") if isinstance(item, dict) else item), str) and s
+            ]
+            if name != "bos":
+                extra_stops.extend(items)
+            token = items[0] if items else None
+        elif isinstance(token, dict):
+            token = token.get("content")
         idx = tok.token_to_id(token) if token else config.get(key + "_id", meta.get(key + "_id"))
         if idx is None and name == "eot":
-            idx = next((i for s in _STOP[:2] if (i := tok.token_to_id(s)) is not None), None)
+            idx = next((i for s in _STOP[:3] if (i := tok.token_to_id(s)) is not None), None)
         result[key + "_id"] = idx
         result[key] = (tok.id_to_token(idx) or "") if idx is not None else ""
         flag = "add_" + key
         if name != "eot":
-            result[flag] = config.get(flag, meta.get(flag, name == "bos" and bos))
-    ids = [result["eos_token_id"], result["eot_token_id"], *(tok.token_to_id(s) for s in _STOP)]
+            val = config.get(flag)
+            if val is None:
+                val = meta.get(flag)
+            if val is None:
+                if meta:
+                    val = name == "bos" and bos
+                else:
+                    if affixes is None:
+                        affixes = _probe_special_affixes(tok)
+                    prefix, suffix = affixes
+                    if name == "bos":
+                        val = idx is not None and prefix[:1] == [idx]
+                    elif suffix is not None:
+                        val = idx is not None and suffix[-1:] == [idx]
+                    else:
+                        rest = prefix[int(result["add_bos_token"]) :]
+                        val = idx is not None and rest[-1:] == [idx]
+            result[flag] = bool(val)
+    ids = [
+        result["eos_token_id"],
+        result["eot_token_id"],
+        *(tok.token_to_id(s) for s in extra_stops if isinstance(s, str)),
+        *(tok.token_to_id(s) for s in _STOP),
+    ]
     result["stop_ids"] = list(dict.fromkeys(i for i in ids if i is not None))
     return result
 
@@ -302,34 +357,75 @@ def _raise(message):
     raise ValueError(message)
 
 
+def _resolve_tokenizer_path(path):
+    p = Path(path)
+    return p / "tokenizer.json" if p.is_dir() else p
+
+
 class EdgeTokenizer:
-    def __init__(self, gguf, tokenizer=None, cache=None):
-        path = Path(gguf)
-        adjacent = (
-            path.with_suffix(".tokenizer.json"),
-            path.with_suffix(".json"),
-            path.with_name("tokenizer.json"),
-        )
-        source = Path(tokenizer) if tokenizer else next((p for p in adjacent if p.is_file()), None)
-        config = (source or path).with_name("tokenizer_config.json")
-        directory = Path(cache or cache_dir()) / cache_stem(path)
-        self.path = source or directory / "tokenizer.json"
-        sidecar = directory / "meta.json"
-        if source or config.is_file():
-            key = [cache_stem(p) for p in (source, config) if p and p.is_file()]
-            sidecar = directory / ("meta-" + hashlib.sha256(str(key).encode()).hexdigest()[:12] + ".json")
-        if not sidecar.is_file() or not self.path.is_file():
-            kv = read_gguf_metadata(path)
-            meta = {k.removeprefix("tokenizer.ggml."): v for k, v in kv.items() if k.startswith("tokenizer.ggml.")}
-            if not source and not self.path.is_file():
-                with atomic_output(self.path) as tmp:
-                    tmp.write_text(json.dumps(_synthesize(meta), ensure_ascii=False, separators=(",", ":")))
-            cfg = json.loads(config.read_text()) if config.is_file() else {}
-            self.meta = _sidecar(kv, meta, cfg, self.tokenizer)
-            with atomic_output(sidecar) as tmp:
-                tmp.write_text(json.dumps(self.meta, ensure_ascii=False))
+    def __init__(self, model_path, tokenizer=None, cache=None):
+        path = Path(model_path)
+        is_direct = path.is_dir() or path.suffix.lower() in (".hex2", ".json")
+        if tokenizer is not None:
+            source = _resolve_tokenizer_path(tokenizer)
+            if not source.is_file():
+                raise FileNotFoundError(f"Tokenizer file not found: {source}")
+        elif path.is_dir():
+            source = path / "tokenizer.json"
+        elif path.suffix.lower() == ".json":
+            source = path
         else:
-            self.meta = json.loads(sidecar.read_text())
+            adjacent = (
+                path.with_suffix(".tokenizer.json"),
+                path.with_suffix(".json"),
+                path.with_name("tokenizer.json"),
+            )
+            source = next((p for p in adjacent if p.is_file()), None)
+
+        if is_direct:
+            if source is None:
+                raise ValueError(f"Tokenizer required for {path}; supply --tokenizer <dir_or_tokenizer.json>")
+            if not source.is_file():
+                raise FileNotFoundError(f"Tokenizer file not found: {source}")
+            config = source.with_name("tokenizer_config.json")
+            template_file = source.with_name("chat_template.jinja")
+            directory = Path(cache or cache_dir()) / cache_stem(source)
+            self.path = source
+            key = [cache_stem(p) for p in (source, config, template_file) if p.is_file()]
+            sidecar = directory / ("meta-" + hashlib.sha256(str(key).encode()).hexdigest()[:12] + ".json")
+            if not sidecar.is_file():
+                cfg = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+                tpl = template_file.read_text(encoding="utf-8") if template_file.is_file() else None
+                self.meta = _sidecar({}, {}, cfg, self.tokenizer, template_text=tpl)
+                with atomic_output(sidecar) as tmp:
+                    tmp.write_text(json.dumps(self.meta, ensure_ascii=False), encoding="utf-8")
+            else:
+                self.meta = json.loads(sidecar.read_text(encoding="utf-8"))
+        else:
+            config = (source or path).with_name("tokenizer_config.json")
+            template_file = (source or path).with_name("chat_template.jinja")
+            directory = Path(cache or cache_dir()) / cache_stem(path)
+            self.path = source or directory / "tokenizer.json"
+            sidecar = directory / "meta.json"
+            if source or config.is_file() or template_file.is_file():
+                key = [cache_stem(p) for p in (source, config, template_file) if p and p.is_file()]
+                sidecar = directory / ("meta-" + hashlib.sha256(str(key).encode()).hexdigest()[:12] + ".json")
+            if not sidecar.is_file() or not self.path.is_file():
+                kv = read_gguf_metadata(path)
+                meta = {k.removeprefix("tokenizer.ggml."): v for k, v in kv.items() if k.startswith("tokenizer.ggml.")}
+                if not source and not self.path.is_file():
+                    with atomic_output(self.path) as tmp:
+                        tmp.write_text(
+                            json.dumps(_synthesize(meta), ensure_ascii=False, separators=(",", ":")),
+                            encoding="utf-8",
+                        )
+                cfg = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+                tpl = template_file.read_text(encoding="utf-8") if template_file.is_file() else None
+                self.meta = _sidecar(kv, meta, cfg, self.tokenizer, template_text=tpl)
+                with atomic_output(sidecar) as tmp:
+                    tmp.write_text(json.dumps(self.meta, ensure_ascii=False), encoding="utf-8")
+            else:
+                self.meta = json.loads(sidecar.read_text(encoding="utf-8"))
         self.bos_id = self.meta["bos_token_id"]
         self.eos_id = self.meta["eos_token_id"]
         self.eot_id = self.meta["eot_token_id"]
@@ -355,22 +451,26 @@ class EdgeTokenizer:
     @cached_property
     def _template(self):
         env = ImmutableSandboxedEnvironment(
-            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+            trim_blocks=True,
+            lstrip_blocks=True,
+            extensions=["jinja2.ext.loopcontrols", _GenerationExtension],
         )
         env.filters["tojson"] = lambda value, **kw: json.dumps(value, **{"ensure_ascii": False, **kw})
         env.globals.update(raise_exception=_raise, strftime_now=lambda fmt: datetime.now().strftime(fmt))
         return env.from_string(self.meta["chat_template"])
 
-    def apply_chat_template(self, messages, add_generation_prompt=True):
+    def apply_chat_template(self, messages, add_generation_prompt=True, **kwargs):
         if not self.meta["chat_template"]:
             text = "".join(f"{m['role']}: {m['content']}\n" for m in messages)
             return text + ("assistant: " if add_generation_prompt else "")
-        return self._template.render(
-            messages=messages,
-            add_generation_prompt=add_generation_prompt,
-            bos_token=self.meta["bos_token"],
-            eos_token=self.meta["eos_token"],
-        )
+        context = {
+            "messages": messages,
+            "add_generation_prompt": add_generation_prompt,
+            "bos_token": self.meta["bos_token"],
+            "eos_token": self.meta["eos_token"],
+        }
+        context.update(kwargs)
+        return self._template.render(**context)
 
 
 class StreamDecoder:
@@ -406,7 +506,7 @@ class StreamDecoder:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("gguf")
-    parser.add_argument("--tokenizer")
+    parser.add_argument("model", help="Path to a .gguf, .hex2, tokenizer.json, or Hugging Face model directory")
+    parser.add_argument("--tokenizer", help="Optional tokenizer.json or directory containing tokenizer.json")
     args = parser.parse_args()
-    print(EdgeTokenizer(args.gguf, args.tokenizer).path)
+    print(EdgeTokenizer(args.model, args.tokenizer).path)
