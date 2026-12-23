@@ -14,11 +14,77 @@ pub fn hexengine_abi_version() -> u32 {
     HEXENGINE_CAPI_VERSION
 }
 
+// Pure GGUF preflight validator (testable directly in VM on synthetic invalid GGUF bytes!).
+// Rejects unsupported archs, non-linear RoPE scaling, unsupported quant types, unaligned dims/tensors!
+pub fn preflight_validate_gguf_bytes(gbytes: [u8], ctx_len: u32) -> Result<(u32, u32, u64), i32> {
+    let info = gguf.inspect(gbytes, gbytes.len())
+    if !info.is_ok() { return .Err(-22i32) }
+    let arch = gguf.get_str(gbytes, "general.architecture") ?? ""
+    if !is_supported_model_arch(arch) { return .Err(-22i32) }
+    if gguf.get_str(gbytes, "${arch}.rope.scaling.type") is .Some(st) {
+        if st != "" && st != "none" && st != "linear" { return .Err(-22i32) }
+    }
+    let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
+    let dim = gguf.get_u32(gbytes, "${arch}.embedding_length") ?? 0u32
+    let ffn_dim = gguf.get_u32(gbytes, "${arch}.feed_forward_length") ?? 0u32
+    let n_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count") ?? 0u32
+    let n_kv_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count_kv") ?? n_heads
+    let head_dim = gguf.get_u32(gbytes, "${arch}.attention.key_length") ?? (if n_heads > 0u32 { dim / n_heads } else { 0u32 })
+    if n_layers == 0u32 || dim == 0u32 || ffn_dim == 0u32 || n_heads == 0u32 || head_dim == 0u32 { return .Err(-22i32) }
+    if dim % 128u32 != 0u32 || ffn_dim % 32u32 != 0u32 { return .Err(-22i32) }
+
+    let .Some(ti_emb) = gguf.find_tensor(gbytes, info, "token_embd.weight") else { return .Err(-22i32) }
+    if !is_supported_dequant_wtype(ti_emb.elem_type) { return .Err(-22i32) }
+    let vocab_size = ti_emb.dims[1].to_u32()
+    if vocab_size == 0u32 { return .Err(-22i32) }
+    if gguf.find_tensor(gbytes, info, "output.weight") is .Some(ti_out) {
+        if !is_supported_dequant_wtype(ti_out.elem_type) { return .Err(-22i32) }
+    }
+
+    let tiles_est: u64 = 0u64
+    let matmul_count: u64 = 0u64
+    let tit = gguf.TensorIter.new(info)
+    while true {
+        let .Some(ti) = tit.next(gbytes) else { break }
+        if ti.name.to_str(gbytes) is .Some(nm) {
+            if nm.starts_with("blk.") && nm.ends_with(".weight") && ti.n_dims == 2u32 {
+                let .Some(tf) = tile_fmt_from_ggml(ti.elem_type) else { return .Err(-22i32) }
+                let (_, sbk, sbb, _, _) = tile_fmt_spec(tf)
+                let k_u = ti.dims[0]
+                let n_u = ti.dims[1]
+                if k_u == 0u64 || k_u % sbk != 0u64 || k_u % 64u64 != 0u64 || n_u == 0u64 || n_u % HEX2_TILE_ROWS.to_u64() != 0u64 {
+                    return .Err(-22i32)
+                }
+                let tb = (k_u / sbk) * sbb
+                tiles_est += (n_u / HEX2_TILE_ROWS.to_u64()) * tb
+                matmul_count += 1u64
+            }
+        }
+    }
+    if matmul_count != n_layers.to_u64() * 7u64 { return .Err(-22i32) }
+
+    let sram_est = (n_layers.to_u64() * 4u64 + 4u64) * (((dim.to_u64() * 4u64 + 127u64) / 128u64) * 128u64)
+    let vocab_est = vocab_size.to_u64() * dim.to_u64() * 3u64
+    let spec = ModelSpec {
+        n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
+        n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
+        sram_bytes: sram_est, tiles_bytes: tiles_est, vocab_bytes: vocab_est,
+    }
+    let fit = preflight_estimate(snapdragon_x2_elite_caps(), spec, ctx_len, 8u32)
+    match fit {
+        ModelFit.PureNpu { dsp_bytes, .. } => .Ok((1u32, 0u32, dsp_bytes / 1048576u64))
+        ModelFit.CoStream { cpu_r, dsp_bytes, .. } => .Ok((2u32, cpu_r, dsp_bytes / 1048576u64))
+        ModelFit.HybridGpu { dsp_bytes, .. } => .Ok((3u32, 0u32, dsp_bytes / 1048576u64))
+        ModelFit.Unsafe { .. } => .Ok((4u32, 0u32, 0u64))
+    }
+}
+
 // Pure preflight check directly from a `.gguf` file path!
 // Writes:
 //   out_fit_kind[0]: 1 = PureNpu, 2 = CoStream, 3 = HybridGpu, 4 = Unsafe
 //   out_cpu_r[0]:    recommended CPU FFN neurons (0 for PureNpu)
 //   out_dsp_mib[0]:  estimated CDSP weight footprint in MiB
+// Returns 0 on success, negative errno on invalid/unsupported GGUF!
 @export("hexengine_preflight_gguf")
 pub fn hexengine_preflight_gguf(
     path_utf8: [u8],
@@ -35,76 +101,38 @@ pub fn hexengine_preflight_gguf(
         provide { ArmOryonIsa } {
             let gmap = try { std.os.mmap_ro(path)? } catch { std.os.Errno { code } => return if code > 0i32 { 0i32 - code } else { -2i32 } }
             let gbytes = gmap.view_of()
-            let info = gguf.inspect(gbytes, gbytes.len())
-            if !info.is_ok() {
-                let _ = close_readmap_checked(move gmap)
-                return -22i32
-            }
-            let arch = gguf.get_str(gbytes, "general.architecture") ?? "llama"
-            let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
-            let dim = gguf.get_u32(gbytes, "${arch}.embedding_length") ?? 0u32
-            let ffn_dim = gguf.get_u32(gbytes, "${arch}.feed_forward_length") ?? 0u32
-            let n_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count") ?? 0u32
-            let n_kv_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count_kv") ?? n_heads
-            let head_dim = gguf.get_u32(gbytes, "${arch}.attention.key_length") ?? (if n_heads > 0u32 { dim / n_heads } else { 0u32 })
-            let vocab_size = match gguf.find_tensor(gbytes, info, "token_embd.weight") {
-                .Some(ti) => ti.dims[1].to_u32()
-                .None => 0u32
-            }
-
-            let tiles_est: u64 = 0u64
-            let tit = gguf.TensorIter.new(info)
-            while true {
-                let .Some(ti) = tit.next(gbytes) else { break }
-                if ti.name.to_str(gbytes) is .Some(nm) {
-                    if nm.starts_with("blk.") && nm.ends_with(".weight") && ti.n_dims == 2u32 {
-                        if tile_fmt_from_ggml(ti.elem_type) is .Some(tf) {
-                            let (_, sbk, sbb, _, _) = tile_fmt_spec(tf)
-                            let tb = (ti.dims[0] / sbk) * sbb
-                            tiles_est += (ti.dims[1] / HEX2_TILE_ROWS.to_u64()) * tb
-                        }
-                    }
-                }
-            }
+            let res = preflight_validate_gguf_bytes(gbytes, ctx_len)
             let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
             let _ = close_readmap_checked(move gmap)
-
-            let sram_est = (n_layers.to_u64() * 4u64 + 4u64) * (((dim.to_u64() * 4u64 + 127u64) / 128u64) * 128u64)
-            let vocab_est = vocab_size.to_u64() * dim.to_u64() * 3u64
-            let spec = ModelSpec {
-                n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
-                n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
-                sram_bytes: sram_est, tiles_bytes: tiles_est, vocab_bytes: vocab_est,
+            match res {
+                .Ok((fk, cr, mib)) => {
+                    out_fit_kind[0] = fk
+                    out_cpu_r[0] = cr
+                    out_dsp_mib[0] = mib
+                    0i32
+                }
+                .Err(rc) => rc
             }
-            let fit = preflight_estimate(snapdragon_x2_elite_caps(), spec, ctx_len, 8u32)
-            match fit {
-                ModelFit.PureNpu { dsp_bytes, .. } => {
-                    out_fit_kind[0] = 1u32
-                    out_cpu_r[0] = 0u32
-                    out_dsp_mib[0] = dsp_bytes / 1048576u64
-                }
-                ModelFit.CoStream { cpu_r, dsp_bytes, .. } => {
-                    out_fit_kind[0] = 2u32
-                    out_cpu_r[0] = cpu_r
-                    out_dsp_mib[0] = dsp_bytes / 1048576u64
-                }
-                ModelFit.HybridGpu { dsp_bytes, .. } => {
-                    out_fit_kind[0] = 3u32
-                    out_cpu_r[0] = 0u32
-                    out_dsp_mib[0] = dsp_bytes / 1048576u64
-                }
-                ModelFit.Unsafe { .. } => {
-                    out_fit_kind[0] = 4u32
-                    out_cpu_r[0] = 0u32
-                    out_dsp_mib[0] = 0u64
-                }
-            }
-            0i32
         }
     }
 }
 
+// Safe C-ABI UTF-8 output buffer copy: NEVER truncates mid-codepoint; returns bytes written or -34 (-ERANGE) if truncated!
+pub fn capi_write_utf8_buf(text: str, mut out_utf8: [u8]) -> i32 {
+    let raw = std.bytes.of_str(text)
+    if raw.len() <= out_utf8.len() {
+        let i: u64 = 0u64
+        while i < raw.len() { out_utf8[i] = raw[i]; i += 1u64 }
+        return raw.len().to_i32()
+    }
+    let n = utf8_truncate_char_boundary(raw, out_utf8.len())
+    let i: u64 = 0u64
+    while i < n { out_utf8[i] = raw[i]; i += 1u64 }
+    -34i32 // -ERANGE: output truncated at a clean UTF-8 char boundary!
+}
+
 // Tokenize UTF-8 text directly using a GGUF model's embedded BPE vocabulary & merges!
+// Returns token count written on success, or -34 (-ERANGE) if `out_ids` is too small (never over-reports written count!).
 @export("hexengine_tokenize_gguf")
 pub fn hexengine_tokenize_gguf(
     path_utf8: [u8],
@@ -121,15 +149,16 @@ pub fn hexengine_tokenize_gguf(
                 .Err(_) => return -5i32
             }
             let ids = tokenizer_encode(tok, text, add_bos != 0u32)
-            let n = if ids.len() < out_ids.len() { ids.len() } else { out_ids.len() }
+            if ids.len() > out_ids.len() { return -34i32 } // -ERANGE: caller buffer too small!
             let i: u64 = 0u64
-            while i < n { out_ids[i] = ids[i]; i += 1u64 }
+            while i < ids.len() { out_ids[i] = ids[i]; i += 1u64 }
             ids.len().to_i32()
         }
     }
 }
 
 // Detokenize token IDs back to UTF-8 text using a GGUF model's embedded BPE vocabulary!
+// Returns byte count written on success, or -34 (-ERANGE) if truncated at a valid UTF-8 boundary.
 @export("hexengine_detokenize_gguf")
 pub fn hexengine_detokenize_gguf(
     path_utf8: [u8],
@@ -144,11 +173,7 @@ pub fn hexengine_detokenize_gguf(
                 .Err(_) => return -5i32
             }
             let text = tokenizer_decode(tok, ids, true)
-            let raw = std.bytes.of_str(text)
-            let n = if raw.len() < out_utf8.len() { raw.len() } else { out_utf8.len() }
-            let i: u64 = 0u64
-            while i < n { out_utf8[i] = raw[i]; i += 1u64 }
-            n.to_i32()
+            capi_write_utf8_buf(text, mut out_utf8)
         }
     }
 }
@@ -163,6 +188,8 @@ pub fn hexengine_grammar_check_json(
 }
 
 // End-to-end live Hexagon v81 text generation directly from `.gguf`!
+// Uses process-wide atomic `ProcessCdspGuard` (returns -16 / -EBUSY on concurrent callers),
+// stops on EOS/EOT tokens, clamps max_tokens cleanly to [1..256], and never truncates mid-UTF-8!
 @export("hexengine_generate_gguf")
 pub fn hexengine_generate_gguf(
     path_utf8: [u8],
@@ -171,30 +198,38 @@ pub fn hexengine_generate_gguf(
     req_cpu_r: u32,
     mut out_utf8: [u8],
 ) -> i32 {
+    if max_tokens == 0u32 { return -22i32 }
     let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
     let prompt_str = try { std.text.from_utf8_slice(prompt_utf8)? } catch { std.Malformed { .. } => return -22i32 }
-    let n_gen = if max_tokens > 0u32 && max_tokens <= 256u32 { max_tokens } else { 16u32 }
+    let n_gen = if max_tokens > 256u32 { 256u32 } else { max_tokens }
 
     provide { std.os.Libc } {
         provide { FastrpcShim } {
             provide { ArmOryonIsa } {
                 provide { std.tasks.PoolTasks } {
+                    // Process-wide atomic CDSP lock: prevents 2 concurrent C threads opening 2 CDSP sessions!
+                    let guard = match try { process_cdsp_acquire()? } {
+                        .Ok(g) => g
+                        .Err(_) => return -16i32 // -EBUSY
+                    }
+
                     let tok = match try { tokenizer_load_gguf(path)? } {
                         .Ok(t) => t
-                        .Err(_) => return -5i32
+                        .Err(_) => {
+                            process_cdsp_release(move guard)
+                            return -5i32
+                        }
                     }
                     let prompt_ids = tokenizer_encode(tok, prompt_str, tok.add_bos)
-                    if prompt_ids.len() == 0u64 { return -22i32 }
-
-                    let slot = cdsp_slot_new()
-                    let permit = match try { cdsp_slot_acquire(slot)? } {
-                        .Ok(p) => p
-                        .Err(_) => return -16i32
+                    if prompt_ids.len() == 0u64 {
+                        process_cdsp_release(move guard)
+                        return -22i32
                     }
+
                     let compiled = match try { compile_gguf_to_npu(path, snapdragon_x2_elite_profile(), 1024u32, req_cpu_r)? } {
                         .Ok(c) => c
                         .Err(_) => {
-                            cdsp_slot_release(slot, move permit)
+                            process_cdsp_release(move guard)
                             return -6i32
                         }
                     }
@@ -207,6 +242,7 @@ pub fn hexengine_generate_gguf(
                     let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
                     let cs_src = std.tasks.CancelSource.new()
                     let ctok = cs_src.token()
+                    let stop_ids = tok.stop_ids.view_of()
 
                     let gen_res: Result<Vec<u32>, NpuError> = if cpu_r > 0u32 {
                         let cs_load = try { costream_load_gguf_mmap(path, assets_s_nl(assets_s), dim, assets_s_ffn(assets_s), cpu_r.to_u64())? }
@@ -235,7 +271,7 @@ pub fn hexengine_generate_gguf(
                                             Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
                                             NoopTelemetry,
                                         } {
-                                            try { generate_stream(prompt_ids, dim, n_gen, ctok)? } catch {
+                                            try { generate_stream_with_stops(prompt_ids, dim, n_gen, stop_ids, ctok)? } catch {
                                                 NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
                                                 NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
                                                 NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
@@ -273,7 +309,7 @@ pub fn hexengine_generate_gguf(
                                 Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
                                 NoopTelemetry,
                             } {
-                                try { generate_stream(prompt_ids, dim, n_gen, ctok)? } catch {
+                                try { generate_stream_with_stops(prompt_ids, dim, n_gen, stop_ids, ctok)? } catch {
                                     NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
                                     NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
                                     NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
@@ -295,16 +331,12 @@ pub fn hexengine_generate_gguf(
                     std.tasks.CancelSource.close(move cs_src)
                     std.sync.Shared.release_mutex(move samp_s)
                     drop_lm_assets_shared(move assets_s)
-                    cdsp_slot_release(slot, move permit)
+                    process_cdsp_release(move guard)
 
                     match gen_res {
                         .Ok(toks) => {
                             let text = tokenizer_decode(tok, toks, true)
-                            let raw = std.bytes.of_str(text)
-                            let n = if raw.len() < out_utf8.len() { raw.len() } else { out_utf8.len() }
-                            let i: u64 = 0u64
-                            while i < n { out_utf8[i] = raw[i]; i += 1u64 }
-                            n.to_i32()
+                            capi_write_utf8_buf(text, mut out_utf8)
                         }
                         .Err(_) => -7i32
                     }

@@ -43,7 +43,7 @@ pub struct BpeTokenizer {
 
 // --- GPT-2 Byte <-> Unicode Bijection (Exact RFC / llama.cpp / tiktoken Table) ---
 
-priv fn build_gpt2_byte_tables() -> (Vec<u32>, Vec<i16>) {
+pub fn build_gpt2_byte_tables() -> (Vec<u32>, Vec<i16>) {
     let b2c: Vec<u32> = Vec.with_capacity(256u64)
     let c2b: Vec<i16> = Vec.with_capacity(384u64)
     let i: u64 = 0u64
@@ -91,18 +91,145 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
-    match try { b.to_str()? } {
+// Real RFC 3629 UTF-8 lossy decoder: copies valid 1/2/3/4-byte sequences and replaces invalid bytes with U+FFFD!
+priv fn utf8_seq_len(b0: u8) -> u64 {
+    if b0 < 0x80u8 { return 1u64 }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 { return 2u64 }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 { return 3u64 }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 { return 4u64 }
+    0u64
+}
+
+priv fn utf8_valid_cont_prefix(raw: [u8], pos: u64, seq_len: u64, avail: u64) -> bool {
+    let b0 = raw[pos]
+    if avail >= 2u64 {
+        let b1 = raw[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 { return false }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return false } // overlong 3-byte
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false } // UTF-16 surrogate
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return false } // overlong 4-byte
+        if b0 == 0xF4u8 && b1 >= 0x90u8 { return false } // > U+10FFFF
+    }
+    if avail >= 3u64 && seq_len >= 3u64 {
+        if (raw[pos + 2u64] & 0xC0u8) != 0x80u8 { return false }
+    }
+    if avail >= 4u64 && seq_len >= 4u64 {
+        if (raw[pos + 3u64] & 0xC0u8) != 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+pub fn slice_to_str_lossy(raw: [u8]) -> str {
+    if try { std.text.from_utf8_slice(raw)? } is .Ok(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let seq = utf8_seq_len(raw[i])
+        if seq == 1u64 {
+            out.push_byte(raw[i])
+            i += 1u64
+        } else if seq >= 2u64 && n - i >= seq && utf8_valid_cont_prefix(raw, i, seq, seq) {
+            let j: u64 = 0u64
+            while j < seq { out.push_byte(raw[i + j]); j += 1u64 }
+            i += seq
+        } else {
+            push_fffd(mut out)
+            i += 1u64
+        }
+    }
+    match try { out.to_str()? } {
         .Ok(s) => s
         .Err(_) => ""
     }
 }
 
-priv fn slice_to_str_lossy(b: [u8]) -> str {
-    match try { std.text.from_utf8_slice(b)? } {
+pub fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    if try { b.to_str()? } is .Ok(s) {
+        return s
+    }
+    let v = std.bytes.Bytes.into_vec(b.clone())
+    slice_to_str_lossy(v)
+}
+
+// Incremental streaming UTF-8 decoder: buffers incomplete trailing multi-byte UTF-8 sequences
+// across BPE token boundaries (Arabic, CJK, emoji!) and emits complete UTF-8 strings immediately!
+pub fn utf8_stream_push_bytes(mut pending: Vec<u8>, chunk: [u8]) -> str {
+    let ci: u64 = 0u64
+    while ci < chunk.len() { pending.push(chunk[ci]); ci += 1u64 }
+    let n = pending.len()
+    let out = std.bytes.Bytes.with_capacity(n + 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let seq = utf8_seq_len(pending[i])
+        if seq == 1u64 {
+            out.push_byte(pending[i])
+            i += 1u64
+        } else if seq >= 2u64 {
+            let rem = n - i
+            if rem < seq {
+                if utf8_valid_cont_prefix(pending, i, seq, rem) {
+                    // Valid incomplete multi-byte prefix at end of chunk: hold for next token!
+                    break
+                } else {
+                    push_fffd(mut out)
+                    i += 1u64
+                }
+            } else if utf8_valid_cont_prefix(pending, i, seq, seq) {
+                let j: u64 = 0u64
+                while j < seq { out.push_byte(pending[i + j]); j += 1u64 }
+                i += seq
+            } else {
+                push_fffd(mut out)
+                i += 1u64
+            }
+        } else {
+            push_fffd(mut out)
+            i += 1u64
+        }
+    }
+    // Keep only trailing incomplete bytes in `pending`
+    if i > 0u64 {
+        let tail_len = n - i
+        let k: u64 = 0u64
+        while k < tail_len {
+            pending[k] = pending[i + k]
+            k += 1u64
+        }
+        while pending.len() > tail_len {
+            if try { pending.pop()? } is .Err(_) { break }
+        }
+    }
+    match try { out.to_str()? } {
         .Ok(s) => s
         .Err(_) => ""
     }
+}
+
+// Flush any trailing incomplete UTF-8 sequence at EOF as U+FFFD!
+pub fn utf8_stream_flush(mut pending: Vec<u8>) -> str {
+    if pending.len() == 0u64 { return "" }
+    let s = slice_to_str_lossy(pending)
+    pending.clear()
+    s
+}
+
+// Truncate valid UTF-8 byte slice to `<= max_len` bytes WITHOUT ever splitting a multi-byte codepoint!
+pub fn utf8_truncate_char_boundary(raw: [u8], max_len: u64) -> u64 {
+    if raw.len() <= max_len { return raw.len() }
+    let n = max_len
+    while n > 0u64 && (raw[n] & 0xC0u8) == 0x80u8 {
+        n -= 1u64
+    }
+    n
 }
 
 priv fn byte_to_bpe_str(b2c: [u32], b: u8) -> str {
@@ -458,16 +585,24 @@ priv fn match_special_at(tok: BpeTokenizer, raw: [u8], pos: u64) -> Option<(u32,
     if best_len > 0u64 { .Some((best_id, best_len)) } else { .None }
 }
 
-pub fn tokenizer_encode(tok: BpeTokenizer, text: str, add_bos: bool) -> Vec<u32> {
+priv fn tokenizer_encode_opts(tok: BpeTokenizer, text: str, add_bos: bool, allow_special: bool) -> Vec<u32> {
     let out: Vec<u32> = Vec.new()
     let raw = std.bytes.of_str(text)
     if add_bos && tok.bos_id > 0u32 {
-        // Avoid double BOS if text already begins with BOS special token
-        let already_bos = match match_special_at(tok, raw, 0u64) {
-            .Some((sid, _)) => sid == tok.bos_id
-            .None => false
+        let already_bos = if allow_special {
+            match match_special_at(tok, raw, 0u64) {
+                .Some((sid, _)) => sid == tok.bos_id
+                .None => false
+            }
+        } else {
+            false
         }
         if !already_bos { out.push(tok.bos_id) }
+    }
+
+    if !allow_special {
+        bpe_encode_plain(tok, raw, mut out)
+        return out
     }
 
     let n = raw.len()
@@ -491,6 +626,10 @@ pub fn tokenizer_encode(tok: BpeTokenizer, text: str, add_bos: bool) -> Vec<u32>
     out
 }
 
+pub fn tokenizer_encode(tok: BpeTokenizer, text: str, add_bos: bool) -> Vec<u32> {
+    tokenizer_encode_opts(tok, text, add_bos, true)
+}
+
 pub fn tokenizer_is_stop(tok: BpeTokenizer, id: u32) -> bool {
     let i: u64 = 0u64
     while i < tok.stop_ids.len() {
@@ -500,12 +639,16 @@ pub fn tokenizer_is_stop(tok: BpeTokenizer, id: u32) -> bool {
     false
 }
 
-pub fn tokenizer_decode_token(tok: BpeTokenizer, id: u32, skip_special: bool) -> str {
+pub fn tokenizer_token_raw_bytes(tok: BpeTokenizer, id: u32, skip_special: bool, mut out: std.bytes.Bytes) {
     let idx = id.to_u64()
-    if idx >= tok.vocab.len() { return "" }
-    if skip_special && idx < tok.token_type.len() && tok.token_type[idx] == 3i32 { return "" }
-    let out = std.bytes.Bytes.new()
+    if idx >= tok.vocab.len() { return }
+    if skip_special && idx < tok.token_type.len() && tok.token_type[idx] == 3i32 { return }
     bpe_str_to_raw_bytes(tok.cp_to_byte, tok.vocab[idx], mut out)
+}
+
+pub fn tokenizer_decode_token(tok: BpeTokenizer, id: u32, skip_special: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    tokenizer_token_raw_bytes(tok, id, skip_special, mut out)
     bytes_to_str_lossy(out)
 }
 
@@ -525,50 +668,67 @@ pub fn tokenizer_decode(tok: BpeTokenizer, ids: [u32], skip_special: bool) -> st
     bytes_to_str_lossy(out)
 }
 
-// --- Chat Templates (Llama-3 & Qwen3 ChatML) ---
+priv fn push_special_or_plain(tok: BpeTokenizer, marker: str, mut out: Vec<u32>) {
+    if tok.token_to_id.lookup(marker) is .Some(sid) {
+        out.push(sid)
+    } else {
+        bpe_encode_plain(tok, std.bytes.of_str(marker), mut out)
+    }
+}
 
-pub fn format_chat_prompt(template: ChatTemplate, msgs: [ChatMessage], add_gen_prompt: bool) -> str {
-    let out = std.bytes.Bytes.new()
-    match template {
+// Injection-safe chat template encoder: emits template delimiters as explicit special token IDs
+// while encoding untrusted `role` and `content` strictly with `allow_special = false`!
+pub fn tokenizer_encode_chat(tok: BpeTokenizer, msgs: [ChatMessage], add_gen_prompt: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    match tok.template {
         ChatTemplate.Llama3 => {
-            out.push_str("<|begin_of_text|>")
+            push_special_or_plain(tok, "<|begin_of_text|>", mut out)
             let i: u64 = 0u64
             while i < msgs.len() {
-                out.push_str("<|start_header_id|>")
-                out.push_str(msgs[i].role)
-                out.push_str("<|end_header_id|>\n\n")
-                out.push_str(msgs[i].content)
-                out.push_str("<|eot_id|>")
+                push_special_or_plain(tok, "<|start_header_id|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].role), mut out)
+                push_special_or_plain(tok, "<|end_header_id|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
+                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
+                push_special_or_plain(tok, "<|eot_id|>", mut out)
                 i += 1u64
             }
             if add_gen_prompt {
-                out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n")
+                push_special_or_plain(tok, "<|start_header_id|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("assistant"), mut out)
+                push_special_or_plain(tok, "<|end_header_id|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
             }
         }
         ChatTemplate.Qwen3ChatMl => {
             let i: u64 = 0u64
             while i < msgs.len() {
-                out.push_str("<|im_start|>")
-                out.push_str(msgs[i].role)
-                out.push_str("\n")
-                out.push_str(msgs[i].content)
-                out.push_str("<|im_end|>\n")
+                push_special_or_plain(tok, "<|im_start|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].role), mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("\n"), mut out)
+                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
+                push_special_or_plain(tok, "<|im_end|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("\n"), mut out)
                 i += 1u64
             }
             if add_gen_prompt {
-                out.push_str("<|im_start|>assistant\n")
+                push_special_or_plain(tok, "<|im_start|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("assistant\n"), mut out)
             }
         }
         ChatTemplate.Raw => {
+            if tok.add_bos && tok.bos_id > 0u32 { out.push(tok.bos_id) }
             let i: u64 = 0u64
             while i < msgs.len() {
-                out.push_str(msgs[i].content)
-                if i + 1u64 < msgs.len() { out.push_str("\n") }
+                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
+                if i + 1u64 < msgs.len() {
+                    bpe_encode_plain(tok, std.bytes.of_str("\n"), mut out)
+                }
                 i += 1u64
             }
         }
     }
-    bytes_to_str_lossy(out)
+    out
 }
 
 // ============================================================================
@@ -603,6 +763,7 @@ pub struct SchemaProp {
 pub struct JsonSchemaSpec {
     pub root_kind: SchemaValKind,
     pub props: Vec<SchemaProp>,
+    pub required_names: Vec<str>,
     pub allow_additional: bool,
 }
 
@@ -625,6 +786,10 @@ priv fn parse_schema_kind(s: str) -> SchemaValKind {
 }
 
 pub fn parse_json_schema_spec(schema_bytes: [u8]) -> JsonSchemaSpec fails { NpuError } {
+    let (sv, sp) = parse_any_val_prefix(schema_bytes, 0u64, 0u32)
+    if sv != PrefixVerdict.Complete || skip_json_ws(schema_bytes, sp) != schema_bytes.len() {
+        fail NpuError.InvalidHex2 { code: -61i32 }
+    }
     let cur = std.json.Cursor.new(schema_bytes)
     let ty_str = try { cur.str_or("type", "object")? } catch { std.json.Bad { .. } => fail NpuError.InvalidHex2 { code: -61i32 } }
     let root_kind = parse_schema_kind(ty_str)
@@ -667,7 +832,7 @@ pub fn parse_json_schema_spec(schema_bytes: [u8]) -> JsonSchemaSpec fails { NpuE
             })
         }
     }
-    JsonSchemaSpec { root_kind: root_kind, props: props, allow_additional: allow_add }
+    JsonSchemaSpec { root_kind: root_kind, props: props, required_names: req_names, allow_additional: allow_add }
 }
 
 priv fn skip_json_ws(b: [u8], pos_in: u64) -> u64 {
@@ -678,25 +843,50 @@ priv fn skip_json_ws(b: [u8], pos_in: u64) -> u64 {
     pos
 }
 
+priv fn hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i32() }
+    -1i32
+}
+
 priv fn parse_str_prefix(b: [u8], start: u64) -> (PrefixVerdict, u64, str) {
     if start >= b.len() { return (PrefixVerdict.Incomplete, start, "") }
     if b[start] != 34u8 { return (PrefixVerdict.Invalid, start, "") }
     let out = std.bytes.Bytes.new()
     let i = start + 1u64
-    let esc = false
     while i < b.len() {
         let c = b[i]
-        if esc {
-            if c == 34u8 || c == 92u8 || c == 47u8 || c == 98u8 || c == 102u8 || c == 110u8 || c == 114u8 || c == 116u8 || c == 117u8 {
-                out.push_byte(c)
-                esc = false
-                i += 1u64
+        if c == 92u8 {
+            // Escape sequence
+            if i + 1u64 >= b.len() { return (PrefixVerdict.Incomplete, i + 1u64, bytes_to_str_lossy(out)) }
+            let e = b[i + 1u64]
+            if e == 34u8 { out.push_byte(34u8); i += 2u64 }
+            else if e == 92u8 { out.push_byte(92u8); i += 2u64 }
+            else if e == 47u8 { out.push_byte(47u8); i += 2u64 }
+            else if e == 98u8 { out.push_byte(8u8); i += 2u64 }
+            else if e == 102u8 { out.push_byte(12u8); i += 2u64 }
+            else if e == 110u8 { out.push_byte(10u8); i += 2u64 }
+            else if e == 114u8 { out.push_byte(13u8); i += 2u64 }
+            else if e == 116u8 { out.push_byte(9u8); i += 2u64 }
+            else if e == 117u8 {
+                // RFC 8259 \uXXXX requires 4 hex digits
+                let cp: u32 = 0u32
+                let hi: u64 = 0u64
+                while hi < 4u64 {
+                    if i + 2u64 + hi >= b.len() {
+                        return (PrefixVerdict.Incomplete, i + 2u64 + hi, bytes_to_str_lossy(out))
+                    }
+                    let hv = hex_val(b[i + 2u64 + hi])
+                    if hv < 0i32 { return (PrefixVerdict.Invalid, i + 2u64 + hi, "") }
+                    cp = (cp << 4u32) | hv.to_u32()
+                    hi += 1u64
+                }
+                push_utf8_cp(mut out, cp)
+                i += 6u64
             } else {
-                return (PrefixVerdict.Invalid, i, "")
+                return (PrefixVerdict.Invalid, i + 1u64, "")
             }
-        } else if c == 92u8 {
-            esc = true
-            i += 1u64
         } else if c == 34u8 {
             return (PrefixVerdict.Complete, i + 1u64, bytes_to_str_lossy(out))
         } else if c < 32u8 {
@@ -737,6 +927,17 @@ priv fn parse_num_prefix(b: [u8], start: u64, int_only: bool) -> (PrefixVerdict,
     if !int_only && i < n && b[i] == 46u8 {
         i += 1u64
         if i >= n { return (PrefixVerdict.Incomplete, i) }
+        if b[i] < 48u8 || b[i] > 57u8 { return (PrefixVerdict.Invalid, i) }
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 { i += 1u64 }
+    }
+    // RFC 8259 exponent: ('e' | 'E') ['+' | '-'] DIGIT+
+    if !int_only && i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1u64
+        if i >= n { return (PrefixVerdict.Incomplete, i) }
+        if b[i] == 43u8 || b[i] == 45u8 {
+            i += 1u64
+            if i >= n { return (PrefixVerdict.Incomplete, i) }
+        }
         if b[i] < 48u8 || b[i] > 57u8 { return (PrefixVerdict.Invalid, i) }
         while i < n && b[i] >= 48u8 && b[i] <= 57u8 { i += 1u64 }
     }
@@ -799,6 +1000,16 @@ priv fn parse_any_val_prefix(b: [u8], start: u64, depth: u32) -> (PrefixVerdict,
     (PrefixVerdict.Invalid, i)
 }
 
+// Strict RFC 8259 complete JSON object validator for HTTP request bodies!
+pub fn validate_json_value_complete(b: [u8]) -> (bool, u64) {
+    let p = skip_json_ws(b, 0u64)
+    if p >= b.len() || b[p] != 123u8 { return (false, p) }
+    let (v, endp) = parse_any_val_prefix(b, p, 0u32)
+    if v != PrefixVerdict.Complete { return (false, endp) }
+    let tail = skip_json_ws(b, endp)
+    (tail == b.len(), tail)
+}
+
 priv fn parse_typed_val_prefix(b: [u8], start: u64, kind: SchemaValKind) -> (PrefixVerdict, u64) {
     let i = skip_json_ws(b, start)
     if i >= b.len() { return (PrefixVerdict.Incomplete, i) }
@@ -838,6 +1049,11 @@ priv fn prop_seen(seen: [str], key: str) -> bool {
 
 priv fn all_required_seen(spec: JsonSchemaSpec, seen: [str]) -> bool {
     let i: u64 = 0u64
+    while i < spec.required_names.len() {
+        if !prop_seen(seen, spec.required_names[i]) { return false }
+        i += 1u64
+    }
+    i = 0u64
     while i < spec.props.len() {
         if spec.props[i].required && !prop_seen(seen, spec.props[i].name) { return false }
         i += 1u64
@@ -849,6 +1065,12 @@ priv fn has_unused_prop_with_prefix(spec: JsonSchemaSpec, seen: [str], prefix: s
     let i: u64 = 0u64
     while i < spec.props.len() {
         let nm = spec.props[i].name
+        if !prop_seen(seen, nm) && nm.starts_with(prefix) { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < spec.required_names.len() {
+        let nm = spec.required_names[i]
         if !prop_seen(seen, nm) && nm.starts_with(prefix) { return true }
         i += 1u64
     }
@@ -1051,9 +1273,11 @@ pub fn grammar_session_is_terminated(gs: GrammarSession) -> bool {
     gs.terminated
 }
 
-// Mask candidate logits through JSON Schema validator; if no candidate in top-K survives,
-// scan vocab for the first allowed token so constrained decoding NEVER stalls!
+// Mask candidate logits through JSON Schema validator.
+// When the JSON is ALREADY Complete, prioritize stop_ids BEFORE scanning tid=0..vocab_size
+// so constrained decoding terminates immediately instead of looping forever on trailing whitespace!
 pub fn grammar_mask_candidates(gs: GrammarSession, cands: [LogitPair]) -> Vec<LogitPair> {
+    let is_complete = validate_json_schema_prefix(gs.spec, gs.emitted) == PrefixVerdict.Complete
     let out: Vec<LogitPair> = Vec.with_capacity(cands.len())
     let i: u64 = 0u64
     while i < cands.len() {
@@ -1063,6 +1287,17 @@ pub fn grammar_mask_candidates(gs: GrammarSession, cands: [LogitPair]) -> Vec<Lo
         i += 1u64
     }
     if out.len() == 0u64 {
+        if is_complete {
+            let si: u64 = 0u64
+            while si < gs.stop_ids.len() {
+                let sid = gs.stop_ids[si]
+                if sid < gs.vocab_size {
+                    out.push(LogitPair { id: sid, logit: 0.0f32 })
+                    return out
+                }
+                si += 1u64
+            }
+        }
         let tid: u32 = 0u32
         while tid < gs.vocab_size {
             if grammar_session_probe_token(gs, tid) {

@@ -63,14 +63,18 @@ priv fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs 
 // Active live token-by-token SSE flight driven by `http.Exchange.pull`!
 pub linear struct SseGenFlight {
     pub flight_id: u64,
+    pub request_id: u64,
+    pub conn_id: http.ConnId,
     pub protocol: ApiProtocol,
     pub model_name: str,
     pub prompt_len: u32,
     pub max_tokens: u32,
     pub step_idx: u32,
     pub next_tok: u32,
+    pub has_next_tok: bool,
     pub done: bool,
     pub sent_header_ev: bool,
+    pub pending_utf8: Vec<u8>,
     pub emitted_ids: Vec<u32>,
     pub grammar_list: Vec<GrammarSession>, // 0 or 1 linear GrammarSession!
     pub sampler: Sampler,
@@ -80,8 +84,8 @@ pub linear struct SseGenFlight {
 
 priv fn sse_flight_close(move fl: SseGenFlight) {
     let SseGenFlight {
-        flight_id: _, protocol: _, model_name: _, prompt_len: _, max_tokens: _,
-        step_idx: _, next_tok: _, done: _, sent_header_ev: _, emitted_ids: _,
+        flight_id: _, request_id: _, conn_id: _, protocol: _, model_name: _, prompt_len: _, max_tokens: _,
+        step_idx: _, next_tok: _, has_next_tok: _, done: _, sent_header_ev: _, pending_utf8: _, emitted_ids: _,
         grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
     grammar_list.drain_with { move gs => grammar_session_close(move gs) }
@@ -148,13 +152,13 @@ pub fn compute_reusable_prefix(
         .Some((matched_bytes, _)) => matched_bytes / 4u64
         .None => 0u64
     }
+    if trie_hit == 0u64 { return 0u64 }
     let lim = if active_kv.len() < prompt_ids.len() - 1u64 { active_kv.len() } else { prompt_ids.len() - 1u64 }
     let common: u64 = 0u64
     while common < lim && active_kv[common] == prompt_ids[common] {
         common += 1u64
     }
-    // Reuse only the verified resident prefix (bounded by both active KV and trie history!)
-    if trie_hit > 0u64 && common > 0u64 { common } else { common }
+    if common < trie_hit { common } else { trie_hit }
 }
 
 // --- JSON Escape & Request Parsing Helpers ---
@@ -181,16 +185,20 @@ priv fn json_escape_str(s: str) -> str {
     bytes_to_str_lossy(out)
 }
 
-priv struct ParsedChatReq {
-    msgs: Vec<ChatMessage>,
-    max_tokens: u32,
-    temp: f32,
-    stream: bool,
-    json_schema: Option<str>,
-    has_tools: bool,
+pub struct ParsedChatReq {
+    pub msgs: Vec<ChatMessage>,
+    pub max_tokens: u32,
+    pub temp: f32,
+    pub stream: bool,
+    pub json_schema: Option<str>,
+    pub has_tools: bool,
 }
 
-priv fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> ParsedChatReq {
+pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, str> {
+    if body.len() == 0u64 { return .Err("Empty request body") }
+    let (jv, jp) = validate_json_value_complete(body)
+    if !jv || jp != body.len() { return .Err("Malformed JSON request body") }
+
     let msgs: Vec<ChatMessage> = Vec.new()
     let max_tokens: u32 = 64u32
     let temp: f32 = 0.0f32
@@ -212,7 +220,9 @@ priv fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> ParsedChatReq {
     }
 
     let mt = try { root.field("max_tokens")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
-    if mt > 0u64 && mt <= 512u64 { max_tokens = mt.to_u32() }
+    if mt > 0u64 {
+        max_tokens = if mt > 512u64 { 512u32 } else { mt.to_u32() }
+    }
 
     let st = try { root.field("stream")?.as_bool()? } catch { std.json.Bad { .. } => false }
     stream = st
@@ -220,7 +230,7 @@ priv fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> ParsedChatReq {
     let tp = try { root.field("temperature")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
     if tp > 0.0 { temp = tp.to_f32() }
 
-    // Parse `messages: [{role, content}, ...]`
+    // Parse `messages: [{role, content}, ...]` (required non-empty array!)
     let m_ok = try {
         let m_cur = root.field("messages")?
         let idx: u64 = 0u64
@@ -239,26 +249,28 @@ priv fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> ParsedChatReq {
         }
         true
     } catch { std.json.Bad { .. } => false }
-    let _ = m_ok
+    if !m_ok || msgs.len() == 0u64 {
+        return .Err("Missing or empty 'messages' array")
+    }
 
     // Check OpenAI `response_format.json_schema.schema` or `response_format.type == "json_object"`
-    let rf_res = match try {
-        let rf = root.field("response_format")?
-        let rf_ty = rf.field("type")?.as_str()?
+    let rf_opt = try { root.opt_field("response_format")? } catch { std.json.Bad { .. } => .None }
+    if rf_opt is .Some(rf) {
+        let rf_ty = try { rf.field("type")?.as_str()? } catch { std.json.Bad { .. } => return .Err("Invalid response_format.type") }
         if rf_ty == "json_schema" {
-            let sc_cur = rf.field("json_schema")?.field("schema")?
-            slice_to_str_lossy(sc_cur.raw()?)
+            let sc_raw = match try { rf.field("json_schema")?.field("schema")?.raw()? } {
+                .Ok(r) => r
+                .Err(_) => return .Err("Missing response_format.json_schema.schema")
+            }
+            if try { parse_json_schema_spec(sc_raw)? } is .Err(_) {
+                return .Err("Malformed response_format.json_schema.schema")
+            }
+            json_schema = .Some(slice_to_str_lossy(sc_raw))
         } else if rf_ty == "json_object" {
-            "{\"type\":\"object\"}"
-        } else {
-            ""
+            json_schema = .Some("{\"type\":\"object\"}")
+        } else if rf_ty != "text" {
+            return .Err("Unsupported response_format.type")
         }
-    } {
-        .Ok(s) => s
-        .Err(_) => ""
-    }
-    if rf_res.len() > 0u64 {
-        json_schema = .Some(rf_res)
     }
 
     // Check OpenAI `tools` array -> auto-build tool-call JSON Schema
@@ -274,14 +286,22 @@ priv fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> ParsedChatReq {
         }
     }
 
-    if msgs.len() == 0u64 {
-        msgs.push(ChatMessage { role: "user", content: "Hello" })
-    }
-
-    ParsedChatReq {
+    .Ok(ParsedChatReq {
         msgs: msgs, max_tokens: max_tokens, temp: temp,
         stream: stream, json_schema: json_schema, has_tools: has_tools,
+    })
+}
+
+// Extract `(tool_name, tool_arguments_json)` from a schema-constrained tool-call payload!
+pub fn extract_tool_call_fields(text: str) -> (str, str) {
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw)
+    let name = try { cur.field("name")?.as_str()? } catch { std.json.Bad { .. } => "tool" }
+    let args = match try { cur.field("arguments")?.raw()? } {
+        .Ok(r) => slice_to_str_lossy(r)
+        .Err(_) => text
     }
+    (name, args)
 }
 
 // --- Engine Ensure Active (Transparent 6s Idle Resume!) + Single-Step Runner ---
@@ -364,49 +384,62 @@ priv fn active_engine_step_m1(
     }
 }
 
+// Returns `.None` if grammar mask leaves 0 valid tokens (NEVER silently emits token 0!).
 priv fn active_engine_pick_token(
     mut eng: ActiveServerEngine,
     hidden: [f32],
     mut samp: Sampler,
     mut gs_list: Vec<GrammarSession>,
-) -> u32 needs { std.tasks.Tasks } {
+) -> Option<u32> needs { std.tasks.Tasks } {
     let nc = sketch_lm_topk_zerocopy(mut eng.sk, eng.vocab.b8.view_of(), hidden)
     let raw_cands = eng.sk.top_pairs.view_of()[0u64..nc]
-    let chosen = if gs_list.len() > 0u64 {
+    let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
         match try { gs_list.pop_linear()? } {
             .Ok(gs) => {
                 let filtered = grammar_mask_candidates(gs, raw_cands)
-                let picked = try { sampler_sample_candidates(mut samp, filtered)? } catch {
-                    SamplerError.EmptyInput => LogitPair { id: 0u32, logit: 0.0f32 }
-                    SamplerError.NanLogit { .. } => LogitPair { id: 0u32, logit: 0.0f32 }
+                let res_id: Option<u32> = if filtered.len() == 0u64 {
+                    .None
+                } else {
+                    match try { sampler_sample_candidates(mut samp, filtered)? } {
+                        .Ok(p) => {
+                            let _ = grammar_session_accept(mut gs, p.id)
+                            .Some(p.id)
+                        }
+                        .Err(_) => .None
+                    }
                 }
-                let _ = grammar_session_accept(mut gs, picked.id)
                 gs_list.push_linear(move gs)
-                picked.id
+                res_id
             }
-            .Err(_) => 0u32
+            .Err(_) => .None
         }
     } else {
-        let picked = try { sampler_sample_candidates(mut samp, raw_cands)? } catch {
-            SamplerError.EmptyInput => LogitPair { id: 0u32, logit: 0.0f32 }
-            SamplerError.NanLogit { .. } => LogitPair { id: 0u32, logit: 0.0f32 }
+        match try { sampler_sample_candidates(mut samp, raw_cands)? } {
+            .Ok(p) => .Some(p.id)
+            .Err(_) => .None
         }
-        picked.id
     }
-    sampler_accept(mut samp, chosen)
-    chosen
+    if chosen_opt is .Some(cid) {
+        sampler_accept(mut samp, cid)
+    }
+    chosen_opt
 }
 
 // Start a prefill (reusing any matched `pkg/trie` KV prefix!) and return a live `SseGenFlight` ready for token-by-token stepping!
+// Note (M3 P1-4): Blood's structured `scope { fork }` binds helper threads to the enclosing lexical scope, so
+// per-pull SSE streaming currently scopes its co-stream wave per M=1 step; persistent cross-pull `WorkerLane`
+// waves are scheduled for M4.
 priv fn server_begin_flight(
     mut rt: ServerRuntime,
     req: ParsedChatReq,
     protocol: ApiProtocol,
+    request_id: u64,
+    conn_id: http.ConnId,
     now_ms: u64,
 ) -> SseGenFlight needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa, std.sys.Stdio } fails { NpuError } {
     server_ensure_active(mut rt, now_ms)?
-    let prompt_str = format_chat_prompt(rt.tok.template, req.msgs, true)
-    let prompt_ids = tokenizer_encode(rt.tok, prompt_str, rt.tok.add_bos)
+    // Injection-safe chat encoding: template markers are explicit special IDs; user text uses allow_special=false!
+    let prompt_ids = tokenizer_encode_chat(rt.tok, req.msgs, true)
     if prompt_ids.len() == 0u64 { fail NpuError.StepFailed { code: -70i32 } }
 
     let reuse_n = compute_reusable_prefix(rt.prefix_trie, rt.active_kv_tokens, prompt_ids)
@@ -414,8 +447,6 @@ priv fn server_begin_flight(
         rt.prefix_hits += 1u64
         rt.reused_tokens += reuse_n
     }
-    let key = encode_token_prefix_key(prompt_ids)
-    rt.prefix_trie.insert(key, prompt_ids.len().to_u32())
 
     let eng = match try { rt.active_eng.pop_linear()? } {
         .Ok(e) => e
@@ -492,40 +523,60 @@ priv fn server_begin_flight(
     }
 
     if !pf_ok {
+        // P0-2: Partial prefill may have overwritten KV cache slots past `reuse_n`; clear active KV cursor!
+        rt.active_kv_tokens.clear()
         rt.active_eng.push_linear(move eng)
         fail pf_err
     }
 
-    // Update resident KV token cursor
+    // Update bounded prefix trie & resident KV token cursor ONLY after prefill succeeds!
+    if rt.prefix_trie.len() >= 256u64 {
+        rt.prefix_trie = trie.RadixMap.new()
+    }
+    let key = encode_token_prefix_key(prompt_ids)
+    rt.prefix_trie.insert(key, prompt_ids.len().to_u32())
+
     rt.active_kv_tokens.clear()
     let pi: u64 = 0u64
     while pi < prompt_ids.len() { rt.active_kv_tokens.push(prompt_ids[pi]); pi += 1u64 }
 
     let gs_list: Vec<GrammarSession> = Vec.new_linear()
     if req.json_schema is .Some(schema_str) {
-        if try { grammar_session_json_schema(rt.gv, schema_str)? } is .Ok(gs) {
-            gs_list.push_linear(move gs)
+        match try { grammar_session_json_schema(rt.gv, schema_str)? } {
+            .Ok(gs) => gs_list.push_linear(move gs)
+            .Err(e) => {
+                gs_list.drain_with { move g => grammar_session_close(move g) }
+                rt.active_eng.push_linear(move eng)
+                fail e
+            }
         }
     }
 
     let sp = default_greedy_params()
     if req.temp > 0.0f32 { sp.temp = req.temp }
     let samp = sampler_new(sp)
-    let first_tok = active_engine_pick_token(mut eng, step_out, mut samp, mut gs_list)
+    let (first_tok, has_first) = match active_engine_pick_token(mut eng, step_out, mut samp, mut gs_list) {
+        .Some(tid) => (tid, true)
+        .None => (0u32, false)
+    }
 
     rt.active_eng.push_linear(move eng)
     rt.next_flight_id += 1u64
 
     SseGenFlight {
         flight_id: rt.next_flight_id,
+        request_id: request_id,
+        conn_id: conn_id,
         protocol: protocol,
         model_name: rt.model_name.clone(),
         prompt_len: prompt_ids.len().to_u32(),
         max_tokens: req.max_tokens,
         step_idx: 0u32,
         next_tok: first_tok,
-        done: false,
+        has_next_tok: has_first,
+        done: !has_first,
         sent_header_ev: false,
+        pending_utf8: Vec.with_capacity(8u64),
         emitted_ids: Vec.with_capacity(req.max_tokens.to_u64()),
         grammar_list: gs_list,
         sampler: samp,
@@ -535,15 +586,17 @@ priv fn server_begin_flight(
 }
 
 // Advance ONE token on a live flight and return `(piece_str, is_finished)`!
+// Streams complete multi-byte UTF-8 characters via `fl.pending_utf8` so split Arabic/CJK/emoji bytes never drop!
 priv fn server_advance_flight(
     mut rt: ServerRuntime,
     mut fl: SseGenFlight,
     now_ms: u64,
 ) -> (str, bool) needs { std.tasks.Tasks, FastrpcShim, ArmOryonIsa } {
     rt.last_activity_ms = now_ms
-    if fl.done || fl.step_idx >= fl.max_tokens || rt.active_eng.len() == 0u64 {
+    if fl.done || !fl.has_next_tok || fl.step_idx >= fl.max_tokens || rt.active_eng.len() == 0u64 {
         fl.done = true
-        return ("", true)
+        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        return (tail, true)
     }
 
     let cur_tok = fl.next_tok
@@ -556,22 +609,32 @@ priv fn server_advance_flight(
     }
     if stopped {
         fl.done = true
-        return ("", true)
+        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        return (tail, true)
     }
 
-    let piece = tokenizer_decode_token(rt.tok, cur_tok, true)
+    let raw_tok = std.bytes.Bytes.new()
+    tokenizer_token_raw_bytes(rt.tok, cur_tok, true, mut raw_tok)
+    let raw_vec = std.bytes.Bytes.into_vec(move raw_tok)
+    let piece = utf8_stream_push_bytes(mut fl.pending_utf8, raw_vec)
     fl.emitted_ids.push(cur_tok)
     fl.step_idx += 1u32
 
     if gram_term || fl.step_idx >= fl.max_tokens {
         fl.done = true
-        return (piece, true)
+        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        let full_piece = if tail.len() > 0u64 { "${piece}${tail}" } else { piece }
+        return (full_piece, true)
     }
 
     // Step Hexagon CDSP for the NEXT token
     let eng = match try { rt.active_eng.pop_linear()? } {
         .Ok(e) => e
-        .Err(_) => { fl.done = true; return (piece, true) }
+        .Err(_) => {
+            fl.done = true
+            let tail = utf8_stream_flush(mut fl.pending_utf8)
+            return (if tail.len() > 0u64 { "${piece}${tail}" } else { piece }, true)
+        }
     }
     let dim = eng.vocab.hdr.dim.to_u64()
     let emb_ok = try {
@@ -607,12 +670,25 @@ priv fn server_advance_flight(
     }
     if ok {
         rt.active_kv_tokens.push(cur_tok)
-        fl.next_tok = active_engine_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list)
+        match active_engine_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list) {
+            .Some(nt) => { fl.next_tok = nt; fl.has_next_tok = true }
+            .None => { fl.has_next_tok = false; fl.done = true }
+        }
     } else {
+        rt.active_kv_tokens.clear()
         fl.done = true
     }
     rt.active_eng.push_linear(move eng)
-    (piece, fl.done)
+    if fl.done {
+        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        return (if tail.len() > 0u64 { "${piece}${tail}" } else { piece }, true)
+    }
+    (piece, false)
+}
+
+// Pure flight-ownership helper (tested directly in `verify_tests.blood` for P0-1!)
+pub fn flight_matches_request(fl_req_id: u64, fl_conn_id: http.ConnId, meta_req_id: u64, meta_conn_id: http.ConnId) -> bool {
+    fl_req_id == meta_req_id && fl_conn_id == meta_conn_id
 }
 
 priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { FastrpcShim } {
@@ -661,32 +737,43 @@ pub layer HexEngineHttpExchange(
 
         if rid == 3u32 || rid == 4u32 {
             let proto = if rid == 3u32 { ApiProtocol.OpenAi } else { ApiProtocol.Anthropic }
-            let parsed = parse_chat_request(req.body_bytes(), proto)
+            let parsed = match parse_chat_request(req.body_bytes(), proto) {
+                .Ok(p) => p
+                .Err(msg) => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", msg))
+            }
             let is_stream = parsed.stream
             let has_tools = parsed.has_tools
 
             if is_stream {
-                let fid_opt: Option<u64> = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-                    // Close any stale flight before opening a new one
-                    while try { rt.active_flight.pop_linear()? } is .Ok(f) { sse_flight_close(move f) }
-                    match try { server_begin_flight(mut rt, parsed, proto, now_ms)? } {
+                // P0-1: Reject concurrent requests cleanly with 429 instead of killing an active SSE client's flight!
+                let (status_code, fid) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                    if rt.active_flight.len() > 0u64 {
+                        return (429u16, 0u64)
+                    }
+                    match try { server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)? } {
                         .Ok(fl) => {
-                            let fid = fl.flight_id
+                            let id = fl.flight_id
                             rt.active_flight.push_linear(move fl)
-                            .Some(fid)
+                            (200u16, id)
                         }
-                        .Err(_) => .None
+                        .Err(_) => (503u16, 0u64)
                     }
                 }
-                match fid_opt {
-                    .Some(fid) => return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(fid) }
-                    .None => return http.Outcome.Reply(http.Response.error_json(503u16, "npu_busy", "Failed to start Hexagon CDSP inference"))
+                if status_code == 429u16 {
+                    return http.Outcome.Reply(http.Response.error_json(429u16, "npu_busy", "Another streaming generation is currently active on Hexagon CDSP"))
                 }
+                if status_code != 200u16 {
+                    return http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to start Hexagon CDSP inference"))
+                }
+                return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(fid) }
             }
 
-            // Non-streaming completion
-            let reply_json = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-                match try { server_begin_flight(mut rt, parsed, proto, now_ms)? } {
+            // Non-streaming completion: ALSO reject with 429 if an SSE flight is active (prevents KV corruption!)
+            let (status_code, reply_json) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                if rt.active_flight.len() > 0u64 {
+                    return (429u16, "")
+                }
+                match try { server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)? } {
                     .Ok(fl) => {
                         let full = std.bytes.Bytes.new()
                         let n_toks: u32 = 0u32
@@ -700,20 +787,27 @@ pub layer HexEngineHttpExchange(
                         sse_flight_close(move fl)
                         let text = bytes_to_str_lossy(full)
                         let esc = json_escape_str(text)
-                        if proto == ApiProtocol.OpenAi {
+                        let body_s = if proto == ApiProtocol.OpenAi {
                             if has_tools {
-                                "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":\"${mn}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"tool\",\"arguments\":\"${esc}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${n_toks},\"total_tokens\":${prompt_toks + n_toks}}}"
+                                let (fn_name, fn_args) = extract_tool_call_fields(text)
+                                let esc_name = json_escape_str(fn_name)
+                                let esc_args = json_escape_str(fn_args)
+                                "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":\"${mn}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"${esc_name}\",\"arguments\":\"${esc_args}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${n_toks},\"total_tokens\":${prompt_toks + n_toks}}}"
                             } else {
                                 "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":\"${mn}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"${esc}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${n_toks},\"total_tokens\":${prompt_toks + n_toks}}}"
                             }
                         } else {
                             "{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"${mn}\",\"content\":[{\"type\":\"text\",\"text\":\"${esc}\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":${prompt_toks},\"output_tokens\":${n_toks}}}"
                         }
+                        (200u16, body_s)
                     }
-                    .Err(_) => ""
+                    .Err(_) => (503u16, "")
                 }
             }
-            if reply_json.len() == 0u64 {
+            if status_code == 429u16 {
+                return http.Outcome.Reply(http.Response.error_json(429u16, "npu_busy", "Another streaming generation is currently active on Hexagon CDSP"))
+            }
+            if status_code != 200u16 {
                 return http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "CDSP step failed"))
             }
             return http.Outcome.Reply(http.Response.text(200u16, reply_json).with_content_type("application/json"))
@@ -737,7 +831,8 @@ pub layer HexEngineHttpExchange(
             let buf = std.bytes.Bytes.new()
             if fl.protocol == ApiProtocol.Anthropic && !fl.sent_header_ev {
                 fl.sent_header_ev = true
-                buf.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"${fl.model_name}\"}}\n\n")
+                buf.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"${fl.model_name}\",\"content\":[],\"usage\":{\"input_tokens\":${fl.prompt_len},\"output_tokens\":0}}}\n\n")
+                buf.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
             }
             let (piece, fin) = server_advance_flight(mut rt, mut fl, now_ms)
             if piece.len() > 0u64 {
@@ -753,6 +848,8 @@ pub layer HexEngineHttpExchange(
                     buf.push_str("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":\"${fl.model_name}\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
                     buf.push_str("data: [DONE]\n\n")
                 } else {
+                    buf.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+                    buf.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${fl.step_idx}}}\n\n")
                     buf.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
                 }
                 sse_flight_close(move fl)
@@ -766,9 +863,16 @@ pub layer HexEngineHttpExchange(
         if is_done { http.PullStep.Done } else { http.PullStep.More }
     }
 
-    fn on_close(_meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+    // P0-1: Only tear down `active_flight` if the closing connection/request OWNS that flight!
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            while try { rt.active_flight.pop_linear()? } is .Ok(fl) { sse_flight_close(move fl) }
+            if try { rt.active_flight.pop_linear()? } is .Ok(fl) {
+                if flight_matches_request(fl.request_id, fl.conn_id, meta.request_id, meta.conn_id) {
+                    sse_flight_close(move fl)
+                } else {
+                    rt.active_flight.push_linear(move fl)
+                }
+            }
         }
     }
 }
@@ -785,6 +889,7 @@ pub layer IdleReleaseTicker(
                     if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
                         active_engine_close(rt.slot, move eng)
                         rt.active_kv_tokens.clear()
+                        rt.prefix_trie = trie.RadixMap.new()
                         rt.idle_releases += 1u64
                         return true
                     }

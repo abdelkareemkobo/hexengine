@@ -88,6 +88,20 @@ int32_t fshim_cdsp_open(uint64_t *out_handle) {
     return rc;
 }
 
+/* Process-wide atomic CDSP session guard: guarantees strictly ONE live CDSP session
+ * even across concurrent C-ABI / FFI caller threads! */
+static uint32_t g_cdsp_process_lock = 0;
+
+int32_t fshim_cdsp_try_lock(void) {
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(&g_cdsp_process_lock, &expected, 1U, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : -16;
+}
+
+void fshim_cdsp_unlock(void) {
+    __atomic_store_n(&g_cdsp_process_lock, 0U, __ATOMIC_RELEASE);
+}
+
 int32_t fshim_cdsp_close(uint64_t handle) {
     return handle ? hex2_close((remote_handle64)handle) : 0;
 }

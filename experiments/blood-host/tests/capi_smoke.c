@@ -36,17 +36,22 @@ int main(void) {
     assert(fit1 == 1U && r1 == 0U);
     assert(fit8 == 2U && r8 == 3584U);
 
-    // 3. Tokenize + detokenize round-trip directly from Llama-3.2-1B .gguf
+    // 3. Tokenize + detokenize round-trip directly from Llama-3.2-1B .gguf (incl. -ERANGE contract!)
     const char *text = "The capital of France is";
+    uint32_t small_ids[2];
+    assert(hexengine_tokenize_gguf((const uint8_t *)p1b, strlen(p1b),
+                                   (const uint8_t *)text, strlen(text), 1U, small_ids, 2) == -34);
     uint32_t ids[64];
     int32_t n_ids = hexengine_tokenize_gguf((const uint8_t *)p1b, strlen(p1b),
                                             (const uint8_t *)text, strlen(text), 1U, ids, 64);
     assert(n_ids == 6);
+    uint8_t tiny_dec[4];
+    assert(hexengine_detokenize_gguf((const uint8_t *)p1b, strlen(p1b), ids, (size_t)n_ids, tiny_dec, 4) == -34);
     uint8_t dec[256];
     int32_t n_dec = hexengine_detokenize_gguf((const uint8_t *)p1b, strlen(p1b), ids, (size_t)n_ids, dec, 255);
     assert(n_dec > 0);
     dec[n_dec] = '\0';
-    printf("[capi_smoke] Tokenize 1B: %d ids [%u,%u,%u,%u,%u,%u] -> \"%s\"\n",
+    printf("[capi_smoke] Tokenize 1B: %d ids [%u,%u,%u,%u,%u,%u] -> \"%s\" (small-buf -34 OK)\n",
            n_ids, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], (const char *)dec);
     assert(strcmp((const char *)dec, text) == 0);
 

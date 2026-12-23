@@ -25,6 +25,8 @@ shareable extern service FastrpcShim {
     fn dmb_publish_u32(addr: u64, off: u64, val: u32) = "fshim_dmb_publish_u32"
     fn cpu_yield() = "fshim_cpu_yield"
     fn cdsp_open(@ptr mut out_handle: [u64]) -> i32 = "fshim_cdsp_open"
+    fn cdsp_try_lock() -> i32 = "fshim_cdsp_try_lock"
+    fn cdsp_unlock() = "fshim_cdsp_unlock"
     fn cdsp_close(handle: u64) -> i32 = "fshim_cdsp_close"
     fn cdsp_mmap(fd: i32, addr: u64, bytes: u64) -> i32 = "fshim_cdsp_mmap"
     fn cdsp_munmap(fd: i32, addr: u64, bytes: u64) -> i32 = "fshim_cdsp_munmap"
@@ -67,6 +69,22 @@ pub layer MockNpu: NpuRuntime {
         }
         StepMetrics { dsp_us: m.to_u64() * 100u64 }
     }
+}
+
+// --- Process-Wide Linear CDSP Guard (Enforces ONE live CDSP session across ALL threads!) ---
+pub linear struct ProcessCdspGuard {
+    pub active: u32,
+}
+
+pub fn process_cdsp_acquire() -> ProcessCdspGuard needs { FastrpcShim } fails { NpuError } {
+    let rc = FastrpcShim.cdsp_try_lock()
+    if rc != 0i32 { fail NpuError.OpenFailed { code: rc } }
+    ProcessCdspGuard { active: 1u32 }
+}
+
+pub fn process_cdsp_release(move g: ProcessCdspGuard) needs { FastrpcShim } {
+    let ProcessCdspGuard { active: _ } = g
+    FastrpcShim.cdsp_unlock()
 }
 
 // --- Linear Struct 1: Unmapped rpcmem buffer (compiler-enforced free or map!) ---

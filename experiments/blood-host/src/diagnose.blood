@@ -241,6 +241,11 @@ pub fn run_diagnose_gguf(
 
     let prompt_text = "The capital of France is"
     let prompt_ids = tokenizer_encode(tok, prompt_text, tok.add_bos)
+    if prompt_ids.len() == 0u64 {
+        let _ = cdsp_session_close(move sess)
+        cdsp_slot_release(slot, move slot_permit)
+        fail NpuError.StepFailed { code: -70i32 }
+    }
 
     let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
     let ex_scratch = exact_lm_scratch_new(dim, vocab_rows)
@@ -296,7 +301,9 @@ pub fn run_diagnose_gguf(
         t_sync_job: 0u32, n_sync: 0u32, t_total: 0u32, t_hmx: 0u32, t_pf_out: 0u32,
     }
 
-    let work_addr = sess.work.addr
+    let diag_err_final: i32 = 0i32
+    let n_pr = prompt_ids.len().to_u32()
+    let max_buf_m = ((HEX2_WORK_OUT_OFF - HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
     let sess_done = if cpu_r > 0u32 {
         let BloodCostream { shared: cs_sh, main: cs_main } = cs
         let n_helpers: u64 = if cs_sh.n_workers > 1u64 { cs_sh.n_workers - 1u64 } else { 1u64 }
@@ -316,19 +323,34 @@ pub fn run_diagnose_gguf(
                 wi += 1u64
             }
 
-            // Prefill
+            // Prefill (chunked by `pf_cap` and 2 MiB buffer limit when `pf_full`, else M=1 co-streamed!)
             let diag_err: i32 = 0i32
-            if pf_full {
-                let pf_r = try {
-                    let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
-                        cdsp_step_sync_addr(mut pair.sess, in_h, prompt_ids.len().to_u32(), 0u32, HEX2_STEP_PREFILL)?
+            let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
+            if pf_full && pf_cap > 0u32 && max_buf_m > 0u32 {
+                let chunk_cap = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
+                let tmp_ch: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
+                let zi: u64 = 0u64
+                while zi < chunk_cap.to_u64() * dim { tmp_ch.push(0.0f32); zi += 1u64 }
+                let done: u32 = 0u32
+                while done < n_pr && diag_err == 0i32 {
+                    let rem = n_pr - done
+                    let m = if rem < chunk_cap { rem } else { chunk_cap }
+                    let off = done.to_u64() * dim
+                    let len = m.to_u64() * dim
+                    let pf_r = try {
+                        let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
+                            cdsp_step_sync_addr(mut pair.sess, in_h[off..off + len], m, done, HEX2_STEP_PREFILL)?
+                        }
+                        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut tmp_ch, nf)
+                        let k: u64 = 0u64
+                        while k < len { out_h[off + k] = tmp_ch[k]; k += 1u64 }
                     }
-                    FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
+                    if pf_r is .Err(_) { diag_err = -1i32 }
+                    done += m
                 }
-                if pf_r is .Err(_) { diag_err = -1i32 }
             } else {
                 let pi: u32 = 0u32
-                while pi.to_u64() < prompt_ids.len() && diag_err == 0i32 {
+                while pi < n_pr && diag_err == 0i32 {
                     let pu = pi.to_u64()
                     let sr = try {
                         let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
@@ -359,8 +381,9 @@ pub fn run_diagnose_gguf(
                 let nc = sketch_lm_topk_zerocopy(mut sk, vocab.b8.view_of(), step_out)
                 let fast_tok = match try { sampler_sample_candidates(mut diag_samp, sk.top_pairs.view_of()[0u64..nc])? } {
                     .Ok(p) => p.id
-                    .Err(_) => 0u32
+                    .Err(_) => { diag_err = -5i32; 0u32 }
                 }
+                if diag_err != 0i32 { break }
                 let tlm1 = std.perf.now_ns()
                 if g > 0u32 { sum_lm_ns += (tlm1 - tlm0) }
                 let exact_tok = exact_lm_argmax_scratch(mut ex_scratch, vocab.b8.view_of(), vocab.s8.view_of(), step_out, dim, vocab_size, vocab_rows)
@@ -372,7 +395,7 @@ pub fn run_diagnose_gguf(
                     if er is .Err(_) { diag_err = -3i32; break }
                     let dr = try {
                         let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
-                            costream_decode_step_wave_addr(mut pair.sess, cs_sh, mut pair.cm, ctrl, step_in, prompt_ids.len().to_u32() + g)?
+                            costream_decode_step_wave_addr(mut pair.sess, cs_sh, mut pair.cm, ctrl, step_in, n_pr + g)?
                         }
                         FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
                         last_prof = read_step_profile(wa)
@@ -381,7 +404,7 @@ pub fn run_diagnose_gguf(
                 }
                 g += 1u32
             }
-            let _ = diag_err
+            diag_err_final = diag_err
 
             soc_wave_shutdown(ctrl)
             workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
@@ -392,11 +415,32 @@ pub fn run_diagnose_gguf(
         s_out
     } else {
         let diag_err2: i32 = 0i32
-        let pf_r2 = try {
-            let (_, wa, nf) = cdsp_step_sync_addr(mut sess, in_h, prompt_ids.len().to_u32(), 0u32, HEX2_STEP_PREFILL)?
-            FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
+        let use_pf = sess.pf_cap > 0u32 && max_buf_m > 0u32
+        let chunk_cap: u32 = if use_pf {
+            if sess.pf_cap < max_buf_m { sess.pf_cap } else { max_buf_m }
+        } else {
+            1u32
         }
-        if pf_r2 is .Err(_) { diag_err2 = -1i32 }
+        let pf_flags: u32 = if use_pf { HEX2_STEP_PREFILL } else { 0u32 }
+        let tmp_ch2: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
+        let zi2: u64 = 0u64
+        while zi2 < chunk_cap.to_u64() * dim { tmp_ch2.push(0.0f32); zi2 += 1u64 }
+        let done2: u32 = 0u32
+        while done2 < n_pr && diag_err2 == 0i32 {
+            let rem = n_pr - done2
+            let m = if rem < chunk_cap { rem } else { chunk_cap }
+            let off = done2.to_u64() * dim
+            let len = m.to_u64() * dim
+            let pf_r2 = try {
+                let (_, wa, nf) = cdsp_step_sync_addr(mut sess, in_h[off..off + len], m, done2, pf_flags)?
+                FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut tmp_ch2, nf)
+                let k: u64 = 0u64
+                while k < len { out_h[off + k] = tmp_ch2[k]; k += 1u64 }
+            }
+            if pf_r2 is .Err(_) { diag_err2 = -1i32 }
+            done2 += m
+        }
+
         let last_off = (prompt_ids.len() - 1u64) * dim
         let d: u64 = 0u64
         while d < dim { step_out[d] = out_h[last_off + d]; d += 1u64 }
@@ -413,8 +457,9 @@ pub fn run_diagnose_gguf(
             let nc = sketch_lm_topk_zerocopy(mut sk, vocab.b8.view_of(), step_out)
             let fast_tok = match try { sampler_sample_candidates(mut diag_samp, sk.top_pairs.view_of()[0u64..nc])? } {
                 .Ok(p) => p.id
-                .Err(_) => 0u32
+                .Err(_) => { diag_err2 = -5i32; 0u32 }
             }
+            if diag_err2 != 0i32 { break }
             let tlm1 = std.perf.now_ns()
             if g > 0u32 { sum_lm_ns += (tlm1 - tlm0) }
             let exact_tok = exact_lm_argmax_scratch(mut ex_scratch, vocab.b8.view_of(), vocab.s8.view_of(), step_out, dim, vocab_size, vocab_rows)
@@ -425,7 +470,7 @@ pub fn run_diagnose_gguf(
                 let er2 = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, fast_tok, mut step_in)? }
                 if er2 is .Err(_) { diag_err2 = -3i32; break }
                 let dr2 = try {
-                    let (_, wa, nf) = cdsp_step_sync_addr(mut sess, step_in, 1u32, prompt_ids.len().to_u32() + g, 0u32)?
+                    let (_, wa, nf) = cdsp_step_sync_addr(mut sess, step_in, 1u32, n_pr + g, 0u32)?
                     FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
                     last_prof = read_step_profile(wa)
                 }
@@ -433,14 +478,14 @@ pub fn run_diagnose_gguf(
             }
             g += 1u32
         }
-        let _ = diag_err2
+        diag_err_final = diag_err2
         sess
     }
 
-    let _ = work_addr
     let peak_temp = read_peak_npu_temp_c()
     let _ = cdsp_session_close(move sess_done)
     cdsp_slot_release(slot, move slot_permit)
+    if diag_err_final != 0i32 { fail NpuError.StepFailed { code: diag_err_final } }
 
     let dec_steps = if n_steps > 1u32 { (n_steps - 1u32).to_f64() } else { 1.0 }
     let lm_ms = (sum_lm_ns.to_f64() / 1.0e6) / dec_steps

@@ -557,10 +557,20 @@ pub layer TelemetryStatsWrap(stats_m: view std.sync.Mutex<StreamStats>): Telemet
 
 // --- 6. Hardware-Free, Branch-Free Streaming Generation Core! ---
 // ZERO `if cpu_r`, ZERO `if use_sketch`, ZERO `if verify_sketch`, ZERO CDSP/file deps!
-pub fn generate_stream(
+priv fn id_in_stops(stops: [u32], id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < stops.len() {
+        if stops[i] == id { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn generate_stream_with_stops(
     prompt: [u32],
     dim: u64,
     n_gen: u32,
+    stop_ids: [u32],
     cancel: std.tasks.CancelToken,
 ) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
     let n_prompt = prompt.len()
@@ -599,6 +609,10 @@ pub fn generate_stream(
     let t_lm0 = std.perf.now_ns()
     let next_tok = LmHeadService.select_next(h_cur)?
     let lm0_ns = std.perf.now_ns() - t_lm0
+    if id_in_stops(stop_ids, next_tok) {
+        TelemetrySink.emit(TokenEvent.Finished { total_tokens: 0u32 })
+        return gen_toks
+    }
     gen_toks.push(next_tok)
     TelemetrySink.emit(TokenEvent.Token { step: 0u32, id: next_tok, dsp_us: 0u64, wall_ns: 0u64, lm_ns: lm0_ns })
 
@@ -620,6 +634,10 @@ pub fn generate_stream(
         let ts1 = std.perf.now_ns()
         next_tok = LmHeadService.select_next(step_out)?
         let ts2 = std.perf.now_ns()
+        if id_in_stops(stop_ids, next_tok) {
+            TelemetrySink.emit(TokenEvent.Finished { total_tokens: gen_toks.len().to_u32() })
+            return gen_toks
+        }
         gen_toks.push(next_tok)
         TelemetrySink.emit(TokenEvent.Token {
             step: g, id: next_tok, dsp_us: sm.dsp_us, wall_ns: ts1 - ts0, lm_ns: ts2 - ts1,
@@ -629,4 +647,14 @@ pub fn generate_stream(
 
     TelemetrySink.emit(TokenEvent.Finished { total_tokens: gen_toks.len().to_u32() })
     gen_toks
+}
+
+pub fn generate_stream(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    cancel: std.tasks.CancelToken,
+) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
+    let no_stops: Vec<u32> = Vec.new()
+    generate_stream_with_stops(prompt, dim, n_gen, no_stops, cancel)?
 }
