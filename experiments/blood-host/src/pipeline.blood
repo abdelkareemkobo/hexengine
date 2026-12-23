@@ -4,6 +4,7 @@ namespace hexnpu
 // Composable Blood Service / Wrapping Layer Architecture & Streaming Core!
 //   - Single-session hardware guard: `CdspSlot` + linear `ActiveCdspSlot` permit
 //   - Typed streaming events: `TokenEvent` over `std.sync.Channel<TokenEvent>` + `CancelToken`
+//   - Unified zero-copy / compiled `LmHeadAssets` supporting BOTH `.hex2` AND direct `.gguf`!
 //   - Orthogonal services: `EmbedService`, `ComputeBackend`, `LmHeadService`,
 //     `SamplerService`, `TelemetrySink`
 //   - Composable & wrapping layers:
@@ -142,19 +143,63 @@ pub service TelemetrySink {
     fn emit(ev: TokenEvent)
 }
 
-// Unified zero-copy linear asset bundle wrapped in `Shared<Mutex<LmHeadAssets>>`!
-// `Portable` -> `Shared<Mutex<LmHeadAssets>>` is `Portable + Shareable` across all `PoolTasks` workers,
-// with 0 vocab bytes copied and 0 nested mutexes!
+// Unified linear asset bundle supporting BOTH zero-copy `MappedHex2` AND pure-Blood `CompiledVocab`!
+pub linear struct VocabBacking {
+    pub mf_list: Vec<MappedHex2>,
+    pub compiled: CompiledVocab,
+}
+
 pub linear struct LmHeadAssets {
-    pub mf: MappedHex2,
+    pub vocab: VocabBacking,
     pub sk: SketchLm,
     pub ex: ExactLmScratch,
 }
 
+pub fn lm_assets_from_hex2(move mf: MappedHex2, move sk: SketchLm, move ex: ExactLmScratch) -> LmHeadAssets {
+    let hdr = mf.hdr.clone()
+    let list: Vec<MappedHex2> = Vec.new_linear()
+    list.push_linear(move mf)
+    LmHeadAssets {
+        vocab: VocabBacking {
+            mf_list: list,
+            compiled: CompiledVocab { hdr: hdr, b8: Vec.new(), s8: Vec.new(), emb: Vec.new() },
+        },
+        sk: sk,
+        ex: ex,
+    }
+}
+
+pub fn lm_assets_from_compiled(move vocab: CompiledVocab, move sk: SketchLm, move ex: ExactLmScratch) -> LmHeadAssets {
+    LmHeadAssets {
+        vocab: VocabBacking {
+            mf_list: Vec.new_linear(),
+            compiled: vocab,
+        },
+        sk: sk,
+        ex: ex,
+    }
+}
+
+pub fn vocab_b8(v: VocabBacking) -> [u8] {
+    let mv = v.mf_list.view_linear()
+    if mv.len() > 0u64 { hex2_vocab_b8_bytes(mv[0]) } else { v.compiled.b8.view_of() }
+}
+
+pub fn vocab_s8(v: VocabBacking) -> [u8] {
+    let mv = v.mf_list.view_linear()
+    if mv.len() > 0u64 { hex2_vocab_s8_bytes(mv[0]) } else { v.compiled.s8.view_of() }
+}
+
+pub fn vocab_emb(v: VocabBacking) -> [u8] {
+    let mv = v.mf_list.view_linear()
+    if mv.len() > 0u64 { hex2_vocab_emb_bytes(mv[0]) } else { v.compiled.emb.view_of() }
+}
+
 pub fn drop_lm_assets_shared(move s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) needs { std.os.Libc } {
     std.sync.Shared.release_mutex_with(move s) { move a =>
-        let LmHeadAssets { mf, sk: _, ex: _ } = a
-        let _ = mapped_hex2_close(move mf)
+        let LmHeadAssets { vocab, sk: _, ex: _ } = a
+        let VocabBacking { mf_list, compiled: _ } = vocab
+        mf_list.drain_with { move mf => let _ = mapped_hex2_close(move mf) }
     }
 }
 
@@ -168,11 +213,13 @@ pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAsse
     defer drop_lm_assets_shared(move assets_s)
     fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
         let v = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let dim = a.mf.hdr.dim.to_u64()
+            let dim = a.vocab.compiled.hdr.dim.to_u64()
+            let vocab_size = a.vocab.compiled.hdr.vocab_size
+            let emb = vocab_emb(a.vocab)
             let tmp: Vec<f32> = Vec.with_capacity(dim)
             let i: u64 = 0u64
             while i < dim { tmp.push(0.0f32); i += 1u64 }
-            hex2_read_emb_zerocopy(a.mf, tok, mut tmp)?
+            hex2_read_emb_slice(emb, dim, vocab_size, tok, mut tmp)?
             tmp
         }
         let n = v.len()
@@ -235,13 +282,35 @@ pub layer LiveCoStreamBackend(
     cs_sess_m: view std.sync.Mutex<CoStreamSession>,
     sh: view CostreamShared,
     ctrl: view SoCWaveControl,
+    pf_full: bool,
 ): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
-            cdsp_step_sync_addr(mut pair.sess, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
+        if pf_full {
+            let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
+                cdsp_step_sync_addr(mut pair.sess, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
+            }
+            FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+            return sm
         }
-        FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
-        sm
+        // When full FFN weights exceed CDSP 3.71 GiB VA (e.g. Qwen3-8B), prefill sequentially
+        // through the live NPU+CPU co-streamed decode pipeline so CDSP VA stays safely bounded!
+        let dim = sh.dim
+        let tot_us: u64 = 0u64
+        let tmp_out: Vec<f32> = Vec.with_capacity(dim)
+        let di: u64 = 0u64
+        while di < dim { tmp_out.push(0.0f32); di += 1u64 }
+        let p: u32 = 0u32
+        while p < n_prompt {
+            let p_u = p.to_u64()
+            let tok_in = in_h[p_u * dim..(p_u + 1u64) * dim]
+            let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, tok_in, p)?
+            FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut tmp_out, n_f32)
+            let d: u64 = 0u64
+            while d < dim { out_h[p_u * dim + d] = tmp_out[d]; d += 1u64 }
+            tot_us += sm.dsp_us
+            p += 1u32
+        }
+        StepMetrics { dsp_us: tot_us }
     }
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
@@ -300,7 +369,7 @@ pub layer Sketch2BitLmHead(
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = hex2_vocab_b8_bytes(a.mf)
+            let b8 = vocab_b8(a.vocab)
             let nc = sketch_lm_topk_zerocopy(mut a.sk, b8, hidden)
             SamplerService.pick_and_accept(a.sk.top_pairs.view_of()[0u64..nc])?
         }
@@ -313,11 +382,11 @@ pub layer ExactInt8LmHead(
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = hex2_vocab_b8_bytes(a.mf)
-            let s8 = hex2_vocab_s8_bytes(a.mf)
-            let dim = a.mf.hdr.dim.to_u64()
-            let vocab_size = a.mf.hdr.vocab_size.to_u64()
-            let vocab_rows = a.mf.hdr.vocab_rows.to_u64()
+            let b8 = vocab_b8(a.vocab)
+            let s8 = vocab_s8(a.vocab)
+            let dim = a.vocab.compiled.hdr.dim.to_u64()
+            let vocab_size = a.vocab.compiled.hdr.vocab_size.to_u64()
+            let vocab_rows = a.vocab.compiled.hdr.vocab_rows.to_u64()
             exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
         }
         SamplerService.accept_only(tok)
@@ -336,11 +405,11 @@ pub layer OracleGateLayer(
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let fast_tok = LmHeadService.select_next(hidden)?
         let exact_tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = hex2_vocab_b8_bytes(a.mf)
-            let s8 = hex2_vocab_s8_bytes(a.mf)
-            let dim = a.mf.hdr.dim.to_u64()
-            let vocab_size = a.mf.hdr.vocab_size.to_u64()
-            let vocab_rows = a.mf.hdr.vocab_rows.to_u64()
+            let b8 = vocab_b8(a.vocab)
+            let s8 = vocab_s8(a.vocab)
+            let dim = a.vocab.compiled.hdr.dim.to_u64()
+            let vocab_size = a.vocab.compiled.hdr.vocab_size.to_u64()
+            let vocab_rows = a.vocab.compiled.hdr.vocab_rows.to_u64()
             exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
         }
         let chosen = if exact_tok != fast_tok {

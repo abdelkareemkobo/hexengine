@@ -27,10 +27,28 @@ pub const HEX2_W4G32_Q4_0: u16 = 1u16
 pub const HEX2_W4G32_Q4_1: u16 = 2u16
 pub const HEX2_W4G32_Q4_K: u16 = 3u16
 pub const HEX2_W6G16_Q6_K: u16 = 4u16
+pub const HEX2_W8G32_Q8_0: u16 = 5u16
+
+pub const GGML_T_F32: u32 = 0u32
+pub const GGML_T_F16: u32 = 1u32
+pub const GGML_T_Q4_0: u32 = 2u32
+pub const GGML_T_Q4_1: u32 = 3u32
+pub const GGML_T_Q8_0: u32 = 8u32
+pub const GGML_T_Q4_K: u32 = 12u32
+pub const GGML_T_Q6_K: u32 = 14u32
+pub const GGML_T_BF16: u32 = 30u32
 
 pub const HEX2_SLOT_X: u16 = 0u16
 pub const HEX2_SLOT_XNORM: u16 = 1u16
+pub const HEX2_SLOT_Q: u16 = 2u16
+pub const HEX2_SLOT_K: u16 = 3u16
+pub const HEX2_SLOT_V: u16 = 4u16
+pub const HEX2_SLOT_OUT: u16 = 5u16
+pub const HEX2_NORM_INPLACE: u16 = 1u16
 pub const HEX2_MM_ADD_TO_DST: u16 = 256u16 // 1 << 8
+pub const HEX2_MM_BIAS: u16 = 512u16       // 1 << 9
+pub const HEX2_ATT_NEOX: u16 = 1u16
+pub const HEX2_ATT_QK_NORM: u16 = 2u16
 
 pub const HEX2_STEP_PREFILL: u32 = 2u32
 pub const HEX2_KV_Q8_0: u32 = 0u32

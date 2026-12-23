@@ -1234,3 +1234,315 @@ test "verify: ArmOryonIsa SME smopa/fmopa, i8mm SMMLA/USMMLA, BF16, FCMA RoPE, r
         assert ArmOryonIsa.madv_dontneed(small, 0u64, 4u64) == 0i32
     }
 }
+
+// --- 12. Differential Proofs (`pkg/verify.compare`): All 5 HVX Tile Packers & Multi-Quant Co-Stream ---
+
+@derive(std.Show)
+priv struct TilePackInput {
+    raw: Vec<u8>,
+}
+
+@derive(std.Show)
+priv struct KDotInput {
+    w_raw: Vec<u8>,
+    x_f32: Vec<f32>,
+}
+
+@overflow(wrap)
+priv fn scalar_ref_dot_ggml(w_raw: [u8], wtype: u32, x_f32: [f32], k_cols: u64) -> f32 {
+    let w_f32: Vec<f32> = Vec.with_capacity(k_cols)
+    let i: u64 = 0u64
+    while i < k_cols { w_f32.push(0.0f32); i += 1u64 }
+    dequant_ggml_row_f32(w_raw, 0u64, wtype, k_cols, mut w_f32)
+    let x_q: Vec<i8> = Vec.with_capacity(k_cols)
+    let x_s: Vec<f32> = Vec.with_capacity(k_cols / 32u64)
+    let x_bs: Vec<i16> = Vec.with_capacity(k_cols / 16u64)
+    i = 0u64
+    while i < k_cols { x_q.push(0i8); i += 1u64 }
+    i = 0u64
+    while i < k_cols / 32u64 { x_s.push(0.0f32); i += 1u64 }
+    i = 0u64
+    while i < k_cols / 16u64 { x_bs.push(0i16); i += 1u64 }
+
+    let acc: f32 = 0.0f32
+    if wtype == GGML_T_Q4_K || wtype == GGML_T_Q6_K {
+        blood_quant_q8_k(x_f32, mut x_q, mut x_s, mut x_bs, k_cols)
+        let nb = k_cols / 256u64
+        let ib: u64 = 0u64
+        while ib < nb {
+            let yd = x_s[ib]
+            let j: u64 = 0u64
+            while j < 256u64 {
+                acc += w_f32[ib * 256u64 + j] * (yd * x_q[ib * 256u64 + j].to_f32())
+                j += 1u64
+            }
+            ib += 1u64
+        }
+    } else {
+        blood_quant_q8_0(x_f32, mut x_q, mut x_s, k_cols)
+        let nb = k_cols / 32u64
+        let ib: u64 = 0u64
+        while ib < nb {
+            let yd = x_s[ib]
+            let j: u64 = 0u64
+            while j < 32u64 {
+                acc += w_f32[ib * 32u64 + j] * (yd * x_q[ib * 32u64 + j].to_f32())
+                j += 1u64
+            }
+            ib += 1u64
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn write_f16_le_vec(mut dst: Vec<u8>, v: f32) {
+    let bits = std.f16.to_bits(v.to_f16())
+    dst.push((bits & 0xFFu16).to_u8())
+    dst.push((bits >> 8u16).to_u8())
+}
+
+@overflow(wrap)
+priv fn check_tile_pack_bit_exact(raw: [u8], wtype: u32, k_cols: u64) -> bool {
+    let .Some(tf) = tile_fmt_from_ggml(wtype) else { return false }
+    let (hfmt, sbk, sbb, bk, bb) = tile_fmt_spec(tf)
+    let row_stride = (k_cols / bk) * bb
+    let tile_bytes = (k_cols / sbk) * sbb
+    let packed: Vec<u8> = Vec.with_capacity(tile_bytes)
+    let i: u64 = 0u64
+    while i < tile_bytes { packed.push(0u8); i += 1u64 }
+
+    match tf {
+        TileFmt.Q4_0 => pack_tile_q4_0(raw, 0u64, row_stride, 0u64, k_cols, mut packed)
+        TileFmt.Q4_1 => pack_tile_q4_1(raw, 0u64, row_stride, 0u64, k_cols, mut packed)
+        TileFmt.Q4_K => pack_tile_q4_k(raw, 0u64, row_stride, 0u64, k_cols, mut packed)
+        TileFmt.Q6_K => pack_tile_q6_k(raw, 0u64, row_stride, 0u64, k_cols, mut packed)
+        TileFmt.Q8_0 => pack_tile_q8_0(raw, 0u64, row_stride, 0u64, k_cols, mut packed)
+        _ => return false
+    }
+
+    let got: Vec<f32> = Vec.with_capacity(32u64 * k_cols)
+    let ref_row: Vec<f32> = Vec.with_capacity(k_cols)
+    i = 0u64
+    while i < 32u64 * k_cols { got.push(0.0f32); i += 1u64 }
+    i = 0u64
+    while i < k_cols { ref_row.push(0.0f32); i += 1u64 }
+
+    dequant_hex2_tile_f32(packed, hfmt, k_cols, mut got)
+
+    let r: u64 = 0u64
+    while r < 32u64 {
+        dequant_ggml_row_f32(raw, r * row_stride, wtype, k_cols, mut ref_row)
+        let k: u64 = 0u64
+        while k < k_cols {
+            if std.f32.to_bits(got[r * k_cols + k]) != std.f32.to_bits(ref_row[k]) {
+                return false
+            }
+            k += 1u64
+        }
+        r += 1u64
+    }
+    true
+}
+
+test "verify: ALL 5 HVX tile packers (Q4_0, Q4_1, Q4_K, Q6_K, Q8_0) match GGML bit-exact" {
+    // 1. Q4_0 (32 rows x 128 cols = 4 blocks/row x 18 B)
+    verify.compare(
+        verify.TrialOptions { seed: 201u64, trials: 20u64, name: "tile_q4_0" },
+        { mut t =>
+            let raw: Vec<u8> = Vec.with_capacity(32u64 * 4u64 * 18u64)
+            let b: u64 = 0u64
+            while b < 32u64 * 4u64 {
+                write_f16_le_vec(mut raw, (1u64 + t.pick(20u64)).to_f32() * 0.05f32)
+                let j: u64 = 0u64
+                while j < 16u64 { raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                b += 1u64
+            }
+            TilePackInput { raw: raw }
+        },
+        { inp => check_tile_pack_bit_exact(inp.raw, GGML_T_Q4_0, 128u64) },
+        { _inp => true },
+    )
+
+    // 2. Q4_1 (32 rows x 128 cols = 4 blocks/row x 20 B)
+    verify.compare(
+        verify.TrialOptions { seed: 202u64, trials: 20u64, name: "tile_q4_1" },
+        { mut t =>
+            let raw: Vec<u8> = Vec.with_capacity(32u64 * 4u64 * 20u64)
+            let b: u64 = 0u64
+            while b < 32u64 * 4u64 {
+                write_f16_le_vec(mut raw, (1u64 + t.pick(20u64)).to_f32() * 0.05f32)
+                write_f16_le_vec(mut raw, (t.pick(21u64).to_i64() - 10i64).to_f32() * 0.05f32)
+                let j: u64 = 0u64
+                while j < 16u64 { raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                b += 1u64
+            }
+            TilePackInput { raw: raw }
+        },
+        { inp => check_tile_pack_bit_exact(inp.raw, GGML_T_Q4_1, 128u64) },
+        { _inp => true },
+    )
+
+    // 3. Q4_K (32 rows x 256 cols = 1 superblock/row x 144 B)
+    verify.compare(
+        verify.TrialOptions { seed: 203u64, trials: 20u64, name: "tile_q4_k" },
+        { mut t =>
+            let raw: Vec<u8> = Vec.with_capacity(32u64 * 144u64)
+            let r: u64 = 0u64
+            while r < 32u64 {
+                write_f16_le_vec(mut raw, (1u64 + t.pick(20u64)).to_f32() * 0.01f32)
+                write_f16_le_vec(mut raw, (1u64 + t.pick(20u64)).to_f32() * 0.01f32)
+                let j: u64 = 0u64
+                while j < 140u64 { raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                r += 1u64
+            }
+            TilePackInput { raw: raw }
+        },
+        { inp => check_tile_pack_bit_exact(inp.raw, GGML_T_Q4_K, 256u64) },
+        { _inp => true },
+    )
+
+    // 4. Q6_K (32 rows x 256 cols = 1 superblock/row x 210 B)
+    verify.compare(
+        verify.TrialOptions { seed: 204u64, trials: 20u64, name: "tile_q6_k" },
+        { mut t =>
+            let raw: Vec<u8> = Vec.with_capacity(32u64 * 210u64)
+            let r: u64 = 0u64
+            while r < 32u64 {
+                let j: u64 = 0u64
+                while j < 208u64 { raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                write_f16_le_vec(mut raw, (1u64 + t.pick(20u64)).to_f32() * 0.01f32)
+                r += 1u64
+            }
+            TilePackInput { raw: raw }
+        },
+        { inp => check_tile_pack_bit_exact(inp.raw, GGML_T_Q6_K, 256u64) },
+        { _inp => true },
+    )
+
+    // 5. Q8_0 (32 rows x 128 cols = 4 blocks/row x 34 B)
+    verify.compare(
+        verify.TrialOptions { seed: 205u64, trials: 20u64, name: "tile_q8_0" },
+        { mut t =>
+            let raw: Vec<u8> = Vec.with_capacity(32u64 * 4u64 * 34u64)
+            let b: u64 = 0u64
+            while b < 32u64 * 4u64 {
+                write_f16_le_vec(mut raw, (1u64 + t.pick(20u64)).to_f32() * 0.01f32)
+                let j: u64 = 0u64
+                while j < 32u64 { raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                b += 1u64
+            }
+            TilePackInput { raw: raw }
+        },
+        { inp => check_tile_pack_bit_exact(inp.raw, GGML_T_Q8_0, 128u64) },
+        { _inp => true },
+    )
+}
+
+test "verify: Pure Blood SIMD Q4_K, Q6_K, and Q8_0 co-stream dot kernels match scalar GGML" {
+    // 1. Q4_K x Q8_K (K = 512 = 2 superblocks)
+    verify.compare(
+        verify.TrialOptions { seed: 301u64, trials: 40u64, name: "dot_q4_k_q8_k" },
+        { mut t =>
+            let w_raw: Vec<u8> = Vec.with_capacity(2u64 * 144u64)
+            let sb: u64 = 0u64
+            while sb < 2u64 {
+                write_f16_le_vec(mut w_raw, (1u64 + t.pick(16u64)).to_f32() * 0.02f32)
+                write_f16_le_vec(mut w_raw, (1u64 + t.pick(16u64)).to_f32() * 0.02f32)
+                let j: u64 = 0u64
+                while j < 140u64 { w_raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                sb += 1u64
+            }
+            let x_f32: Vec<f32> = Vec.with_capacity(512u64)
+            let i: u64 = 0u64
+            while i < 512u64 { x_f32.push((t.pick(41u64).to_i64() - 20i64).to_f32() * 0.05f32); i += 1u64 }
+            KDotInput { w_raw: w_raw, x_f32: x_f32 }
+        },
+        { inp =>
+            let w_i8: Vec<i8> = Vec.with_capacity(inp.w_raw.len())
+            let i: u64 = 0u64
+            while i < inp.w_raw.len() { w_i8.push(inp.w_raw[i].to_i8()); i += 1u64 }
+            let xq: Vec<i8> = Vec.with_capacity(512u64)
+            let xs: Vec<f32> = [0.0f32, 0.0f32]
+            let xbs: Vec<i16> = Vec.with_capacity(32u64)
+            i = 0u64
+            while i < 512u64 { xq.push(0i8); i += 1u64 }
+            i = 0u64
+            while i < 32u64 { xbs.push(0i16); i += 1u64 }
+            blood_quant_q8_k(inp.x_f32, mut xq, mut xs, mut xbs, 512u64)
+            let got = blood_dot_q4_k_q8_k(w_i8, xq, xs, xbs, 2u64)
+            let rf = scalar_ref_dot_ggml(inp.w_raw, GGML_T_Q4_K, inp.x_f32, 512u64)
+            std.f32.abs(got - rf) <= 1.0e-3f32 * std.f32.abs(rf) + 1.0e-4f32
+        },
+        { _inp => true },
+    )
+
+    // 2. Q6_K x Q8_K (K = 512 = 2 superblocks)
+    verify.compare(
+        verify.TrialOptions { seed: 302u64, trials: 40u64, name: "dot_q6_k_q8_k" },
+        { mut t =>
+            let w_raw: Vec<u8> = Vec.with_capacity(2u64 * 210u64)
+            let sb: u64 = 0u64
+            while sb < 2u64 {
+                let j: u64 = 0u64
+                while j < 208u64 { w_raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                write_f16_le_vec(mut w_raw, (1u64 + t.pick(16u64)).to_f32() * 0.01f32)
+                sb += 1u64
+            }
+            let x_f32: Vec<f32> = Vec.with_capacity(512u64)
+            let i: u64 = 0u64
+            while i < 512u64 { x_f32.push((t.pick(41u64).to_i64() - 20i64).to_f32() * 0.05f32); i += 1u64 }
+            KDotInput { w_raw: w_raw, x_f32: x_f32 }
+        },
+        { inp =>
+            let w_i8: Vec<i8> = Vec.with_capacity(inp.w_raw.len())
+            let i: u64 = 0u64
+            while i < inp.w_raw.len() { w_i8.push(inp.w_raw[i].to_i8()); i += 1u64 }
+            let xq: Vec<i8> = Vec.with_capacity(512u64)
+            let xs: Vec<f32> = [0.0f32, 0.0f32]
+            let xbs: Vec<i16> = Vec.with_capacity(32u64)
+            i = 0u64
+            while i < 512u64 { xq.push(0i8); i += 1u64 }
+            i = 0u64
+            while i < 32u64 { xbs.push(0i16); i += 1u64 }
+            blood_quant_q8_k(inp.x_f32, mut xq, mut xs, mut xbs, 512u64)
+            let got = blood_dot_q6_k_q8_k(w_i8, xq, xs, xbs, 2u64)
+            let rf = scalar_ref_dot_ggml(inp.w_raw, GGML_T_Q6_K, inp.x_f32, 512u64)
+            std.f32.abs(got - rf) <= 1.0e-3f32 * std.f32.abs(rf) + 1.0e-4f32
+        },
+        { _inp => true },
+    )
+
+    // 3. Q8_0 x Q8_0 (K = 128 = 4 blocks)
+    verify.compare(
+        verify.TrialOptions { seed: 303u64, trials: 40u64, name: "dot_q8_0_q8_0" },
+        { mut t =>
+            let w_raw: Vec<u8> = Vec.with_capacity(4u64 * 34u64)
+            let b: u64 = 0u64
+            while b < 4u64 {
+                write_f16_le_vec(mut w_raw, (1u64 + t.pick(16u64)).to_f32() * 0.01f32)
+                let j: u64 = 0u64
+                while j < 32u64 { w_raw.push(t.pick(256u64).to_u8()); j += 1u64 }
+                b += 1u64
+            }
+            let x_f32: Vec<f32> = Vec.with_capacity(128u64)
+            let i: u64 = 0u64
+            while i < 128u64 { x_f32.push((t.pick(41u64).to_i64() - 20i64).to_f32() * 0.05f32); i += 1u64 }
+            KDotInput { w_raw: w_raw, x_f32: x_f32 }
+        },
+        { inp =>
+            let w_i8: Vec<i8> = Vec.with_capacity(inp.w_raw.len())
+            let i: u64 = 0u64
+            while i < inp.w_raw.len() { w_i8.push(inp.w_raw[i].to_i8()); i += 1u64 }
+            let xq: Vec<i8> = Vec.with_capacity(128u64)
+            let xs: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            i = 0u64
+            while i < 128u64 { xq.push(0i8); i += 1u64 }
+            blood_quant_q8_0(inp.x_f32, mut xq, mut xs, 128u64)
+            let got = blood_dot_q8_0_q8_0(w_i8, xq, xs, 4u64)
+            let rf = scalar_ref_dot_ggml(inp.w_raw, GGML_T_Q8_0, inp.x_f32, 128u64)
+            std.f32.abs(got - rf) <= 1.0e-3f32 * std.f32.abs(rf) + 1.0e-4f32
+        },
+        { _inp => true },
+    )
+}

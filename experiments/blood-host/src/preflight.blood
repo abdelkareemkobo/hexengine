@@ -8,6 +8,17 @@ namespace hexnpu
 // ============================================================================
 
 @derive(Copy, std.Eq, std.Show)
+pub enum TileFmt {
+    Q4_0,
+    Q4_1,
+    Q4_K,
+    Q6_K,
+    Q8_0,
+    HxmfV2,
+    WeightF8,
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub struct HwCaps {
     pub vtcm_bytes: u64,
     pub max_arenas: u32,
@@ -15,6 +26,14 @@ pub struct HwCaps {
     pub cdsp_va_budget: u64,
     pub host_ram_bytes: u64,
     pub has_adreno_gpu: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChipProfile {
+    pub name: str,
+    pub caps: HwCaps,
+    pub supports_weight_f8: bool,
+    pub supports_hxmf_v2: bool,
 }
 
 pub fn snapdragon_x2_elite_caps() -> HwCaps {
@@ -25,6 +44,15 @@ pub fn snapdragon_x2_elite_caps() -> HwCaps {
         cdsp_va_budget: 3984588800u64,   // ~3.71 GiB safe 32-bit CDSP VA window
         host_ram_bytes: 34359738368u64,  // 32 GiB LPDDR5X
         has_adreno_gpu: true,
+    }
+}
+
+pub fn snapdragon_x2_elite_profile() -> ChipProfile {
+    ChipProfile {
+        name: "Snapdragon X2 Elite (Hexagon v81 + Oryon Gen-3 18C + Adreno X2-90)",
+        caps: snapdragon_x2_elite_caps(),
+        supports_weight_f8: true,
+        supports_hxmf_v2: true,
     }
 }
 

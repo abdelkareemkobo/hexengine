@@ -1,13 +1,13 @@
 namespace hexnpu
 
 // ============================================================================
-// Reusable Streaming `SoCWorkerPool` for Unbounded NPU+CPU Co-Streaming!
-//   - Replaces 11 copy-pasted `fork` lines + fixed `step_flags[n_decode]` array!
+// Reusable Streaming `SoCWorkerPool` for Unbounded Multi-Quant NPU+CPU Co-Streaming!
+//   - Supports Q4_0, Q4_1, Q8_0, Q4_K, and Q6_K independently per tensor!
 //   - Uses `std.sync.Semaphore` (futex-backed, reusable for unbounded token streams) +
 //     `std.sync.CachePadded<Atomic<u32>>` epoch counter + `std.sync.WaitFlag` shutdown latch +
 //     `std.tasks.CancelToken`!
-//   - Helpers allocate scratch ONCE, park in the kernel during the 0.69 ms LM-Head, and
-//     wake together on `soc_pool_begin_step` for all 16–36 layers of any unbounded stream!
+//   - Helpers allocate scratch ONCE, park in the kernel during the LM-Head, and
+//     wake together on `soc_wave_wake_step` for all 16–36 layers of any unbounded stream!
 // ============================================================================
 
 pub struct SoCWaveControl {
@@ -48,10 +48,12 @@ pub fn soc_worker_loop(
     layers_v: [Q4LayerWeights],
     xq_v: [std.sync.Atomic<i8>],
     xs_v: [std.sync.Atomic<u32>],
+    xbsum_v: [std.sync.Atomic<i32>],
     h_v: [std.sync.Atomic<u32>],
     hq_v: [std.sync.Atomic<i8>],
     hs_v: [std.sync.Atomic<u32>],
     hsum_v: [std.sync.Atomic<u32>],
+    hbsum_v: [std.sync.Atomic<i32>],
     part_v: [std.sync.Atomic<u32>],
     syncs_v: [LayerSync],
     ctrl: SoCWaveControl,
@@ -60,12 +62,12 @@ pub fn soc_worker_loop(
     dim: u64,
     cpu_r: u64,
 )
-    requires layers_v.len >= n_layers && syncs_v.len >= n_layers && xq_v.len >= dim && xs_v.len >= dim / 32u64 && h_v.len >= cpu_r && hq_v.len >= cpu_r && hs_v.len >= cpu_r / 32u64 && hsum_v.len >= cpu_r / 32u64 && part_v.len >= dim
+    requires layers_v.len >= n_layers && syncs_v.len >= n_layers && xq_v.len >= dim && xs_v.len >= dim / 32u64 && xbsum_v.len >= dim / 16u64 && h_v.len >= cpu_r && hq_v.len >= cpu_r && hs_v.len >= cpu_r / 32u64 && hsum_v.len >= cpu_r / 32u64 && hbsum_v.len >= cpu_r / 16u64 && part_v.len >= dim
 {
     let nb_dim = dim / 32u64
     let nb_r = cpu_r / 32u64
-    let row_q_dim = nb_dim * 16u64
-    let row_q_r = nb_r * 16u64
+    let n_xbs = dim / 16u64
+    let n_hbs = cpu_r / 16u64
     let ws = make_worker_scratch(dim, nb_dim, cpu_r, nb_r)
     let gu_chunk: u32 = 8u32
     let dn_chunk: u32 = 16u32
@@ -89,31 +91,33 @@ pub fn soc_worker_loop(
             if st == 99u32 { return }
 
             if syncs_v[l].claim_gu.value.load(std.sync.Ordering.Relaxed) < cpu_r.to_u32() {
+                let gu_k = wtype_uses_q8_k(layers_v[l].gate.wtype)
                 let k: u64 = 0u64
                 while k < dim { ws.xq[k] = xq_v[k].load(std.sync.Ordering.Relaxed); k += 1u64 }
-                k = 0u64
-                while k < nb_dim { ws.xs[k] = std.f32.from_bits(xs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                if gu_k {
+                    let n_sb = dim / 256u64
+                    k = 0u64
+                    while k < n_sb { ws.xs[k] = std.f32.from_bits(xs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                    k = 0u64
+                    while k < n_xbs { ws.xbsum[k] = xbsum_v[k].load(std.sync.Ordering.Relaxed).to_i16(); k += 1u64 }
+                } else {
+                    k = 0u64
+                    while k < nb_dim { ws.xs[k] = std.f32.from_bits(xs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                }
 
-                let gq = layers_v[l].gate_q.view_of()
-                let gs = layers_v[l].gate_s.view_of()
-                let uq = layers_v[l].up_q.view_of()
-                let us = layers_v[l].up_s.view_of()
-                if gq.len() >= cpu_r * row_q_dim && gs.len() >= cpu_r * nb_dim && uq.len() >= cpu_r * row_q_dim && us.len() >= cpu_r * nb_dim {
-                    while true {
-                        let r0 = syncs_v[l].claim_gu.value.fetch_add(gu_chunk, std.sync.Ordering.Relaxed).to_u64()
-                        if r0 >= cpu_r { break }
-                        let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
-                        let r = r0
-                        while r < r1 {
-                            let q_off = r * row_q_dim
-                            let s_off = r * nb_dim
-                            let g = blood_dot_q4_0_q8_0(gq[q_off..q_off + row_q_dim], gs[s_off..s_off + nb_dim], ws.xq, ws.xs, nb_dim)
-                            let u = blood_dot_q4_0_q8_0(uq[q_off..q_off + row_q_dim], us[s_off..s_off + nb_dim], ws.xq, ws.xs, nb_dim)
-                            h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
-                            r += 1u64
-                        }
-                        let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
+                let empty_f32: [f32] = ws.hsum
+                while true {
+                    let r0 = syncs_v[l].claim_gu.value.fetch_add(gu_chunk, std.sync.Ordering.Relaxed).to_u64()
+                    if r0 >= cpu_r { break }
+                    let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
+                    let r = r0
+                    while r < r1 {
+                        let g = costream_dot_row(layers_v[l].gate, r, dim, ws.xq, ws.xs, empty_f32, ws.xbsum)
+                        let u = costream_dot_row(layers_v[l].up, r, dim, ws.xq, ws.xs, empty_f32, ws.xbsum)
+                        h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
+                        r += 1u64
                     }
+                    let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
                 }
             }
 
@@ -125,58 +129,34 @@ pub fn soc_worker_loop(
             if st2 == 99u32 { return }
 
             if syncs_v[l].claim_dn.value.load(std.sync.Ordering.Relaxed) < dim.to_u32() {
-                let is_q4_1 = layers_v[l].down_is_q4_1
+                let dn_ty = layers_v[l].down.wtype
                 let k: u64 = 0u64
                 while k < cpu_r { ws.hq[k] = hq_v[k].load(std.sync.Ordering.Relaxed); k += 1u64 }
-                k = 0u64
-                while k < nb_r { ws.hs[k] = std.f32.from_bits(hs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
-                if is_q4_1 {
+                if wtype_uses_q8_k(dn_ty) {
+                    let n_sb_r = cpu_r / 256u64
                     k = 0u64
-                    while k < nb_r { ws.hsum[k] = std.f32.from_bits(hsum_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
-                }
-                let dq = layers_v[l].down_q.view_of()
-                let ds = layers_v[l].down_s.view_of()
-                if dq.len() >= dim * row_q_r && ds.len() >= dim * nb_r {
-                    if is_q4_1 {
-                        let dm = layers_v[l].down_m.view_of()
-                        if dm.len() >= dim * nb_r {
-                            while true {
-                                let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
-                                if d0 >= dim { break }
-                                let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
-                                let d = d0
-                                while d < d1 {
-                                    let q_off = d * row_q_r
-                                    let s_off = d * nb_r
-                                    let pv = blood_dot_q4_1_q8_1(
-                                        dq[q_off..q_off + row_q_r], ds[s_off..s_off + nb_r], dm[s_off..s_off + nb_r],
-                                        ws.hq, ws.hs, ws.hsum, nb_r,
-                                    )
-                                    part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
-                                    d += 1u64
-                                }
-                                let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
-                            }
-                        }
-                    } else {
-                        while true {
-                            let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
-                            if d0 >= dim { break }
-                            let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
-                            let d = d0
-                            while d < d1 {
-                                let q_off = d * row_q_r
-                                let s_off = d * nb_r
-                                let pv = blood_dot_q4_0_q8_0(
-                                    dq[q_off..q_off + row_q_r], ds[s_off..s_off + nb_r],
-                                    ws.hq, ws.hs, nb_r,
-                                )
-                                part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
-                                d += 1u64
-                            }
-                            let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
-                        }
+                    while k < n_sb_r { ws.hs[k] = std.f32.from_bits(hs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                    k = 0u64
+                    while k < n_hbs { ws.hbsum[k] = hbsum_v[k].load(std.sync.Ordering.Relaxed).to_i16(); k += 1u64 }
+                } else {
+                    k = 0u64
+                    while k < nb_r { ws.hs[k] = std.f32.from_bits(hs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                    if dn_ty == GGML_T_Q4_1 {
+                        k = 0u64
+                        while k < nb_r { ws.hsum[k] = std.f32.from_bits(hsum_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
                     }
+                }
+                while true {
+                    let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
+                    if d0 >= dim { break }
+                    let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
+                    let d = d0
+                    while d < d1 {
+                        let pv = costream_dot_row(layers_v[l].down, d, cpu_r, ws.hq, ws.hs, ws.hsum, ws.hbsum)
+                        part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
+                        d += 1u64
+                    }
+                    let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
                 }
             }
             l += 1u64
