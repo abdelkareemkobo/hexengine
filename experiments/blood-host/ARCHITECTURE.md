@@ -319,3 +319,13 @@ Before implementing `M4a` (`StepBatch(M)` continuous batching + speculative deco
    - Build and formally test the M4b Adreno X2-90 (`HybridGpu`) backend deterministically on CPU before running on live Turnip/Vulkan.
 6. **`std.sys.Uring` (`io_uring`) + `blood profile --profdata` (PGO) + `--compare TAG`:**
    - Async non-blocking GGUF shard / KV disk streaming (`Poll` fallback built in), Profile-Guided Optimization on hot decode/tokenizer/LM-head paths, and automated exit-code-2 CI performance regression gates.
+
+### C. `HxmfV2` — Automatic Blood-Native Compiled Shader-Cache Behind `.gguf` (M4c)
+- **User input stays standard `.gguf` (`pkg/gguf`) — zero manual format conversion:** `HxmfV2` is an automatic on-device compiled cache keyed by source `.gguf` `mtime`/`ctime` + `ChipProfile` hash (`<80 ms` warm `mmap_ro`/`io_uring` load).
+- **Separate container/cold compression from live NPU slabs:**
+  - **Manifest & parity certificate (`@derive(bind.Pack)`):** Canonical binary header, per-layer `TileFmt` plan, FWHT seeds, and `SafeOracle` parity certificate — zero hand-written C container parser, round-trip proven via `pkg/verify`.
+  - **Cold / disk-only compression (`pkg/lz4`, `pkg/snappy`, `std.compress` Zstd):** Compress sparse outlier indices, 2-bit FWHT LM-head sketches, tokenizer tables, and parked KV-cache snapshots on disk.
+  - **Live NPU weight slabs (`@derive(abi.C, abi.Wgsl)`, NEVER LZ4/Zstd-compressed):** Pre-aligned (`128 B` / `4 KiB`) raw silicon-native tiles mapped zero-copy straight to `DMA64` (`DMA64_BYPASS_CACHES=1`), avoiding GGUF's `G=32/128` grouped-scale `9×–30×` HMX penalty.
+- **Declarative `TileFmt` + `SafeOracle` Auto-Mixed-Precision:**
+  - One Blood `@deriver` generates byte-size `requires` proofs, `abi.C`/`abi.Wgsl` layouts, scalar `Reference` dequantizers, and `pkg/verify.compare` proofs across `WeightN2x` (`82.71 TOPS`, `row-sc` + FWHT + `<0.1%` `SEG_SRAM` outliers), `WeightF8` (`20.64 TFLOPS` E4M3 FP8 for sensitive layers/KV), `WeightC` (`256 B` BitNet ternary), `WeightUbit` (`128 B`), `HvxW4G32`, and `AdrenoUbwc`.
+  - First run packs each layer to the tightest HMX-native format, verifies activation/logit parity against `SafeOracle`, promotes only sensitive layers to `WeightF8`/`W8`, and caches the verified `HxmfV2` slabs on disk.
