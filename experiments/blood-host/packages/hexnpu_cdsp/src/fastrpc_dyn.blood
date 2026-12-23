@@ -1,0 +1,294 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// M5b Zero-C FastRPC: Pure-Blood `dlopen("libcdsprpc.so.1")` + Pure-Blood QAIC
+// `remote_handle64_invoke` Marshaling!
+//   - ZERO Qualcomm SDK headers (`c_src/fastrpc/*.h`, `hex2.h`, `qcom_types.h` deleted)
+//   - ZERO QAIC C stubs (`hex2_stub.c`, `hex2_stub_wrap.c` deleted)
+//   - ZERO `fastrpc_shim.c` and ZERO link-time `-lcdsprpc` (`LD_LIBRARY_PATH` not needed!)
+//   - Probes `HEXENGINE_CDSPRPC`, `libcdsprpc.so.1`, `./libcdsprpc.so.1`,
+//     `packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
+//     `experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
+//     `/usr/lib/libcdsprpc.so.1`, `/usr/lib64/libcdsprpc.so.1`,
+//     `/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1`, and `libcdsprpc.so`.
+// ============================================================================
+
+shareable extern service FastrpcDl {
+    fn dlopen_cstr(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlopen_raw(path_ptr: u64, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn malloc(bytes: u64) -> u64 = "malloc"
+    fn free(ptr: u64) = "free"
+    fn memset_raw(dst: u64, val: i32, len: u64) -> u64 = "memset"
+    fn memcpy_to_raw(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy"
+    fn memcpy_from_raw(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy"
+    fn memcpy_f32_to_raw(dst: u64, @ptr src: [f32], len: u64) -> u64 = "memcpy"
+    fn memcpy_f32_from_raw(@ptr mut dst: [f32], src: u64, len: u64) -> u64 = "memcpy"
+}
+
+pub bundle FastrpcShim = { FastrpcDl, ArmOryonIsa }
+
+// Linux aarch64 glibc <dlfcn.h>: RTLD_LAZY (1) | RTLD_LOCAL (0) | RTLD_NODELETE (0x1000 = 4096)
+priv const FASTRPC_DLOPEN_FLAGS: i32 = 4097i32
+
+// FastRPC ABI constants (verified against Qualcomm Hexagon SDK remote.h / rpcmem.h)
+priv const CDSP_DOMAIN_ID: i32 = 3i32
+priv const DSPRPC_CONTROL_UNSIGNED_MODULE: u32 = 2u32
+priv const RPCMEM_HEAP_ID_SYSTEM: i32 = 25i32
+priv const RPCMEM_DEFAULT_FLAGS: u32 = 1u32
+priv const FASTRPC_MAP_FD_DELAYED: i32 = 3i32
+priv const INT32_MAX_U64: u64 = 2147483647u64
+
+// Hex2Mbox offsets (match generated/hex2_blood_abi.h & hexnpu_ir.Hex2Mbox)
+priv const MBOX_OFF_STOP: u64 = 4u64
+priv const MBOX_OFF_SERVING: u64 = 140u64
+
+// QAIC REMOTE_SCALARS_MAKEX(attr, method, nIn, nOut, noIn, noOut)
+priv fn remote_scalars_makex(attr: u32, method: u32, n_in: u32, n_out: u32, no_in: u32, no_out: u32) -> u32 {
+    ((attr & 0x7u32) << 29u32) |
+    ((method & 0x1Fu32) << 24u32) |
+    ((n_in & 0xFFu32) << 16u32) |
+    ((n_out & 0xFFu32) << 8u32) |
+    ((no_in & 0xFu32) << 4u32) |
+    (no_out & 0xFu32)
+}
+
+priv fn fastrpc_get_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() |
+    (b[at + 1u64].to_u32() << 8u32) |
+    (b[at + 2u64].to_u32() << 16u32) |
+    (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
+    let env_p = FastrpcDl.getenv(c"HEXENGINE_CDSPRPC")
+    if env_p != 0u64 {
+        let first: Vec<u8> = [0u8]
+        let _ = FastrpcDl.memcpy_from_raw(mut first, env_p, 1u64)
+        if first[0u64] != 0u8 {
+            let h = FastrpcDl.dlopen_raw(env_p, FASTRPC_DLOPEN_FLAGS)
+            if h != 0u64 { return h }
+        }
+    }
+    let candidates: [std.ffi.CStr; 8] = [
+        c"libcdsprpc.so.1",
+        c"./libcdsprpc.so.1",
+        c"packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1",
+        c"experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1",
+        c"/usr/lib/libcdsprpc.so.1",
+        c"/usr/lib64/libcdsprpc.so.1",
+        c"/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1",
+        c"libcdsprpc.so",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let h = FastrpcDl.dlopen_cstr(candidates[i], FASTRPC_DLOPEN_FLAGS)
+        if h != 0u64 { return h }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn fastrpc_ensure_lib() -> u64 needs { FastrpcDl, ArmOryonIsa } {
+    let cached = ArmOryonIsa.dl_cache_get()
+    if cached != 0u64 { return cached }
+    let h = fastrpc_probe_dlopen()
+    if h == 0u64 { return 0u64 }
+    let winner = ArmOryonIsa.dl_cache_cas(0u64, h)
+    if winner != h {
+        let _ = FastrpcDl.dlclose(h)
+    }
+    winner
+}
+
+priv fn fastrpc_sym(name: std.ffi.CStr) -> u64 needs { FastrpcDl, ArmOryonIsa } {
+    let lib = fastrpc_ensure_lib()
+    if lib == 0u64 { return 0u64 }
+    FastrpcDl.dlsym(lib, name)
+}
+
+pub fn fastrpc_rpcmem_init() needs { FastrpcShim } {
+    let fp_init = fastrpc_sym(c"rpcmem_init")
+    if fp_init != 0u64 {
+        ArmOryonIsa.call_v(fp_init)
+    }
+    let fp_ctrl = fastrpc_sym(c"remote_session_control")
+    if fp_ctrl != 0u64 {
+        let umod: Vec<u32> = [CDSP_DOMAIN_ID.to_u32(), 1u32]
+        let _ = ArmOryonIsa.call_i_upu(fp_ctrl, DSPRPC_CONTROL_UNSIGNED_MODULE, umod, 8u32)
+    }
+}
+
+pub fn fastrpc_rpcmem_alloc(bytes: u64) -> u64 needs { FastrpcShim } {
+    if bytes == 0u64 || bytes > INT32_MAX_U64 { return 0u64 }
+    let fp = fastrpc_sym(c"rpcmem_alloc")
+    if fp == 0u64 { return 0u64 }
+    ArmOryonIsa.call_p_iui(fp, RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, bytes.to_i32())
+}
+
+pub fn fastrpc_rpcmem_free(addr: u64) needs { FastrpcShim } {
+    if addr == 0u64 { return }
+    let fp = fastrpc_sym(c"rpcmem_free")
+    if fp == 0u64 { return }
+    ArmOryonIsa.call_vp(fp, addr)
+}
+
+pub fn fastrpc_rpcmem_fd(addr: u64) -> i32 needs { FastrpcShim } {
+    if addr == 0u64 { return -1i32 }
+    let fp = fastrpc_sym(c"rpcmem_to_fd")
+    if fp == 0u64 { return -1i32 }
+    ArmOryonIsa.call_ip(fp, addr)
+}
+
+pub fn fastrpc_rpcmem_zero(addr: u64, off: u64, len: u64) needs { FastrpcShim } {
+    if addr == 0u64 || len == 0u64 { return }
+    let _ = FastrpcDl.memset_raw(addr + off, 0i32, len)
+}
+
+pub fn fastrpc_rpcmem_write(addr: u64, off: u64, src: [u8], len: u64) needs { FastrpcShim } {
+    if addr == 0u64 || len == 0u64 || len > src.len() { return }
+    let _ = FastrpcDl.memcpy_to_raw(addr + off, src, len)
+}
+
+pub fn fastrpc_rpcmem_read(addr: u64, off: u64, mut dst: [u8], len: u64) needs { FastrpcShim } {
+    if addr == 0u64 || len == 0u64 || len > dst.len() { return }
+    let _ = FastrpcDl.memcpy_from_raw(mut dst, addr + off, len)
+}
+
+pub fn fastrpc_rpcmem_write_f32(addr: u64, off: u64, src: [f32], n_f32: u64) needs { FastrpcShim } {
+    if addr == 0u64 || n_f32 == 0u64 || n_f32 > src.len() { return }
+    let _ = FastrpcDl.memcpy_f32_to_raw(addr + off, src, n_f32 * 4u64)
+}
+
+pub fn fastrpc_rpcmem_read_f32(addr: u64, off: u64, mut dst: [f32], n_f32: u64) needs { FastrpcShim } {
+    if addr == 0u64 || n_f32 == 0u64 || n_f32 > dst.len() { return }
+    let _ = FastrpcDl.memcpy_f32_from_raw(mut dst, addr + off, n_f32 * 4u64)
+}
+
+pub fn fastrpc_rpcmem_load_u32(addr: u64, off: u64) -> u32 needs { FastrpcShim } {
+    ArmOryonIsa.load_u32_acq(addr, off)
+}
+
+pub fn fastrpc_rpcmem_store_u32(addr: u64, off: u64, val: u32) needs { FastrpcShim } {
+    ArmOryonIsa.store_u32_rel(addr, off, val)
+}
+
+pub fn fastrpc_dc_clean(addr: u64, off: u64, len: u64) needs { FastrpcShim } {
+    ArmOryonIsa.dc_clean(addr, off, len)
+}
+
+pub fn fastrpc_dc_inval(addr: u64, off: u64, len: u64) needs { FastrpcShim } {
+    ArmOryonIsa.dc_inval(addr, off, len)
+}
+
+pub fn fastrpc_dmb_publish_u32(addr: u64, off: u64, val: u32) needs { FastrpcShim } {
+    ArmOryonIsa.dmb_publish_u32(addr, off, val)
+}
+
+pub fn fastrpc_cdsp_try_lock() -> i32 needs { FastrpcShim } {
+    ArmOryonIsa.cdsp_try_lock()
+}
+
+pub fn fastrpc_cdsp_unlock() needs { FastrpcShim } {
+    ArmOryonIsa.cdsp_unlock()
+}
+
+pub fn fastrpc_cdsp_open(mut out_handle: [u64]) -> i32 needs { FastrpcShim } {
+    if out_handle.len() == 0u64 { return -22i32 }
+    let fp = fastrpc_sym(c"remote_handle64_open")
+    if fp == 0u64 { return -2i32 }
+    let h_buf: Vec<u64> = [0u64]
+    let uri = c"file:///libhex2_skel.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+    let rc = ArmOryonIsa.call_i_sp(fp, uri, mut h_buf)
+    if rc == 0i32 {
+        out_handle[0u64] = h_buf[0u64]
+    }
+    rc
+}
+
+pub fn fastrpc_cdsp_close(handle: u64) -> i32 needs { FastrpcShim } {
+    if handle == 0u64 { return 0i32 }
+    let fp = fastrpc_sym(c"remote_handle64_close")
+    if fp == 0u64 { return -2i32 }
+    ArmOryonIsa.call_i_u64(fp, handle)
+}
+
+pub fn fastrpc_cdsp_mmap(fd: i32, addr: u64, bytes: u64) -> i32 needs { FastrpcShim } {
+    let fp = fastrpc_sym(c"fastrpc_mmap")
+    if fp == 0u64 { return -2i32 }
+    ArmOryonIsa.call_i_iiu64iu64i(fp, CDSP_DOMAIN_ID, fd, addr, 0i32, bytes, FASTRPC_MAP_FD_DELAYED)
+}
+
+pub fn fastrpc_cdsp_munmap(fd: i32, addr: u64, bytes: u64) -> i32 needs { FastrpcShim } {
+    let fp = fastrpc_sym(c"fastrpc_munmap")
+    if fp == 0u64 { return -2i32 }
+    ArmOryonIsa.call_i_iiu64u64(fp, CDSP_DOMAIN_ID, fd, addr, bytes)
+}
+
+// Pure-Blood QAIC `hex2_init_session` (mid=2, in=1 [16 B], out=1 [12 B])
+pub fn fastrpc_cdsp_init(handle: u64, work_fd: i32, work_bytes: u64, mut out_info: [u32]) -> i32 needs { FastrpcShim } {
+    if work_fd < 0i32 { return -22i32 }
+    let fp = fastrpc_sym(c"remote_handle64_invoke")
+    if fp == 0u64 { return -2i32 }
+    let buf = FastrpcDl.malloc(32u64)
+    if buf == 0u64 { return -12i32 }
+    defer { FastrpcDl.free(buf) }
+    let _ = FastrpcDl.memset_raw(buf, 0i32, 32u64)
+
+    let in_b: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let fd_u = work_fd.to_u32()
+    in_b[0u64] = (fd_u & 0xFFu32).to_u8()
+    in_b[1u64] = ((fd_u >> 8u32) & 0xFFu32).to_u8()
+    in_b[2u64] = ((fd_u >> 16u32) & 0xFFu32).to_u8()
+    in_b[3u64] = ((fd_u >> 24u32) & 0xFFu32).to_u8()
+    let b_i: u64 = 0u64
+    while b_i < 8u64 {
+        in_b[8u64 + b_i] = ((work_bytes >> (b_i * 8u64)) & 0xFFu64).to_u8()
+        b_i += 1u64
+    }
+    let _ = FastrpcDl.memcpy_to_raw(buf, in_b, 16u64)
+
+    let pra: Vec<u64> = [buf, 16u64, buf + 16u64, 12u64]
+    let sc = remote_scalars_makex(0u32, 2u32, 1u32, 1u32, 0u32, 0u32)
+    let rc = ArmOryonIsa.call_i_u64_u32_p(fp, handle, sc, mut pra)
+    if rc == 0i32 && out_info.len() >= 3u64 {
+        let out_b: Vec<u8> = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        let _ = FastrpcDl.memcpy_from_raw(mut out_b, buf + 16u64, 12u64)
+        out_info[0u64] = fastrpc_get_u32_le(out_b, 0u64)
+        out_info[1u64] = fastrpc_get_u32_le(out_b, 4u64) & 0xFFu32
+        out_info[2u64] = fastrpc_get_u32_le(out_b, 8u64) & 0xFFu32
+    }
+    rc
+}
+
+// Pure-Blood QAIC `hex2_release_session` (mid=4, in=0, out=0)
+pub fn fastrpc_cdsp_release(handle: u64) -> i32 needs { FastrpcShim } {
+    if handle == 0u64 { return 0i32 }
+    let fp = fastrpc_sym(c"remote_handle64_invoke")
+    if fp == 0u64 { return -2i32 }
+    let sc = remote_scalars_makex(0u32, 4u32, 0u32, 0u32, 0u32, 0u32)
+    ArmOryonIsa.call_i_u64_u32_null(fp, handle, sc)
+}
+
+// Pure-Blood QAIC `hex2_serve` (mid=3, in=0, out=1 [4 B]) on background OS thread
+pub fn fastrpc_serve_start(handle: u64, mbox_addr: u64) -> u64 needs { FastrpcShim } {
+    let fp = fastrpc_sym(c"remote_handle64_invoke")
+    if fp == 0u64 { return 0u64 }
+    let sc = remote_scalars_makex(0u32, 3u32, 0u32, 1u32, 0u32, 0u32)
+    ArmOryonIsa.serve_spawn(fp, handle, sc, mbox_addr, MBOX_OFF_SERVING, MBOX_OFF_STOP)
+}
+
+pub fn fastrpc_serve_alive(serve_ctx: u64) -> i32 needs { FastrpcShim } {
+    ArmOryonIsa.serve_alive(serve_ctx)
+}
+
+pub fn fastrpc_serve_stop(serve_ctx: u64, mbox_addr: u64) -> i32 needs { FastrpcShim } {
+    ArmOryonIsa.serve_stop(serve_ctx, mbox_addr, MBOX_OFF_STOP)
+}

@@ -26,6 +26,36 @@ shareable extern service ArmOryonIsa {
     fn fcma_rope_f32(@ptr x: [f32], @ptr cs: [f32], @ptr mut out: [f32], n_pairs: u64) = "oryon_fcma_rope_f32"
     fn rpres_rsqrt_f32(@ptr src: [f32], @ptr mut dst: [f32], n: u64) = "oryon_rpres_rsqrt_f32"
     fn rpres_recip_f32(@ptr src: [f32], @ptr mut dst: [f32], n: u64) = "oryon_rpres_recip_f32"
+    fn dc_clean(addr: u64, off: u64, len: u64) = "oryon_dc_clean"
+    fn dc_inval(addr: u64, off: u64, len: u64) = "oryon_dc_inval"
+    fn dmb_publish_u32(addr: u64, off: u64, val: u32) = "oryon_dmb_publish_u32"
+    fn load_u32_acq(addr: u64, off: u64) -> u32 = "oryon_load_u32_acq"
+    fn store_u32_rel(addr: u64, off: u64, val: u32) = "oryon_store_u32_rel"
+    fn cdsp_try_lock() -> i32 = "oryon_cdsp_try_lock"
+    fn cdsp_unlock() = "oryon_cdsp_unlock"
+    fn dl_cache_get() -> u64 = "oryon_dl_cache_get"
+    fn dl_cache_cas(expected: u64, desired: u64) -> u64 = "oryon_dl_cache_cas"
+    fn call_v(fp: u64) = "oryon_call_v"
+    fn call_vp(fp: u64, a0: u64) = "oryon_call_vp"
+    fn call_ip(fp: u64, a0: u64) -> i32 = "oryon_call_ip"
+    fn call_p_iui(fp: u64, a0: i32, a1: u32, a2: i32) -> u64 = "oryon_call_p_iui"
+    fn call_i_upu(fp: u64, a0: u32, @ptr a1: [u32], a2: u32) -> i32 = "oryon_call_i_upu"
+    fn call_i_sp(fp: u64, a0: std.ffi.CStr, @ptr mut a1: [u64]) -> i32 = "oryon_call_i_sp"
+    fn call_i_u64(fp: u64, a0: u64) -> i32 = "oryon_call_i_u64"
+    fn call_i_u64_u32_p(fp: u64, a0: u64, a1: u32, @ptr mut a2: [u64]) -> i32 = "oryon_call_i_u64_u32_p"
+    fn call_i_u64_u32_null(fp: u64, a0: u64, a1: u32) -> i32 = "oryon_call_i_u64_u32_null"
+    fn call_i_iiu64iu64i(fp: u64, a0: i32, a1: i32, a2: u64, a3: i32, a4: u64, a5: i32) -> i32 = "oryon_call_i_iiu64iu64i"
+    fn call_i_iiu64u64(fp: u64, a0: i32, a1: i32, a2: u64, a3: u64) -> i32 = "oryon_call_i_iiu64u64"
+    fn serve_spawn(
+        invoke_fp: u64,
+        handle: u64,
+        scalar: u32,
+        mbox_addr: u64,
+        serving_off: u64,
+        stop_off: u64,
+    ) -> u64 = "oryon_serve_spawn"
+    fn serve_alive(serve_ctx: u64) -> i32 = "oryon_serve_alive"
+    fn serve_stop(serve_ctx: u64, mbox_addr: u64, stop_off: u64) -> i32 = "oryon_serve_stop"
 }
 
 // --- Pure Blood Reference Implementations (needs {} — zero FFI, 100% deterministic!) ---

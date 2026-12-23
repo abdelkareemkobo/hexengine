@@ -111,7 +111,10 @@ pub fn sse_queue_next_action(
 }
 
 pub linear struct ServerRuntime {
+    pub has_llm: bool,
     pub gguf_path: str,
+    pub asr_gguf_path: str,
+    pub asr_use_hmx: bool,
     pub cache_root: str,
     pub model_name: str,
     pub max_ctx_len: u32,
@@ -120,9 +123,10 @@ pub linear struct ServerRuntime {
     pub spec_mode: hexnpu_ir.SpecMode,
     pub spec_k: u64,
     pub tok: hexnpu_tok.BpeTokenizer,
-    pub gv: hexnpu_tok.GrammarVocab,
+    pub gv_list: Vec<hexnpu_tok.GrammarVocab>,
     pub slot: hexnpu_cdsp.CdspSlot,
     pub active_eng: Vec<hexnpu_cdsp.ActiveServerEngine>,
+    pub active_asr: Vec<hexnpu_cdsp.ActiveAsrEngine>,
     pub active_flight: Vec<SseGenFlight>,
     pub last_activity_ms: u64,
     pub idle_releases: u64,
@@ -136,14 +140,15 @@ pub linear struct ServerRuntime {
 
 pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
-        gguf_path: _, cache_root: _, model_name: _, max_ctx_len: _, compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
-        tok: _, gv, slot, active_eng, active_flight,
+        has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_name: _, max_ctx_len: _, compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
+        tok: _, gv_list, slot, active_eng, active_asr, active_flight,
         last_activity_ms: _, idle_releases: _, idle_resumes: _,
         prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
     } = rt
     active_flight.drain_with { move fl => sse_flight_close(move fl) }
     active_eng.drain_with { move eng => hexnpu_cdsp.active_engine_close(slot, move eng) }
-    hexnpu_tok.grammar_vocab_close(move gv)
+    active_asr.drain_with { move aeng => hexnpu_cdsp.active_asr_close(slot, move aeng) }
+    gv_list.drain_with { move gv => hexnpu_tok.grammar_vocab_close(move gv) }
 }
 
 // --- Prefix KV Helpers (`pkg/trie` RadixMap) ---
@@ -427,11 +432,340 @@ pub fn extract_tool_call_fields(text: str) -> (str, str) {
     (name, args)
 }
 
-// --- Engine Ensure Active (Transparent 6s Idle Resume!) + Single-Step Runner ---
+// --- OpenAI-Compatible Audio Transcription (`POST /v1/audio/transcriptions`) Parsers & Encoders ---
+
+pub struct ParsedTranscriptionReq {
+    pub wav_bytes: Vec<u8>,
+    pub language: str,
+    pub model: str,
+    pub response_format: str,
+    pub transcript_style: str,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn trim_bytes_to_str(src: [u8]) -> str {
+    let lo: u64 = 0u64
+    let hi = src.len()
+    while lo < hi && is_ascii_ws(src[lo]) { lo += 1u64 }
+    while hi > lo && is_ascii_ws(src[hi - 1u64]) { hi -= 1u64 }
+    hexnpu_tok.slice_to_str_lossy(src[lo..hi])
+}
+
+priv fn find_subslice_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || start > hay.len() || nlen > hay.len() - start { return .None }
+    let lim = hay.len() - nlen
+    let i = start
+    while i <= lim {
+        let j: u64 = 0u64
+        while j < nlen && hay[i + j] == needle[j] { j += 1u64 }
+        if j == nlen { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_subslice_ci(hay: [u8], needle_lower: [u8], start: u64) -> Option<u64> {
+    let nlen = needle_lower.len()
+    if nlen == 0u64 || start > hay.len() || nlen > hay.len() - start { return .None }
+    let lim = hay.len() - nlen
+    let i = start
+    while i <= lim {
+        let j: u64 = 0u64
+        while j < nlen && ascii_lower_byte(hay[i + j]) == needle_lower[j] { j += 1u64 }
+        if j == nlen { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let raw = std.bytes.of_str(content_type)
+    if find_subslice_ci(raw, std.bytes.of_str("multipart/"), 0u64) is .None {
+        return .None
+    }
+    let .Some(bi) = find_subslice_ci(raw, std.bytes.of_str("boundary="), 0u64) else {
+        return .None
+    }
+    let pos = bi + 9u64
+    while pos < raw.len() && is_ascii_ws(raw[pos]) { pos += 1u64 }
+    if pos >= raw.len() { return .None }
+    if raw[pos] == 34u8 { // quoted "..."
+        let start = pos + 1u64
+        let end = start
+        while end < raw.len() && raw[end] != 34u8 { end += 1u64 }
+        if end == start { return .None }
+        return .Some(hexnpu_tok.slice_to_str_lossy(raw[start..end]))
+    }
+    let end = pos
+    while end < raw.len() && raw[end] != 59u8 && !is_ascii_ws(raw[end]) { end += 1u64 }
+    if end == pos { return .None }
+    .Some(hexnpu_tok.slice_to_str_lossy(raw[pos..end]))
+}
+
+priv fn extract_disposition_name(hdrs: [u8]) -> str {
+    let .Some(di) = find_subslice_ci(hdrs, std.bytes.of_str("content-disposition:"), 0u64) else {
+        return ""
+    }
+    // Scan within the Content-Disposition header line
+    let line_end = di
+    while line_end < hdrs.len() && hdrs[line_end] != 10u8 && hdrs[line_end] != 13u8 { line_end += 1u64 }
+    let line = hdrs[di..line_end]
+    let search_pos: u64 = 0u64
+    while true {
+        let .Some(ni) = find_subslice_ci(line, std.bytes.of_str("name="), search_pos) else {
+            return ""
+        }
+        // Avoid matching `filename=`! Preceding byte must be `;` or whitespace.
+        if ni == 0u64 || line[ni - 1u64] == 59u8 || is_ascii_ws(line[ni - 1u64]) {
+            let p = ni + 5u64
+            if p >= line.len() { return "" }
+            if line[p] == 34u8 {
+                let s = p + 1u64
+                let e = s
+                while e < line.len() && line[e] != 34u8 { e += 1u64 }
+                return hexnpu_tok.slice_to_str_lossy(line[s..e])
+            }
+            let e = p
+            while e < line.len() && line[e] != 59u8 && !is_ascii_ws(line[e]) { e += 1u64 }
+            return hexnpu_tok.slice_to_str_lossy(line[p..e])
+        }
+        search_pos = ni + 5u64
+    }
+    ""
+}
+
+pub fn parse_query_param(query: [u8], key: str) -> Option<str> {
+    let kb = std.bytes.of_str(key)
+    if kb.len() == 0u64 || query.len() == 0u64 { return .None }
+    let pos: u64 = 0u64
+    while pos < query.len() {
+        let amp = pos
+        while amp < query.len() && query[amp] != 38u8 { amp += 1u64 } // '&'
+        let eq = pos
+        while eq < amp && query[eq] != 61u8 { eq += 1u64 } // '='
+        if eq < amp && (eq - pos) == kb.len() {
+            let ok = true
+            let j: u64 = 0u64
+            while j < kb.len() {
+                if query[pos + j] != kb[j] { ok = false; break }
+                j += 1u64
+            }
+            if ok {
+                return .Some(hexnpu_tok.slice_to_str_lossy(query[eq + 1u64..amp]))
+            }
+        }
+        pos = amp + 1u64
+    }
+    .None
+}
+
+priv fn validate_audio_response_format(fmt: str) -> Result<str, str> {
+    let eff = if fmt.len() == 0u64 { "json" } else { fmt.clone() }
+    if eff == "json" || eff == "text" || eff == "verbose_json" {
+        return .Ok(eff)
+    }
+    .Err("Unsupported response_format '${eff}' (expected json, text, or verbose_json)")
+}
+
+// RFC 2046 boundary scanner: matches `delim` (`--<boundary>`) ONLY at line start
+// (`pos == 0` or preceded by `\n` / `\r\n`) AND followed immediately by `\r\n`, `\n`, or `--`.
+priv fn find_multipart_boundary(body: [u8], delim: [u8], start: u64) -> Option<u64> {
+    let search = start
+    while search < body.len() {
+        let .Some(pos) = find_subslice_bytes(body, delim, search) else {
+            return .None
+        }
+        let at_line_start = pos == 0u64 || body[pos - 1u64] == 10u8
+        let after = pos + delim.len()
+        let is_crlf = after + 2u64 <= body.len() && body[after] == 13u8 && body[after + 1u64] == 10u8
+        let is_lf = after < body.len() && body[after] == 10u8
+        let is_close = after + 2u64 <= body.len() && body[after] == 45u8 && body[after + 1u64] == 45u8
+        if at_line_start && (is_crlf || is_lf || is_close) {
+            return .Some(pos)
+        }
+        search = pos + 1u64
+    }
+    .None
+}
+
+// Binary-safe `multipart/form-data` extractor for `POST /v1/audio/transcriptions`!
+pub fn parse_multipart_transcription(body: [u8], boundary: str) -> Result<ParsedTranscriptionReq, str> {
+    if boundary.len() == 0u64 { return .Err("Empty multipart boundary") }
+    let delim_s = "--${boundary}"
+    let delim = std.bytes.of_str(delim_s)
+    let .Some(first_pos) = find_multipart_boundary(body, delim, 0u64) else {
+        return .Err("Multipart boundary not found in request body")
+    }
+
+    let wav_bytes: Vec<u8> = Vec.new()
+    let language = ""
+    let model = ""
+    let response_format = ""
+    let transcript_style = ""
+
+    let cur = first_pos + delim.len()
+    while cur < body.len() {
+        // Closing boundary `--<boundary>--`
+        if cur + 2u64 <= body.len() && body[cur] == 45u8 && body[cur + 1u64] == 45u8 {
+            break
+        }
+        // Skip CRLF or LF immediately after boundary
+        if cur + 2u64 <= body.len() && body[cur] == 13u8 && body[cur + 1u64] == 10u8 {
+            cur += 2u64
+        } else if cur < body.len() && body[cur] == 10u8 {
+            cur += 1u64
+        } else {
+            break
+        }
+
+        let .Some(next_b) = find_multipart_boundary(body, delim, cur) else { break }
+        // Trim the single CRLF/LF preceding `--<boundary>`
+        let part_end = if next_b >= cur + 2u64 && body[next_b - 2u64] == 13u8 && body[next_b - 1u64] == 10u8 {
+            next_b - 2u64
+        } else if next_b >= cur + 1u64 && body[next_b - 1u64] == 10u8 {
+            next_b - 1u64
+        } else {
+            next_b
+        }
+
+        let part = body[cur..part_end]
+        let (hdr_end, sep_len): (u64, u64) = match find_subslice_bytes(part, [13u8, 10u8, 13u8, 10u8], 0u64) {
+            .Some(off) => (off, 4u64)
+            .None => match find_subslice_bytes(part, [10u8, 10u8], 0u64) {
+                .Some(off2) => (off2, 2u64)
+                .None => (0u64, 0u64)
+            }
+        }
+        if sep_len > 0u64 {
+            let hdrs = part[0u64..hdr_end]
+            let payload = part[hdr_end + sep_len..part.len()]
+            let fname = extract_disposition_name(hdrs)
+            if fname == "file" {
+                wav_bytes = Vec.with_capacity(payload.len())
+                let bi: u64 = 0u64
+                while bi < payload.len() { wav_bytes.push(payload[bi]); bi += 1u64 }
+            } else if fname == "language" {
+                language = trim_bytes_to_str(payload)
+            } else if fname == "model" {
+                model = trim_bytes_to_str(payload)
+            } else if fname == "response_format" {
+                response_format = trim_bytes_to_str(payload)
+            } else if fname == "transcript_style" || fname == "style" {
+                transcript_style = trim_bytes_to_str(payload)
+            }
+        }
+        cur = next_b + delim.len()
+    }
+
+    if wav_bytes.len() == 0u64 {
+        return .Err("Missing required 'file' audio field in multipart/form-data")
+    }
+    let eff_fmt = match validate_audio_response_format(response_format) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let eff_style = if transcript_style.len() == 0u64 { "verbatim" } else { transcript_style }
+    .Ok(ParsedTranscriptionReq {
+        wav_bytes: wav_bytes,
+        language: language,
+        model: model,
+        response_format: eff_fmt,
+        transcript_style: eff_style,
+    })
+}
+
+// Parse EITHER `multipart/form-data; boundary=...` OR raw `audio/wav` / `application/octet-stream` with query params!
+pub fn parse_audio_transcription_request(
+    content_type: str,
+    query: [u8],
+    body: [u8],
+) -> Result<ParsedTranscriptionReq, str> {
+    if extract_multipart_boundary(content_type) is .Some(boundary) {
+        return parse_multipart_transcription(body, boundary)
+    }
+    if body.len() == 0u64 {
+        return .Err("Missing audio payload: upload WAV as multipart 'file' or raw audio/wav body")
+    }
+    let wav_bytes: Vec<u8> = Vec.with_capacity(body.len())
+    let i: u64 = 0u64
+    while i < body.len() { wav_bytes.push(body[i]); i += 1u64 }
+    let language = parse_query_param(query, "language") ?? ""
+    let model = parse_query_param(query, "model") ?? ""
+    let raw_fmt = parse_query_param(query, "response_format") ?? ""
+    let eff_fmt = match validate_audio_response_format(raw_fmt) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let raw_style = match parse_query_param(query, "transcript_style") {
+        .Some(s) => s
+        .None => parse_query_param(query, "style") ?? ""
+    }
+    let eff_style = if raw_style.len() == 0u64 { "verbatim" } else { raw_style }
+    .Ok(ParsedTranscriptionReq {
+        wav_bytes: wav_bytes,
+        language: language,
+        model: model,
+        response_format: eff_fmt,
+        transcript_style: eff_style,
+    })
+}
+
+pub fn encode_transcription_reply(fmt: str, res: hexnpu_cdsp.AsrResult) -> (str, str) {
+    if fmt == "text" {
+        return ("text/plain; charset=utf-8", res.text.clone())
+    }
+    let text_q = std.json.encode(res.text)
+    if fmt == "verbose_json" {
+        let lang_q = std.json.encode(res.language)
+        let style_q = std.json.encode(res.style)
+        let body = "{\"task\":\"transcribe\",\"language\":${lang_q},\"duration\":${res.audio_s},\"text\":${text_q},\"style\":${style_q},\"tokens\":${res.n_tokens},\"encode_ms\":${res.enc_wall_ms},\"decode_ms\":${res.dec_wall_ms}}"
+        return ("application/json", body)
+    }
+    ("application/json", "{\"text\":${text_q}}")
+}
+
+// --- Engine Ensure Active (Transparent 6s Idle Resume & Strict 1-CDSP-Session Exclusion!) ---
+
+priv fn server_resolve_asr_model(req_model: str, default_path: str) -> str needs { std.sys.Fs } {
+    if req_model == "cohere-v2" || req_model == "cohere-transcribe-2.0" {
+        return COHERE_V2_GGUF
+    }
+    if req_model == "cohere-nano" || req_model == "cohere-transcribe-2.0-nano" {
+        return COHERE_NANO_GGUF
+    }
+    if req_model == "cohere-asr" || req_model == "cohere-transcribe" {
+        return default_cohere_asr_gguf()
+    }
+    if default_path.len() > 0u64 {
+        return default_path.clone()
+    }
+    if (try { std.sys.Fs.exists(COHERE_V2_GGUF)? } catch { std.sys.IoError { .. } => false }) {
+        return COHERE_V2_GGUF
+    }
+    if (try { std.sys.Fs.exists(COHERE_NANO_GGUF)? } catch { std.sys.IoError { .. } => false }) {
+        return COHERE_NANO_GGUF
+    }
+    default_cohere_asr_gguf()
+}
 
 priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
+    if !rt.has_llm { fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -90i32 } }
     if rt.active_eng.len() > 0u64 { return }
+
+    // Strict 1-CDSP-session mutual exclusion: tear down resident ASR engine BEFORE opening LLM!
+    if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
+        hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+        server_log("[hexnpu-server] Released resident ASR engine before opening LLM CDSP session\n")
+    }
 
     let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts)?
     rt.active_eng.push_linear(move eng)
@@ -439,6 +773,38 @@ priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys
     if rt.idle_releases > 0u64 {
         rt.idle_resumes += 1u64
         server_log("[hexnpu-server] Resumed CDSP session from idle (resume #${rt.idle_resumes})\n")
+    }
+}
+
+priv fn server_ensure_asr_active(
+    mut rt: ServerRuntime,
+    req_model: str,
+    now_ms: u64,
+) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+    rt.last_activity_ms = now_ms
+    let target_path = server_resolve_asr_model(req_model, rt.asr_gguf_path)
+    if rt.active_asr.len() > 0u64 {
+        let same_model = rt.active_asr.view_linear()[0].gguf_path == target_path
+        if same_model { return }
+        if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
+            hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+        }
+    }
+
+    // Strict 1-CDSP-session mutual exclusion: tear down resident LLM engine BEFORE opening ASR!
+    if try { rt.active_eng.pop_linear()? } is .Ok(old_eng) {
+        hexnpu_cdsp.active_engine_close(rt.slot, move old_eng)
+        rt.active_kv_tokens.clear()
+        rt.prefix_trie = trie.RadixMap.new()
+        server_log("[hexnpu-server] Released resident LLM engine before opening ASR CDSP session\n")
+    }
+
+    let asr_eng = hexnpu_cdsp.active_asr_open(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_use_hmx)?
+    rt.asr_gguf_path = target_path
+    rt.active_asr.push_linear(move asr_eng)
+    if rt.idle_releases > 0u64 {
+        rt.idle_resumes += 1u64
+        server_log("[hexnpu-server] Resumed ASR CDSP session from idle (resume #${rt.idle_resumes})\n")
     }
 }
 
@@ -497,7 +863,13 @@ priv fn server_begin_flight(
 
     let gs_list: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
     if req.json_schema is .Some(schema_str) {
-        match try { hexnpu_tok.grammar_session_json_schema(rt.gv, schema_str)? } {
+        if rt.gv_list.len() == 0u64 {
+            gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            rt.active_eng.push_linear(move eng)
+            fail hexnpu_ir.SchemaError.InvalidSchema
+        }
+        let gvv = rt.gv_list.view_linear()
+        match try { hexnpu_tok.grammar_session_json_schema(gvv[0], schema_str)? } {
             .Ok(gs) => gs_list.push_linear(move gs)
             .Err(se) => {
                 gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
@@ -850,7 +1222,10 @@ priv fn server_switch_model(
     }
     let new_gv = hexnpu_tok.grammar_vocab_from_tokenizer(new_tok)
 
-    // Tear down active CDSP engine cleanly BEFORE opening the new model (strictly 1 CDSP session!)
+    // Tear down active CDSP engine (LLM or ASR) cleanly BEFORE opening the new model (strictly 1 CDSP session!)
+    if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
+        hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+    }
     if try { rt.active_eng.pop_linear()? } is .Ok(old_eng) {
         hexnpu_cdsp.active_engine_close(rt.slot, move old_eng)
     }
@@ -891,9 +1266,12 @@ priv fn server_switch_model(
     }
     loaded_eng.drain_with { move e => hexnpu_cdsp.active_engine_close(rt.slot, move e) }
     rt.active_eng.push_linear(move new_eng)
-    let old_gv = std.mem.replace(mut rt.gv, move new_gv)
-    hexnpu_tok.grammar_vocab_close(move old_gv)
+    while try { rt.gv_list.pop_linear()? } is .Ok(old_gv) {
+        hexnpu_tok.grammar_vocab_close(move old_gv)
+    }
+    rt.gv_list.push_linear(move new_gv)
     rt.tok = new_tok
+    rt.has_llm = true
     rt.gguf_path = full_path
     rt.compile_opts = chosen_opts
     let disp = model_display_name(file_name)
@@ -915,6 +1293,7 @@ pub layer HexEngineHttpExchange(
         b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
         b.add(http.Method.Post, "/v1/messages", 4u32)?
         b.add(http.Method.Post, "/v1/models/load", 5u32)?
+        b.add(http.Method.Post, "/v1/audio/transcriptions", 6u32)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -926,7 +1305,7 @@ pub layer HexEngineHttpExchange(
                 HealthReply {
                     status: "ok",
                     model: rt.model_name.clone(),
-                    cdsp_active: rt.active_eng.len() > 0u64,
+                    cdsp_active: rt.active_eng.len() > 0u64 || rt.active_asr.len() > 0u64,
                     idle_releases: rt.idle_releases,
                     idle_resumes: rt.idle_resumes,
                     prefix_entries: rt.prefix_trie.len(),
@@ -1087,6 +1466,59 @@ pub layer HexEngineHttpExchange(
             return http.Outcome.Reply(http.Response.text(200u16, reply_json).with_content_type("application/json"))
         }
 
+        if rid == 6u32 {
+            let ct = req.header("content-type") ?? ""
+            let parsed = match parse_audio_transcription_request(ct, req.query(), req.body_bytes()) {
+                .Ok(p) => p
+                .Err(msg) => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", msg))
+            }
+            let (status_code, err_code, err_msg, resp_ct, resp_body) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                if rt.active_flight.len() > 0u64 {
+                    let se = hexnpu_ir.SessionError.Busy
+                    return (
+                        hexnpu_ir.session_error_http_status(se),
+                        hexnpu_ir.session_error_code(se),
+                        "Hexagon CDSP is busy with an active generation flight",
+                        "", "",
+                    )
+                }
+                try {
+                    server_ensure_asr_active(mut rt, parsed.model, now_ms)?
+                    let asr_eng = match try { rt.active_asr.pop_linear()? } {
+                        .Ok(e) => e
+                        .Err(_) => fail hexnpu_cdsp.NpuError.InitFailed { code: -91i32 }
+                    }
+                    let tr_res = try {
+                        hexnpu_cdsp.active_asr_transcribe_bytes(
+                            mut asr_eng, parsed.wav_bytes.view_of(), parsed.language, parsed.transcript_style, 0u32,
+                        )?
+                    }
+                    rt.active_asr.push_linear(move asr_eng)
+                    rt.last_activity_ms = std.sys.Clock.now() / 1000000u64
+                    match tr_res {
+                        .Ok(res) => {
+                            let (out_ct, out_body) = encode_transcription_reply(parsed.response_format, res)
+                            (200u16, "", "", out_ct, out_body)
+                        }
+                        .Err(e) => fail e
+                    }
+                } catch {
+                    hexnpu_cdsp.NpuError.InvalidHex2 { .. } => (400u16, "invalid_request_error", "Invalid WAV audio or exceeds encoder max length", "", "")
+                    hexnpu_cdsp.NpuError.GgufFailed { .. } => (503u16, "npu_error", "Failed to load ASR GGUF model", "", "")
+                    hexnpu_cdsp.NpuError.OpenFailed { .. } => (503u16, "npu_error", "Failed to open Hexagon CDSP session for ASR", "", "")
+                    hexnpu_cdsp.NpuError.AllocFailed { .. } => (503u16, "npu_error", "Hexagon rpcmem allocation failed for ASR", "", "")
+                    hexnpu_cdsp.NpuError.MapFailed { .. } => (503u16, "npu_error", "Hexagon FastRPC mmap failed for ASR", "", "")
+                    hexnpu_cdsp.NpuError.InitFailed { .. } => (503u16, "npu_error", "Hexagon CDSP ASR init failed", "", "")
+                    hexnpu_cdsp.NpuError.ServeFailed => (503u16, "npu_error", "Hexagon CDSP ASR serve loop failed", "", "")
+                    hexnpu_cdsp.NpuError.StepFailed { .. } => (503u16, "npu_error", "Hexagon CDSP ASR step failed", "", "")
+                }
+            }
+            if status_code != 200u16 {
+                return http.Outcome.Reply(http.Response.error_json(status_code, err_code, err_msg))
+            }
+            return http.Outcome.Reply(http.Response.text(200u16, resp_body).with_content_type(resp_ct))
+        }
+
         http.Outcome.Reply(http.Response.error_json(404u16, "not_found", "Unknown route"))
     }
 
@@ -1177,7 +1609,8 @@ pub layer IdleReleaseTicker(
     defer drop_server_runtime_shared(move rt_s)
     fn on_tick(now_ms: u64) -> http.TickAction {
         let released = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            let st = if rt.active_eng.len() == 0u64 {
+            let has_active = rt.active_eng.len() > 0u64 || rt.active_asr.len() > 0u64
+            let st = if !has_active {
                 CdspIdleState.Inactive
             } else if rt.active_flight.len() > 0u64 {
                 CdspIdleState.BusyInFlight
@@ -1185,10 +1618,18 @@ pub layer IdleReleaseTicker(
                 CdspIdleState.IdleActive
             }
             if should_release_idle_cdsp(st, rt.last_activity_ms, now_ms, rt.idle_timeout_ms) {
+                let did_rel = false
                 if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
                     hexnpu_cdsp.active_engine_close(rt.slot, move eng)
                     rt.active_kv_tokens.clear()
                     rt.prefix_trie = trie.RadixMap.new()
+                    did_rel = true
+                }
+                if try { rt.active_asr.pop_linear()? } is .Ok(aeng) {
+                    hexnpu_cdsp.active_asr_close(rt.slot, move aeng)
+                    did_rel = true
+                }
+                if did_rel {
                     rt.idle_releases += 1u64
                     return true
                 }
@@ -1202,8 +1643,29 @@ pub layer IdleReleaseTicker(
     }
 }
 
+priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
+    hexnpu_tok.BpeTokenizer {
+        arch: "",
+        template: hexnpu_tok.ChatTemplate.Raw,
+        vocab: Vec.new(),
+        token_type: Vec.new(),
+        token_to_id: Map.new(),
+        merge_rank: Map.new(),
+        special_tokens: Vec.new(),
+        special_ids: Vec.new(),
+        stop_ids: Vec.new(),
+        bos_id: 0u32,
+        eos_id: 0u32,
+        add_bos: false,
+        byte_to_cp: Vec.new(),
+        cp_to_byte: Vec.new(),
+    }
+}
+
 pub fn run_http_server(
     gguf_path: str,
+    asr_gguf_path: str,
+    asr_use_hmx: bool,
     port: u16,
     compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64,
@@ -1212,17 +1674,35 @@ pub fn run_http_server(
 ) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
 } fails { hexnpu_cdsp.NpuError } {
-    let tok = match try { hexnpu_cdsp.load_gguf_tokenizer(gguf_path)? } {
-        .Ok(t) => t
-        .Err(_) => fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
+    let start_as_asr = gguf_path.len() == 0u64 || hexnpu_cdsp.gguf_is_asr_arch(gguf_path)
+    let eff_asr_path = if asr_gguf_path.len() > 0u64 {
+        asr_gguf_path.clone()
+    } else if start_as_asr && gguf_path.len() > 0u64 {
+        gguf_path.clone()
+    } else {
+        ""
     }
-    let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
-    let model_name = model_display_name(gguf_path)
+    let (tok, gv_list, model_name, has_llm): (hexnpu_tok.BpeTokenizer, Vec<hexnpu_tok.GrammarVocab>, str, bool) = if start_as_asr {
+        let gvl: Vec<hexnpu_tok.GrammarVocab> = Vec.new_linear()
+        let mname = if eff_asr_path.len() > 0u64 { model_display_name(eff_asr_path) } else { "cohere-asr" }
+        (empty_bpe_tokenizer(), gvl, mname, false)
+    } else {
+        let t = match try { hexnpu_cdsp.load_gguf_tokenizer(gguf_path)? } {
+            .Ok(tk) => tk
+            .Err(_) => fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
+        }
+        let gvl: Vec<hexnpu_tok.GrammarVocab> = Vec.new_linear()
+        gvl.push_linear(hexnpu_tok.grammar_vocab_from_tokenizer(t))
+        (t, gvl, model_display_name(gguf_path), true)
+    }
     let now_ms = std.sys.Clock.now() / 1000000u64
 
     let cache_root = hexnpu_cdsp.resolve_hxmf_cache_root()
     let rt = ServerRuntime {
-        gguf_path: gguf_path.clone(),
+        has_llm: has_llm,
+        gguf_path: if has_llm { gguf_path.clone() } else { "" },
+        asr_gguf_path: eff_asr_path,
+        asr_use_hmx: asr_use_hmx,
         cache_root: cache_root,
         model_name: model_name,
         max_ctx_len: compile_opts.ctx_len,
@@ -1231,9 +1711,10 @@ pub fn run_http_server(
         spec_mode: spec_mode,
         spec_k: spec_k,
         tok: tok,
-        gv: gv,
+        gv_list: gv_list,
         slot: hexnpu_cdsp.cdsp_slot_new(),
         active_eng: Vec.new_linear(),
+        active_asr: Vec.new_linear(),
         active_flight: Vec.new_linear(),
         last_activity_ms: now_ms,
         idle_releases: 0u64,
@@ -1244,9 +1725,13 @@ pub fn run_http_server(
         reused_tokens: 0u64,
         next_flight_id: 0u64,
     }
-    // Pre-warm CDSP session on startup so first request is instant!
+    // Pre-warm CDSP session (LLM or ASR) on startup so first request is instant!
     let warm_ok = try {
-        server_ensure_active(mut rt, now_ms)?
+        if has_llm {
+            server_ensure_active(mut rt, now_ms)?
+        } else {
+            server_ensure_asr_active(mut rt, "", now_ms)?
+        }
         true
     } catch {
         e => {
@@ -1260,6 +1745,7 @@ pub fn run_http_server(
     let cfg = http.ServerConfig {
         addr: http.LOOPBACK,
         port: port,
+        config: http.Config { max_body: 32u64 * 1024u64 * 1024u64 },
         tick_ms: .Some(1000u64),
     }
     let bind_res = try { http.BoundServer.bind(move cfg)? }

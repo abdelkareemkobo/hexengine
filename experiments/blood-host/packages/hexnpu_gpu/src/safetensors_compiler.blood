@@ -244,8 +244,10 @@ pub fn encode_hex2_ext_hdr_le(ext: hexnpu_ir.Hex2ExtHdr) -> Vec<u8> {
     w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
     w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
     w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
+    w.push_u32_le(ext.cross_kv_heads)
+    w.push_u32_le(std.f32.to_bits(ext.enc_rope_theta))
     let p: u64 = 0u64
-    while p < 7u64 {
+    while p < 5u64 {
         w.push_u32_le(ext.pad[p])
         p += 1u64
     }

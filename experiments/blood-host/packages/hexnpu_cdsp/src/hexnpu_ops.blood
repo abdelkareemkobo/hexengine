@@ -1,0 +1,316 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Shared Parallel SIMD Tensor Primitives (`hexnpu_ops`)
+//   Reusable across Audio (Cohere ASR), Vision ViTs, and LLMs on Oryon ARM64:
+//   - `ops_conv3x3_s2_planes`:    parallel 2D 3x3 stride-2 conv (branchless interior)
+//   - `ops_dw_pw_conv_4x8`:       parallel 3x3 s2 depthwise + 4x8 SIMD pointwise 1x1
+//   - `ops_linear_dequant_tiled`: parallel 4-row tiled FP32 linear over GGML weights
+//   - `ops_rmsnorm_rows`:         parallel row-wise RMSNorm using `f32x4` SIMD
+// ============================================================================
+
+@inline
+pub fn ops_silu(x: f32) -> f32 { x / (1.0f32 + std.f32.exp(0.0f32 - x)) }
+
+@inline
+priv fn ops_act(x: f32, mode: u8) -> f32 {
+    if mode == 0u8 { x } else if mode == 1u8 { if x > 0.0f32 { x } else { 0.0f32 } } else { ops_silu(x) }
+}
+
+@inline
+priv fn ops_store_silu4(a: [f32; 4], mut dst: [f32], off: u64) {
+    dst[off] = ops_silu(a[0]); dst[off + 1u64] = ops_silu(a[1])
+    dst[off + 2u64] = ops_silu(a[2]); dst[off + 3u64] = ops_silu(a[3])
+}
+
+@inline @overflow(wrap)
+priv fn ops_tap9(
+    src: [f32], r0: u64, r1: u64, r2: u64, c0: u64, bias: f32,
+    w00: f32, w01: f32, w02: f32, w10: f32, w11: f32, w12: f32, w20: f32, w21: f32, w22: f32,
+) -> f32 {
+    bias +
+        src[r0 + c0] * w00 + src[r0 + c0 + 1u64] * w01 + src[r0 + c0 + 2u64] * w02 +
+        src[r1 + c0] * w10 + src[r1 + c0 + 1u64] * w11 + src[r1 + c0 + 2u64] * w12 +
+        src[r2 + c0] * w20 + src[r2 + c0 + 1u64] * w21 + src[r2 + c0 + 2u64] * w22
+}
+
+// Single-plane 3x3 stride-2 pad-1 convolution (`act_mode`: 0=none, 1=ReLU, 2=SiLU).
+@inline @overflow(wrap)
+priv fn ops_conv3x3_s2_plane(
+    src: [f32], src_base: u64, w: [f32], w_base: u64, bias: f32,
+    mut dst: [f32], h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, act_mode: u8,
+) {
+    let hi = h_in.to_i64(); let wi = w_in.to_i64()
+    let w00 = w[w_base]; let w01 = w[w_base + 1u64]; let w02 = w[w_base + 2u64]
+    let w10 = w[w_base + 3u64]; let w11 = w[w_base + 4u64]; let w12 = w[w_base + 5u64]
+    let w20 = w[w_base + 6u64]; let w21 = w[w_base + 7u64]; let w22 = w[w_base + 8u64]
+    let ow_end = if w_in / 2u64 < ow_n { w_in / 2u64 } else { ow_n }
+    let oh: u64 = 0u64
+    while oh < oh_n {
+        let dst_row = oh * ow_n
+        if h_in > 0u64 && w_in > 0u64 && oh >= 1u64 && oh * 2u64 + 1u64 < h_in {
+            let r0 = src_base + (oh * 2u64 - 1u64) * w_in
+            let r1 = src_base + (oh * 2u64) * w_in
+            let r2 = src_base + (oh * 2u64 + 1u64) * w_in
+            if ow_n > 0u64 {
+                let s0 = bias + src[r0] * w01 + src[r1] * w11 + src[r2] * w21
+                if 1u64 < w_in { s0 += src[r0 + 1u64] * w02 + src[r1 + 1u64] * w12 + src[r2 + 1u64] * w22 }
+                dst[dst_row] = ops_act(s0, act_mode)
+            }
+            let ow: u64 = 1u64
+            if act_mode == 0u8 {
+                while ow < ow_end { dst[dst_row + ow] = ops_tap9(src, r0, r1, r2, ow * 2u64 - 1u64, bias, w00, w01, w02, w10, w11, w12, w20, w21, w22); ow += 1u64 }
+            } else if act_mode == 1u8 {
+                while ow < ow_end {
+                    let s = ops_tap9(src, r0, r1, r2, ow * 2u64 - 1u64, bias, w00, w01, w02, w10, w11, w12, w20, w21, w22)
+                    dst[dst_row + ow] = if s > 0.0f32 { s } else { 0.0f32 }; ow += 1u64
+                }
+            } else {
+                while ow < ow_end { dst[dst_row + ow] = ops_silu(ops_tap9(src, r0, r1, r2, ow * 2u64 - 1u64, bias, w00, w01, w02, w10, w11, w12, w20, w21, w22)); ow += 1u64 }
+            }
+            while ow < ow_n {
+                let sum = bias; let kw: u64 = 0u64
+                while kw < 3u64 {
+                    let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                    if iw >= 0i64 && iw < wi {
+                        let u = iw.to_u64()
+                        sum += src[r0 + u] * w[w_base + kw] + src[r1 + u] * w[w_base + 3u64 + kw] + src[r2 + u] * w[w_base + 6u64 + kw]
+                    }
+                    kw += 1u64
+                }
+                dst[dst_row + ow] = ops_act(sum, act_mode); ow += 1u64
+            }
+        } else {
+            let ow: u64 = 0u64
+            while ow < ow_n {
+                let sum = bias; let kh: u64 = 0u64
+                while kh < 3u64 {
+                    let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                    if ih >= 0i64 && ih < hi {
+                        let ro = src_base + ih.to_u64() * w_in; let kw: u64 = 0u64
+                        while kw < 3u64 {
+                            let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                            if iw >= 0i64 && iw < wi { sum += src[ro + iw.to_u64()] * w[w_base + kh * 3u64 + kw] }
+                            kw += 1u64
+                        }
+                    }
+                    kh += 1u64
+                }
+                dst[dst_row + ow] = ops_act(sum, act_mode); ow += 1u64
+            }
+        }
+        oh += 1u64
+    }
+}
+
+// Parallel 2D 3x3 stride-2 pad-1 Conv2D (1 -> C) + bias + ReLU/SiLU.
+@overflow(wrap)
+pub fn ops_conv3x3_s2_planes(
+    src: [f32], w: [f32], b: [f32], mut out: [f32],
+    c_ch: u64, h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, use_silu: bool,
+) needs { std.tasks.Tasks } {
+    let hw = oh_n * ow_n
+    if c_ch == 0u64 || hw == 0u64 { return }
+    let act_mode: u8 = if use_silu { 2u8 } else { 1u8 }
+    std.tasks.par_for_chunks_mut(mut out, hw) { oc, mut dst =>
+        if oc < c_ch { ops_conv3x3_s2_plane(src, 0u64, w, oc * 9u64, b[oc], mut dst, h_in, w_in, oh_n, ow_n, act_mode) }
+    }
+}
+
+// Parallel Depthwise 3x3 s2 + register-tiled 4x8 SIMD Pointwise 1x1 Conv2D + ReLU/SiLU.
+@overflow(wrap)
+pub fn ops_dw_pw_conv_4x8(
+    in_feat: [f32], dw_w: [f32], dw_b: [f32], pw_w: [f32], pw_b: [f32],
+    mut tmp_dw: [f32], mut out: [f32],
+    c_ch: u64, h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, use_silu: bool,
+) needs { std.tasks.Tasks } {
+    let hw_in = h_in * w_in; let hw_out = oh_n * ow_n
+    if c_ch == 0u64 || hw_out == 0u64 { return }
+    std.tasks.par_for_chunks_mut(mut tmp_dw, hw_out) { c, mut dst =>
+        if c < c_ch { ops_conv3x3_s2_plane(in_feat, c * hw_in, dw_w, c * 9u64, dw_b[c], mut dst, h_in, w_in, oh_n, ow_n, 0u8) }
+    }
+    let dw_view = tmp_dw[0u64..c_ch * hw_out]
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let act_m: u8 = if use_silu { 2u8 } else { 1u8 }
+    std.tasks.par_for_chunks_mut(mut out, 4u64 * hw_out) { ci, mut dst_chunk =>
+        let oc0 = ci * 4u64; let n_oc = dst_chunk.len() / hw_out
+        if n_oc == 4u64 && oc0 + 4u64 <= c_ch {
+            let pw0 = oc0 * c_ch; let pw1 = pw0 + c_ch; let pw2 = pw1 + c_ch; let pw3 = pw2 + c_ch
+            let b0 = pw_b[oc0]; let b1 = pw_b[oc0 + 1u64]; let b2 = pw_b[oc0 + 2u64]; let b3 = pw_b[oc0 + 3u64]
+            let vb0 = std.simd.f32x4.splat(b0); let vb1 = std.simd.f32x4.splat(b1)
+            let vb2 = std.simd.f32x4.splat(b2); let vb3 = std.simd.f32x4.splat(b3)
+            let d1 = hw_out; let d2 = 2u64 * hw_out; let d3 = 3u64 * hw_out
+            let k: u64 = 0u64
+            while k + 8u64 <= hw_out {
+                let a00 = vb0; let a01 = vb0; let a10 = vb1; let a11 = vb1
+                let a20 = vb2; let a21 = vb2; let a30 = vb3; let a31 = vb3
+                let ic: u64 = 0u64
+                while ic < c_ch {
+                    let so = ic * hw_out + k
+                    let s0 = std.simd.f32x4.load_slice(dw_view, so); let s1 = std.simd.f32x4.load_slice(dw_view, so + 4u64)
+                    let w0 = std.simd.f32x4.splat(pw_w[pw0 + ic]); let w1 = std.simd.f32x4.splat(pw_w[pw1 + ic])
+                    let w2 = std.simd.f32x4.splat(pw_w[pw2 + ic]); let w3 = std.simd.f32x4.splat(pw_w[pw3 + ic])
+                    a00 = std.simd.f32x4.fma(s0, w0, a00); a01 = std.simd.f32x4.fma(s1, w0, a01)
+                    a10 = std.simd.f32x4.fma(s0, w1, a10); a11 = std.simd.f32x4.fma(s1, w1, a11)
+                    a20 = std.simd.f32x4.fma(s0, w2, a20); a21 = std.simd.f32x4.fma(s1, w2, a21)
+                    a30 = std.simd.f32x4.fma(s0, w3, a30); a31 = std.simd.f32x4.fma(s1, w3, a31)
+                    ic += 1u64
+                }
+                if use_silu {
+                    ops_store_silu4(std.simd.f32x4.to_array(a00), mut dst_chunk, k); ops_store_silu4(std.simd.f32x4.to_array(a01), mut dst_chunk, k + 4u64)
+                    ops_store_silu4(std.simd.f32x4.to_array(a10), mut dst_chunk, d1 + k); ops_store_silu4(std.simd.f32x4.to_array(a11), mut dst_chunk, d1 + k + 4u64)
+                    ops_store_silu4(std.simd.f32x4.to_array(a20), mut dst_chunk, d2 + k); ops_store_silu4(std.simd.f32x4.to_array(a21), mut dst_chunk, d2 + k + 4u64)
+                    ops_store_silu4(std.simd.f32x4.to_array(a30), mut dst_chunk, d3 + k); ops_store_silu4(std.simd.f32x4.to_array(a31), mut dst_chunk, d3 + k + 4u64)
+                } else {
+                    std.simd.f32x4.store_slice(std.simd.f32x4.max(a00, vzero), mut dst_chunk, k); std.simd.f32x4.store_slice(std.simd.f32x4.max(a01, vzero), mut dst_chunk, k + 4u64)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.max(a10, vzero), mut dst_chunk, d1 + k); std.simd.f32x4.store_slice(std.simd.f32x4.max(a11, vzero), mut dst_chunk, d1 + k + 4u64)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.max(a20, vzero), mut dst_chunk, d2 + k); std.simd.f32x4.store_slice(std.simd.f32x4.max(a21, vzero), mut dst_chunk, d2 + k + 4u64)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.max(a30, vzero), mut dst_chunk, d3 + k); std.simd.f32x4.store_slice(std.simd.f32x4.max(a31, vzero), mut dst_chunk, d3 + k + 4u64)
+                }
+                k += 8u64
+            }
+            while k < hw_out {
+                let s0 = b0; let s1 = b1; let s2 = b2; let s3 = b3; let ic: u64 = 0u64
+                while ic < c_ch {
+                    let xv = dw_view[ic * hw_out + k]
+                    s0 += xv * pw_w[pw0 + ic]; s1 += xv * pw_w[pw1 + ic]; s2 += xv * pw_w[pw2 + ic]; s3 += xv * pw_w[pw3 + ic]
+                    ic += 1u64
+                }
+                dst_chunk[k] = ops_act(s0, act_m); dst_chunk[d1 + k] = ops_act(s1, act_m)
+                dst_chunk[d2 + k] = ops_act(s2, act_m); dst_chunk[d3 + k] = ops_act(s3, act_m); k += 1u64
+            }
+        } else {
+            let oi: u64 = 0u64
+            while oi < n_oc && oc0 + oi < c_ch {
+                let oc = oc0 + oi; let pw_base = oc * c_ch; let bias = pw_b[oc]; let d_off = oi * hw_out
+                let k: u64 = 0u64
+                while k + 4u64 <= hw_out {
+                    let acc = std.simd.f32x4.splat(bias); let ic: u64 = 0u64
+                    while ic < c_ch {
+                        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(dw_view, ic * hw_out + k), std.simd.f32x4.splat(pw_w[pw_base + ic]), acc)
+                        ic += 1u64
+                    }
+                    if use_silu { ops_store_silu4(std.simd.f32x4.to_array(acc), mut dst_chunk, d_off + k) }
+                    else { std.simd.f32x4.store_slice(std.simd.f32x4.max(acc, vzero), mut dst_chunk, d_off + k) }
+                    k += 4u64
+                }
+                while k < hw_out {
+                    let s = bias; let ic: u64 = 0u64
+                    while ic < c_ch { s += dw_view[ic * hw_out + k] * pw_w[pw_base + ic]; ic += 1u64 }
+                    dst_chunk[d_off + k] = ops_act(s, act_m); k += 1u64
+                }
+                oi += 1u64
+            }
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn ops_dot_f32_simd(w: [f32], x: [f32], x_off: u64, k_in: u64) -> f32 {
+    let a0 = std.simd.f32x4.splat(0.0f32); let a1 = std.simd.f32x4.splat(0.0f32); let k: u64 = 0u64
+    while k + 8u64 <= k_in {
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w, k), std.simd.f32x4.load_slice(x, x_off + k), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w, k + 4u64), std.simd.f32x4.load_slice(x, x_off + k + 4u64), a1)
+        k += 8u64
+    }
+    let s = std.simd.f32x4.reduce_add(std.simd.f32x4.add(a0, a1))
+    while k < k_in { s += w[k] * x[x_off + k]; k += 1u64 }
+    s
+}
+
+// Parallel 4-row-tiled FP32 linear projection over GGML quantized weights (`Q4_0`/`Q8_0`/`F16`/`F32`/...) + optional bias.
+@overflow(wrap)
+pub fn ops_linear_dequant_tiled(
+    gbytes: [u8], w_base: u64, row_bytes: u64, wtype: u32,
+    bias: [f32], x_rows: [f32], n_tokens: u64, k_in: u64, n_out: u64, mut out_t: [f32],
+) needs { std.tasks.Tasks } {
+    if n_tokens == 0u64 || n_out == 0u64 || k_in == 0u64 { return }
+    let has_bias = bias.len() >= n_out
+    let rows_per_chunk: u64 = 8u64
+    std.tasks.par_for_chunks_mut(mut out_t, rows_per_chunk * n_tokens) { ci, mut dst_chunk =>
+        let n0 = ci * rows_per_chunk; let chunk_n = dst_chunk.len() / n_tokens
+        let w0 = Vec.filled<f32>(k_in, 0.0f32); let w1 = Vec.filled<f32>(k_in, 0.0f32)
+        let w2 = Vec.filled<f32>(k_in, 0.0f32); let w3 = Vec.filled<f32>(k_in, 0.0f32)
+        let ni: u64 = 0u64
+        while ni + 4u64 <= chunk_n && n0 + ni + 4u64 <= n_out {
+            let n = n0 + ni
+            dequant_ggml_row_f32(gbytes, w_base + n * row_bytes, wtype, k_in, mut w0)
+            dequant_ggml_row_f32(gbytes, w_base + (n + 1u64) * row_bytes, wtype, k_in, mut w1)
+            dequant_ggml_row_f32(gbytes, w_base + (n + 2u64) * row_bytes, wtype, k_in, mut w2)
+            dequant_ggml_row_f32(gbytes, w_base + (n + 3u64) * row_bytes, wtype, k_in, mut w3)
+            let b0 = if has_bias { bias[n] } else { 0.0f32 }; let b1 = if has_bias { bias[n + 1u64] } else { 0.0f32 }
+            let b2 = if has_bias { bias[n + 2u64] } else { 0.0f32 }; let b3 = if has_bias { bias[n + 3u64] } else { 0.0f32 }
+            let d0 = ni * n_tokens; let d1 = d0 + n_tokens; let d2 = d1 + n_tokens; let d3 = d2 + n_tokens
+            let t_i: u64 = 0u64
+            while t_i < n_tokens {
+                let x_off = t_i * k_in
+                let a00 = std.simd.f32x4.splat(0.0f32); let a01 = std.simd.f32x4.splat(0.0f32)
+                let a10 = std.simd.f32x4.splat(0.0f32); let a11 = std.simd.f32x4.splat(0.0f32)
+                let a20 = std.simd.f32x4.splat(0.0f32); let a21 = std.simd.f32x4.splat(0.0f32)
+                let a30 = std.simd.f32x4.splat(0.0f32); let a31 = std.simd.f32x4.splat(0.0f32)
+                let k: u64 = 0u64
+                while k + 8u64 <= k_in {
+                    let x0 = std.simd.f32x4.load_slice(x_rows, x_off + k); let x1 = std.simd.f32x4.load_slice(x_rows, x_off + k + 4u64)
+                    a00 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w0, k), x0, a00); a01 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w0, k + 4u64), x1, a01)
+                    a10 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w1, k), x0, a10); a11 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w1, k + 4u64), x1, a11)
+                    a20 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w2, k), x0, a20); a21 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w2, k + 4u64), x1, a21)
+                    a30 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w3, k), x0, a30); a31 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w3, k + 4u64), x1, a31)
+                    k += 8u64
+                }
+                let s0 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(a00, a01)); let s1 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(a10, a11))
+                let s2 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(a20, a21)); let s3 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(a30, a31))
+                while k < k_in {
+                    let xv = x_rows[x_off + k]
+                    s0 += w0[k] * xv; s1 += w1[k] * xv; s2 += w2[k] * xv; s3 += w3[k] * xv; k += 1u64
+                }
+                dst_chunk[d0 + t_i] = s0 + b0; dst_chunk[d1 + t_i] = s1 + b1
+                dst_chunk[d2 + t_i] = s2 + b2; dst_chunk[d3 + t_i] = s3 + b3; t_i += 1u64
+            }
+            ni += 4u64
+        }
+        while ni < chunk_n && n0 + ni < n_out {
+            let n = n0 + ni
+            dequant_ggml_row_f32(gbytes, w_base + n * row_bytes, wtype, k_in, mut w0)
+            let b_val = if has_bias { bias[n] } else { 0.0f32 }
+            let t_i: u64 = 0u64
+            while t_i < n_tokens { dst_chunk[ni * n_tokens + t_i] = ops_dot_f32_simd(w0, x_rows, t_i * k_in, k_in) + b_val; t_i += 1u64 }
+            ni += 1u64
+        }
+    }
+}
+
+// Zero-alloc single-row `f32x4` SIMD RMSNorm (`w` optional: empty slice => unit scale).
+@inline @overflow(wrap)
+pub fn ops_rmsnorm_row(x: [f32], x_off: u64, w: [f32], mut dst: [f32], dst_off: u64, dim: u64, eps: f32) {
+    if dim == 0u64 || x_off > x.len() || dim > x.len() - x_off || dst_off > dst.len() || dim > dst.len() - dst_off { return }
+    let acc = std.simd.f32x4.splat(0.0f32); let j: u64 = 0u64
+    while j + 4u64 <= dim { let vx = std.simd.f32x4.load_slice(x, x_off + j); acc = std.simd.f32x4.fma(vx, vx, acc); j += 4u64 }
+    let ss = std.simd.f32x4.reduce_add(acc).to_f64()
+    while j < dim { let v = x[x_off + j].to_f64(); ss += v * v; j += 1u64 }
+    let inv = (1.0f64 / std.f64.sqrt(ss / dim.to_f64() + eps.to_f64())).to_f32()
+    let vinv = std.simd.f32x4.splat(inv); j = 0u64
+    if w.len() >= dim {
+        while j + 4u64 <= dim {
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.mul(std.simd.f32x4.load_slice(x, x_off + j), vinv), std.simd.f32x4.load_slice(w, j)), mut dst, dst_off + j); j += 4u64
+        }
+        while j < dim { dst[dst_off + j] = x[x_off + j] * inv * w[j]; j += 1u64 }
+    } else {
+        while j + 4u64 <= dim {
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(x, x_off + j), vinv), mut dst, dst_off + j); j += 4u64
+        }
+        while j < dim { dst[dst_off + j] = x[x_off + j] * inv; j += 1u64 }
+    }
+}
+
+// Parallel row-wise RMSNorm across `[n_rows x dim]` using `f32x4` SIMD.
+@overflow(wrap)
+pub fn ops_rmsnorm_rows(x: [f32], w: [f32], mut out: [f32], n_rows: u64, dim: u64, eps: f32) needs { std.tasks.Tasks } {
+    if n_rows == 0u64 || dim == 0u64 { return }
+    let .Some(total) = asr_checked_mul_u64(n_rows, dim) else { return }
+    if x.len() < total || out.len() < total || (w.len() > 0u64 && w.len() < dim) { return }
+    let rows_per_chunk: u64 = if n_rows >= 64u64 { 8u64 } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut out, rows_per_chunk * dim) { ci, mut dst_chunk =>
+        let r0 = ci * rows_per_chunk; let nr = dst_chunk.len() / dim; let ri: u64 = 0u64
+        while ri < nr && r0 + ri < n_rows { ops_rmsnorm_row(x, (r0 + ri) * dim, w, mut dst_chunk, ri * dim, dim, eps); ri += 1u64 }
+    }
+}

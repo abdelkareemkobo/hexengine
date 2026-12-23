@@ -37,8 +37,10 @@ pub fn encode_hex2_ext_hdr(ext: hexnpu_ir.Hex2ExtHdr) -> Vec<u8> {
     w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
     w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
     w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
+    w.push_u32_le(ext.cross_kv_heads)
+    w.push_u32_le(std.f32.to_bits(ext.enc_rope_theta))
     let p: u64 = 0u64
-    while p < 7u64 { w.push_u32_le(ext.pad[p]); p += 1u64 }
+    while p < 5u64 { w.push_u32_le(ext.pad[p]); p += 1u64 }
     w.into_vec()
 }
 
@@ -408,9 +410,9 @@ pub fn run_live_moe_parity_proof(
     let prog = hexnpu_ir.lower_npu_ir(ir_ops)
 
     // 5. Open live CDSP session, write Arena 0 (Header + HEX3 + Manifest + MoeTable + SRAM + Router + Expert Tiles)
-    FastrpcShim.rpcmem_init()
+    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
-    let rc_open = FastrpcShim.cdsp_open(mut h_out)
+    let rc_open = fastrpc_cdsp_open(mut h_out)
     if rc_open != 0i32 {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
@@ -419,14 +421,14 @@ pub fn run_live_moe_parity_proof(
     let handle = h_out[0]
 
     let work_buf = try { rpcmem_alloc_linear(hexnpu_ir.HEX2_WORK_KV_OFF)? } catch { err => {
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail err
     }}
-    FastrpcShim.rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
+    fastrpc_rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
     let work = try { map_arena_to_cdsp(move work_buf)? } catch { err => {
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail err
@@ -434,15 +436,15 @@ pub fn run_live_moe_parity_proof(
 
     let a0_buf = try { rpcmem_alloc_linear(arena0_bytes)? } catch { err => {
         release_mapped_arena(move work, true)
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail err
     }}
-    FastrpcShim.rpcmem_zero(a0_buf.addr, 0u64, arena0_bytes)
+    fastrpc_rpcmem_zero(a0_buf.addr, 0u64, arena0_bytes)
     let a0_map = try { map_arena_to_cdsp(move a0_buf)? } catch { err => {
         release_mapped_arena(move work, true)
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail err
@@ -461,7 +463,7 @@ pub fn run_live_moe_parity_proof(
         runtime_flags: hexnpu_ir.HEX2_HDR_MOE, ext_off: hexnpu_ir.HEX2_EXT_OFF_STD,
     }
     let hdr_bytes = encode_hex2_header(hdr)
-    FastrpcShim.rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
+    fastrpc_rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
 
     let ext = hexnpu_ir.Hex2ExtHdr {
         n_experts: n_experts.to_u32(), n_experts_used: top_k.to_u32(), expert_ffn_dim: effn.to_u32(),
@@ -469,27 +471,27 @@ pub fn run_live_moe_parity_proof(
         ..hexnpu_ir.hex2_ext_hdr_empty()
     }
     let ext_bytes = encode_hex2_ext_hdr(ext)
-    FastrpcShim.rpcmem_write(a0_addr, hexnpu_ir.HEX2_EXT_OFF_STD.to_u64(), ext_bytes, ext_bytes.len())
+    fastrpc_rpcmem_write(a0_addr, hexnpu_ir.HEX2_EXT_OFF_STD.to_u64(), ext_bytes, ext_bytes.len())
 
     let mw = std.bytes.Writer.with_capacity(manifest_bytes)
     let pi: u64 = 0u64
     while pi < prog.len() { push_vm_inst_gguf(mut mw, prog[pi]); pi += 1u64 }
     let mbytes = mw.into_vec()
-    FastrpcShim.rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
+    fastrpc_rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
 
     let tw = std.bytes.Writer.with_capacity(moe_table_bytes)
     e = 0u64
     while e < n_experts { push_hex2_expert_loc(mut tw, locs[e]); e += 1u64 }
     let tbytes = tw.into_vec()
-    FastrpcShim.rpcmem_write(a0_addr, moe_table_off, tbytes, tbytes.len())
-    FastrpcShim.rpcmem_write(a0_addr, sram_off, sram, sram.len())
+    fastrpc_rpcmem_write(a0_addr, moe_table_off, tbytes, tbytes.len())
+    fastrpc_rpcmem_write(a0_addr, sram_off, sram, sram.len())
 
     // Write FP32 router weights
     let rw = std.bytes.Writer.with_capacity(n_experts * router_row_bytes)
     i = 0u64
     while i < w_router.len() { rw.push_u32_le(std.f32.to_bits(w_router[i])); i += 1u64 }
     let rbytes = rw.into_vec()
-    FastrpcShim.rpcmem_write(a0_addr, router_off, rbytes, rbytes.len())
+    fastrpc_rpcmem_write(a0_addr, router_off, rbytes, rbytes.len())
 
     // Pack and write all 4 experts' gate/up/down Q4_0 HVX tiles!
     let tile_buf: Vec<u8> = Vec.with_capacity(mat_bytes)
@@ -504,7 +506,7 @@ pub fn run_live_moe_parity_proof(
             pack_tile_q4_0(gate_q4, (e * effn + t * 32u64) * r_str, r_str, 0u64, dim, mut mut_sl)
             t += 1u64
         }
-        FastrpcShim.rpcmem_write(a0_addr, locs[e].gate_off.to_u64(), tile_buf, mat_bytes)
+        fastrpc_rpcmem_write(a0_addr, locs[e].gate_off.to_u64(), tile_buf, mat_bytes)
 
         t = 0u64
         while t < effn / 32u64 {
@@ -512,7 +514,7 @@ pub fn run_live_moe_parity_proof(
             pack_tile_q4_0(up_q4, (e * effn + t * 32u64) * r_str, r_str, 0u64, dim, mut mut_sl)
             t += 1u64
         }
-        FastrpcShim.rpcmem_write(a0_addr, locs[e].up_off.to_u64(), tile_buf, mat_bytes)
+        fastrpc_rpcmem_write(a0_addr, locs[e].up_off.to_u64(), tile_buf, mat_bytes)
 
         t = 0u64
         while t < dim / 32u64 {
@@ -520,7 +522,7 @@ pub fn run_live_moe_parity_proof(
             pack_tile_q4_0(down_q4, (e * dim + t * 32u64) * r_str, r_str, 0u64, effn, mut mut_sl)
             t += 1u64
         }
-        FastrpcShim.rpcmem_write(a0_addr, locs[e].down_off.to_u64(), tile_buf, mat_bytes)
+        fastrpc_rpcmem_write(a0_addr, locs[e].down_off.to_u64(), tile_buf, mat_bytes)
         e += 1u64
     }
 

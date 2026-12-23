@@ -1679,16 +1679,16 @@ pub fn cdsp_init_session_with_kv_layers(
     let addrs_v = clean_addrs.view_of()
     let lens_v = clean_lens.view_of()
     std.tasks.par_for_chunks_mut(mut dummy_a, 1u64) { idx, _sl =>
-        FastrpcShim.dc_clean(addrs_v[idx], 0u64, lens_v[idx])
+        fastrpc_dc_clean(addrs_v[idx], 0u64, lens_v[idx])
     }
     let at_bytes = atw.into_vec()
-    FastrpcShim.rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_ARENA_OFF, at_bytes, at_bytes.len())
+    fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_ARENA_OFF, at_bytes, at_bytes.len())
 
     let layer_b = hexnpu_ir.kv_layer_bytes(ctx_len, kv_dim, kv_fmt)
     if layer_b == 0u32 || layer_b.to_u64() > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         fail NpuError.InvalidHex2 { code: -21i32 }
     }
     let per = (hexnpu_ir.HEX2_ARENA_MAX_BYTES / layer_b.to_u64()).to_u32()
@@ -1696,7 +1696,7 @@ pub fn cdsp_init_session_with_kv_layers(
     if n_kv == 0u64 || n_kv > hexnpu_ir.HEX2_MAX_ARENAS {
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         fail NpuError.InvalidHex2 { code: -22i32 }
     }
     let kv_sizes: Vec<u64> = Vec.with_capacity(n_kv)
@@ -1717,16 +1717,16 @@ pub fn cdsp_init_session_with_kv_layers(
             kv_slabs.drain_with { move ar => release_mapped_arena(move ar, true) }
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             fail e
         }}
-        FastrpcShim.rpcmem_zero(kbuf.addr, 0u64, nb)
-        FastrpcShim.dc_clean(kbuf.addr, 0u64, nb)
+        fastrpc_rpcmem_zero(kbuf.addr, 0u64, nb)
+        fastrpc_dc_clean(kbuf.addr, 0u64, nb)
         let kmap = try { map_arena_to_cdsp(move kbuf)? } catch { e => {
             kv_slabs.drain_with { move ar => release_mapped_arena(move ar, true) }
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             fail e
         }}
         kv_slabs.push_linear(move kmap)
@@ -1761,26 +1761,26 @@ pub fn cdsp_init_session_with_kv_layers(
         li_u += 1u32
     }
     let kt_bytes = ktw.into_vec()
-    FastrpcShim.rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_KV_TABLE_OFF, kt_bytes, kt_bytes.len())
-    FastrpcShim.dc_clean(work.addr, 0u64, hexnpu_ir.HEX2_WORK_IN_OFF)
+    fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_KV_TABLE_OFF, kt_bytes, kt_bytes.len())
+    fastrpc_dc_clean(work.addr, 0u64, hexnpu_ir.HEX2_WORK_IN_OFF)
 
     let info_out: Vec<u32> = [0u32, 0u32, 0u32]
-    let rc_init = FastrpcShim.cdsp_init(handle, work.fd, work.bytes, mut info_out)
+    let rc_init = fastrpc_cdsp_init(handle, work.fd, work.bytes, mut info_out)
     if rc_init != 0i32 {
         kv_slabs.drain_with { move ar => release_mapped_arena(move ar, true) }
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         fail NpuError.InitFailed { code: rc_init }
     }
 
-    let serve_ctx = FastrpcShim.serve_start(handle, work.addr + hexnpu_ir.HEX2_WORK_MBOX_OFF)
+    let serve_ctx = fastrpc_serve_start(handle, work.addr + hexnpu_ir.HEX2_WORK_MBOX_OFF)
     if serve_ctx == 0u64 {
-        let _ = FastrpcShim.cdsp_release(handle)
+        let _ = fastrpc_cdsp_release(handle)
         kv_slabs.drain_with { move ar => release_mapped_arena(move ar, true) }
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         fail NpuError.ServeFailed
     }
 
@@ -1826,7 +1826,7 @@ pub fn compile_gguf_to_npu_opts(
     let kv_bits = hexnpu_ir.kv_fmt_bits(kv_fmt)
     let policy = opts.policy
 
-    FastrpcShim.rpcmem_init()
+    fastrpc_rpcmem_init()
     let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
     let gbytes = gmap.view_of()
     let info = gguf.inspect(gbytes, gbytes.len())
@@ -2381,7 +2381,7 @@ pub fn compile_gguf_to_npu_opts(
 
     // 7. Open CDSP handle, allocate & map linear DMA arenas!
     let h_out: Vec<u64> = [0u64]
-    let rc_open = FastrpcShim.cdsp_open(mut h_out)
+    let rc_open = fastrpc_cdsp_open(mut h_out)
     if rc_open != 0i32 {
         let _ = close_readmap_checked(move gmap)
         fail NpuError.OpenFailed { code: rc_open }
@@ -2389,13 +2389,13 @@ pub fn compile_gguf_to_npu_opts(
     let handle = h_out[0]
 
     let work_buf = try { rpcmem_alloc_linear(hexnpu_ir.HEX2_WORK_KV_OFF)? } catch { e => {
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         let _ = close_readmap_checked(move gmap)
         fail e
     }}
-    FastrpcShim.rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
+    fastrpc_rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
     let work = try { map_arena_to_cdsp(move work_buf)? } catch { e => {
-        let _ = FastrpcShim.cdsp_close(handle)
+        let _ = fastrpc_cdsp_close(handle)
         let _ = close_readmap_checked(move gmap)
         fail e
     }}
@@ -2407,14 +2407,14 @@ pub fn compile_gguf_to_npu_opts(
         let abuf = try { rpcmem_alloc_linear(abytes)? } catch { e => {
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let _ = close_readmap_checked(move gmap)
             fail e
         }}
         let amap = try { map_arena_to_cdsp(move abuf)? } catch { e => {
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let _ = close_readmap_checked(move gmap)
             fail e
         }}
@@ -2425,7 +2425,7 @@ pub fn compile_gguf_to_npu_opts(
     // 8. Write Header (with `runtime_flags = kv_fmt_flag`!) + Manifest + SRAM into Arena 0!
     let av = arenas.view_linear()
     let a0_addr = av[0].addr
-    FastrpcShim.rpcmem_zero(a0_addr, 0u64, align_up_u64(sram_off + sram_bytes, 4096u64))
+    fastrpc_rpcmem_zero(a0_addr, 0u64, align_up_u64(sram_off + sram_bytes, 4096u64))
 
     let vocab_scales_off = align_up_u64(b8.len(), 128u64).to_u32()
     let vocab_emb_off = align_up_u64(vocab_scales_off.to_u64() + s8.len(), 4096u64)
@@ -2444,7 +2444,7 @@ pub fn compile_gguf_to_npu_opts(
         pf_n_instructions: pprog.len().to_u32(), runtime_flags: hexnpu_ir.kv_fmt_flag(kv_fmt), ext_off: 0u32,
     }
     let hdr_bytes = encode_hex2_header(hdr)
-    FastrpcShim.rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
+    fastrpc_rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
 
     let mw = std.bytes.Writer.with_capacity((prog.len() + pprog.len()) * 40u64)
     let pi: u64 = 0u64
@@ -2452,8 +2452,8 @@ pub fn compile_gguf_to_npu_opts(
     pi = 0u64
     while pi < pprog.len() { push_vm_inst_gguf(mut mw, pprog[pi]); pi += 1u64 }
     let mbytes = mw.into_vec()
-    FastrpcShim.rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
-    FastrpcShim.rpcmem_write(a0_addr, sram_off, sram, sram.len())
+    fastrpc_rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
+    fastrpc_rpcmem_write(a0_addr, sram_off, sram, sram.len())
 
     // 9. Parallel 18C HVX / HMX Tile Packing Directly into CDSP Rpcmem Arenas + `MADV_DONTNEED`!
     let tile_scratch: Vec<u8> = Vec.new()
@@ -2484,7 +2484,7 @@ pub fn compile_gguf_to_npu_opts(
         }
 
         let dst_addr = av[jobs[ji].arena.to_u64()].addr
-        FastrpcShim.rpcmem_write(dst_addr, jobs[ji].dst_off, tile_scratch.view_of()[0u64..need_bytes], need_bytes)
+        fastrpc_rpcmem_write(dst_addr, jobs[ji].dst_off, tile_scratch.view_of()[0u64..need_bytes], need_bytes)
         if jobs[ji].file_bytes > 0u64 {
             safe_madv_dontneed(gbytes, jobs[ji].file_off, jobs[ji].file_bytes)
         }

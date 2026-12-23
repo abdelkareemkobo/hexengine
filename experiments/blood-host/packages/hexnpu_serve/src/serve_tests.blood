@@ -164,3 +164,126 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     // Case D: Normal empty queue with no stop continues to StepNpu!
     assert sse_queue_next_action(3u32, 16u32, 0u64, 0u64, f_none) == SseQueueAction.StepNpu
 }
+
+test "verify: POST /v1/audio/transcriptions multipart WAV extraction, raw audio, and 400/429 error paths" {
+    // 1. Boundary extraction (quoted, unquoted, case-insensitive, extra params)
+    assert extract_multipart_boundary("multipart/form-data; boundary=----HexBoundary123") is .Some("----HexBoundary123")
+    assert extract_multipart_boundary("Multipart/Form-Data; charset=utf-8; Boundary=\"quoted-b99\"") is .Some("quoted-b99")
+    assert extract_multipart_boundary("audio/wav") is .None
+
+    // 2. Binary-safe multipart/form-data extraction with NUL (0x00), 0xFF, and embedded CRLF in WAV payload!
+    let fake_wav: Vec<u8> = [
+        82u8, 73u8, 70u8, 70u8, 0x00u8, 0xFFu8, 13u8, 10u8, 87u8, 65u8, 86u8, 69u8,
+    ]
+    let mp = std.bytes.Bytes.new()
+    mp.push_str("--B42\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncohere-nano\r\n")
+    mp.push_str("--B42\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nar\r\n")
+    mp.push_str("--B42\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n")
+    mp.push_str("--B42\r\nContent-Disposition: form-data; name=\"transcript_style\"\r\n\r\nclean\r\n")
+    mp.push_str("--B42\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    let wi: u64 = 0u64
+    while wi < fake_wav.len() { mp.push_byte(fake_wav[wi]); wi += 1u64 }
+    mp.push_str("\r\n--B42--\r\n")
+    let mp_vec = std.bytes.Bytes.into_vec(move mp)
+
+    match parse_audio_transcription_request("multipart/form-data; boundary=B42", [], mp_vec) {
+        .Ok(p) => {
+            assert p.model == "cohere-nano"
+            assert p.language == "ar"
+            assert p.response_format == "verbose_json"
+            assert p.transcript_style == "clean"
+            assert p.wav_bytes.len() == fake_wav.len()
+            let k: u64 = 0u64
+            while k < fake_wav.len() { assert p.wav_bytes[k] == fake_wav[k]; k += 1u64 }
+        }
+        .Err(_) => assert false
+    }
+
+    // 3. Raw `audio/wav` body with query params
+    let q = std.bytes.of_str("language=en&response_format=text&transcript_style=verbatim&model=cohere-v2")
+    match parse_audio_transcription_request("audio/wav", q, fake_wav) {
+        .Ok(p) => {
+            assert p.model == "cohere-v2"
+            assert p.language == "en"
+            assert p.response_format == "text"
+            assert p.transcript_style == "verbatim"
+            assert p.wav_bytes.len() == fake_wav.len()
+        }
+        .Err(_) => assert false
+    }
+
+    // 4. Error handling: 400 missing file in multipart, 400 empty raw body, 400 unsupported response_format
+    let no_file = std.bytes.of_str("--B42\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--B42--\r\n")
+    assert parse_audio_transcription_request("multipart/form-data; boundary=B42", [], no_file) is .Err(_)
+    assert parse_audio_transcription_request("audio/wav", [], []) is .Err(_)
+    assert parse_audio_transcription_request("audio/wav", std.bytes.of_str("response_format=srt"), fake_wav) is .Err(_)
+
+    // 5. Busy rejection maps to 429 (`SessionError.Busy`)
+    assert hexnpu_ir.session_error_http_status(hexnpu_ir.SessionError.Busy) == 429u16
+    assert hexnpu_ir.session_error_code(hexnpu_ir.SessionError.Busy) == "npu_busy"
+
+    // 6. Response format encoders (`json`, `text`, `verbose_json`)
+    let sample_res = hexnpu_cdsp.AsrResult {
+        text: "Hello \"world\"",
+        language: "en",
+        style: "verbatim",
+        audio_s: 2.5f64,
+        t_enc: 32u32,
+        n_tokens: 4u32,
+        fe_ms: 5.0f64,
+        enc_wall_ms: 40.0f64,
+        enc_dsp_ms: 38.0f64,
+        dec_wall_ms: 20.0f64,
+        dec_dsp_ms: 18.0f64,
+        npu_c: 55i32,
+        peak_npu_c: 58i32,
+        cpu_c: 52i32,
+        peak_cpu_c: 54i32,
+    }
+    let (ct_j, body_j) = encode_transcription_reply("json", sample_res)
+    assert ct_j == "application/json" && body_j.contains("\"text\":")
+    let (jv, jp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(body_j))
+    assert jv && jp == body_j.len()
+
+    let (ct_t, body_t) = encode_transcription_reply("text", sample_res)
+    assert ct_t == "text/plain; charset=utf-8" && body_t == "Hello \"world\""
+
+    let (ct_v, body_v) = encode_transcription_reply("verbose_json", sample_res)
+    assert ct_v == "application/json" && body_v.contains("\"task\":\"transcribe\"") && body_v.contains("\"language\":\"en\"")
+    let (vv, vp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(body_v))
+    assert vv && vp == body_v.len()
+}
+
+test "verify: multipart boundary scanner ignores fake --<boundary>X and mid-line matches in WAV payload" {
+    // Embed three false-positive boundary sequences inside binary WAV bytes:
+    //   1) mid-line `--B42\r\n` (not preceded by LF/CRLF)
+    //   2) line-start `\r\n--B42X` (followed by `X`, not CRLF/LF/`--`)
+    //   3) line-start `\n--B42-Y` (single trailing dash, not `--`)
+    let payload_b = std.bytes.Bytes.new()
+    payload_b.push_bytes([82u8, 73u8, 70u8, 70u8, 0x00u8, 0xFFu8])
+    payload_b.push_str("mid--B42\r\n")
+    payload_b.push_str("\r\n--B42X_not_boundary")
+    payload_b.push_str("\n--B42-Y_tail")
+    payload_b.push_bytes([87u8, 65u8, 86u8, 69u8, 0x01u8, 0x02u8])
+    let expected_wav = std.bytes.Bytes.into_vec(move payload_b)
+
+    let mp = std.bytes.Bytes.new()
+    mp.push_str("--B42\r\nContent-Disposition: form-data; name=\"file\"; filename=\"tricky.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    let i: u64 = 0u64
+    while i < expected_wav.len() { mp.push_byte(expected_wav[i]); i += 1u64 }
+    mp.push_str("\r\n--B42\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--B42--\r\n")
+    let mp_vec = std.bytes.Bytes.into_vec(move mp)
+
+    match parse_multipart_transcription(mp_vec, "B42") {
+        .Ok(p) => {
+            assert p.language == "en"
+            assert p.wav_bytes.len() == expected_wav.len()
+            let k: u64 = 0u64
+            while k < expected_wav.len() {
+                assert p.wav_bytes[k] == expected_wav[k]
+                k += 1u64
+            }
+        }
+        .Err(_) => assert false
+    }
+}

@@ -129,7 +129,7 @@ priv fn hxmf_write_arena_streaming(
         while off < total {
             let take = if total - off < chunk_b { total - off } else { chunk_b }
             let sl = buf.items.slice_mut(0u64, take)
-            FastrpcShim.rpcmem_read(arena.addr, off, mut sl, take)
+            fastrpc_rpcmem_read(arena.addr, off, mut sl, take)
             let v = buf.view_of()[0u64..take]
             ch_hashes.push(hexnpu_ir.hxmf_hash_chunk_u64(v))
             std.sys.Fs.write_all(fd, v)?
@@ -361,9 +361,9 @@ priv fn hxmf_try_load_cached(
         .Err(_) => return .None
     }
 
-    FastrpcShim.rpcmem_init()
+    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
-    if FastrpcShim.cdsp_open(mut h_out) != 0i32 {
+    if fastrpc_cdsp_open(mut h_out) != 0i32 {
         let GgufVocabSource { map, .. } = vsrc
         let _ = close_readmap_checked(move map)
         return .None
@@ -372,17 +372,17 @@ priv fn hxmf_try_load_cached(
     let work_buf = match try { rpcmem_alloc_linear(hexnpu_ir.HEX2_WORK_KV_OFF)? } {
         .Ok(wb) => wb
         .Err(_) => {
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let GgufVocabSource { map, .. } = vsrc
             let _ = close_readmap_checked(move map)
             return .None
         }
     }
-    FastrpcShim.rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
+    fastrpc_rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
     let work = match try { map_arena_to_cdsp(move work_buf)? } {
         .Ok(wm) => wm
         .Err(_) => {
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let GgufVocabSource { map, .. } = vsrc
             let _ = close_readmap_checked(move map)
             return .None
@@ -398,7 +398,7 @@ priv fn hxmf_try_load_cached(
             .Err(_) => {
                 arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
                 release_mapped_arena(move work, true)
-                let _ = FastrpcShim.cdsp_close(handle)
+                let _ = fastrpc_cdsp_close(handle)
                 let GgufVocabSource { map, .. } = vsrc
                 let _ = close_readmap_checked(move map)
                 return .None
@@ -408,7 +408,7 @@ priv fn hxmf_try_load_cached(
             rpcmem_free_linear(move abuf)
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let GgufVocabSource { map, .. } = vsrc
             let _ = close_readmap_checked(move map)
             return .None
@@ -434,7 +434,7 @@ priv fn hxmf_try_load_cached(
             rpcmem_free_linear(move abuf)
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let GgufVocabSource { map, .. } = vsrc
             let _ = close_readmap_checked(move map)
             return .None
@@ -452,7 +452,7 @@ priv fn hxmf_try_load_cached(
             let take = if abytes - off < chunk_b { abytes - off } else { chunk_b }
             let slice = fbytes[off..off + take]
             sl[0] = hexnpu_ir.hxmf_hash_chunk_u64(slice)
-            FastrpcShim.rpcmem_write(dst_a, off, slice, take)
+            fastrpc_rpcmem_write(dst_a, off, slice, take)
         }
         safe_madv_dontneed(fbytes, 0u64, abytes)
         let _ = close_readmap_checked(move amap_file)
@@ -462,7 +462,7 @@ priv fn hxmf_try_load_cached(
             rpcmem_free_linear(move abuf)
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
-            let _ = FastrpcShim.cdsp_close(handle)
+            let _ = fastrpc_cdsp_close(handle)
             let GgufVocabSource { map, .. } = vsrc
             let _ = close_readmap_checked(move map)
             return .None
@@ -473,7 +473,7 @@ priv fn hxmf_try_load_cached(
             .Err(_) => {
                 arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
                 release_mapped_arena(move work, true)
-                let _ = FastrpcShim.cdsp_close(handle)
+                let _ = fastrpc_cdsp_close(handle)
                 let GgufVocabSource { map, .. } = vsrc
                 let _ = close_readmap_checked(move map)
                 return .None

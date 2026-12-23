@@ -9,9 +9,13 @@
 
 #include <arm_neon.h>
 #include <arm_sme.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 /* 1. Page-cache drop on packed weight tiles (strictly page-aligned interior, never drops shared header/vocab pages). */
 int32_t oryon_madv_dontneed(const uint8_t *base, uint64_t off, uint64_t len) {
@@ -230,4 +234,202 @@ void oryon_rpres_recip_f32(const float *restrict src, float *restrict dst, uint6
         y = vmulq_f32(y, vrecpsq_f32(x, y));
         dst[i] = vgetq_lane_f32(y, 0);
     }
+}
+
+/* 10. ARM64 cache-maintenance & outer-shareable memory barrier micro-leaves (for DMA-coherent UMA mailbox). */
+void oryon_dc_clean(uint64_t addr, uint64_t off, uint64_t len) {
+    if (addr == 0ULL || len == 0ULL) return;
+    const uintptr_t raw = (uintptr_t)addr + (uintptr_t)off;
+    const uintptr_t end = raw + (uintptr_t)len;
+    if (raw < (uintptr_t)addr || end < raw) return;
+    for (uintptr_t p = raw & ~(uintptr_t)63U; p < end; p += 64U) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void oryon_dc_inval(uint64_t addr, uint64_t off, uint64_t len) {
+    if (addr == 0ULL || len == 0ULL) return;
+    const uintptr_t raw = (uintptr_t)addr + (uintptr_t)off;
+    const uintptr_t end = raw + (uintptr_t)len;
+    if (raw < (uintptr_t)addr || end < raw) return;
+    for (uintptr_t p = raw & ~(uintptr_t)63U; p < end; p += 64U) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void oryon_dmb_publish_u32(uint64_t addr, uint64_t off, uint32_t val) {
+    if (addr == 0ULL) return;
+    __asm__ volatile("dmb osh" ::: "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n((volatile uint32_t *)((uint8_t *)(uintptr_t)addr + off), val, __ATOMIC_RELEASE);
+}
+
+uint32_t oryon_load_u32_acq(uint64_t addr, uint64_t off) {
+    if (addr == 0ULL) return 0U;
+    return __atomic_load_n((const volatile uint32_t *)((const uint8_t *)(uintptr_t)addr + off), __ATOMIC_ACQUIRE);
+}
+
+void oryon_store_u32_rel(uint64_t addr, uint64_t off, uint32_t val) {
+    if (addr == 0ULL) return;
+    __atomic_store_n((volatile uint32_t *)((uint8_t *)(uintptr_t)addr + off), val, __ATOMIC_RELEASE);
+}
+
+/* 11. Process-wide atomic session guard & dlopen handle cache (ZERO FastRPC headers or SDK types). */
+static uint32_t g_oryon_cdsp_lock = 0U;
+static uint64_t g_oryon_dl_cache = 0ULL;
+
+int32_t oryon_cdsp_try_lock(void) {
+    uint32_t expected = 0U;
+    return __atomic_compare_exchange_n(&g_oryon_cdsp_lock, &expected, 1U, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : -16;
+}
+
+void oryon_cdsp_unlock(void) {
+    __atomic_store_n(&g_oryon_cdsp_lock, 0U, __ATOMIC_RELEASE);
+}
+
+uint64_t oryon_dl_cache_get(void) {
+    return __atomic_load_n(&g_oryon_dl_cache, __ATOMIC_ACQUIRE);
+}
+
+uint64_t oryon_dl_cache_cas(uint64_t expected, uint64_t desired) {
+    uint64_t cur = expected;
+    if (__atomic_compare_exchange_n(&g_oryon_dl_cache, &cur, desired, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return desired;
+    }
+    return cur;
+}
+
+/* 12. Generic ABI indirect-call trampolines (ZERO FastRPC headers/types; Blood owns dlopen/dlsym & QAIC marshaling). */
+void oryon_call_v(uint64_t fp) {
+    if (fp != 0ULL) ((void (*)(void))(uintptr_t)fp)();
+}
+
+void oryon_call_vp(uint64_t fp, uint64_t a0) {
+    if (fp != 0ULL) ((void (*)(void *))(uintptr_t)fp)((void *)(uintptr_t)a0);
+}
+
+int32_t oryon_call_ip(uint64_t fp, uint64_t a0) {
+    return fp != 0ULL ? ((int32_t (*)(void *))(uintptr_t)fp)((void *)(uintptr_t)a0) : -2;
+}
+
+uint64_t oryon_call_p_iui(uint64_t fp, int32_t a0, uint32_t a1, int32_t a2) {
+    return fp != 0ULL ? (uint64_t)(uintptr_t)((void *(*)(int32_t, uint32_t, int32_t))(uintptr_t)fp)(a0, a1, a2) : 0ULL;
+}
+
+int32_t oryon_call_i_upu(uint64_t fp, uint32_t a0, const uint32_t *a1, uint32_t a2) {
+    return fp != 0ULL ? ((int32_t (*)(uint32_t, const void *, uint32_t))(uintptr_t)fp)(a0, a1, a2) : -2;
+}
+
+int32_t oryon_call_i_sp(uint64_t fp, const char *a0, uint64_t *a1) {
+    return fp != 0ULL ? ((int32_t (*)(const char *, uint64_t *))(uintptr_t)fp)(a0, a1) : -2;
+}
+
+int32_t oryon_call_i_u64(uint64_t fp, uint64_t a0) {
+    return fp != 0ULL ? ((int32_t (*)(uint64_t))(uintptr_t)fp)(a0) : -2;
+}
+
+int32_t oryon_call_i_u64_u32_p(uint64_t fp, uint64_t a0, uint32_t a1, uint64_t *a2) {
+    return fp != 0ULL ? ((int32_t (*)(uint64_t, uint32_t, void *))(uintptr_t)fp)(a0, a1, a2) : -2;
+}
+
+int32_t oryon_call_i_u64_u32_null(uint64_t fp, uint64_t a0, uint32_t a1) {
+    return fp != 0ULL ? ((int32_t (*)(uint64_t, uint32_t, void *))(uintptr_t)fp)(a0, a1, nullptr) : -2;
+}
+
+int32_t oryon_call_i_iiu64iu64i(uint64_t fp, int32_t a0, int32_t a1, uint64_t a2, int32_t a3, uint64_t a4, int32_t a5) {
+    return fp != 0ULL
+        ? ((int32_t (*)(int32_t, int32_t, void *, int32_t, size_t, int32_t))(uintptr_t)fp)(a0, a1, (void *)(uintptr_t)a2, a3, (size_t)a4, a5)
+        : -2;
+}
+
+int32_t oryon_call_i_iiu64u64(uint64_t fp, int32_t a0, int32_t a1, uint64_t a2, uint64_t a3) {
+    return fp != 0ULL
+        ? ((int32_t (*)(int32_t, int32_t, void *, size_t))(uintptr_t)fp)(a0, a1, (void *)(uintptr_t)a2, (size_t)a3)
+        : -2;
+}
+
+/* 13. Generic OS pthread runner for a blocking RPC invoke(handle, scalar, pra) loop. */
+typedef struct {
+    void  *pv;
+    size_t len;
+} oryon_rpc_buf_t;
+
+static_assert(sizeof(oryon_rpc_buf_t) == 16U);
+
+typedef int (*oryon_rpc_invoke_fn)(uint64_t handle, uint32_t scalar, oryon_rpc_buf_t *pra);
+
+typedef struct {
+    oryon_rpc_invoke_fn invoke_fn;
+    uint64_t            handle;
+    uint32_t            scalar;
+    pthread_t           th;
+    int                 alive;
+    int                 rc;
+} oryon_serve_t;
+
+static void *oryon_serve_main(void *arg) {
+    oryon_serve_t *s = (oryon_serve_t *)arg;
+    uint32_t steps_done = 0U;
+    oryon_rpc_buf_t pra[1] = { { .pv = &steps_done, .len = sizeof(steps_done) } };
+    s->rc = s->invoke_fn(s->handle, s->scalar, pra);
+    __atomic_store_n(&s->alive, 0, __ATOMIC_RELEASE);
+    return nullptr;
+}
+
+uint64_t oryon_serve_spawn(
+    uint64_t invoke_fp,
+    uint64_t handle,
+    uint32_t scalar,
+    uint64_t mbox_addr,
+    uint64_t serving_off,
+    uint64_t stop_off
+) {
+    if (invoke_fp == 0ULL || handle == 0ULL || mbox_addr == 0ULL) return 0ULL;
+    oryon_serve_t *s = (oryon_serve_t *)calloc(1U, sizeof(*s));
+    if (s == nullptr) return 0ULL;
+    s->invoke_fn = (oryon_rpc_invoke_fn)(uintptr_t)invoke_fp;
+    s->handle = handle;
+    s->scalar = scalar;
+    s->alive = 1;
+    if (pthread_create(&s->th, nullptr, oryon_serve_main, s) != 0) {
+        free(s);
+        return 0ULL;
+    }
+    for (int i = 0; i < 200000; ++i) {
+        if (oryon_load_u32_acq(mbox_addr, serving_off) != 0U) return (uint64_t)(uintptr_t)s;
+        if (__atomic_load_n(&s->alive, __ATOMIC_ACQUIRE) == 0) break;
+        usleep(50U);
+    }
+    oryon_store_u32_rel(mbox_addr, stop_off, 1U);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    if (pthread_timedjoin_np(s->th, nullptr, &ts) == 0) {
+        oryon_store_u32_rel(mbox_addr, stop_off, 0U);
+        free(s);
+    }
+    return 0ULL;
+}
+
+int32_t oryon_serve_alive(uint64_t serve_ctx) {
+    if (serve_ctx == 0ULL) return 0;
+    const oryon_serve_t *s = (const oryon_serve_t *)(uintptr_t)serve_ctx;
+    return __atomic_load_n(&s->alive, __ATOMIC_ACQUIRE);
+}
+
+int32_t oryon_serve_stop(uint64_t serve_ctx, uint64_t mbox_addr, uint64_t stop_off) {
+    if (serve_ctx == 0ULL) return 0;
+    oryon_serve_t *s = (oryon_serve_t *)(uintptr_t)serve_ctx;
+    oryon_store_u32_rel(mbox_addr, stop_off, 1U);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 15;
+    if (pthread_timedjoin_np(s->th, nullptr, &ts) != 0) return -1;
+    oryon_store_u32_rel(mbox_addr, stop_off, 0U);
+    free(s);
+    return 0;
 }

@@ -164,36 +164,38 @@ test "verify: log-Mel unbiased per-feature norm and zeroed trailing padding fram
         m += 1u64
     }
 
-    let mel_res = try { asr_compute_mel(wav, fb, win400)? }
-    assert mel_res is .Ok(_)
-    if mel_res is .Ok((mel, t_mel)) {
-        assert t_mel == 7u64
-        let valid_frames: u64 = 6u64
-        // Check trailing frame [valid_frames, :] is strictly 0.0f32
-        let fm: u64 = 0u64
-        while fm < 128u64 {
-            assert mel[valid_frames * 128u64 + fm] == 0.0f32
-            fm += 1u64
+    provide { std.tasks.PoolTasks } {
+        let mel_res = try { asr_compute_mel(wav, fb, win400)? }
+        assert mel_res is .Ok(_)
+        if mel_res is .Ok((mel, t_mel)) {
+            assert t_mel == 7u64
+            let valid_frames: u64 = 6u64
+            // Check trailing frame [valid_frames, :] is strictly 0.0f32
+            let fm: u64 = 0u64
+            while fm < 128u64 {
+                assert mel[valid_frames * 128u64 + fm] == 0.0f32
+                fm += 1u64
+            }
+            // Check unbiased per-feature normalization on active bins (mean ~ 0, unbiased std ~ 1)
+            let active_bin: u64 = 7u64 // covers bin 15 (440 Hz ~ bin 14..15)
+            let mean = 0.0f64
+            let tf: u64 = 0u64
+            while tf < valid_frames {
+                mean += mel[tf * 128u64 + active_bin].to_f64()
+                tf += 1u64
+            }
+            mean = mean / valid_frames.to_f64()
+            assert std.f64.abs(mean) < 1.0e-5f64
+            let var_sum = 0.0f64
+            tf = 0u64
+            while tf < valid_frames {
+                let d = mel[tf * 128u64 + active_bin].to_f64() - mean
+                var_sum += d * d
+                tf += 1u64
+            }
+            let std_val = std.f64.sqrt(var_sum / (valid_frames - 1u64).to_f64())
+            assert std.f64.abs(std_val - 1.0f64) < 1.0e-3f64
         }
-        // Check unbiased per-feature normalization on active bins (mean ~ 0, unbiased std ~ 1)
-        let active_bin: u64 = 7u64 // covers bin 15 (440 Hz ~ bin 14..15)
-        let mean = 0.0f64
-        let tf: u64 = 0u64
-        while tf < valid_frames {
-            mean += mel[tf * 128u64 + active_bin].to_f64()
-            tf += 1u64
-        }
-        mean = mean / valid_frames.to_f64()
-        assert std.f64.abs(mean) < 1.0e-5f64
-        let var_sum = 0.0f64
-        tf = 0u64
-        while tf < valid_frames {
-            let d = mel[tf * 128u64 + active_bin].to_f64() - mean
-            var_sum += d * d
-            tf += 1u64
-        }
-        let std_val = std.f64.sqrt(var_sum / (valid_frames - 1u64).to_f64())
-        assert std.f64.abs(std_val - 1.0f64) < 1.0e-3f64
     }
 }
 
@@ -440,14 +442,16 @@ test "verify: ASR bounds, shape, arena cap, arch, and decoder activation guards"
     let bad_ln = try { asr_embed_token_ln(full_v, full_v, full_v, full_v, 4u64, 1u64, 1.0e-5f32, mut out_ln)? }
     assert bad_ln is .Err(_)
 
-    // 4. 256 MiB arena cap enforcement
+    // 4. 256 MiB arena cap enforcement + 1024-B HMX alignment
     let cap = hexnpu_ir.HEX2_ARENA_MAX_BYTES
-    let over_nb = try { asr_place_arena_slot(4096u64, 0u32, cap + 128u64)? }
+    let over_nb = try { asr_place_arena_slot(4096u64, 0u32, cap + 128u64, 128u64)? }
     assert over_nb is .Err(_)
-    let over_fill = try { asr_place_arena_slot(cap + 128u64, 0u32, 1024u64)? }
+    let over_fill = try { asr_place_arena_slot(cap + 128u64, 0u32, 1024u64, 128u64)? }
     assert over_fill is .Err(_)
-    let rollover = try { asr_place_arena_slot(cap - 64u64, 0u32, 1024u64)? }
+    let rollover = try { asr_place_arena_slot(cap - 64u64, 0u32, 1024u64, 128u64)? }
     assert rollover is .Ok((1u32, 0u64, 1024u64))
+    let hmx_al = try { asr_place_arena_slot(4224u64, 0u32, 2048u64, 1024u64)? }
+    assert hmx_al is .Ok((0u32, 5120u64, 7168u64))
 
     // 5. Decoder activation slot resolution & upfront arch validation
     let act_relu = try { asr_resolve_dec_act("relu")? }
@@ -475,4 +479,510 @@ test "verify: ASR max_new clamping (default 512 cap vs explicit > cap_max vs exp
     // When prompt fills or exceeds dec_max_seq -> 0
     assert asr_clamp_max_new(10u32, 10u32, 64u32) == 0u32
     assert asr_clamp_max_new(8u32, 10u32, 0u32) == 0u32
+}
+
+test "verify: Hex2ExtHdr 128-B encoding (cross_kv_heads@100, enc_rope_theta@104) + HEX2_ATT_BIDIR" {
+    assert hexnpu_ir.HEX2_ATT_BIDIR == 16u16
+    let ext = hexnpu_ir.Hex2ExtHdr {
+        enc_layers: 48u32,
+        enc_dim: 1280u32,
+        enc_ffn_dim: 3840u32,
+        enc_heads: 8u32,
+        enc_head_dim: 160u32,
+        enc_max_seq: 1024u32,
+        enc_ln_eps: 2.44140625e-10f32,
+        cross_kv_heads: 8u32,
+        enc_rope_theta: 10000.0f32,
+        ..hexnpu_ir.hex2_ext_hdr_empty()
+    }
+    let b = encode_hex2_ext_hdr(ext)
+    assert b.len() == 128u64
+    // cross_kv_heads = 8 LE at offset 100
+    assert b[100] == 8u8 && b[101] == 0u8 && b[102] == 0u8 && b[103] == 0u8
+    // enc_rope_theta = 10000.0f32 = 0x461C4000 LE at offset 104 -> 0x00, 0x40, 0x1C, 0x46
+    let theta_bits = std.f32.to_bits(10000.0f32)
+    assert b[104] == (theta_bits & 0xFFu32).to_u8()
+    assert b[105] == ((theta_bits >> 8u32) & 0xFFu32).to_u8()
+    assert b[106] == ((theta_bits >> 16u32) & 0xFFu32).to_u8()
+    assert b[107] == ((theta_bits >> 24u32) & 0xFFu32).to_u8()
+    // Remaining 20 pad bytes (108..127) must be zero
+    let pi: u64 = 108u64
+    while pi < 128u64 { assert b[pi] == 0u8; pi += 1u64 }
+
+    // Round-trip via parse_hex2_ext_hdr
+    match parse_hex2_ext_hdr(b) {
+        .Some(dec) => {
+            assert dec.cross_kv_heads == 8u32
+            assert dec.enc_rope_theta == 10000.0f32
+            assert dec.enc_layers == 48u32 && dec.enc_dim == 1280u32
+        }
+        .None => assert false
+    }
+}
+
+test "verify: Cohere v2 asr_silu and asr_build_prompt_v2 (ar/en/auto + verbatim/clean)" {
+    // 1. SiLU activation accuracy
+    assert std.f32.abs(asr_silu(0.0f32) - 0.0f32) < 1.0e-6f32
+    // silu(2.0) = 2 / (1 + e^-2) = 1.7615941559
+    assert std.f32.abs(asr_silu(2.0f32) - 1.7615942f32) < 1.0e-5f32
+    // silu(-2.0) = -2 / (1 + e^2) = -0.238405844
+    assert std.f32.abs(asr_silu(-2.0f32) - (-0.23840584f32)) < 1.0e-5f32
+
+    // 2. Cohere v2 prompt builder (fallback constants when empty GGUF slice)
+    let empty: Vec<u8> = []
+    let empty_info = gguf.inspect(empty, 0u64)
+
+    let p_ar = asr_build_prompt_v2(empty, empty_info, "ar", "verbatim")
+    assert p_ar.len() == 6u64
+    assert p_ar[0] == 13764u32 && p_ar[1] == 7u32 && p_ar[2] == 4u32 && p_ar[3] == 5u32
+    assert p_ar[4] == 221u32 && p_ar[5] == 28u32
+
+    let p_en_clean = asr_build_prompt_v2(empty, empty_info, "en", "clean")
+    assert p_en_clean.len() == 6u64
+    assert p_en_clean[4] == 222u32 && p_en_clean[5] == 62u32
+
+    let p_auto = asr_build_prompt_v2(empty, empty_info, "auto", "")
+    assert p_auto.len() == 6u64
+    assert p_auto[4] == 221u32 && p_auto[5] == 21u32
+
+    let p_empty_lang = asr_build_prompt_v2(empty, empty_info, "", "clean")
+    assert p_empty_lang.len() == 6u64
+    assert p_empty_lang[4] == 222u32 && p_empty_lang[5] == 21u32
+
+    let p_unknown = asr_build_prompt_v2(empty, empty_info, "zz", "verbatim")
+    assert p_unknown.len() == 6u64
+    assert p_unknown[4] == 221u32 && p_unknown[5] == 21u32
+}
+
+test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32 parity (<1e-5) & N2X decoder gating" {
+    // 1. Multi-chunk parallel Mel: PoolTasks vs Deterministic exact parity (40 frames -> 3 chunks)
+    let wav: Vec<f32> = Vec.with_capacity(6400u64)
+    let i: u64 = 0u64
+    while i < 6400u64 {
+        let t = i.to_f64() / 16000.0f64
+        let amp = 0.15f64 + 0.85f64 * (i.to_f64() / 6400.0f64)
+        wav.push((amp * std.f64.sin(2.0f64 * ASR_PI * 523.25f64 * t)).to_f32())
+        i += 1u64
+    }
+    let win400: Vec<f32> = Vec.with_capacity(400u64)
+    i = 0u64
+    while i < 400u64 {
+        win400.push((0.5f64 * (1.0f64 - std.f64.cos(2.0f64 * ASR_PI * i.to_f64() / 400.0f64))).to_f32())
+        i += 1u64
+    }
+    let fb: Vec<f32> = Vec.filled<f32>(128u64 * 257u64, 0.0f32)
+    let m: u64 = 0u64
+    while m < 128u64 {
+        let center = 1u64 + m * 2u64
+        fb[m * 257u64 + center] = 0.6f32
+        fb[m * 257u64 + center + 1u64] = 0.4f32
+        m += 1u64
+    }
+    let mel_det: Vec<f32> = Vec.new()
+    let mel_pool: Vec<f32> = Vec.new()
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = try { asr_compute_mel(wav, fb, win400)? }
+        assert r is .Ok(_)
+        if r is .Ok((v, t_m)) { assert t_m == 41u64; mel_det = v }
+    }
+    provide { std.tasks.PoolTasks } {
+        let r = try { asr_compute_mel(wav, fb, win400)? }
+        assert r is .Ok(_)
+        if r is .Ok((v, t_m)) { assert t_m == 41u64; mel_pool = v }
+    }
+    assert mel_det.len() == mel_pool.len()
+    i = 0u64
+    while i < mel_det.len() {
+        assert std.f32.abs(mel_det[i] - mel_pool[i]) < 1.0e-5f32
+        i += 1u64
+    }
+
+    // 2. Conv0 (1 -> 6, h=7, w=9 -> oh=4, ow=5) ReLU & SiLU vs naive scalar reference
+    let c_ch: u64 = 6u64
+    let h_in: u64 = 7u64
+    let w_in: u64 = 9u64
+    let oh_n: u64 = (h_in - 1u64) / 2u64 + 1u64 // 4
+    let ow_n: u64 = (w_in - 1u64) / 2u64 + 1u64 // 5
+    let in_mel: Vec<f32> = Vec.with_capacity(h_in * w_in)
+    i = 0u64
+    while i < h_in * w_in { in_mel.push(std.f64.sin((i + 1u64).to_f64() * 0.31f64).to_f32()); i += 1u64 }
+    let c0w: Vec<f32> = Vec.with_capacity(c_ch * 9u64)
+    i = 0u64
+    while i < c_ch * 9u64 { c0w.push(std.f64.cos((i + 3u64).to_f64() * 0.27f64).to_f32() * 0.5f32); i += 1u64 }
+    let c0b: Vec<f32> = Vec.with_capacity(c_ch)
+    i = 0u64
+    while i < c_ch { c0b.push((i.to_f32() - 2.5f32) * 0.1f32); i += 1u64 }
+
+    let mode: u64 = 0u64
+    while mode < 2u64 {
+        let use_silu = mode == 1u64
+        let got = Vec.filled<f32>(c_ch * oh_n * ow_n, 0.0f32)
+        provide { std.tasks.PoolTasks } {
+            asr_sub_conv0_relu(in_mel, c0w, c0b, mut got, c_ch, h_in, w_in, oh_n, ow_n, use_silu)
+        }
+        let oc: u64 = 0u64
+        while oc < c_ch {
+            let oh: u64 = 0u64
+            while oh < oh_n {
+                let ow: u64 = 0u64
+                while ow < ow_n {
+                    let s = c0b[oc]
+                    let kh: u64 = 0u64
+                    while kh < 3u64 {
+                        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                        if ih >= 0i64 && ih < h_in.to_i64() {
+                            let kw: u64 = 0u64
+                            while kw < 3u64 {
+                                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                                if iw >= 0i64 && iw < w_in.to_i64() {
+                                    s += in_mel[ih.to_u64() * w_in + iw.to_u64()] * c0w[oc * 9u64 + kh * 3u64 + kw]
+                                }
+                                kw += 1u64
+                            }
+                        }
+                        kh += 1u64
+                    }
+                    let want = if use_silu { asr_silu(s) } else if s > 0.0f32 { s } else { 0.0f32 }
+                    assert std.f32.abs(got[(oc * oh_n + oh) * ow_n + ow] - want) < 1.0e-5f32
+                    ow += 1u64
+                }
+                oh += 1u64
+            }
+            oc += 1u64
+        }
+        mode += 1u64
+    }
+
+    // 3. DW+PW (c_ch = 6 -> tests BOTH 4-channel tiled chunk [0..4) AND 2-channel tail [4..6),
+    //    oh2 = 3, ow2 = 7 -> hw_out = 21 -> tests 8-wide SIMD + 4-wide + scalar remainder!)
+    let dw_h: u64 = 5u64
+    let dw_w_dim: u64 = 13u64
+    let oh2: u64 = (dw_h - 1u64) / 2u64 + 1u64    // 3
+    let ow2: u64 = (dw_w_dim - 1u64) / 2u64 + 1u64 // 7 -> hw_out = 21
+    let hw2 = oh2 * ow2
+    let in_f: Vec<f32> = Vec.with_capacity(c_ch * dw_h * dw_w_dim)
+    i = 0u64
+    while i < c_ch * dw_h * dw_w_dim { in_f.push(std.f64.sin((i + 7u64).to_f64() * 0.19f64).to_f32()); i += 1u64 }
+    let dww: Vec<f32> = Vec.with_capacity(c_ch * 9u64)
+    i = 0u64
+    while i < c_ch * 9u64 { dww.push(std.f64.cos((i + 1u64).to_f64() * 0.41f64).to_f32() * 0.4f32); i += 1u64 }
+    let dwb: Vec<f32> = Vec.with_capacity(c_ch)
+    i = 0u64
+    while i < c_ch { dwb.push((i.to_f32() - 2.0f32) * 0.05f32); i += 1u64 }
+    let pww: Vec<f32> = Vec.with_capacity(c_ch * c_ch)
+    i = 0u64
+    while i < c_ch * c_ch { pww.push(std.f64.sin((i + 5u64).to_f64() * 0.23f64).to_f32() * 0.35f32); i += 1u64 }
+    let pwb: Vec<f32> = Vec.with_capacity(c_ch)
+    i = 0u64
+    while i < c_ch { pwb.push((i.to_f32() - 3.0f32) * 0.08f32); i += 1u64 }
+
+    mode = 0u64
+    while mode < 2u64 {
+        let use_silu = mode == 1u64
+        let tmp_dw = Vec.filled<f32>(c_ch * hw2, 0.0f32)
+        let got_pw = Vec.filled<f32>(c_ch * hw2, 0.0f32)
+        provide { std.tasks.PoolTasks } {
+            asr_sub_dw_pw_relu(in_f, dww, dwb, pww, pwb, mut tmp_dw, mut got_pw, c_ch, dw_h, dw_w_dim, oh2, ow2, use_silu)
+        }
+        // Reference DW
+        let ref_dw = Vec.filled<f32>(c_ch * hw2, 0.0f32)
+        let c: u64 = 0u64
+        while c < c_ch {
+            let oh: u64 = 0u64
+            while oh < oh2 {
+                let ow: u64 = 0u64
+                while ow < ow2 {
+                    let s = dwb[c]
+                    let kh: u64 = 0u64
+                    while kh < 3u64 {
+                        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                        if ih >= 0i64 && ih < dw_h.to_i64() {
+                            let kw: u64 = 0u64
+                            while kw < 3u64 {
+                                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                                if iw >= 0i64 && iw < dw_w_dim.to_i64() {
+                                    s += in_f[c * dw_h * dw_w_dim + ih.to_u64() * dw_w_dim + iw.to_u64()] * dww[c * 9u64 + kh * 3u64 + kw]
+                                }
+                                kw += 1u64
+                            }
+                        }
+                        kh += 1u64
+                    }
+                    ref_dw[c * hw2 + oh * ow2 + ow] = s
+                    ow += 1u64
+                }
+                oh += 1u64
+            }
+            c += 1u64
+        }
+        // Reference PW + activation
+        let oc: u64 = 0u64
+        while oc < c_ch {
+            let k: u64 = 0u64
+            while k < hw2 {
+                let s = pwb[oc]
+                let ic: u64 = 0u64
+                while ic < c_ch {
+                    s += ref_dw[ic * hw2 + k] * pww[oc * c_ch + ic]
+                    ic += 1u64
+                }
+                let want = if use_silu { asr_silu(s) } else if s > 0.0f32 { s } else { 0.0f32 }
+                assert std.f32.abs(got_pw[oc * hw2 + k] - want) < 1.0e-5f32
+                k += 1u64
+            }
+            oc += 1u64
+        }
+        mode += 1u64
+    }
+
+    // 4. 4-row-tiled LinearOut (enc_d = 10 -> 8-row chunk [4+4] + 2-row tail; sub_in = 35 -> 8-wide SIMD + 3 scalar tail)
+    let h3: u64 = 5u64
+    let sub_in: u64 = 35u64
+    let enc_d: u64 = 10u64
+    let flat: Vec<f32> = Vec.with_capacity(h3 * sub_in)
+    i = 0u64
+    while i < h3 * sub_in { flat.push(std.f64.sin((i + 2u64).to_f64() * 0.17f64).to_f32()); i += 1u64 }
+    let w_f32: Vec<f32> = Vec.with_capacity(enc_d * sub_in)
+    let w_bytes: Vec<u8> = Vec.with_capacity(enc_d * sub_in * 4u64)
+    i = 0u64
+    while i < enc_d * sub_in {
+        let v = std.f64.cos((i + 9u64).to_f64() * 0.13f64).to_f32() * 0.25f32
+        w_f32.push(v)
+        let bits = std.f32.to_bits(v)
+        push_wav_u32(mut w_bytes, bits)
+        i += 1u64
+    }
+    let out_b: Vec<f32> = Vec.with_capacity(enc_d)
+    i = 0u64
+    while i < enc_d { out_b.push((i.to_f32() - 4.0f32) * 0.07f32); i += 1u64 }
+    let out_t = Vec.filled<f32>(enc_d * h3, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        asr_sub_linear_out(w_bytes, 0u64, sub_in * 4u64, hexnpu_ir.GGML_T_F32, out_b, flat, h3, sub_in, enc_d, mut out_t)
+    }
+    let n: u64 = 0u64
+    while n < enc_d {
+        let t_i: u64 = 0u64
+        while t_i < h3 {
+            let s = out_b[n]
+            let k: u64 = 0u64
+            while k < sub_in {
+                s += w_f32[n * sub_in + k] * flat[t_i * sub_in + k]
+                k += 1u64
+            }
+            assert std.f32.abs(out_t[n * h3 + t_i] - s) < 1.0e-5f32
+            t_i += 1u64
+        }
+        n += 1u64
+    }
+
+    // 5. Decoder 4-bit HMX N2X+FWHT128 gating predicate (v2 Nano & 2B dims + --asr-hvx parity guard)
+    assert asr_can_pack_hmx_n2x(true, 1024u64, 1024u64, hexnpu_ir.GGML_T_Q8_0)
+    assert asr_can_pack_hmx_n2x(true, 512u64, 1024u64, hexnpu_ir.GGML_T_Q4_0)
+    assert asr_can_pack_hmx_n2x(true, 4096u64, 1024u64, hexnpu_ir.GGML_T_F16)
+    assert asr_can_pack_hmx_n2x(true, 3072u64, 768u64, hexnpu_ir.GGML_T_Q8_0)
+    assert !asr_can_pack_hmx_n2x(false, 1024u64, 1024u64, hexnpu_ir.GGML_T_Q8_0)
+    assert !asr_can_pack_hmx_n2x(true, 96u64, 1024u64, hexnpu_ir.GGML_T_Q8_0)   // N % 64 != 0
+    assert !asr_can_pack_hmx_n2x(true, 1024u64, 192u64, hexnpu_ir.GGML_T_Q8_0) // K % 128 != 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_rmsnorm_row_check(x: [f32], w: [f32], mut dst: [f32], dim: u64, eps: f32) {
+    ops_rmsnorm_row(x, 0u64, w, mut dst, 0u64, dim, eps)
+}
+
+test "verify: hexnpu_ops ops_rmsnorm_rows SIMD parity (<1e-5), @budget zero-alloc, and bias-free F16 linear" {
+    // 1. @budget(max_heap_allocs: 0) single-row RMSNorm hot-path proof (dim = 19 -> 4x f32x4 + 3 scalar tail)
+    let dim: u64 = 19u64
+    let eps: f32 = 1.0e-5f32
+    let x1: Vec<f32> = Vec.with_capacity(dim)
+    let w1: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim {
+        x1.push(std.f64.sin((i + 1u64).to_f64() * 0.43f64).to_f32() * 1.7f32)
+        w1.push(0.5f32 + (i % 7u64).to_f32() * 0.15f32)
+        i += 1u64
+    }
+    let out1 = Vec.filled<f32>(dim, 0.0f32)
+    zero_alloc_rmsnorm_row_check(x1, w1, mut out1, dim, eps)
+    let ss_ref = 0.0f64
+    i = 0u64
+    while i < dim { ss_ref += x1[i].to_f64() * x1[i].to_f64(); i += 1u64 }
+    let inv_ref = 1.0f64 / std.f64.sqrt(ss_ref / dim.to_f64() + eps.to_f64())
+    i = 0u64
+    while i < dim {
+        let want = (x1[i].to_f64() * inv_ref * w1[i].to_f64()).to_f32()
+        assert std.f32.abs(out1[i] - want) < 1.0e-5f32
+        i += 1u64
+    }
+
+    // 2. Parallel `ops_rmsnorm_rows` across n_rows = 70 (hits 8-row chunks + 6-row tail) AND n_rows = 11 (1-row chunks)
+    //    for both weighted (`w.len() == dim`) and unweighted (`w = []`) modes under PoolTasks & Deterministic.
+    let sizes: Vec<u64> = [11u64, 70u64]
+    let si: u64 = 0u64
+    while si < sizes.len() {
+        let n_rows = sizes[si]
+        let x: Vec<f32> = Vec.with_capacity(n_rows * dim)
+        i = 0u64
+        while i < n_rows * dim {
+            x.push(std.f64.cos((i + 3u64).to_f64() * 0.29f64).to_f32() * 2.1f32)
+            i += 1u64
+        }
+        let out_w = Vec.filled<f32>(n_rows * dim, 0.0f32)
+        let out_u = Vec.filled<f32>(n_rows * dim, 0.0f32)
+        let empty_w: Vec<f32> = []
+        provide { std.tasks.PoolTasks } {
+            ops_rmsnorm_rows(x, w1, mut out_w, n_rows, dim, eps)
+        }
+        provide { std.tasks.Tasks.Deterministic } {
+            ops_rmsnorm_rows(x, empty_w, mut out_u, n_rows, dim, eps)
+        }
+        let r: u64 = 0u64
+        while r < n_rows {
+            let ss = 0.0f64
+            let j: u64 = 0u64
+            while j < dim { let v = x[r * dim + j].to_f64(); ss += v * v; j += 1u64 }
+            let inv = 1.0f64 / std.f64.sqrt(ss / dim.to_f64() + eps.to_f64())
+            j = 0u64
+            while j < dim {
+                let base = (x[r * dim + j].to_f64() * inv).to_f32()
+                let want_w = (x[r * dim + j].to_f64() * inv * w1[j].to_f64()).to_f32()
+                assert std.f32.abs(out_u[r * dim + j] - base) < 1.0e-5f32
+                assert std.f32.abs(out_w[r * dim + j] - want_w) < 1.0e-5f32
+                j += 1u64
+            }
+            r += 1u64
+        }
+        si += 1u64
+    }
+
+    // 3. Edge-case safety: zero rows/dim and truncated slices must return cleanly without trapping
+    let tiny_in = Vec.filled<f32>(4u64, 1.0f32)
+    let tiny_out = Vec.filled<f32>(4u64, 0.0f32)
+    provide { std.tasks.Tasks.Deterministic } {
+        ops_rmsnorm_rows(tiny_in, w1, mut tiny_out, 0u64, dim, eps)
+        ops_rmsnorm_rows(tiny_in, w1, mut tiny_out, 2u64, 0u64, eps)
+        ops_rmsnorm_rows(tiny_in, w1, mut tiny_out, 2u64, dim, eps)
+    }
+
+    // 4. `ops_linear_dequant_tiled` with F16 weights + empty bias (LLM/ViT projection path)
+    let n_tok: u64 = 3u64
+    let k_in: u64 = 17u64
+    let n_out: u64 = 6u64
+    let x_rows: Vec<f32> = Vec.with_capacity(n_tok * k_in)
+    i = 0u64
+    while i < n_tok * k_in { x_rows.push(std.f64.sin((i + 1u64).to_f64() * 0.21f64).to_f32()); i += 1u64 }
+    let w_f16: Vec<u8> = Vec.with_capacity(n_out * k_in * 2u64)
+    let w_ref: Vec<f32> = Vec.with_capacity(n_out * k_in)
+    i = 0u64
+    while i < n_out * k_in {
+        let h = (std.f64.cos((i + 4u64).to_f64() * 0.17f64).to_f32() * 0.5f32).to_f16()
+        let hb = std.f16.to_bits(h)
+        w_f16.push((hb & 0xFFu16).to_u8())
+        w_f16.push((hb >> 8u16).to_u8())
+        w_ref.push(std.f16.to_f32(h))
+        i += 1u64
+    }
+    let no_bias: Vec<f32> = []
+    let out_lin = Vec.filled<f32>(n_out * n_tok, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        ops_linear_dequant_tiled(w_f16, 0u64, k_in * 2u64, hexnpu_ir.GGML_T_F16, no_bias, x_rows, n_tok, k_in, n_out, mut out_lin)
+    }
+    let n: u64 = 0u64
+    while n < n_out {
+        let t_i: u64 = 0u64
+        while t_i < n_tok {
+            let s = 0.0f32
+            let k: u64 = 0u64
+            while k < k_in { s += w_ref[n * k_in + k] * x_rows[t_i * k_in + k]; k += 1u64 }
+            assert std.f32.abs(out_lin[n * n_tok + t_i] - s) < 1.0e-5f32
+            t_i += 1u64
+        }
+        n += 1u64
+    }
+}
+
+test "verify: randomized malformed-WAV robustness fuzz test (300 trials)" {
+    // Explicit adversarial boundary cases: 0 channels, 0xFFFFFFFF chunk size wrap, odd chunk padding, unsupported fmt
+    let adv_zero_ch = build_synthetic_wav(16000u32, 0u16, [100i16, 200i16])
+    assert (try { asr_parse_wav_preemph(adv_zero_ch)? }) is .Err(_)
+
+    let adv_huge_csz: Vec<u8> = Vec.with_capacity(64u64)
+    adv_huge_csz.push(82u8); adv_huge_csz.push(73u8); adv_huge_csz.push(70u8); adv_huge_csz.push(70u8)
+    push_wav_u32(mut adv_huge_csz, 56u32)
+    adv_huge_csz.push(87u8); adv_huge_csz.push(65u8); adv_huge_csz.push(86u8); adv_huge_csz.push(69u8)
+    adv_huge_csz.push(74u8); adv_huge_csz.push(85u8); adv_huge_csz.push(78u8); adv_huge_csz.push(75u8) // "JUNK"
+    push_wav_u32(mut adv_huge_csz, 0xFFFFFFFFu32)
+    let zi: u64 = 0u64
+    while zi < 44u64 { adv_huge_csz.push(0u8); zi += 1u64 }
+    assert (try { asr_parse_wav_preemph(adv_huge_csz)? }) is .Err(_)
+
+    // Seeded valid WAV template for byte-mutation & truncation fuzzing
+    let seed_wav = build_synthetic_wav(24000u32, 2u16, [1024i16, -1024i16, 2048i16, -2048i16, 512i16, -512i16])
+
+    verify.property(verify.TrialOptions { seed: 4242u64, trials: 300u64, name: "wav_malformed_fuzz" }) { mut t =>
+        let mode = t.pick(3u64)
+        let buf: Vec<u8> = Vec.new()
+        if mode == 0u64 {
+            // Pure random bytes (length 0..112)
+            let len = t.pick(113u64)
+            let i: u64 = 0u64
+            while i < len { buf.push(t.pick(256u64).to_u8()); i += 1u64 }
+        } else if mode == 1u64 {
+            // Valid RIFF/WAVE header + randomized chunk IDs, sizes, and fields
+            buf.push(82u8); buf.push(73u8); buf.push(70u8); buf.push(70u8)
+            push_wav_u32(mut buf, t.pick(512u64).to_u32())
+            buf.push(87u8); buf.push(65u8); buf.push(86u8); buf.push(69u8)
+            let n_chunks = t.pick(4u64)
+            let c: u64 = 0u64
+            while c < n_chunks {
+                let kind = t.pick(4u64)
+                if kind == 0u64 {
+                    buf.push(102u8); buf.push(109u8); buf.push(116u8); buf.push(32u8) // "fmt "
+                } else if kind == 1u64 {
+                    buf.push(100u8); buf.push(97u8); buf.push(116u8); buf.push(97u8) // "data"
+                } else if kind == 2u64 {
+                    buf.push(74u8); buf.push(85u8); buf.push(78u8); buf.push(75u8)   // "JUNK"
+                } else {
+                    buf.push(t.pick(256u64).to_u8()); buf.push(t.pick(256u64).to_u8())
+                    buf.push(t.pick(256u64).to_u8()); buf.push(t.pick(256u64).to_u8())
+                }
+                let csz_kind = t.pick(4u64)
+                let csz: u32 = if csz_kind == 0u64 { 0xFFFFFFFFu32 }
+                    else if csz_kind == 1u64 { 0x80000001u32 }
+                    else if csz_kind == 2u64 { 16u32 }
+                    else { t.pick(40u64).to_u32() }
+                push_wav_u32(mut buf, csz)
+                let body_len = t.pick(28u64)
+                let bi: u64 = 0u64
+                while bi < body_len { buf.push(t.pick(256u64).to_u8()); bi += 1u64 }
+                c += 1u64
+            }
+        } else {
+            // Mutate and/or truncate a real WAV buffer
+            let cut = t.pick(seed_wav.len() + 1u64)
+            let i: u64 = 0u64
+            while i < cut { buf.push(seed_wav[i]); i += 1u64 }
+            let n_flips = t.pick(5u64)
+            let f: u64 = 0u64
+            while f < n_flips && buf.len() > 0u64 {
+                let pos = t.pick(buf.len())
+                buf[pos] = t.pick(256u64).to_u8()
+                f += 1u64
+            }
+        }
+        let res = try { asr_parse_wav_preemph(buf)? }
+        match res {
+            .Ok((wav, dur)) => {
+                if wav.len() == 0u64 || !(dur > 0.0f64) { return false }
+                let wi: u64 = 0u64
+                while wi < wav.len() {
+                    let v = wav[wi]
+                    if v != v || std.f32.abs(v) > 4.0f32 { return false }
+                    wi += 1u64
+                }
+                true
+            }
+            .Err(_) => true
+        }
+    }
 }

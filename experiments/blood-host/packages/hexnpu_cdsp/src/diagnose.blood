@@ -60,27 +60,27 @@ pub struct BottleneckReport {
 
 pub fn read_step_profile(work_addr: u64) -> StepProfile needs { FastrpcShim } {
     let base = work_addr + hexnpu_ir.HEX2_WORK_STEP_OFF
-    let wb_lo = FastrpcShim.rpcmem_load_u32(base, 48u64).to_u64()
-    let wb_hi = FastrpcShim.rpcmem_load_u32(base, 52u64).to_u64()
+    let wb_lo = fastrpc_rpcmem_load_u32(base, 48u64).to_u64()
+    let wb_hi = fastrpc_rpcmem_load_u32(base, 52u64).to_u64()
     StepProfile {
-        t_norm: FastrpcShim.rpcmem_load_u32(base, 16u64),
-        t_quant: FastrpcShim.rpcmem_load_u32(base, 20u64),
-        t_mat: FastrpcShim.rpcmem_load_u32(base, 24u64),
-        t_attn: FastrpcShim.rpcmem_load_u32(base, 28u64),
-        t_swiglu: FastrpcShim.rpcmem_load_u32(base, 32u64),
-        t_mat_wait: FastrpcShim.rpcmem_load_u32(base, 36u64),
-        t_mat_hvx: FastrpcShim.rpcmem_load_u32(base, 40u64),
-        t_first: FastrpcShim.rpcmem_load_u32(base, 44u64),
+        t_norm: fastrpc_rpcmem_load_u32(base, 16u64),
+        t_quant: fastrpc_rpcmem_load_u32(base, 20u64),
+        t_mat: fastrpc_rpcmem_load_u32(base, 24u64),
+        t_attn: fastrpc_rpcmem_load_u32(base, 28u64),
+        t_swiglu: fastrpc_rpcmem_load_u32(base, 32u64),
+        t_mat_wait: fastrpc_rpcmem_load_u32(base, 36u64),
+        t_mat_hvx: fastrpc_rpcmem_load_u32(base, 40u64),
+        t_first: fastrpc_rpcmem_load_u32(base, 44u64),
         weight_bytes: wb_lo | (wb_hi << 32u64),
-        n_chunks: FastrpcShim.rpcmem_load_u32(base, 56u64),
-        layers_executed: FastrpcShim.rpcmem_load_u32(base, 60u64),
-        t_dma_idle: FastrpcShim.rpcmem_load_u32(base, 64u64),
-        t_sync_wait: FastrpcShim.rpcmem_load_u32(base, 68u64),
-        t_sync_job: FastrpcShim.rpcmem_load_u32(base, 72u64),
-        n_sync: FastrpcShim.rpcmem_load_u32(base, 76u64),
-        t_total: FastrpcShim.rpcmem_load_u32(base, 80u64),
-        t_hmx: FastrpcShim.rpcmem_load_u32(base, 84u64),
-        t_pf_out: FastrpcShim.rpcmem_load_u32(base, 88u64),
+        n_chunks: fastrpc_rpcmem_load_u32(base, 56u64),
+        layers_executed: fastrpc_rpcmem_load_u32(base, 60u64),
+        t_dma_idle: fastrpc_rpcmem_load_u32(base, 64u64),
+        t_sync_wait: fastrpc_rpcmem_load_u32(base, 68u64),
+        t_sync_job: fastrpc_rpcmem_load_u32(base, 72u64),
+        n_sync: fastrpc_rpcmem_load_u32(base, 76u64),
+        t_total: fastrpc_rpcmem_load_u32(base, 80u64),
+        t_hmx: fastrpc_rpcmem_load_u32(base, 84u64),
+        t_pf_out: fastrpc_rpcmem_load_u32(base, 88u64),
     }
 }
 

@@ -257,7 +257,7 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
             let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
                 cdsp_step_sync_addr(mut s, in_h[off..off + len], m, done, flags)?
             }
-            FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
+            fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
             let k: u64 = 0u64
             while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
             tot_us += sm.dsp_us
@@ -373,7 +373,7 @@ pub layer LiveCoStreamBackend(
                 let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
                     cdsp_step_sync_addr(mut pair.sess, in_h[off..off + len], m, done, hexnpu_ir.HEX2_STEP_PREFILL)?
                 }
-                FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
+                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
                 let k: u64 = 0u64
                 while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
                 tot_us += sm.dsp_us
@@ -400,7 +400,7 @@ pub layer LiveCoStreamBackend(
                 let (sm, work_addr, n_f32) = costream_session_batch(
                     cs_sess_m, sh, ctrl, in_h[off..off + len], m, done, flags, [0u32, 0u32, 0u32], 0u32,
                 )?
-                FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
+                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
                 let k: u64 = 0u64
                 while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
                 tot_us += sm.dsp_us
@@ -417,7 +417,7 @@ pub layer LiveCoStreamBackend(
             let p_u = p.to_u64()
             let tok_in = in_h[p_u * dim..(p_u + 1u64) * dim]
             let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, tok_in, p)?
-            FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_out, n_f32)
+            fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_out, n_f32)
             let d: u64 = 0u64
             while d < dim { out_h[p_u * dim + d] = tmp_out[d]; d += 1u64 }
             tot_us += sm.dsp_us

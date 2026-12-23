@@ -28,23 +28,32 @@ pub fn tile_fmt_rows(fmt: TileFmt) -> u64 {
     }
 }
 
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
 pub fn tile_fmt_tile_bytes(fmt: TileFmt, k_cols: u64) -> u64 {
     match fmt {
-        TileFmt.Q4_0 => (k_cols / 64u64) * 1152u64
-        TileFmt.Q4_1 => (k_cols / 64u64) * 1280u64
-        TileFmt.Q4_K => (k_cols / 256u64) * 4736u64
-        TileFmt.Q6_K => (k_cols / 256u64) * 6784u64
-        TileFmt.Q8_0 => (k_cols / 64u64) * 2176u64
-        TileFmt.HxmfV2 => (k_cols / 64u64) * 1152u64
-        TileFmt.WeightF8 => (k_cols / 64u64) * 2176u64
-        TileFmt.HmxN2x => 32u64 * k_cols + 1024u64
-        TileFmt.HmxSc => 16u64 * k_cols + 384u64
+        TileFmt.Q4_0 => sat_mul_u64(k_cols / 64u64, 1152u64)
+        TileFmt.Q4_1 => sat_mul_u64(k_cols / 64u64, 1280u64)
+        TileFmt.Q4_K => sat_mul_u64(k_cols / 256u64, 4736u64)
+        TileFmt.Q6_K => sat_mul_u64(k_cols / 256u64, 6784u64)
+        TileFmt.Q8_0 => sat_mul_u64(k_cols / 64u64, 2176u64)
+        TileFmt.HxmfV2 => sat_mul_u64(k_cols / 64u64, 1152u64)
+        TileFmt.WeightF8 => sat_mul_u64(k_cols / 64u64, 2176u64)
+        TileFmt.HmxN2x => sat_add_u64(sat_mul_u64(32u64, k_cols), 1024u64)
+        TileFmt.HmxSc => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
     }
 }
 
 pub fn tile_fmt_tensor_bytes(fmt: TileFmt, n_rows: u64, k_cols: u64) -> u64 {
     let tr = tile_fmt_rows(fmt)
-    (n_rows / tr) * tile_fmt_tile_bytes(fmt, k_cols)
+    sat_mul_u64(n_rows / tr, tile_fmt_tile_bytes(fmt, k_cols))
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -185,13 +194,13 @@ pub fn estimate_dense_model_tiles_bytes(
             base_fmt
         }
 
-        total += tile_fmt_tensor_bytes(qko_fmt, qd, d)
-        total += tile_fmt_tensor_bytes(qko_fmt, kvd, d)
-        total += tile_fmt_tensor_bytes(eff_v, kvd, d)
-        total += tile_fmt_tensor_bytes(qko_fmt, d, qd)
-        total += tile_fmt_tensor_bytes(gate_fmt, f, d)
-        total += tile_fmt_tensor_bytes(up_fmt, f, d)
-        total += tile_fmt_tensor_bytes(eff_down, d, f)
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(qko_fmt, qd, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(qko_fmt, kvd, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(eff_v, kvd, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(qko_fmt, d, qd))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(gate_fmt, f, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(up_fmt, f, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(eff_down, d, f))
         l += 1u64
     }
     total

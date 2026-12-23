@@ -93,6 +93,10 @@ pub fn main() -> u8 {
             if a == "diagnose" {
                 do_diagnose = true
             }
+            if a == "--weight-audit" {
+                do_weight_audit = true
+                do_diagnose = true
+            }
             if a == "--serve" || a == "serve" {
                 do_serve = true
             }
@@ -211,6 +215,36 @@ pub fn main() -> u8 {
             if a == "cohere-asr" {
                 gguf_target = default_cohere_asr_gguf()
                 gguf_explicit = true
+            }
+            if a == "cohere-v2" {
+                gguf_target = COHERE_V2_GGUF
+                gguf_explicit = true
+            }
+            if a == "cohere-nano" {
+                gguf_target = COHERE_NANO_GGUF
+                gguf_explicit = true
+            }
+            if a == "--asr-model" {
+                if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                    write_line("Error: --asr-model requires a GGUF path or shortcut (cohere-v2|cohere-nano|cohere-asr)\n")
+                    return 1u8
+                }
+                i += 1u64
+                asr_model_override = resolve_asr_shortcut(args[i])
+            }
+            if a == "--asr-hmx" { asr_use_hmx = true }
+            if a == "--asr-hvx" || a == "--asr-q8" { asr_use_hmx = false }
+            if a == "--style" {
+                if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                    write_line("Error: --style requires verbatim or clean\n")
+                    return 1u8
+                }
+                i += 1u64
+                if args[i] != "verbatim" && args[i] != "clean" {
+                    write_line("Error: unsupported --style '${args[i]}' (expected verbatim or clean)\n")
+                    return 1u8
+                }
+                asr_style = args[i]
             }
             if a == "gguf" && i + 1u64 < args.len() {
                 i += 1u64
@@ -365,15 +399,44 @@ pub fn main() -> u8 {
                 let slot = hexnpu_cdsp.cdsp_slot_new()
                 try {
                     if asr_wav_path.len() > 0u64 {
-                        let asr_model = if gguf_explicit { gguf_target.clone() } else { default_cohere_asr_gguf() }
+                        let asr_model = if asr_model_override.len() > 0u64 {
+                            asr_model_override.clone()
+                        } else if gguf_explicit {
+                            gguf_target.clone()
+                        } else {
+                            default_cohere_asr_gguf()
+                        }
                         let asr_max_new: u32 = if n_gen_explicit { n_gen } else { 0u32 }
-                        hexnpu_cdsp.run_live_asr_gguf(slot, asr_model, asr_wav_path, asr_lang, kv_fmt, asr_max_new)?
+                        hexnpu_cdsp.run_live_asr_gguf(slot, hexnpu_cdsp.AsrRunConfig {
+                            gguf_path: asr_model,
+                            wav_path: asr_wav_path.clone(),
+                            lang: asr_lang.clone(),
+                            style: asr_style.clone(),
+                            kv_fmt: kv_fmt,
+                            use_hmx: asr_use_hmx,
+                            max_new_req: asr_max_new,
+                        })?
                     } else if do_test_moe {
                         hexnpu_cdsp.run_live_moe_parity_proof(slot)?
                     } else if do_serve {
-                        run_http_server(gguf_target, serve_port, compile_opts, serve_idle_ms, spec_mode, spec_k)?
+                        let serve_primary = if !gguf_explicit && asr_model_override.len() > 0u64 {
+                            ""
+                        } else {
+                            gguf_target.clone()
+                        }
+                        run_http_server(
+                            serve_primary, asr_model_override, asr_use_hmx, serve_port,
+                            compile_opts, serve_idle_ms, spec_mode, spec_k,
+                        )?
                     } else if do_diagnose {
-                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, compile_opts, if n_gen > 32u32 { 16u32 } else { n_gen })?
+                        let diag_steps: u32 = if do_weight_audit && !n_gen_explicit {
+                            4u32
+                        } else if n_gen > 32u32 {
+                            16u32
+                        } else {
+                            n_gen
+                        }
+                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, compile_opts, diag_steps)?
                     } else {
                         hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, compile_opts, n_gen)?
                     }

@@ -160,9 +160,11 @@ pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<hexnpu_ir.Hex2ExtHdr> {
     let post_norm_eps = std.f32.from_bits(r.u32_le() ?? 0u32)
     let output_multiplier = std.f32.from_bits(r.u32_le() ?? 0u32)
     let final_logit_softcap = std.f32.from_bits(r.u32_le() ?? 0u32)
-    let pad: [u32; 7] = [
+    let cross_kv_heads = r.u32_le() ?? 0u32
+    let enc_rope_theta = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let pad: [u32; 5] = [
         r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32,
-        r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32,
+        r.u32_le() ?? 0u32,
     ]
     .Some(hexnpu_ir.Hex2ExtHdr {
         magic: magic, size: size, n_experts: n_experts, n_experts_used: n_experts_used,
@@ -175,6 +177,7 @@ pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<hexnpu_ir.Hex2ExtHdr> {
         vocab_emb_norm_w_off: vocab_emb_norm_w_off, vocab_emb_norm_b_off: vocab_emb_norm_b_off,
         sliding_window: sliding_window, post_norm_eps: post_norm_eps,
         output_multiplier: output_multiplier, final_logit_softcap: final_logit_softcap,
+        cross_kv_heads: cross_kv_heads, enc_rope_theta: enc_rope_theta,
         pad: pad,
     })
 }

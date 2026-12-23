@@ -11,7 +11,7 @@ priv fn cdsp_write(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
 }
 
-pub bundle CdspHw = { std.os.Libc, FastrpcShim, ArmOryonIsa }
+pub bundle CdspHw = { std.os.Libc, FastrpcDl, ArmOryonIsa }
 
 // --- 1. Encapsulated File Helpers (mmap_ro + MADV_DONTNEED) ---
 

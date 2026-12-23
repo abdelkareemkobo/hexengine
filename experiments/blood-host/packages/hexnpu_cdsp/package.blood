@@ -10,24 +10,32 @@ Package {
         Dep { name: "verify", source: .Blood },
     ],
     ffi: Ffi {
-        symbols: ["fshim_*", "oryon_*"],
+        symbols: [
+            "oryon_*",
+            "dlopen",
+            "dlsym",
+            "dlclose",
+            "getenv",
+            "malloc",
+            "free",
+            "memset",
+            "memcpy",
+        ],
         linux: Link {
             c_sources: [
-                "c_src/fastrpc_shim.c",
-                "c_src/hex2_stub_wrap.c",
                 "c_src/oryon_isa.c",
             ],
             include_dirs: [
                 "c_src",
-                "c_src/fastrpc",
-                "generated",
             ],
             c_flags: [
                 "-std=c23",
                 "-O3",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
             ],
-            libs: ["cdsprpc", "pthread", "m"],
-            lib_dirs: ["c_src/lib"],
+            libs: ["dl", "pthread", "m"],
         },
     },
 }
