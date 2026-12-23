@@ -254,3 +254,29 @@ Beyond raw `tok/s`, 80% of real inference engineering is answering three questio
 - **Thermally Fair Interleaved Benchmarks (`blood profile --against OLD --runs 6` & `blood bench --compare REF`):** Runs old and new binaries interleaved in pairs so thermal drift never fakes a speedup, and exits non-zero on instruction, allocation, or copy regressions.
 - **Millisecond Incremental Dev Loop (`.blood/store` + `--emit dylib --state-type ResidentState`):** Edits recheck and re-test only affected definitions in milliseconds; hot-reload swaps kernels/policies onto an already-loaded model & CDSP session without waiting to reload multi-GB weights.
 - **Zero-Regression Guardrails (`blood lint` + `pkg/verify.breaks` + `hwkb audit --strict`):** Catches swallowed errors, integer underflows, missing `requires`, mutated-spec regressions, and Snapdragon silicon traps automatically before touching live hardware.
+
+---
+
+## 11. Zero-C Host Boundary & Direct NPU Improvement Levers
+
+### A. Verified Zero-C Host Boundary & Blood-on-DSP Discovery (`nm -D libcdsprpc.so` + Live `hexagon-clang` IR Test)
+- **Direct `/dev/fastrpc-cdsp` ioctls (or `libcdsprpc.so`) from Blood:** `/usr/include/misc/fastrpc.h` exposes the entire CDSP interface as 13 mainline Linux `ioctl`s (`ALLOC_DMA_BUFF`, `INIT_CREATE` unsigned PD, `MEM_MAP`/`UNMAP`, `INVOKE`, `SET_OPTION` `FASTRPC_POLL_MODE`, `GET_DSP_INFO`). Replacing `fastrpc_shim.c` + `hex2_stub.c` + `hex2_format.h` (and optionally `libcdsprpc.so` itself via `pkg/fastrpc-blood` + `apps_std` reverse-RPC) eliminates ~915 lines of C/headers and `LD_LIBRARY_PATH` fragility.
+- **Cache maintenance:** Test Linux `DMA_BUF_IOCTL_SYNC` on `rpcmem_to_fd` directly from Blood (zero C); keep a minimal 6-line `.S` userspace `dc cvac`/`dc civac` leaf only if `ioctl` adds measurable latency on 16-layer co-streaming.
+- **Direct `libvulkan.so` + `pkg/gpu` + `abi.Wgsl`:** Zero Vulkan C host wrapper; only GPU-side WGSL/SPIR-V shaders run on Adreno `ir3`.
+- **Verified Live — Blood Compiles Directly to `elf32-hexagon` v81 VLIW via Podman `hexagon-clang`:**
+  - `blood build --target wasm32-unknown-unknown --emit ir` outputs 32-bit little-endian LLVM IR (`p:32:32`) with `noalias`/`readonly`/`align` attributes and hoisted `requires` checks.
+  - Rewriting the module triple/datalayout to `hexagon` and compiling with Podman `/opt/hexagon/6.7.0.0/tools/HEXAGON_Tools/21.0.04/Tools/bin/hexagon-clang -mv81 -mhvx -mhvx-length=128B -O3 -c -x ir` emits real `elf32-hexagon` VLIW hardware loops (`loop0`/`:endloop0`) with zero inner-loop bounds checks!
+  - **5 concrete gains of Blood on BOTH sides of FastRPC (`Host Blood ↔ DSP Blood`):**
+    1. **One shared `vm_core.blood` (deletes `host/hex2_ref_vm.c`):** Same Blood VM compiles to host (`provide { ScalarHvx, ScalarHmx, SimDma64 }` for exact `pkg/verify` proofs) AND to Hexagon v81 (`provide { LiveHvx8, LiveHmxV81, LiveDma64 }`)—zero VM drift.
+    2. **Linear `VtcmLease` & `DmaInFlight` double-buffering:** Compiler enforces `dmpoll` before compute, prevents VTCM double-buffer aliasing, and encodes `DMA64_BYPASS_CACHES = 1` as a type (making the `3.7×` `bypass=0` trap impossible).
+    3. **Zero CDSP PD crashes on contract faults:** A 10-line QuRT `__blood_trap` stub returns `mb->status = err` cleanly instead of wedging `/dev/fastrpc-cdsp`.
+    4. **Tighter VLIW packetization:** Blood's `noalias`/`readonly`/`align` IR + hoisted `requires` + `@inline(always)` monomorphization give `hexagon-clang -O3` stronger aliasing proofs and remove `switch` dispatch bubbles.
+    5. **Whole-wire deterministic verification:** Host Blood + DSP Blood share the exact same Blood ABI structs directly and run together inside one `blood test --engine vm` process to prove the entire Host↔Mailbox↔DSP↔Co-Stream protocol deadlock-free before loading `.so` onto silicon.
+- **Exact irreducible non-Blood leaves:** Hand-scheduled Qualcomm HVX/HMX/DMA64 intrinsic micro-kernels (`Q6_V...`, `Q6_acc_mx...`, `dmlink`/`dmpoll`, `HAP_power_set` in `dsp/`) and optional ARM `SME`/`i8mm`/`bf16`/`fcma` leaves *only* where pure Blood NEON leaves verified measured speed on the table.
+
+### B. Concrete Ways to Make the Hexagon v81 NPU Faster & Better (Backed by `hwkb`)
+1. **Long pre-chained `DMA64` `dmlink`/`dmpoll` rings (`DMA64_BYPASS_CACHES = 1`):** Eliminates short-chain scalar prep stalls (up to `96 µs` on `Op 27`) and avoids the `3.7×` `bypass=0` slowdown.
+2. **True `0 µs` `8× HVX || HMX || DMA64` overlap inside `8 MiB` VTCM:** Run `8× HVX` (`1.83–2.16 TF` float, `vgather` `89 GB/s` flat to `64 KiB` for `SiLU`/`exp`/`RoPE`/outliers, `vlut4` `1.83 TB/s`) concurrently with `HMX` instead of serializing them.
+3. **Exploit HMX's flat `M=4..64` wall (`weight.n:2x` `82.71 TOPS`, `36L = 27.68 ms` @ `M=64` vs `27.19 ms` @ `M=1`):** Feed speculative (`EAGLE-3`/`Suffix64`/forced-grammar) and multi-request batches into `StepBatch(M)` for `2×–3×` real decode gain.
+4. **Wire HMX native `weight.f8` (`20.64 TFLOPS`, `0%` wired yet) & `weight.c` (BitNet ternary, `256 B/tile`):** Halves FP16 KV/outlier payload at identical compute rate and unlocks zero-unpack ternary drafters/models.
+5. **Lock-free 64-slot SPSC ring (`0.156 µs` submit, `1.5–3.3 µs` RTT) + `PF03` overlapped host rotation:** Overlap `H_128·D` rotation + U8 packing on Oryon while CDSP runs the prior slab (`-46 ms` at `pp512` HXMF), keeping `dcvs_v3.latency >= 2` + `HAP_DCVS_VCORNER_MAX` pinned only during active bursts (avoiding the `8.7×` DDR cold-ramp dip) and releasing cleanly after 6s idle.
