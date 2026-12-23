@@ -1,0 +1,201 @@
+namespace hexnpu
+
+// ============================================================================
+// Reusable Streaming `SoCWorkerPool` for Unbounded NPU+CPU Co-Streaming!
+//   - Replaces 11 copy-pasted `fork` lines + fixed `step_flags[n_decode]` array!
+//   - Uses `std.sync.Semaphore` (futex-backed, reusable for unbounded token streams) +
+//     `std.sync.CachePadded<Atomic<u32>>` epoch counter + `std.sync.WaitFlag` shutdown latch +
+//     `std.tasks.CancelToken`!
+//   - Helpers allocate scratch ONCE, park in the kernel during the 0.69 ms LM-Head, and
+//     wake together on `soc_pool_begin_step` for all 16–36 layers of any unbounded stream!
+// ============================================================================
+
+pub struct SoCWaveControl {
+    pub wake_sem: std.sync.Semaphore,
+    pub epoch: std.sync.CachePadded<std.sync.Atomic<u32>>,
+    pub shutdown: std.sync.WaitFlag,
+    pub n_helpers: u64,
+}
+
+pub fn soc_wave_control_new(n_helpers: u64) -> SoCWaveControl {
+    SoCWaveControl {
+        wake_sem: std.sync.Semaphore.new(0u64),
+        epoch: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+        shutdown: std.sync.WaitFlag.new(),
+        n_helpers: n_helpers,
+    }
+}
+
+pub fn soc_wave_close(move ctrl: SoCWaveControl) {
+    let SoCWaveControl { wake_sem: _, epoch: _, shutdown, n_helpers: _ } = ctrl
+    std.sync.WaitFlag.close(move shutdown)
+}
+
+pub fn soc_wave_wake_step(ctrl: SoCWaveControl) -> u32 {
+    let next_ep = ctrl.epoch.value.fetch_add(1u32, std.sync.Ordering.AcqRel) + 1u32
+    ctrl.wake_sem.release(ctrl.n_helpers)
+    next_ep
+}
+
+pub fn soc_wave_shutdown(ctrl: SoCWaveControl) {
+    ctrl.shutdown.notify_all()
+    ctrl.wake_sem.release(ctrl.n_helpers * 2u64)
+}
+
+// Reusable streaming helper loop: runs for an UNBOUNDED number of tokens until `shutdown` or `cancel`!
+@overflow(wrap)
+pub fn soc_worker_loop(
+    layers_v: [Q4LayerWeights],
+    xq_v: [std.sync.Atomic<i8>],
+    xs_v: [std.sync.Atomic<u32>],
+    h_v: [std.sync.Atomic<u32>],
+    hq_v: [std.sync.Atomic<i8>],
+    hs_v: [std.sync.Atomic<u32>],
+    hsum_v: [std.sync.Atomic<u32>],
+    part_v: [std.sync.Atomic<u32>],
+    syncs_v: [LayerSync],
+    ctrl: SoCWaveControl,
+    cancel_src: std.tasks.CancelSource,
+    n_layers: u64,
+    dim: u64,
+    cpu_r: u64,
+)
+    requires layers_v.len >= n_layers && syncs_v.len >= n_layers && xq_v.len >= dim && xs_v.len >= dim / 32u64 && h_v.len >= cpu_r && hq_v.len >= cpu_r && hs_v.len >= cpu_r / 32u64 && hsum_v.len >= cpu_r / 32u64 && part_v.len >= dim
+{
+    let nb_dim = dim / 32u64
+    let nb_r = cpu_r / 32u64
+    let row_q_dim = nb_dim * 16u64
+    let row_q_r = nb_r * 16u64
+    let ws = make_worker_scratch(dim, nb_dim, cpu_r, nb_r)
+    let gu_chunk: u32 = 8u32
+    let dn_chunk: u32 = 16u32
+    let seen_ep: u32 = 0u32
+
+    while true {
+        // Park in kernel on Semaphore until main thread releases permits for the next token or shutdown!
+        ctrl.wake_sem.acquire(1u64)
+        if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { return }
+        let cur_ep = ctrl.epoch.value.load(std.sync.Ordering.Acquire)
+        if cur_ep == seen_ep { continue }
+        seen_ep = cur_ep
+
+        let l: u64 = 0u64
+        while l < n_layers {
+            let st = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
+            while st == 0u32 {
+                if ctrl.shutdown.is_set() { return }
+                st = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
+            }
+            if st == 99u32 { return }
+
+            if syncs_v[l].claim_gu.value.load(std.sync.Ordering.Relaxed) < cpu_r.to_u32() {
+                let k: u64 = 0u64
+                while k < dim { ws.xq[k] = xq_v[k].load(std.sync.Ordering.Relaxed); k += 1u64 }
+                k = 0u64
+                while k < nb_dim { ws.xs[k] = std.f32.from_bits(xs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+
+                let gq = layers_v[l].gate_q.view_of()
+                let gs = layers_v[l].gate_s.view_of()
+                let uq = layers_v[l].up_q.view_of()
+                let us = layers_v[l].up_s.view_of()
+                if gq.len() >= cpu_r * row_q_dim && gs.len() >= cpu_r * nb_dim && uq.len() >= cpu_r * row_q_dim && us.len() >= cpu_r * nb_dim {
+                    while true {
+                        let r0 = syncs_v[l].claim_gu.value.fetch_add(gu_chunk, std.sync.Ordering.Relaxed).to_u64()
+                        if r0 >= cpu_r { break }
+                        let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
+                        let r = r0
+                        while r < r1 {
+                            let q_off = r * row_q_dim
+                            let s_off = r * nb_dim
+                            let g = blood_dot_q4_0_q8_0(gq[q_off..q_off + row_q_dim], gs[s_off..s_off + nb_dim], ws.xq, ws.xs, nb_dim)
+                            let u = blood_dot_q4_0_q8_0(uq[q_off..q_off + row_q_dim], us[s_off..s_off + nb_dim], ws.xq, ws.xs, nb_dim)
+                            h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
+                            r += 1u64
+                        }
+                        let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
+                    }
+                }
+            }
+
+            let st2 = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
+            while st2 < 2u32 {
+                if ctrl.shutdown.is_set() { return }
+                st2 = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
+            }
+            if st2 == 99u32 { return }
+
+            if syncs_v[l].claim_dn.value.load(std.sync.Ordering.Relaxed) < dim.to_u32() {
+                let is_q4_1 = layers_v[l].down_is_q4_1
+                let k: u64 = 0u64
+                while k < cpu_r { ws.hq[k] = hq_v[k].load(std.sync.Ordering.Relaxed); k += 1u64 }
+                k = 0u64
+                while k < nb_r { ws.hs[k] = std.f32.from_bits(hs_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                if is_q4_1 {
+                    k = 0u64
+                    while k < nb_r { ws.hsum[k] = std.f32.from_bits(hsum_v[k].load(std.sync.Ordering.Relaxed)); k += 1u64 }
+                }
+                let dq = layers_v[l].down_q.view_of()
+                let ds = layers_v[l].down_s.view_of()
+                if dq.len() >= dim * row_q_r && ds.len() >= dim * nb_r {
+                    if is_q4_1 {
+                        let dm = layers_v[l].down_m.view_of()
+                        if dm.len() >= dim * nb_r {
+                            while true {
+                                let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
+                                if d0 >= dim { break }
+                                let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
+                                let d = d0
+                                while d < d1 {
+                                    let q_off = d * row_q_r
+                                    let s_off = d * nb_r
+                                    let pv = blood_dot_q4_1_q8_1(
+                                        dq[q_off..q_off + row_q_r], ds[s_off..s_off + nb_r], dm[s_off..s_off + nb_r],
+                                        ws.hq, ws.hs, ws.hsum, nb_r,
+                                    )
+                                    part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
+                                    d += 1u64
+                                }
+                                let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    } else {
+                        while true {
+                            let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
+                            if d0 >= dim { break }
+                            let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
+                            let d = d0
+                            while d < d1 {
+                                let q_off = d * row_q_r
+                                let s_off = d * nb_r
+                                let pv = blood_dot_q4_0_q8_0(
+                                    dq[q_off..q_off + row_q_r], ds[s_off..s_off + nb_r],
+                                    ws.hq, ws.hs, nb_r,
+                                )
+                                part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
+                                d += 1u64
+                            }
+                            let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
+                        }
+                    }
+                }
+            }
+            l += 1u64
+        }
+    }
+}
+
+// Reusable streaming linear struct `SoCWorkerPool` managing an unbounded worker wave!
+// Wraps a linear permit so callers MUST call `soc_pool_shutdown_and_close(move pool, move ctrl)`!
+pub linear struct SoCWorkerPool {
+    pub n_helpers: u64,
+}
+
+pub fn soc_pool_create(n_helpers: u64) -> (SoCWorkerPool, SoCWaveControl) {
+    (SoCWorkerPool { n_helpers: n_helpers }, soc_wave_control_new(n_helpers))
+}
+
+pub fn soc_pool_shutdown_and_close(move pool: SoCWorkerPool, move ctrl: SoCWaveControl) {
+    let SoCWorkerPool { n_helpers: _ } = pool
+    soc_wave_shutdown(ctrl)
+    soc_wave_close(move ctrl)
+}

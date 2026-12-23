@@ -1,0 +1,498 @@
+namespace hexnpu
+
+// ============================================================================
+// Composable Blood Service / Wrapping Layer Architecture & Streaming Core!
+//   - Single-session hardware guard: `CdspSlot` + linear `ActiveCdspSlot` permit
+//   - Typed streaming events: `TokenEvent` over `std.sync.Channel<TokenEvent>` + `CancelToken`
+//   - Orthogonal services: `EmbedService`, `ComputeBackend`, `LmHeadService`,
+//     `SamplerService`, `TelemetrySink`
+//   - Composable & wrapping layers:
+//       * `LiveHex2Embed` / `MockEmbed`
+//       * `LivePureNpuBackend` / `LiveCoStreamBackend` / `MockComputeBackend`
+//       * `Sketch2BitLmHead` / `ExactInt8LmHead` / `MockLmHead`
+//       * `OracleGateLayer` (WRAPPING `LmHeadService needs { LmHeadService }`)
+//       * `PureSamplerLayer`
+//       * `ChannelTelemetry` / `TelemetryStatsWrap` (WRAPPING `TelemetrySink needs { TelemetrySink }`)
+//   - `generate_stream` has ZERO `if cpu_r` / `if use_sketch` / `if verify_sketch` branches!
+// ============================================================================
+
+// --- 1. Single Active CDSP Session Guard (Enforces ONE live CDSP session!) ---
+
+pub struct CdspSlot {
+    pub active: std.sync.Atomic<u32>,
+}
+
+pub linear struct ActiveCdspSlot {
+    pub generation: u32,
+}
+
+pub fn cdsp_slot_new() -> CdspSlot {
+    CdspSlot { active: std.sync.Atomic.new(0u32) }
+}
+
+pub fn cdsp_slot_acquire(slot: CdspSlot) -> ActiveCdspSlot fails { NpuError } {
+    let (_, ok) = slot.active.compare_exchange(0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !ok { fail NpuError.OpenFailed { code: -16i32 } } // EBUSY: another CDSP session is active!
+    ActiveCdspSlot { generation: 1u32 }
+}
+
+pub fn cdsp_slot_release(slot: CdspSlot, move permit: ActiveCdspSlot) {
+    let ActiveCdspSlot { generation: _ } = permit
+    slot.active.store(0u32, std.sync.Ordering.Release)
+}
+
+// --- 2. Streaming Token Events & Aggregated Telemetry Stats ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TokenEvent {
+    PrefillDone { n_prompt: u32, pf_ns: u64, dsp_us: u64 },
+    Token { step: u32, id: u32, dsp_us: u64, wall_ns: u64, lm_ns: u64 },
+    Finished { total_tokens: u32 },
+    Cancelled { emitted_tokens: u32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamStats {
+    pub n_prompt: u32,
+    pub pf_ns: u64,
+    pub pf_dsp_us: u64,
+    pub n_decode_steps: u32,
+    pub sum_dsp_us: u64,
+    pub sum_wall_ns: u64,
+    pub sum_lm_ns: u64,
+    pub cancelled: bool,
+}
+
+pub fn stream_stats_new() -> StreamStats {
+    StreamStats {
+        n_prompt: 0u32, pf_ns: 0u64, pf_dsp_us: 0u64,
+        n_decode_steps: 0u32, sum_dsp_us: 0u64, sum_wall_ns: 0u64, sum_lm_ns: 0u64,
+        cancelled: false,
+    }
+}
+
+// --- 3. Exact INT8 LM-Head Scratch Container (Reusable, Zero Per-Token Alloc) ---
+
+pub struct ExactLmScratch {
+    pub q0: Vec<i8>,
+    pub q1: Vec<i8>,
+    pub res: Vec<f32>,
+    pub a0_bcast: Vec<i8>,
+    pub a1_bcast: Vec<i8>,
+    pub chunk_best: Vec<BestTok>,
+}
+
+pub fn exact_lm_scratch_new(dim: u64, vocab_rows: u64) -> ExactLmScratch {
+    let q0: Vec<i8> = Vec.with_capacity(dim)
+    let q1: Vec<i8> = Vec.with_capacity(dim)
+    let res: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim { q0.push(0i8); q1.push(0i8); res.push(0.0f32); i += 1u64 }
+    let k4 = dim / 4u64
+    let a0_bcast: Vec<i8> = Vec.with_capacity(k4 * 16u64)
+    let a1_bcast: Vec<i8> = Vec.with_capacity(k4 * 16u64)
+    i = 0u64
+    while i < k4 * 16u64 { a0_bcast.push(0i8); a1_bcast.push(0i8); i += 1u64 }
+    let n_rb = vocab_rows / 16u64
+    let n_chunks = (n_rb + 63u64) / 64u64
+    let chunk_best: Vec<BestTok> = Vec.with_capacity(n_chunks)
+    i = 0u64
+    while i < n_chunks { chunk_best.push(BestTok { val: -1.0e30f32, id: 0u32 }); i += 1u64 }
+    ExactLmScratch {
+        q0: q0, q1: q1, res: res, a0_bcast: a0_bcast, a1_bcast: a1_bcast, chunk_best: chunk_best,
+    }
+}
+
+pub fn exact_lm_argmax_scratch(
+    mut ex: ExactLmScratch,
+    b8_bytes: [u8],
+    s8_bytes: [u8],
+    h_cur: [f32],
+    dim: u64,
+    vocab_size: u64,
+    vocab_rows: u64,
+) -> u32 needs { std.tasks.Tasks } {
+    blood_lm_argmax_zerocopy(
+        b8_bytes, s8_bytes, h_cur, dim, vocab_size, vocab_rows,
+        mut ex.q0, mut ex.q1, mut ex.res, mut ex.a0_bcast, mut ex.a1_bcast, mut ex.chunk_best,
+    )
+}
+
+// --- 4. Orthogonal Typed Services ---
+
+pub service EmbedService {
+    fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError }
+}
+
+pub service ComputeBackend {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
+}
+
+pub service SamplerService {
+    fn pick_and_accept(cands: [LogitPair]) -> u32 fails { SamplerError }
+    fn accept_only(tok: u32)
+}
+
+pub service LmHeadService {
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError }
+}
+
+pub service TelemetrySink {
+    fn emit(ev: TokenEvent)
+}
+
+// Unified zero-copy linear asset bundle wrapped in `Shared<Mutex<LmHeadAssets>>`!
+// `Portable` -> `Shared<Mutex<LmHeadAssets>>` is `Portable + Shareable` across all `PoolTasks` workers,
+// with 0 vocab bytes copied and 0 nested mutexes!
+pub linear struct LmHeadAssets {
+    pub mf: MappedHex2,
+    pub sk: SketchLm,
+    pub ex: ExactLmScratch,
+}
+
+pub fn drop_lm_assets_shared(move s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) needs { std.os.Libc } {
+    std.sync.Shared.release_mutex_with(move s) { move a =>
+        let LmHeadAssets { mf, sk: _, ex: _ } = a
+        let _ = mapped_hex2_close(move mf)
+    }
+}
+
+priv fn drop_mm_shared(move s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic(move s)
+}
+
+// --- 5. Composable & Wrapping Layers ---
+
+pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>): EmbedService needs { std.os.Libc } {
+    defer drop_lm_assets_shared(move assets_s)
+    fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
+        let v = std.sync.Shared.with_mutex(assets_s) { mut a =>
+            let dim = a.mf.hdr.dim.to_u64()
+            let tmp: Vec<f32> = Vec.with_capacity(dim)
+            let i: u64 = 0u64
+            while i < dim { tmp.push(0.0f32); i += 1u64 }
+            hex2_read_emb_zerocopy(a.mf, tok, mut tmp)?
+            tmp
+        }
+        let n = v.len()
+        if dst.len() < n { fail NpuError.InvalidHex2 { code: -4i32 } }
+        let i: u64 = 0u64
+        while i < n { dst[i] = v[i]; i += 1u64 }
+    }
+}
+
+pub layer MockEmbed(dim: u64): EmbedService {
+    fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
+        if dst.len() < dim { fail NpuError.InvalidHex2 { code: -30i32 } }
+        let base = ((tok % 64u32).to_f32() + 1.0f32) * 0.01f32
+        let i: u64 = 0u64
+        while i < dim {
+            dst[i] = base + (i % 8u64).to_f32() * 0.001f32
+            i += 1u64
+        }
+    }
+}
+
+pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeBackend needs { FastrpcShim } {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
+            cdsp_step_sync_addr(mut s, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
+        }
+        FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        sm
+    }
+
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
+            cdsp_step_sync_addr(mut s, in_h, 1u32, pos, 0u32)?
+        }
+        FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        sm
+    }
+}
+
+pub linear struct CoStreamSession {
+    pub sess: CdspSession,
+    pub cm: CostreamMain,
+}
+
+priv fn costream_session_decode(
+    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
+    sh: CostreamShared,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    pos: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim } fails { NpuError } {
+    costream_reset_barriers(sh)
+    let _ = soc_wave_wake_step(ctrl)
+    cs_sess_m.with_try { mut pair =>
+        costream_decode_step_wave_addr(mut pair.sess, sh, mut pair.cm, in_h, pos)?
+    }
+}
+
+pub layer LiveCoStreamBackend(
+    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
+    sh: view CostreamShared,
+    ctrl: view SoCWaveControl,
+): ComputeBackend needs { FastrpcShim } {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
+            cdsp_step_sync_addr(mut pair.sess, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
+        }
+        FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        sm
+    }
+
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, in_h, pos)?
+        FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        sm
+    }
+}
+
+pub layer MockComputeBackend(dim: u64): ComputeBackend {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let total = n_prompt.to_u64() * dim
+        if in_h.len() < total || out_h.len() < total { fail NpuError.StepFailed { code: -31i32 } }
+        let i: u64 = 0u64
+        while i < total {
+            out_h[i] = in_h[i] * 0.95f32 + 0.02f32
+            i += 1u64
+        }
+        StepMetrics { dsp_us: n_prompt.to_u64() * 120u64 }
+    }
+
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        if in_h.len() < dim || out_h.len() < dim { fail NpuError.StepFailed { code: -32i32 } }
+        let shift = (pos % 16u32).to_f32() * 0.01f32
+        let i: u64 = 0u64
+        while i < dim {
+            out_h[i] = in_h[i] + shift
+            i += 1u64
+        }
+        StepMetrics { dsp_us: 250u64 }
+    }
+}
+
+priv fn drop_samp_shared(move s: std.sync.Shared<std.sync.Mutex<Sampler>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub layer PureSamplerLayer(move samp_s: std.sync.Shared<std.sync.Mutex<Sampler>>): SamplerService {
+    defer drop_samp_shared(move samp_s)
+    fn pick_and_accept(cands: [LogitPair]) -> u32 fails { SamplerError } {
+        std.sync.Shared.with_mutex(samp_s) { mut s =>
+            let chosen = sampler_sample_candidates(mut s, cands)?
+            sampler_accept(mut s, chosen.id)
+            chosen.id
+        }
+    }
+
+    fn accept_only(tok: u32) {
+        std.sync.Shared.with_mutex(samp_s) { mut s => sampler_accept(mut s, tok) }
+    }
+}
+
+pub layer Sketch2BitLmHead(
+    move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+): LmHeadService needs { SamplerService, std.tasks.Tasks, std.os.Libc } {
+    defer drop_lm_assets_shared(move assets_s)
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        std.sync.Shared.with_mutex(assets_s) { mut a =>
+            let b8 = hex2_vocab_b8_bytes(a.mf)
+            let nc = sketch_lm_topk_zerocopy(mut a.sk, b8, hidden)
+            SamplerService.pick_and_accept(a.sk.top_pairs.view_of()[0u64..nc])?
+        }
+    }
+}
+
+pub layer ExactInt8LmHead(
+    move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+): LmHeadService needs { SamplerService, std.tasks.Tasks, std.os.Libc } {
+    defer drop_lm_assets_shared(move assets_s)
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
+            let b8 = hex2_vocab_b8_bytes(a.mf)
+            let s8 = hex2_vocab_s8_bytes(a.mf)
+            let dim = a.mf.hdr.dim.to_u64()
+            let vocab_size = a.mf.hdr.vocab_size.to_u64()
+            let vocab_rows = a.mf.hdr.vocab_rows.to_u64()
+            exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
+        }
+        SamplerService.accept_only(tok)
+        tok
+    }
+}
+
+// WRAPPING LAYER: Audits or enforces 100% Exact INT8 parity around ANY fast `LmHeadService`!
+pub layer OracleGateLayer(
+    move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+    move mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
+    fallback_to_exact: bool,
+): LmHeadService needs { LmHeadService, std.tasks.Tasks, std.os.Libc } {
+    defer drop_lm_assets_shared(move assets_s)
+    defer drop_mm_shared(move mm_s)
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let fast_tok = LmHeadService.select_next(hidden)?
+        let exact_tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
+            let b8 = hex2_vocab_b8_bytes(a.mf)
+            let s8 = hex2_vocab_s8_bytes(a.mf)
+            let dim = a.mf.hdr.dim.to_u64()
+            let vocab_size = a.mf.hdr.vocab_size.to_u64()
+            let vocab_rows = a.mf.hdr.vocab_rows.to_u64()
+            exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
+        }
+        let chosen = if exact_tok != fast_tok {
+            std.sync.Shared.with(mm_s) { mm => let _ = mm.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+            if fallback_to_exact { exact_tok } else { fast_tok }
+        } else {
+            fast_tok
+        }
+        chosen
+    }
+}
+
+// Pure deterministic mock LM-head + mock oracle wrapper for hardware-free VM verification!
+pub layer MockLmHead(bias_tok: u32): LmHeadService needs { SamplerService } {
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let h0 = if hidden.len() > 0u64 { hidden[0] } else { 0.0f32 }
+        let base_id = (bias_tok + (std.f32.abs(h0) * 100.0f32).to_u32()) % 1000u32
+        let cands: Vec<LogitPair> = [
+            LogitPair { id: base_id, logit: 4.0f32 },
+            LogitPair { id: base_id + 1u32, logit: 2.0f32 },
+        ]
+        SamplerService.pick_and_accept(cands)?
+    }
+}
+
+pub layer MockOracleGateLayer(
+    expected_tok: u32,
+    mismatches_m: view std.sync.Mutex<u64>,
+    fallback_to_expected: bool,
+): LmHeadService needs { LmHeadService } {
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let fast_tok = LmHeadService.select_next(hidden)?
+        let chosen = if fast_tok != expected_tok {
+            mismatches_m.with { mut mm => mm += 1u64 }
+            if fallback_to_expected { expected_tok } else { fast_tok }
+        } else {
+            fast_tok
+        }
+        chosen
+    }
+}
+
+pub layer ChannelTelemetry(sink_m: view std.sync.Mutex<std.sync.Sink<TokenEvent>>): TelemetrySink {
+    fn emit(ev: TokenEvent) {
+        sink_m.with { mut s =>
+            let _ = std.sync.Sink.send(s, ev)
+        }
+    }
+}
+
+pub layer NoopTelemetry: TelemetrySink {
+    fn emit(_ev: TokenEvent) {}
+}
+
+// WRAPPING LAYER: Aggregates streaming latency stats & forwards every event to the inner sink!
+pub layer TelemetryStatsWrap(stats_m: view std.sync.Mutex<StreamStats>): TelemetrySink needs { TelemetrySink } {
+    fn emit(ev: TokenEvent) {
+        stats_m.with { mut st =>
+            match ev {
+                TokenEvent.PrefillDone { n_prompt, pf_ns, dsp_us } => {
+                    st.n_prompt = n_prompt
+                    st.pf_ns = pf_ns
+                    st.pf_dsp_us = dsp_us
+                }
+                TokenEvent.Token { step, id: _, dsp_us, wall_ns, lm_ns } => {
+                    if step > 0u32 {
+                        st.n_decode_steps += 1u32
+                        st.sum_dsp_us += dsp_us
+                        st.sum_wall_ns += wall_ns
+                        st.sum_lm_ns += lm_ns
+                    }
+                }
+                TokenEvent.Cancelled { emitted_tokens: _ } => { st.cancelled = true }
+                TokenEvent.Finished { total_tokens: _ } => ()
+            }
+        }
+        TelemetrySink.emit(ev)
+    }
+}
+
+// --- 6. Hardware-Free, Branch-Free Streaming Generation Core! ---
+// ZERO `if cpu_r`, ZERO `if use_sketch`, ZERO `if verify_sketch`, ZERO CDSP/file deps!
+pub fn generate_stream(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    cancel: std.tasks.CancelToken,
+) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
+    let n_prompt = prompt.len()
+    let gen_toks: Vec<u32> = Vec.with_capacity(n_gen.to_u64())
+    if n_prompt == 0u64 || n_gen == 0u32 {
+        TelemetrySink.emit(TokenEvent.Finished { total_tokens: 0u32 })
+        return gen_toks
+    }
+
+    let in_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
+    let out_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
+    let i: u64 = 0u64
+    while i < n_prompt * dim { in_h.push(0.0f32); out_h.push(0.0f32); i += 1u64 }
+
+    let tmp_emb: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { tmp_emb.push(0.0f32); i += 1u64 }
+
+    let p: u64 = 0u64
+    while p < n_prompt {
+        EmbedService.read_embed(prompt[p], mut tmp_emb)?
+        let d: u64 = 0u64
+        while d < dim { in_h[p * dim + d] = tmp_emb[d]; d += 1u64 }
+        p += 1u64
+    }
+
+    let t_pf0 = std.perf.now_ns()
+    let pf_m = ComputeBackend.prefill(in_h, n_prompt.to_u32(), mut out_h)?
+    let pf_ns = std.perf.now_ns() - t_pf0
+    TelemetrySink.emit(TokenEvent.PrefillDone { n_prompt: n_prompt.to_u32(), pf_ns: pf_ns, dsp_us: pf_m.dsp_us })
+
+    let h_cur: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { h_cur.push(out_h[(n_prompt - 1u64) * dim + i]); i += 1u64 }
+
+    let t_lm0 = std.perf.now_ns()
+    let next_tok = LmHeadService.select_next(h_cur)?
+    let lm0_ns = std.perf.now_ns() - t_lm0
+    gen_toks.push(next_tok)
+    TelemetrySink.emit(TokenEvent.Token { step: 0u32, id: next_tok, dsp_us: 0u64, wall_ns: 0u64, lm_ns: lm0_ns })
+
+    let step_in: Vec<f32> = Vec.with_capacity(dim)
+    let step_out: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { step_in.push(0.0f32); step_out.push(0.0f32); i += 1u64 }
+
+    let g: u32 = 1u32
+    while g < n_gen {
+        if cancel.is_cancelled() {
+            TelemetrySink.emit(TokenEvent.Cancelled { emitted_tokens: gen_toks.len().to_u32() })
+            return gen_toks
+        }
+        EmbedService.read_embed(next_tok, mut step_in)?
+        let pos = n_prompt.to_u32() + g - 1u32
+        let ts0 = std.perf.now_ns()
+        let sm = ComputeBackend.decode_step(step_in, pos, mut step_out)?
+        let ts1 = std.perf.now_ns()
+        next_tok = LmHeadService.select_next(step_out)?
+        let ts2 = std.perf.now_ns()
+        gen_toks.push(next_tok)
+        TelemetrySink.emit(TokenEvent.Token {
+            step: g, id: next_tok, dsp_us: sm.dsp_us, wall_ns: ts1 - ts0, lm_ns: ts2 - ts1,
+        })
+        g += 1u32
+    }
+
+    TelemetrySink.emit(TokenEvent.Finished { total_tokens: gen_toks.len().to_u32() })
+    gen_toks
+}

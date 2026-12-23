@@ -1,0 +1,980 @@
+namespace hexnpu
+
+// ============================================================================
+// Formal Verification Suite (`pkg/verify`) for `experiments/blood-host/`:
+//   1. `abi.C` & `abi.Wgsl` C11/WGSL layout static-assert verification + `bind.Pack` round-trip
+//   2. Exhaustive BFS Model Check (`verify.spec.explore`) + Mutation Gate (`verify.breaks`)
+//      for Hexagon v81 CDSP Mailbox & Linear Lifecycle Protocol
+//   3. `verify.Sut<S, A>` + `Spec.conform` wired directly to REAL Blood production code:
+//        (a) `SpecKvTracker` (real KV rollback controller) conformed to `SpecKvModel`
+//        (b) `Sampler` (real production sampler repeat-penalty ring) conformed to `SamplerRingModel`
+//   4. Shrinking Differential Proof: Zero-Copy 2-Bit FWHT Sketch vs Exact Two-Row INT8
+//   5. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs + HW `f16` Q4_0 x Q8_0 NEON `sdot`
+//   6. Hardware-Free `MockNpu` Typed Effect Test
+// ============================================================================
+
+// --- 1. ABI Layout Guards (`abi.C`, `abi.Wgsl`), `.hex2` Codec & `@derive(bind.Pack)` Proofs ---
+
+test "verify: abi.C & abi.Wgsl layout assertions match dsp/hex2_format.h byte-for-byte" {
+    let hdr_c = generate_c11_abi_header()
+    assert hdr_c.contains("sizeof(Hex2Header) == 168")
+    assert hdr_c.contains("sizeof(Hex2VmInst) == 40")
+    assert hdr_c.contains("sizeof(Hex2Mbox) == 256")
+    assert hdr_c.contains("sizeof(Hex2StepDesc) == 112")
+    assert hdr_c.contains("HEX2_BLOOD_ABI_H")
+
+    let wgsl = generate_wgsl_abi_header()
+    assert wgsl.contains("struct Hex2GpuMatmulUniform")
+
+    // Verify encode_hex2_header <-> parse_hex2_header lossless 168-byte round-trip
+    let orig = Hex2Header {
+        magic: HEX2_MAGIC, version: HEX2_VERSION, n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32,
+        n_heads: 32u32, n_kv_heads: 8u32, head_dim: 64u32, vocab_size: 128256u32, max_seq: 1024u32,
+        rms_eps: 1.0e-5f32, rope_theta: 500000.0f32,
+        manifest_off: 4096u64, manifest_bytes: 6400u64, sram_off: 12288u64, sram_bytes: 262144u64,
+        tiles_off: 2097152u64, tiles_bytes: 500000000u64, vocab_off: 503316480u64, vocab_bytes: 750000000u64,
+        n_instructions: 160u32, rope_dim: 64u32, sram_rope_freq_off: 128u32, vocab_scales_off: 262668288u32,
+        vocab_emb_off: 263181312u64, vocab_rows: 128256u32, bos_id: 128000i32, eos_id: 128001i32,
+        eot_id: 128009i32, max_k: 8192u32, pf_n_instructions: 0u32, runtime_flags: 0u32, ext_off: 0u32,
+    }
+    let enc = encode_hex2_header(orig)
+    assert enc.len() == 168u64
+    let .Some(dec) = parse_hex2_header(enc) else { assert false; return }
+    assert dec == orig
+}
+
+test "verify: @derive(bind.Pack) SketchCacheMeta canonical wire round-trip (100 trials)" {
+    verify.property(verify.TrialOptions { seed: 4242u64, trials: 100u64, name: "bind_pack_meta" }) { mut t =>
+        let m = SketchCacheMeta {
+            magic: 0x534B4331u32,
+            dim: (1u64 + t.pick(32u64)) * 128u64,
+            vocab_size: 32u64 + t.pick(200000u64),
+            g_nib: (1u64 + t.pick(32u64)) * 64u64,
+            nblk: 1u64 + t.pick(8000u64),
+            k_global: 16u64 + t.pick(512u64),
+        }
+        let out: Vec<u8> = Vec.new()
+        bind.Pack.pack(m, mut out.items)
+        let bytes = out.view_of()
+        let ok = try {
+            let r = bind.reader(bytes)?
+            let dec: SketchCacheMeta = bind.Pack.unpack(bytes, mut r)?
+            bind.finished(bytes, r)?
+            dec == m
+        } catch {
+            bind.TooLarge { .. } => false
+            std.Malformed { .. } => false
+        }
+        ok
+    }
+}
+
+// --- 2. Exhaustive BFS Model Check + Mutation Gate: Hexagon CDSP Linear Lifecycle ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct CdspState {
+    opened: bool,
+    mapped: bool,
+    inited: bool,
+    serve_alive: bool,
+    stop_flag: bool,
+    go_seq: u8,
+    done_seq: u8,
+    unmapped_while_serving: bool,
+    step_overlapped: bool,
+    released_while_serving: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CdspAction {
+    Open,
+    MapBuffers,
+    InitSession,
+    StartServe,
+    PostStep,
+    DspCompleteStep,
+    RequestStop,
+    DspExitServe,
+    ReleaseAndUnmap,
+    CloseHandle,
+}
+
+@derive(Copy)
+pub struct CdspModel {
+    max_seq: u8,
+    bug_unmap_while_serving: bool,
+    bug_overlap_step: bool,
+}
+
+impl verify.Model<CdspState, CdspAction> for CdspModel {
+    fn init(_m: CdspModel, mut out: Vec<CdspState>) {
+        out.push(CdspState {
+            opened: false, mapped: false, inited: false, serve_alive: false, stop_flag: false,
+            go_seq: 0u8, done_seq: 0u8,
+            unmapped_while_serving: false, step_overlapped: false, released_while_serving: false,
+        })
+    }
+
+    fn actions(m: CdspModel, s: CdspState, mut out: Vec<CdspAction>) {
+        if !s.opened { out.push(CdspAction.Open); return }
+        if !s.mapped { out.push(CdspAction.MapBuffers); out.push(CdspAction.CloseHandle); return }
+        if !s.inited { out.push(CdspAction.InitSession); out.push(CdspAction.ReleaseAndUnmap); return }
+        if !s.serve_alive { out.push(CdspAction.StartServe); out.push(CdspAction.ReleaseAndUnmap); return }
+        if !s.stop_flag {
+            if s.go_seq == s.done_seq && s.go_seq < m.max_seq {
+                out.push(CdspAction.PostStep)
+            } else if m.bug_overlap_step && s.go_seq != s.done_seq && s.go_seq < m.max_seq {
+                out.push(CdspAction.PostStep)
+            }
+            if s.go_seq != s.done_seq { out.push(CdspAction.DspCompleteStep) }
+            if s.go_seq == s.done_seq { out.push(CdspAction.RequestStop) }
+            if m.bug_unmap_while_serving { out.push(CdspAction.ReleaseAndUnmap) }
+        } else {
+            out.push(CdspAction.DspExitServe)
+            if m.bug_unmap_while_serving { out.push(CdspAction.ReleaseAndUnmap) }
+        }
+    }
+
+    fn step(_m: CdspModel, s: CdspState, a: CdspAction) -> Option<CdspState> {
+        let next = s
+        match a {
+            CdspAction.Open => { if s.opened { return .None }; next.opened = true }
+            CdspAction.MapBuffers => { if !s.opened || s.mapped { return .None }; next.mapped = true }
+            CdspAction.InitSession => { if !s.mapped || s.inited { return .None }; next.inited = true }
+            CdspAction.StartServe => { if !s.inited || s.serve_alive { return .None }; next.serve_alive = true; next.stop_flag = false }
+            CdspAction.PostStep => {
+                if !s.serve_alive || s.stop_flag { return .None }
+                if s.go_seq != s.done_seq { next.step_overlapped = true }
+                next.go_seq = s.go_seq + 1u8
+            }
+            CdspAction.DspCompleteStep => {
+                if !s.serve_alive || s.go_seq == s.done_seq { return .None }
+                next.done_seq = s.go_seq
+            }
+            CdspAction.RequestStop => { if !s.serve_alive || s.stop_flag { return .None }; next.stop_flag = true }
+            CdspAction.DspExitServe => {
+                if !s.serve_alive || !s.stop_flag || s.go_seq != s.done_seq { return .None }
+                next.serve_alive = false
+                next.stop_flag = false
+            }
+            CdspAction.ReleaseAndUnmap => {
+                if !s.mapped { return .None }
+                if s.serve_alive {
+                    next.unmapped_while_serving = true
+                    if s.inited { next.released_while_serving = true }
+                }
+                next.inited = false; next.mapped = false; next.go_seq = 0u8; next.done_seq = 0u8
+            }
+            CdspAction.CloseHandle => { if !s.opened || s.mapped || s.serve_alive { return .None }; next.opened = false }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: CdspModel, s: CdspState, mut broken: Vec<verify.FailureId>) {
+        if s.unmapped_while_serving {
+            broken.push(verify.FailureId.invariant("ReleaseAndUnmap", verify.FailureKind.Custom("fastrpc_unmap_while_cdsp_serving")))
+        }
+        if s.released_while_serving {
+            broken.push(verify.FailureId.invariant("ReleaseAndUnmap", verify.FailureKind.Custom("session_release_while_cdsp_serving")))
+        }
+        if s.step_overlapped {
+            broken.push(verify.FailureId.invariant("PostStep", verify.FailureKind.Custom("mailbox_go_seq_overlap")))
+        }
+        if s.done_seq > s.go_seq {
+            broken.push(verify.FailureId.invariant("DspCompleteStep", verify.FailureKind.Custom("done_seq_ahead_of_go_seq")))
+        }
+        if s.serve_alive && !s.mapped {
+            broken.push(verify.FailureId.invariant("State", verify.FailureKind.Custom("serving_without_mapped_buffers")))
+        }
+    }
+}
+
+test "verify: Hexagon CDSP mailbox & FastRPC lifecycle exhaustively proved + mutants caught" {
+    let clean = CdspModel { max_seq: 4u8, bug_unmap_while_serving: false, bug_overlap_step: false }
+    let explored = verify.spec<CdspModel, CdspState, CdspAction>(clean)
+        .try_explore(verify.ExploreOptions { name: "cdsp_lifecycle", deadlock: true })
+    explored.verdict.assert_proved()
+
+    let m1 = CdspModel { max_seq: 3u8, bug_unmap_while_serving: true, bug_overlap_step: false }
+    let p1 = verify.spec<CdspModel, CdspState, CdspAction>(m1).try_explore(verify.ExploreOptions { name: "mutant_unmap" }).verdict
+    verify.breaks("unmap_while_serving", p1, verify.BreakOptions { op: .Some("ReleaseAndUnmap") }).assert_caught()
+
+    let m2 = CdspModel { max_seq: 3u8, bug_unmap_while_serving: false, bug_overlap_step: true }
+    let p2 = verify.spec<CdspModel, CdspState, CdspAction>(m2).try_explore(verify.ExploreOptions { name: "mutant_overlap" }).verdict
+    verify.breaks("overlap_go_seq", p2, verify.BreakOptions { op: .Some("PostStep") }).assert_caught()
+}
+
+// --- 3A. REAL Blood `SpecKvTracker` Conformed via `verify.Sut` + `Spec.conform`! ---
+
+@derive(Copy)
+pub struct SpecKvTracker {
+    pub max_seq: u8,
+    pub kv_len: u8,
+    pub committed: u8,
+    pub pending_draft: u8,
+}
+
+pub fn kv_tracker_new(max_seq: u8) -> SpecKvTracker {
+    SpecKvTracker { max_seq: max_seq, kv_len: 0u8, committed: 0u8, pending_draft: 0u8 }
+}
+
+pub fn kv_tracker_prefill(mut t: SpecKvTracker, n: u8) -> bool {
+    if t.kv_len != 0u8 || t.pending_draft != 0u8 || n > t.max_seq { return false }
+    t.kv_len = n
+    t.committed = n
+    true
+}
+
+pub fn kv_tracker_draft(mut t: SpecKvTracker, k: u8) -> bool {
+    if t.pending_draft != 0u8 || k == 0u8 || t.kv_len + k + 1u8 > t.max_seq { return false }
+    t.pending_draft = k
+    true
+}
+
+pub fn kv_tracker_verify_accept(mut t: SpecKvTracker, accepted: u8) -> bool {
+    if t.pending_draft == 0u8 || accepted > t.pending_draft { return false }
+    let advance = accepted + 1u8 // accepted draft tokens + 1 bonus token
+    t.kv_len = t.kv_len + advance
+    t.committed = t.committed + advance
+    t.pending_draft = 0u8
+    true
+}
+
+pub fn kv_tracker_reset(mut t: SpecKvTracker) -> bool {
+    if t.pending_draft != 0u8 { return false }
+    t.kv_len = 0u8
+    t.committed = 0u8
+    true
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct SpecKvState {
+    kv_len: u8,
+    committed: u8,
+    pending_draft: u8,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SpecKvAction {
+    Prefill { n: u8 },
+    Draft { k: u8 },
+    VerifyAccept { accepted: u8 },
+    Reset,
+}
+
+@derive(Copy)
+pub struct SpecKvModel {
+    max_seq: u8,
+    max_k: u8,
+    bug_drop_bonus_token: bool,
+}
+
+impl verify.Named<SpecKvAction> for SpecKvModel {
+    fn action_name(_m: SpecKvModel, a: SpecKvAction) -> str {
+        match a {
+            SpecKvAction.Prefill { .. } => "Prefill"
+            SpecKvAction.Draft { .. } => "Draft"
+            SpecKvAction.VerifyAccept { .. } => "VerifyAccept"
+            SpecKvAction.Reset => "Reset"
+        }
+    }
+}
+
+impl verify.Model<SpecKvState, SpecKvAction> for SpecKvModel {
+    fn init(_m: SpecKvModel, mut out: Vec<SpecKvState>) {
+        out.push(SpecKvState { kv_len: 0u8, committed: 0u8, pending_draft: 0u8 })
+    }
+
+    fn actions(m: SpecKvModel, s: SpecKvState, mut out: Vec<SpecKvAction>) {
+        if s.kv_len == 0u8 && s.pending_draft == 0u8 {
+            out.push(SpecKvAction.Prefill { n: 2u8 })
+            out.push(SpecKvAction.Prefill { n: 4u8 })
+            return
+        }
+        if s.pending_draft == 0u8 {
+            if s.kv_len + 1u8 <= m.max_seq {
+                let rem = m.max_seq - s.kv_len
+                let k: u8 = 1u8
+                while k <= m.max_k && k + 1u8 <= rem {
+                    out.push(SpecKvAction.Draft { k: k })
+                    k += 1u8
+                }
+            }
+            out.push(SpecKvAction.Reset)
+        } else {
+            let a: u8 = 0u8
+            while a <= s.pending_draft {
+                out.push(SpecKvAction.VerifyAccept { accepted: a })
+                a += 1u8
+            }
+        }
+    }
+
+    fn step(m: SpecKvModel, s: SpecKvState, a: SpecKvAction) -> Option<SpecKvState> {
+        let next = s
+        match a {
+            SpecKvAction.Prefill { n } => {
+                if s.kv_len != 0u8 || n > m.max_seq { return .None }
+                next.kv_len = n; next.committed = n
+            }
+            SpecKvAction.Draft { k } => {
+                if s.pending_draft != 0u8 || k == 0u8 || s.kv_len + k + 1u8 > m.max_seq { return .None }
+                next.pending_draft = k
+            }
+            SpecKvAction.VerifyAccept { accepted } => {
+                if s.pending_draft == 0u8 || accepted > s.pending_draft { return .None }
+                next.committed = s.committed + accepted + 1u8
+                next.kv_len = if m.bug_drop_bonus_token { s.kv_len + accepted } else { s.kv_len + accepted + 1u8 }
+                next.pending_draft = 0u8
+            }
+            SpecKvAction.Reset => {
+                if s.pending_draft != 0u8 { return .None }
+                next.kv_len = 0u8; next.committed = 0u8
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: SpecKvModel, s: SpecKvState, mut broken: Vec<verify.FailureId>) {
+        if s.kv_len > m.max_seq {
+            broken.push(verify.FailureId.invariant("VerifyAccept", verify.FailureKind.Custom("kv_cache_overflow")))
+        }
+        if s.pending_draft == 0u8 && s.kv_len != s.committed {
+            broken.push(verify.FailureId.invariant("VerifyAccept", verify.FailureKind.Custom("kv_len_desync")))
+        }
+    }
+}
+
+impl verify.Sut<SpecKvState, SpecKvAction> for SpecKvTracker {
+    fn reset(mut sut: SpecKvTracker) {
+        sut.kv_len = 0u8
+        sut.committed = 0u8
+        sut.pending_draft = 0u8
+    }
+
+    fn apply(mut sut: SpecKvTracker, a: SpecKvAction) fails { verify.Refused } {
+        let ok = match a {
+            SpecKvAction.Prefill { n } => kv_tracker_prefill(mut sut, n)
+            SpecKvAction.Draft { k } => kv_tracker_draft(mut sut, k)
+            SpecKvAction.VerifyAccept { accepted } => kv_tracker_verify_accept(mut sut, accepted)
+            SpecKvAction.Reset => kv_tracker_reset(mut sut)
+        }
+        if !ok { fail verify.Refused {} }
+    }
+
+    fn observe(sut: SpecKvTracker) -> SpecKvState {
+        SpecKvState { kv_len: sut.kv_len, committed: sut.committed, pending_draft: sut.pending_draft }
+    }
+}
+
+test "verify: Spec.conform proves REAL Blood SpecKvTracker matches exhaustive model + mutant caught" {
+    let model = SpecKvModel { max_seq: 10u8, max_k: 4u8, bug_drop_bonus_token: false }
+    let sp = verify.spec<SpecKvModel, SpecKvState, SpecKvAction>(model)
+    let space = sp.explore(verify.ExploreOptions { name: "spec_kv_model", deadlock: true })
+    let real_sut = kv_tracker_new(10u8)
+    // Drives EVERY reachable transition through REAL Blood `SpecKvTracker`!
+    sp.conform(space, mut real_sut, verify.ConformOptions { name: "spec_kv_conform" })
+
+    let buggy = SpecKvModel { max_seq: 8u8, max_k: 3u8, bug_drop_bonus_token: true }
+    let p_bug = verify.spec<SpecKvModel, SpecKvState, SpecKvAction>(buggy)
+        .try_explore(verify.ExploreOptions { name: "mutant_drop_bonus" }).verdict
+    verify.breaks("drop_bonus_token", p_bug, verify.BreakOptions { op: .Some("VerifyAccept") }).assert_caught()
+}
+
+// --- 3B. REAL Production `Sampler` Ring Buffer Conformed via `verify.Sut` + `Spec.conform`! ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct RingState {
+    // 3-slot history tracking tokens 0..2 (cap = 2)
+    slot0: u8,
+    slot1: u8,
+    len: u8,
+    pos: u8,
+    last_picked: u8,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RingAction {
+    Accept { tok: u8 },
+    GreedySamplePair, // samples from [(id=1, logit=2.0), (id=2, logit=1.5)] with penalty 2.0!
+}
+
+@derive(Copy)
+pub struct SamplerRingModel {}
+
+impl verify.Named<RingAction> for SamplerRingModel {
+    fn action_name(_m: SamplerRingModel, a: RingAction) -> str {
+        match a {
+            RingAction.Accept { .. } => "Accept"
+            RingAction.GreedySamplePair => "GreedySamplePair"
+        }
+    }
+}
+
+impl verify.Model<RingState, RingAction> for SamplerRingModel {
+    fn init(_m: SamplerRingModel, mut out: Vec<RingState>) {
+        out.push(RingState { slot0: 0u8, slot1: 0u8, len: 0u8, pos: 0u8, last_picked: 0u8 })
+    }
+
+    fn actions(_m: SamplerRingModel, _s: RingState, mut out: Vec<RingAction>) {
+        out.push(RingAction.Accept { tok: 1u8 })
+        out.push(RingAction.Accept { tok: 2u8 })
+        out.push(RingAction.Accept { tok: 3u8 })
+        out.push(RingAction.GreedySamplePair)
+    }
+
+    fn step(_m: SamplerRingModel, s: RingState, a: RingAction) -> Option<RingState> {
+        let next = s
+        match a {
+            RingAction.Accept { tok } => {
+                if s.pos == 0u8 { next.slot0 = tok } else { next.slot1 = tok }
+                next.pos = if s.pos == 0u8 { 1u8 } else { 0u8 }
+                if s.len < 2u8 { next.len = s.len + 1u8 }
+            }
+            RingAction.GreedySamplePair => {
+                let pen1 = (s.len >= 1u8 && s.slot0 == 1u8) || (s.len >= 2u8 && s.slot1 == 1u8)
+                let pen2 = (s.len >= 1u8 && s.slot0 == 2u8) || (s.len >= 2u8 && s.slot1 == 2u8)
+                // Logits: tok 1 = 2.0 (penalized -> 1.0), tok 2 = 1.5 (penalized -> 0.75)
+                let l1: f32 = if pen1 { 1.0f32 } else { 2.0f32 }
+                let l2: f32 = if pen2 { 0.75f32 } else { 1.5f32 }
+                next.last_picked = if l1 >= l2 { 1u8 } else { 2u8 }
+            }
+        }
+        .Some(next)
+    }
+}
+
+pub struct RealSamplerSut {
+    pub s: Sampler,
+    pub last_picked: u8,
+}
+
+priv fn make_ring_sampler() -> Sampler {
+    sampler_new(SamplerParams {
+        temp: 0.0f32, top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32,
+        repeat_penalty: 2.0f32, repeat_last_n: 2u32, seed: 42u64,
+    })
+}
+
+impl verify.Sut<RingState, RingAction> for RealSamplerSut {
+    fn reset(mut sut: RealSamplerSut) {
+        sut.s = make_ring_sampler()
+        sut.last_picked = 0u8
+    }
+
+    fn apply(mut sut: RealSamplerSut, a: RingAction) fails { verify.Refused } {
+        match a {
+            RingAction.Accept { tok } => sampler_accept(mut sut.s, tok.to_u32())
+            RingAction.GreedySamplePair => {
+                let cands: Vec<LogitPair> = [
+                    LogitPair { id: 1u32, logit: 2.0f32 },
+                    LogitPair { id: 2u32, logit: 1.5f32 },
+                ]
+                let picked = try { sampler_sample_candidates(mut sut.s, cands)? } catch {
+                    SamplerError.EmptyInput => fail verify.Refused {}
+                    SamplerError.NanLogit { .. } => fail verify.Refused {}
+                }
+                sut.last_picked = picked.id.to_u8()
+            }
+        }
+    }
+
+    fn observe(sut: RealSamplerSut) -> RingState {
+        RingState {
+            slot0: sut.s.ring[0].to_u8(),
+            slot1: sut.s.ring[1].to_u8(),
+            len: sut.s.ring_len.to_u8(),
+            pos: sut.s.ring_pos.to_u8(),
+            last_picked: sut.last_picked,
+        }
+    }
+}
+
+test "verify: Spec.conform proves REAL production Sampler repeat-penalty ring matches model" {
+    let sp = verify.spec<SamplerRingModel, RingState, RingAction>(SamplerRingModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "sampler_ring_model", deadlock: true })
+    let real_sut = RealSamplerSut { s: make_ring_sampler(), last_picked: 0u8 }
+    sp.conform(space, mut real_sut, verify.ConformOptions { name: "sampler_ring_conform" })
+}
+
+// --- 4. Zero-Alloc Proofs (`@budget(max_heap_allocs: 0)`), Differential Sketch Proof, Q4_0 HW f16 ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_quant_check(h: [f32], mut q: [i8], dim: u64) -> f32
+    requires h.len >= dim && q.len >= dim
+{
+    blood_quant_i8(h, mut q, dim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sample_check(mut s: Sampler, cands: [LogitPair]) -> LogitPair fails { SamplerError } {
+    sampler_sample_candidates(mut s, cands)?
+}
+
+test "verify: zero-alloc INT8 quantizer shrinking property test (200 trials)" {
+    verify.property(verify.TrialOptions { seed: 2026u64, trials: 200u64, name: "quant_i8_prop" }) { mut t =>
+        let dim: u64 = 64u64
+        let h: Vec<f32> = Vec.with_capacity(dim)
+        let q: Vec<i8> = Vec.with_capacity(dim)
+        let i: u64 = 0u64
+        while i < dim {
+            let v = (t.pick(4001u64).to_i64() - 2000i64).to_f32() * 0.01f32
+            h.push(v); q.push(0i8); i += 1u64
+        }
+        let sc = zero_alloc_quant_check(h, mut q, dim)
+        if sc < 0.0f32 { return false }
+        i = 0u64
+        while i < dim {
+            if std.f32.abs(h[i] - sc * q[i].to_f32()) > sc * 0.51f32 + 1.0e-4f32 { return false }
+            i += 1u64
+        }
+        true
+    }
+}
+
+test "verify: zero-alloc Pure Blood Sampler laws (greedy tie-break, NaN reject, top-k/p/min-p)" {
+    verify.property(verify.TrialOptions { seed: 777u64, trials: 150u64, name: "sampler_greedy_prop" }) { mut t =>
+        let n = 1u64 + t.pick(48u64)
+        let cands: Vec<LogitPair> = Vec.with_capacity(n)
+        let best_id: u32 = 0u32
+        let best_v: f32 = -1.0e30f32
+        let i: u64 = 0u64
+        while i < n {
+            let id = t.pick(200u64).to_u32()
+            let logit = (t.pick(11u64).to_i64() - 5i64).to_f32()
+            cands.push(LogitPair { id: id, logit: logit })
+            if i == 0u64 || logit > best_v || (logit == best_v && id < best_id) {
+                best_v = logit; best_id = id
+            }
+            i += 1u64
+        }
+        let s = sampler_new(default_greedy_params())
+        let got = try { zero_alloc_sample_check(mut s, cands)? } catch {
+            SamplerError.EmptyInput => LogitPair { id: 999999u32, logit: 0.0f32 }
+            SamplerError.NanLogit { .. } => LogitPair { id: 999999u32, logit: 0.0f32 }
+        }
+        got.id == best_id && got.logit == best_v
+    }
+
+    let s_nan = sampler_new(default_greedy_params())
+    let bad_cands: Vec<LogitPair> = [
+        LogitPair { id: 10u32, logit: 1.5f32 },
+        LogitPair { id: 42u32, logit: std.f32.NAN },
+    ]
+    let caught_nan = try {
+        let _ = sampler_sample_candidates(mut s_nan, bad_cands)?
+        false
+    } catch {
+        SamplerError.NanLogit { token_id } => token_id == 42u32
+        SamplerError.EmptyInput => false
+    }
+    assert caught_nan
+}
+
+@overflow(wrap)
+priv fn lcg_next(st: u64) -> u64 {
+    st * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "verify: differential proof — Zero-Copy 2-bit FWHT sketch matches Exact Two-Row INT8 argmax" {
+    provide { std.tasks.PoolTasks } {
+        let dim: u64 = 128u64
+        let vocab: u64 = 256u64
+        let k4 = dim / 4u64
+        let n_rb = vocab / 16u64
+        let b8_bytes: Vec<u8> = Vec.with_capacity(n_rb * k4 * 64u64)
+        let s8_w = std.bytes.Writer.with_capacity(vocab * 4u64)
+        let i: u64 = 0u64
+        let st: u64 = 0x123456789ABCDEFu64
+        while i < n_rb * k4 * 64u64 {
+            st = lcg_next(st)
+            let b = ((st >> 56u64).to_i64() - 128i64)
+            let cl = if b < -100i64 { -100i64 } else if b > 100i64 { 100i64 } else { b }
+            b8_bytes.push(cl.to_i8().to_u8())
+            i += 1u64
+        }
+        i = 0u64
+        while i < vocab {
+            s8_w.push_u32_le(std.f32.to_bits(0.01f32 + (i % 7u64).to_f32() * 0.002f32))
+            i += 1u64
+        }
+        let s8_bytes = s8_w.into_vec()
+
+        let sk = sketch_lm_build_zerocopy(b8_bytes, s8_bytes, dim, vocab, 64u64)
+        let q0: Vec<i8> = Vec.with_capacity(dim)
+        let q1: Vec<i8> = Vec.with_capacity(dim)
+        let res: Vec<f32> = Vec.with_capacity(dim)
+        let a0_b: Vec<i8> = Vec.with_capacity(k4 * 16u64)
+        let a1_b: Vec<i8> = Vec.with_capacity(k4 * 16u64)
+        let cbest: Vec<BestTok> = [BestTok { val: -1.0e30f32, id: 0u32 }]
+        i = 0u64
+        while i < dim { q0.push(0i8); q1.push(0i8); res.push(0.0f32); i += 1u64 }
+        i = 0u64
+        while i < k4 * 16u64 { a0_b.push(0i8); a1_b.push(0i8); i += 1u64 }
+
+        verify.property(verify.TrialOptions { seed: 9001u64, trials: 30u64, name: "sketch_zerocopy_diff" }) { mut t =>
+            let h: Vec<f32> = Vec.with_capacity(dim)
+            let d: u64 = 0u64
+            while d < dim {
+                let v = (t.pick(201u64).to_i64() - 100i64).to_f32() * 0.05f32
+                h.push(v)
+                d += 1u64
+            }
+            // Inject massive outliers including last-channel edge cases (dim-1..dim-3)!
+            let out0 = t.pick(dim)
+            let out1 = dim - 1u64 - t.pick(4u64)
+            h[out0] = 25.0f32
+            h[out1] = -18.0f32
+
+            let nc = sketch_lm_topk_zerocopy(mut sk, b8_bytes, h)
+            let best = LogitPair { id: 0u32, logit: -1.0e30f32 }
+            let j: u64 = 0u64
+            while j < nc {
+                let p = sk.top_pairs[j]
+                if p.logit > best.logit || (p.logit == best.logit && p.id < best.id) { best = p }
+                j += 1u64
+            }
+            let exact_id = blood_lm_argmax_zerocopy(b8_bytes, s8_bytes, h, dim, vocab, vocab, mut q0, mut q1, mut res, mut a0_b, mut a1_b, mut cbest)
+            best.id == exact_id
+        }
+    }
+}
+
+test "verify: Pure Blood Q4_0 x Q8_0 HW f16 NEON sdot matches scalar FP32 reference (100 trials)" {
+    verify.property(verify.TrialOptions { seed: 31415u64, trials: 100u64, name: "q4_0_sdot_f16_prop" }) { mut t =>
+        let nb: u64 = 4u64
+        let n = nb * 32u64
+        let w_q: Vec<i8> = Vec.with_capacity(nb * 16u64)
+        let w_s: Vec<f16> = Vec.with_capacity(nb)
+        let x: Vec<f32> = Vec.with_capacity(n)
+        let x_q: Vec<i8> = Vec.with_capacity(n)
+        let x_s: Vec<f32> = Vec.with_capacity(nb)
+        let ib: u64 = 0u64
+        while ib < nb {
+            w_s.push(std.f32.to_f16((t.pick(50u64).to_f32() + 1.0f32) * 0.005f32))
+            x_s.push(0.0f32)
+            let j: u64 = 0u64
+            while j < 16u64 { w_q.push((t.pick(256u64).to_i64() - 128i64).to_i8()); j += 1u64 }
+            j = 0u64
+            while j < 32u64 { x.push((t.pick(201u64).to_i64() - 100i64).to_f32() * 0.02f32); x_q.push(0i8); j += 1u64 }
+            ib += 1u64
+        }
+        blood_quant_q8_0(x, mut x_q, mut x_s, n)
+        let got = blood_dot_q4_0_q8_0(w_q, w_s, x_q, x_s, nb)
+        let want: f32 = 0.0f32
+        ib = 0u64
+        while ib < nb {
+            let sumi: i32 = 0i32
+            let j: u64 = 0u64
+            while j < 16u64 {
+                let raw = w_q[ib * 16u64 + j].to_i32()
+                let lo = (raw & 0x0Fi32) - 8i32
+                let hi = ((raw >> 4i32) & 0x0Fi32) - 8i32
+                sumi += lo * x_q[ib * 32u64 + j].to_i32()
+                sumi += hi * x_q[ib * 32u64 + 16u64 + j].to_i32()
+                j += 1u64
+            }
+            want += sumi.to_f32() * std.f16.to_f32(w_s[ib]) * x_s[ib]
+            ib += 1u64
+        }
+        std.f32.abs(got - want) < 1.0e-4f32
+    }
+}
+
+test "verify: MockNpu typed effect runs forward without Hexagon silicon" {
+    provide { MockNpu } {
+        let inp: Vec<f32> = [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+        let out: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let sm = NpuRuntime.forward(inp, 1u32, 0u32, 0u32, mut out)?
+        assert sm.dsp_us == 100u64
+        assert out[0] > 0.19f32
+    }
+}
+
+// --- 7. Pure `needs {}` Pre-Flight Model Safety Estimator Proofs ---
+
+test "verify: pure preflight_estimate classifies PureNpu, CoStream, HybridGpu, and Unsafe" {
+    let caps = snapdragon_x2_elite_caps()
+
+    // 1. Llama-3.2-1B-Q4_0 (~0.5 GiB tiles + 0.7 GiB vocab) -> PureNpu
+    let llama1b = ModelSpec {
+        n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32, n_kv_heads: 8u32, head_dim: 64u32,
+        vocab_size: 128256u32, sram_bytes: 262144u64, tiles_bytes: 536870912u64, vocab_bytes: 750000000u64,
+    }
+    let fit1b = preflight_estimate(caps, llama1b, 1024u32, 8u32)
+    assert fit1b is ModelFit.PureNpu { .. }
+
+    // 2. Qwen3-8B-Q4 (~4.15 GiB tiles > 3.71 GiB CDSP VA) -> CoStream (splits FFN onto Oryon CPU!)
+    let qwen8b = ModelSpec {
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32, n_kv_heads: 8u32, head_dim: 128u32,
+        vocab_size: 151936u32, sram_bytes: 524288u64, tiles_bytes: 4456448000u64, vocab_bytes: 1200000000u64,
+    }
+    let fit8b = preflight_estimate(caps, qwen8b, 2048u32, 8u32)
+    assert fit8b is ModelFit.CoStream { .. }
+
+    // 3. 30B model (~15 GiB tiles, fits in 32 GiB RAM, exceeds CDSP VA even at 50% FFN split) -> HybridGpu
+    let model30b = ModelSpec {
+        n_layers: 48u32, dim: 5120u32, ffn_dim: 16384u32, n_kv_heads: 8u32, head_dim: 128u32,
+        vocab_size: 151936u32, sram_bytes: 1048576u64, tiles_bytes: 16106127360u64, vocab_bytes: 1610612736u64,
+    }
+    let fit30b = preflight_estimate(caps, model30b, 2048u32, 4u32)
+    assert fit30b is ModelFit.HybridGpu { .. }
+
+    // 4. Excessive pinned SRAM (> 8 MiB VTCM) -> Unsafe(VtcmOverflow)
+    let bad_vtcm = ModelSpec {
+        n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32, n_kv_heads: 8u32, head_dim: 64u32,
+        vocab_size: 32000u32, sram_bytes: 5242880u64, tiles_bytes: 536870912u64, vocab_bytes: 134217728u64,
+    }
+    let fit_vtcm = preflight_estimate(caps, bad_vtcm, 1024u32, 8u32)
+    assert fit_vtcm is ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { .. } }
+
+    // 5. Model exceeding 32 GiB host LPDDR5X -> Unsafe(HostRamOverflow)
+    let bad_ram = ModelSpec {
+        n_layers: 80u32, dim: 8192u32, ffn_dim: 28672u32, n_kv_heads: 8u32, head_dim: 128u32,
+        vocab_size: 128256u32, sram_bytes: 1048576u64, tiles_bytes: 36507222016u64, vocab_bytes: 2147483648u64,
+    }
+    let fit_ram = preflight_estimate(caps, bad_ram, 2048u32, 8u32)
+    assert fit_ram is ModelFit.Unsafe { reason: FitFailure.HostRamOverflow { .. } }
+}
+
+// --- 8. Pure `verify_npu_ir` + `verify.breaks` Mutation Proofs (VTCM, Sync, Arena/DMA OOB) ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct IrCheckState {
+    verified: bool,
+    accepted: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IrCheckAction {
+    RunVerifier,
+}
+
+@derive(Copy)
+pub struct IrCheckModel {
+    bug_vtcm_overflow: bool,
+    bug_unbalanced_sync: bool,
+    bug_oob_dma: bool,
+    bug_oob_arena: bool,
+}
+
+impl verify.Named<IrCheckAction> for IrCheckModel {
+    fn action_name(_m: IrCheckModel, _a: IrCheckAction) -> str { "RunVerifier" }
+}
+
+impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
+    fn init(_m: IrCheckModel, mut out: Vec<IrCheckState>) {
+        out.push(IrCheckState { verified: false, accepted: false })
+    }
+
+    fn actions(_m: IrCheckModel, s: IrCheckState, mut out: Vec<IrCheckAction>) {
+        if !s.verified { out.push(IrCheckAction.RunVerifier) }
+    }
+
+    fn step(m: IrCheckModel, s: IrCheckState, _a: IrCheckAction) -> Option<IrCheckState> {
+        if s.verified { return .None }
+        let caps = snapdragon_x2_elite_caps()
+        let arenas: Vec<u64> = [4194304u64, 4194304u64]
+        let sram: u64 = if m.bug_vtcm_overflow { 5500000u64 } else { 262144u64 }
+        let mm_arena: u32 = if m.bug_oob_arena { 5u32 } else { 0u32 }
+        let mm_off: u64 = if m.bug_oob_dma { 4190000u64 } else { 4096u64 }
+
+        let ops: Vec<NpuOp> = Vec.new()
+        ops.push(NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 2048u32, gamma_off: 0u32, beta_off: 0u32 })
+        ops.push(NpuOp.CpuExport { layer: 0u16, flags: HEX2_SLOT_XNORM, n: 2048u32 })
+        ops.push(NpuOp.MatMul {
+            layer: 0u16, fmt: 0u16, flags: 0u16, n: 6656u32, k: 2048u32,
+            arena: mm_arena, w_off: mm_off, tile_bytes: 2048u32, aux0: 0u32, aux1: 0u32,
+        })
+        ops.push(NpuOp.SwiGlu { layer: 0u16, flags: 0u16, n: 6656u32 })
+        if !m.bug_unbalanced_sync {
+            ops.push(NpuOp.CpuAdd { layer: 0u16, flags: HEX2_SLOT_X << 4u16, n: 2048u32 })
+        }
+        ops.push(NpuOp.Halt { layer: 0u16 })
+
+        let ok = verify_npu_ir(ops, caps, arenas, sram, 2048u32, 8192u32).is_ok()
+        .Some(IrCheckState { verified: true, accepted: ok })
+    }
+
+    fn check(_m: IrCheckModel, s: IrCheckState, mut broken: Vec<verify.FailureId>) {
+        if s.verified && !s.accepted {
+            broken.push(verify.FailureId.invariant("RunVerifier", verify.FailureKind.Custom("ir_verifier_rejected_program")))
+        }
+    }
+}
+
+test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catches VTCM/sync/OOB mutants" {
+    let clean = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: false }
+    let ok_v = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(clean)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_clean" }).verdict
+    ok_v.assert_proved()
+
+    // Mutant 1: VTCM overflow (> 8 MiB) MUST be rejected by verify_npu_ir!
+    let m_vtcm = IrCheckModel { bug_vtcm_overflow: true, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: false }
+    let v_vtcm = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_vtcm)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_vtcm" }).verdict
+    verify.breaks("ir_vtcm_overflow", v_vtcm, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    // Mutant 2: Unbalanced CpuExport without CpuAdd MUST be rejected!
+    let m_sync = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: true, bug_oob_dma: false, bug_oob_arena: false }
+    let v_sync = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_sync)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_sync" }).verdict
+    verify.breaks("ir_unbalanced_sync", v_sync, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    // Mutant 3: DMA range exceeding arena size MUST be rejected!
+    let m_dma = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: true, bug_oob_arena: false }
+    let v_dma = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_dma)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_dma" }).verdict
+    verify.breaks("ir_oob_dma", v_dma, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    // Mutant 4: Out-of-bounds arena index MUST be rejected!
+    let m_ar = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: true }
+    let v_ar = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_ar)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_arena" }).verdict
+    verify.breaks("ir_oob_arena", v_ar, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    // Also verify lift -> lower round-trip preserves exact Hex2VmInst bytes!
+    let inst = Hex2VmInst {
+        op: HEX2_OP_MATMUL, layer: 7u16, fmt: 1u16, flags: 2u16, n: 2048u32, k: 8192u32,
+        w_off: 65536u64, tile_bytes: 4608u32, aux0: 0u32, aux1: 1536u32, arena: 1u32,
+    }
+    let lowered = lower_npu_op(lift_vm_inst(inst))
+    assert lowered.op == inst.op && lowered.layer == inst.layer && lowered.n == inst.n && lowered.k == inst.k && lowered.w_off == inst.w_off && lowered.arena == inst.arena
+}
+
+// --- 9. Composable Service/Layer Stack + OracleGateLayer + Channel<TokenEvent> + CancelToken + ActiveCdspSlot ---
+
+test "verify: ActiveCdspSlot enforces single live CDSP session and linear release" {
+    let slot = cdsp_slot_new()
+    let p1 = cdsp_slot_acquire(slot)?
+    let second_blocked = try {
+        let p2 = cdsp_slot_acquire(slot)?
+        cdsp_slot_release(slot, move p2)
+        false
+    } catch {
+        NpuError.OpenFailed { code } => code == -16i32
+        NpuError.AllocFailed { .. } => false
+        NpuError.MapFailed { .. } => false
+        NpuError.InitFailed { .. } => false
+        NpuError.ServeFailed => false
+        NpuError.StepFailed { .. } => false
+        NpuError.InvalidHex2 { .. } => false
+        NpuError.GgufFailed { .. } => false
+    }
+    assert second_blocked
+    cdsp_slot_release(slot, move p1)
+
+    // After linear release, acquiring again succeeds cleanly!
+    let p3 = cdsp_slot_acquire(slot)?
+    cdsp_slot_release(slot, move p3)
+}
+
+test "verify: composable OracleGateLayer + TelemetryStatsWrap + Channel<TokenEvent> + CancelToken" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let dim: u64 = 16u64
+        let prompt: Vec<u32> = [1u32, 2u32, 3u32]
+
+        // 1. Full stream with MockOracleGateLayer (fallback_to_expected=true) catching every divergence!
+        let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let stats_m = std.sync.Mutex.new(stream_stats_new())
+        let mm_m = std.sync.Mutex.new(0u64)
+        let ch = std.sync.Channel.new<TokenEvent>(32u64)
+        let sink_m = std.sync.Mutex.new(ch.sink())
+        let cs = std.tasks.CancelSource.new()
+        let ctok = cs.token()
+
+        let toks_res: Result<Vec<u32>, NpuError> = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                MockLmHead(50u32),
+                MockOracleGateLayer(777u32, mm_m, true),
+                ChannelTelemetry(sink_m),
+                TelemetryStatsWrap(stats_m),
+            } {
+                try { generate_stream(prompt, dim, 5u32, ctok)? } catch {
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+
+        let sink = std.sync.Mutex.into_inner(move sink_m)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let evs = std.sync.Channel.into_vec(move ch)
+        std.tasks.CancelSource.close(move cs)
+
+        let st = std.sync.Mutex.into_inner(move stats_m)
+        let mm_got = std.sync.Mutex.into_inner(move mm_m)
+        std.sync.Shared.release_mutex(move samp_s)
+
+        let .Ok(toks) = toks_res else { assert false; return }
+        assert toks.len() == 5u64
+        assert toks[0] == 777u32 && toks[4] == 777u32
+        assert mm_got == 5u64
+        assert st.n_prompt == 3u32
+        assert st.n_decode_steps == 4u32
+        assert !st.cancelled
+        // 1 PrefillDone + 5 Token + 1 Finished = 7 events!
+        assert evs.len() == 7u64
+
+        // 2. Pre-cancelled CancelToken stops cleanly after prefill token and emits TokenEvent.Cancelled!
+        let samp_s2 = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let stats_m2 = std.sync.Mutex.new(stream_stats_new())
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let sink_m2 = std.sync.Mutex.new(ch2.sink())
+        let cs2 = std.tasks.CancelSource.new()
+        cs2.cancel()
+        let ctok2 = cs2.token()
+
+        let toks2_res: Result<Vec<u32>, NpuError> = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_s2)),
+                MockLmHead(10u32),
+                ChannelTelemetry(sink_m2),
+                TelemetryStatsWrap(stats_m2),
+            } {
+                try { generate_stream(prompt, dim, 8u32, ctok2)? } catch {
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+
+        let sink2 = std.sync.Mutex.into_inner(move sink_m2)
+        std.sync.Sink.close(sink2)
+        std.sync.Sink.release(move sink2)
+        let evs2 = std.sync.Channel.into_vec(move ch2)
+        std.tasks.CancelSource.close(move cs2)
+
+        let st2 = std.sync.Mutex.into_inner(move stats_m2)
+        std.sync.Shared.release_mutex(move samp_s2)
+
+        let .Ok(toks2) = toks2_res else { assert false; return }
+        assert toks2.len() == 1u64
+        assert st2.cancelled
+        assert st2.n_decode_steps == 0u32
+        // 1 PrefillDone + 1 Token + 1 Cancelled = 3 events!
+        assert evs2.len() == 3u64
+    }
+}

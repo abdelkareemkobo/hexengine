@@ -1,0 +1,14 @@
+# Blood store, fetched packages, and build outputs
+.blood/
+hexnpu_blood
+*.so
+*.dylib
+*.a
+*.o
+*.profraw
+*.profdata
+default.profraw
+
+# Host-staged Qualcomm FastRPC runtime library (copy locally via scripts or cp -L)
+c_src/lib/libcdsprpc.so
+c_src/lib/libcdsprpc.so.*

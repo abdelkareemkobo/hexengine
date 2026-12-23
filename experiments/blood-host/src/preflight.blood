@@ -1,0 +1,168 @@
+namespace hexnpu
+
+// ============================================================================
+// Pure `needs {}` Pre-Flight Model Safety Estimator!
+//   - Zero IO, zero FFI, 100% pure — runs BEFORE touching FastRPC, CDSP, or DMA!
+//   - Checks 8 MiB VTCM peak, 24 x 256 MiB arena limit, 3.8 GiB CDSP VA budget,
+//     KV cache budget, and host RAM budget from `Hex2Header` or `gguf.Info`!
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HwCaps {
+    pub vtcm_bytes: u64,
+    pub max_arenas: u32,
+    pub arena_max_bytes: u64,
+    pub cdsp_va_budget: u64,
+    pub host_ram_bytes: u64,
+    pub has_adreno_gpu: bool,
+}
+
+pub fn snapdragon_x2_elite_caps() -> HwCaps {
+    HwCaps {
+        vtcm_bytes: 8388608u64,          // 8 MiB Hexagon v81 VTCM
+        max_arenas: 24u32,               // HEX2_MAX_ARENAS
+        arena_max_bytes: 268435456u64,   // 256 MiB per arena
+        cdsp_va_budget: 3984588800u64,   // ~3.71 GiB safe 32-bit CDSP VA window
+        host_ram_bytes: 34359738368u64,  // 32 GiB LPDDR5X
+        has_adreno_gpu: true,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ModelSpec {
+    pub n_layers: u32,
+    pub dim: u32,
+    pub ffn_dim: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub sram_bytes: u64,
+    pub tiles_bytes: u64,
+    pub vocab_bytes: u64,
+}
+
+pub fn model_spec_from_hex2(hdr: Hex2Header) -> ModelSpec {
+    ModelSpec {
+        n_layers: hdr.n_layers,
+        dim: hdr.dim,
+        ffn_dim: hdr.ffn_dim,
+        n_kv_heads: hdr.n_kv_heads,
+        head_dim: hdr.head_dim,
+        vocab_size: hdr.vocab_size,
+        sram_bytes: hdr.sram_bytes,
+        tiles_bytes: hdr.tiles_bytes,
+        vocab_bytes: hdr.vocab_bytes,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FitFailure {
+    VtcmOverflow { peak: u64, limit: u64 },
+    HostRamOverflow { need: u64, limit: u64 },
+    ArenaLimitExceeded { need: u32, limit: u32 },
+    CdspVaOverflow { need: u64, limit: u64 },
+    InvalidModelDims,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelFit {
+    PureNpu { dsp_bytes: u64, arenas: u32, kv_bytes: u64, vtcm_peak: u64 },
+    CoStream { cpu_r: u32, dsp_bytes: u64, cpu_bytes: u64, arenas: u32, kv_bytes: u64, vtcm_peak: u64 },
+    HybridGpu { gpu_layers: u32, dsp_bytes: u64, kv_bytes: u64 },
+    Unsafe { reason: FitFailure },
+}
+
+// Pure KV cache size calculator (matches dsp/hex2_format.h Q8_0 / Q4_0 split-plane paging!)
+pub fn estimate_kv_bytes(n_layers: u32, ctx_len: u32, kv_dim: u32, kv_bits: u32) -> u64 {
+    let q_stride = if kv_bits <= 4u32 { kv_dim / 2u32 } else { kv_dim }
+    let q_plane = ((ctx_len * q_stride + 4095u32) / 4096u32) * 4096u32
+    let s_plane = ((ctx_len * (kv_dim / 16u32) + 4095u32) / 4096u32) * 4096u32
+    let per_layer = 2u64 * (q_plane.to_u64() + s_plane.to_u64())
+    per_layer * n_layers.to_u64()
+}
+
+// Pure VTCM peak estimator: pinned SRAM + activation slots + 2x 1920 KiB FP16 HMX tile double-buffers
+pub fn estimate_vtcm_peak(sram_bytes: u64, dim: u32, ffn_dim: u32) -> u64 {
+    let max_w = if ffn_dim > dim { ffn_dim } else { dim }
+    let act_slots = 4u64 * max_w.to_u64() * 4u64 // 4 primary FP32 activation slots for M=1..4
+    let hmx_double_buf = 3932160u64               // 2 x 1920 KiB FP16 weight tile buffers
+    sram_bytes + act_slots + hmx_double_buf
+}
+
+// 100% Pure `needs {}` Pre-Flight Model Safety Estimator!
+pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: u32) -> ModelFit {
+    if spec.n_layers == 0u32 || spec.dim == 0u32 || spec.ffn_dim == 0u32 || spec.n_kv_heads == 0u32 || spec.head_dim == 0u32 {
+        return ModelFit.Unsafe { reason: FitFailure.InvalidModelDims }
+    }
+    let vtcm_peak = estimate_vtcm_peak(spec.sram_bytes, spec.dim, spec.ffn_dim)
+    if vtcm_peak > caps.vtcm_bytes {
+        return ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes } }
+    }
+
+    let kv_dim = spec.n_kv_heads * spec.head_dim
+    let kv_bytes = estimate_kv_bytes(spec.n_layers, ctx_len, kv_dim, kv_bits)
+    let work_bytes = HEX2_WORK_KV_OFF
+    let host_need = spec.tiles_bytes + spec.vocab_bytes + kv_bytes + work_bytes + 134217728u64 // +128 MiB runtime headroom
+    if host_need > caps.host_ram_bytes {
+        return ModelFit.Unsafe { reason: FitFailure.HostRamOverflow { need: host_need, limit: caps.host_ram_bytes } }
+    }
+
+    let pure_dsp_va = spec.tiles_bytes + spec.sram_bytes + kv_bytes + work_bytes
+    let pure_arenas = ((spec.tiles_bytes + spec.sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
+    if pure_dsp_va <= caps.cdsp_va_budget && pure_arenas <= caps.max_arenas {
+        return ModelFit.PureNpu {
+            dsp_bytes: spec.tiles_bytes + spec.sram_bytes,
+            arenas: pure_arenas,
+            kv_bytes: kv_bytes,
+            vtcm_peak: vtcm_peak,
+        }
+    }
+
+    // Try Megatron FFN CPU Co-Streaming (20%..50% of FFN neurons, rounded to 256!)
+    // Approximate FFN weight fraction ~75% of dense tiles_bytes
+    let ffn_frac_num: u64 = 75u64
+    let frac: u64 = 20u64
+    while frac <= 50u64 {
+        let cpu_r_raw = (spec.ffn_dim.to_u64() * frac) / 100u64
+        let cpu_r = ((cpu_r_raw / 256u64) * 256u64).to_u32()
+        if cpu_r > 0u32 && cpu_r < spec.ffn_dim {
+            let cpu_bytes = (spec.tiles_bytes * ffn_frac_num * frac) / 10000u64
+            let dsp_tiles = if spec.tiles_bytes > cpu_bytes { spec.tiles_bytes - cpu_bytes } else { 0u64 }
+            let dsp_va = dsp_tiles + spec.sram_bytes + kv_bytes + work_bytes
+            let arenas = ((dsp_tiles + spec.sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
+            if dsp_va <= caps.cdsp_va_budget && arenas <= caps.max_arenas {
+                return ModelFit.CoStream {
+                    cpu_r: cpu_r,
+                    dsp_bytes: dsp_tiles + spec.sram_bytes,
+                    cpu_bytes: cpu_bytes,
+                    arenas: arenas,
+                    kv_bytes: kv_bytes,
+                    vtcm_peak: vtcm_peak,
+                }
+            }
+        }
+        frac += 10u64
+    }
+
+    // Too large for CDSP alone: offload excess layers to Adreno GPU if available
+    if caps.has_adreno_gpu && pure_dsp_va > caps.cdsp_va_budget {
+        let per_layer_bytes = spec.tiles_bytes / spec.n_layers.to_u64()
+        if per_layer_bytes > 0u64 && caps.cdsp_va_budget > kv_bytes + work_bytes + spec.sram_bytes {
+            let dsp_avail = caps.cdsp_va_budget - kv_bytes - work_bytes - spec.sram_bytes
+            let dsp_layers = (dsp_avail / per_layer_bytes).to_u32()
+            if dsp_layers < spec.n_layers {
+                let gpu_layers = spec.n_layers - dsp_layers
+                return ModelFit.HybridGpu {
+                    gpu_layers: gpu_layers,
+                    dsp_bytes: dsp_layers.to_u64() * per_layer_bytes,
+                    kv_bytes: kv_bytes,
+                }
+            }
+        }
+    }
+
+    if pure_arenas > caps.max_arenas {
+        return ModelFit.Unsafe { reason: FitFailure.ArenaLimitExceeded { need: pure_arenas, limit: caps.max_arenas } }
+    }
+    ModelFit.Unsafe { reason: FitFailure.CdspVaOverflow { need: pure_dsp_va, limit: caps.cdsp_va_budget } }
+}

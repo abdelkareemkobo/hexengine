@@ -1,0 +1,367 @@
+namespace hexnpu
+
+// ============================================================================
+// HexEngine-Blood Main Entrypoint (`experiments/blood-host/`):
+//   - Single-session CDSP hardware guard (`CdspSlot` + linear `ActiveCdspSlot`)
+//   - Pure `needs {}` Pre-Flight Model Safety Estimator (`preflight_estimate`)
+//   - Typed `NpuOp` IR + pure `verify_npu_ir` VTCM/arena/sync proof before CDSP load
+//   - Reusable unbounded `SoCWorkerPool` (loop-spawned `Vec.new_linear`, 0 copy-pasted forks!)
+//   - Composable `ComputeBackend` / `LmHeadService` / `OracleGateLayer` / `TelemetryStatsWrap`
+//     stack streaming `TokenEvent`s over `std.sync.Channel<TokenEvent>` + `CancelToken`!
+// ============================================================================
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
+}
+
+priv fn emit_abi_headers() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let c_hdr = generate_c11_abi_header()
+    let wgsl_hdr = generate_wgsl_abi_header()
+    std.sys.Fs.make_dir_all("generated")?
+    std.sys.write_text("generated/hex2_blood_abi.h", c_hdr)?
+    std.sys.write_text("generated/hex2_blood_abi.wgsl", wgsl_hdr)?
+    write_line("Generated generated/hex2_blood_abi.h (${c_hdr.len()} B) and generated/hex2_blood_abi.wgsl (${wgsl_hdr.len()} B)\n")
+}
+
+// Helper to dispatch `generate_stream` with the requested composable `LmHeadService` layer stack!
+priv fn run_with_lm_stack(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    use_sketch: bool,
+    verify_sketch: bool,
+    assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+    mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
+    cancel: std.tasks.CancelToken,
+) -> Vec<u32> needs { EmbedService, ComputeBackend, SamplerService, TelemetrySink, std.tasks.Tasks, std.os.Libc } fails { NpuError, SamplerError } {
+    if use_sketch && verify_sketch {
+        provide {
+            Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+            OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+        } {
+            generate_stream(prompt, dim, n_gen, cancel)?
+        }
+    } else if use_sketch {
+        provide { Sketch2BitLmHead(std.sync.Shared.share(assets_s)) } {
+            generate_stream(prompt, dim, n_gen, cancel)?
+        }
+    } else {
+        provide { ExactInt8LmHead(std.sync.Shared.share(assets_s)) } {
+            generate_stream(prompt, dim, n_gen, cancel)?
+        }
+    }
+}
+
+priv fn run_live_npu(
+    slot: CdspSlot,
+    model_path: str,
+    gguf_path: str,
+    prompt: [u32],
+    use_sketch: bool,
+    verify_sketch: bool,
+    cpu_r: u32,
+    n_gen: u32,
+) needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc, FastrpcShim } fails { NpuError } {
+    // 0. Enforce single active CDSP session via linear `ActiveCdspSlot` permit!
+    let slot_permit = cdsp_slot_acquire(slot)?
+    let t_open0 = std.perf.now_ns()
+
+    // 1. Zero-copy mmap `.hex2` as a LINEAR `MappedHex2` (compiler enforces `mapped_hex2_close`!)
+    let mf = try { mapped_hex2_open(model_path)? } catch { e => {
+        cdsp_slot_release(slot, move slot_permit)
+        fail e
+    }}
+    let hdr = mf.hdr.clone()
+    let dim = hdr.dim.to_u64()
+    let vocab_size = hdr.vocab_size.to_u64()
+    let vocab_rows = hdr.vocab_rows.to_u64()
+
+    // 2. Pure `needs {}` Pre-Flight Model Safety Estimator BEFORE touching CDSP or DMA!
+    let fit = preflight_estimate(snapdragon_x2_elite_caps(), model_spec_from_hex2(hdr), 1024u32, 8u32)
+    let fit_desc = match fit {
+        ModelFit.PureNpu { dsp_bytes, arenas, kv_bytes, vtcm_peak } =>
+            "PureNpu (DSP ${dsp_bytes / 1048576u64} MiB, ${arenas} arenas, KV ${kv_bytes / 1048576u64} MiB, VTCM ${vtcm_peak / 1024u64} KiB)"
+        ModelFit.CoStream { cpu_r: cr, dsp_bytes, cpu_bytes, arenas, kv_bytes, vtcm_peak } =>
+            "CoStream (R=${cr}, DSP ${dsp_bytes / 1048576u64} MiB, CPU ${cpu_bytes / 1048576u64} MiB, ${arenas} arenas, KV ${kv_bytes / 1048576u64} MiB, VTCM ${vtcm_peak / 1024u64} KiB)"
+        ModelFit.HybridGpu { gpu_layers, dsp_bytes, kv_bytes } =>
+            "HybridGpu (${gpu_layers} GPU layers, DSP ${dsp_bytes / 1048576u64} MiB, KV ${kv_bytes / 1048576u64} MiB)"
+        ModelFit.Unsafe { .. } => "Unsafe"
+    }
+    if fit is ModelFit.Unsafe { .. } {
+        let _ = mapped_hex2_close(move mf)
+        cdsp_slot_release(slot, move slot_permit)
+        fail NpuError.InvalidHex2 { code: -19i32 }
+    }
+
+    // 3. Typed `NpuOp` IR patch + pure `verify_npu_ir` gate + linear `CdspSession` open/init/serve!
+    let sess = try { build_cdsp_session_from_hex2(mf, 1024u32, cpu_r)? } catch { e => {
+        let _ = mapped_hex2_close(move mf)
+        cdsp_slot_release(slot, move slot_permit)
+        fail e
+    }}
+    let vtcm_mib = sess.vtcm_bytes / 1048576u32
+    let open_ms = (std.perf.now_ns() - t_open0).to_f64() / 1.0e6
+
+    let mode_str = if cpu_r > 0u32 {
+        "Pure Blood Composable Stack + Reusable SoCWorkerPool R=${cpu_r} + Sketch LM"
+    } else if use_sketch && verify_sketch {
+        "Pure Blood Composable Stack + OracleGateLayer(Sketch vs Exact INT8)"
+    } else if use_sketch {
+        "Pure Blood Composable Stack + 2-Bit FWHT Sketch LM"
+    } else {
+        "Pure Blood Composable Stack + Exact Two-Row INT8 NEON LM"
+    }
+    write_line("=== HexEngine-Blood [${mode_str}] ===\n")
+    write_line("  Pre-flight: ${fit_desc}\n")
+    write_line("  Loaded ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) | VTCM=${vtcm_mib} MiB | zero-copy+IR-verified+CDSP init ${open_ms} ms\n")
+
+    // Optional CPU co-stream weights loaded zero-copy via `std.os.mmap_ro` + `pkg/gguf`
+    let cs = if cpu_r > 0u32 {
+        let t_cs0 = std.perf.now_ns()
+        let loaded = try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
+            let _ = cdsp_session_close(move sess)
+            let _ = mapped_hex2_close(move mf)
+            cdsp_slot_release(slot, move slot_permit)
+            fail e
+        }}
+        let cs_ms = (std.perf.now_ns() - t_cs0).to_f64() / 1.0e6
+        write_line("  Pure Blood mmap+pkg/gguf FFN Co-Stream loaded (${cpu_r}/${hdr.ffn_dim} neurons/layer) in ${cs_ms} ms\n")
+        loaded
+    } else {
+        costream_empty()
+    }
+
+    let ex_scratch = if !use_sketch || verify_sketch {
+        exact_lm_scratch_new(dim, vocab_rows)
+    } else {
+        exact_lm_scratch_new(128u64, 32u64)
+    }
+
+    // Build 2-bit FWHT Sketch zero-copy from mmap'd `.hex2` BEFORE wrapping `mf` in `Shared<MappedHex2>`!
+    let t_sk0 = std.perf.now_ns()
+    let sk = if use_sketch {
+        sketch_lm_build_zerocopy(hex2_vocab_b8_bytes(mf), hex2_vocab_s8_bytes(mf), dim, vocab_size, 256u64)
+    } else {
+        sketch_lm_build_zerocopy(hex2_vocab_b8_bytes(mf), hex2_vocab_s8_bytes(mf), 128u64, 32u64, 32u64)
+    }
+    if use_sketch {
+        let sk_ms = (std.perf.now_ns() - t_sk0).to_f64() / 1.0e6
+        write_line("  Pure Blood 2-bit FWHT Sketch built zero-copy in ${sk_ms} ms (${sk.codes.len().to_f64() / 1048576.0} MiB)\n")
+    }
+
+    // Wrap zero-copy `MappedHex2`, `SketchLm`, and `ExactLmScratch` in ONE `Shared<Mutex<LmHeadAssets>>`!
+    let assets_s = std.sync.Shared.new_mutex(LmHeadAssets { mf: mf, sk: sk, ex: ex_scratch })
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+    let stats_m = std.sync.Mutex.new(stream_stats_new())
+    let mm_s = std.sync.Shared.new_atomic(0u64)
+
+    // Streaming channel + cancellation source!
+    let ev_ch = std.sync.Channel.new<TokenEvent>(256u64)
+    let ev_sink_m = std.sync.Mutex.new(ev_ch.sink())
+    let cancel_src = std.tasks.CancelSource.new()
+    let cancel_tok = cancel_src.token()
+
+    let cs_wait_ns: u64 = 0u64
+    let cs_work_ns: u64 = 0u64
+
+    let (gen_res, sess_done): (Result<Vec<u32>, NpuError>, CdspSession) = if cpu_r > 0u32 {
+        // Reusable unbounded `SoCWorkerPool` spawned via loop into `Vec.new_linear()` (0 copy-pasted forks!)
+        let BloodCostream { shared: cs_shared, main: cs_main } = cs
+        let n_helpers: u64 = if cs_shared.n_workers > 1u64 { cs_shared.n_workers - 1u64 } else { 1u64 }
+        let (pool, ctrl) = soc_pool_create(n_helpers)
+        let layers_v = cs_shared.layers.view_of()
+        let xq_v = cs_shared.xq_a.view_of()
+        let xs_v = cs_shared.xs_a.view_of()
+        let h_v = cs_shared.h_a.view_of()
+        let hq_v = cs_shared.hq_a.view_of()
+        let hs_v = cs_shared.hs_a.view_of()
+        let hsum_v = cs_shared.hsum_a.view_of()
+        let part_v = cs_shared.part_a.view_of()
+        let syncs_v = cs_shared.syncs.view_of()
+        let nl_u = hdr.n_layers.to_u64()
+        let cr_u = cpu_r.to_u64()
+        let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
+
+        let res = scope {
+            let workers = Vec.new_linear()
+            let wi: u64 = 0u64
+            while wi < n_helpers {
+                let t = fork {
+                    soc_worker_loop(
+                        layers_v, xq_v, xs_v, h_v, hq_v, hs_v, hsum_v, part_v, syncs_v,
+                        ctrl, cancel_src, nl_u, dim, cr_u,
+                    )
+                }
+                workers.push_linear(move t)
+                wi += 1u64
+            }
+
+            let r_in: Result<Vec<u32>, NpuError> = try {
+                provide {
+                    LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                    LiveCoStreamBackend(cs_sess_m, cs_shared, ctrl),
+                    PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                    ChannelTelemetry(ev_sink_m),
+                    TelemetryStatsWrap(stats_m),
+                } {
+                    let toks = try {
+                        run_with_lm_stack(
+                            prompt, dim, n_gen,
+                            use_sketch, verify_sketch, assets_s, mm_s, cancel_tok,
+                        )?
+                    } catch {
+                        NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                        NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                        NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                        NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                        NpuError.ServeFailed => fail NpuError.ServeFailed
+                        NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                        NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                        NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                        SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                        SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                    }
+                    toks
+                }
+            }
+
+            // Wake & join all reusable pool workers cleanly before exiting scope!
+            soc_wave_shutdown(ctrl)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            r_in
+        }
+
+        let CoStreamSession { sess: s_out, cm: cm_done } = std.sync.Mutex.into_inner(move cs_sess_m)
+        cs_wait_ns = cm_done.sum_wait_ns
+        cs_work_ns = cm_done.sum_work_ns
+        soc_pool_shutdown_and_close(move pool, move ctrl)
+        (res, s_out)
+    } else {
+        let sess_m = std.sync.Mutex.new(move sess)
+        let res: Result<Vec<u32>, NpuError> = try {
+            provide {
+                LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                LivePureNpuBackend(sess_m),
+                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                ChannelTelemetry(ev_sink_m),
+                TelemetryStatsWrap(stats_m),
+            } {
+                let toks = try {
+                    run_with_lm_stack(
+                        prompt, dim, n_gen,
+                        use_sketch, verify_sketch, assets_s, mm_s, cancel_tok,
+                    )?
+                } catch {
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+                toks
+            }
+        }
+        let s_out = std.sync.Mutex.into_inner(move sess_m)
+        (res, s_out)
+    }
+
+    // Drain streamed events from `Channel<TokenEvent>` and close linear channel/sink/cancel!
+    let ev_sink = std.sync.Mutex.into_inner(move ev_sink_m)
+    std.sync.Sink.close(ev_sink)
+    std.sync.Sink.release(move ev_sink)
+    let streamed_events = std.sync.Channel.into_vec(move ev_ch)
+    std.tasks.CancelSource.close(move cancel_src)
+
+    let st = std.sync.Mutex.into_inner(move stats_m)
+    let mm_total = std.sync.Shared.with(mm_s) { mm => mm.load(std.sync.Ordering.Acquire) }
+    std.sync.Shared.release_atomic(move mm_s)
+    std.sync.Shared.release_mutex(move samp_s)
+
+    // Compiler-enforced linear teardown: MUST close CDSP, unmap `.hex2`, release `ActiveCdspSlot`!
+    let _ = cdsp_session_close(move sess_done)
+    drop_lm_assets_shared(move assets_s)
+    cdsp_slot_release(slot, move slot_permit)
+
+    let gen_toks = match gen_res {
+        .Ok(toks) => toks
+        .Err(e) => fail e
+    }
+
+    let steps = if st.n_decode_steps > 0u32 { st.n_decode_steps.to_f64() } else { 1.0 }
+    let pf_ms = st.pf_ns.to_f64() / 1.0e6
+    let pf_dsp_ms = st.pf_dsp_us.to_f64() / 1000.0
+    let dsp_ms = (st.sum_dsp_us.to_f64() / 1000.0) / steps
+    let wall_ms = (st.sum_wall_ns.to_f64() / 1.0e6) / steps
+    let lm_ms = (st.sum_lm_ns.to_f64() / 1.0e6) / steps
+    let tot_ms = wall_ms + lm_ms
+    write_line("  Prefill (${st.n_prompt} tok, HMX): ${pf_ms} ms (DSP ${pf_dsp_ms} ms)\n")
+    write_line("  Decode layers (${st.n_decode_steps} steps, ${streamed_events.len()} Channel<TokenEvent> msgs): ${dsp_ms} ms DSP (${wall_ms} ms Blood host wall)\n")
+    if cpu_r > 0u32 {
+        let cw_ms = (cs_wait_ns.to_f64() / 1.0e6) / steps
+        let ck_ms = (cs_work_ns.to_f64() / 1.0e6) / steps
+        write_line("  Pure Blood Reusable SoCWorkerPool Co-Stream: wait_dsp=${cw_ms} ms + blood_cpu_work=${ck_ms} ms\n")
+    }
+    write_line("  Decode LM head (Pure Blood Zero-Copy): ${lm_ms} ms\n")
+    write_line("  TOTAL M=1 decode: ${tot_ms} ms/tok -> ${1000.0 / tot_ms} tok/s\n")
+    if use_sketch && verify_sketch {
+        write_line("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${st.n_decode_steps + 1u32} steps\n")
+    }
+    if gen_toks.len() >= 16u64 {
+        write_line("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.tasks.PoolTasks } {
+                provide { FastrpcShim } {
+                    let args = std.os.args()
+                    let do_emit_abi = false
+                    let use_sketch = true
+                    let verify_sketch = false
+                    let cpu_r: u32 = 0u32
+                    let i: u64 = 0u64
+                    while i < args.len() {
+                        if args[i] == "emit-abi" { do_emit_abi = true }
+                        if args[i] == "exact-lm" { use_sketch = false }
+                        if args[i] == "verify-sketch" { verify_sketch = true }
+                        if args[i] == "costream" { cpu_r = 1536u32 }
+                        i += 1u64
+                    }
+                    if do_emit_abi {
+                        return try {
+                            emit_abi_headers()?
+                            0u8
+                        } catch {
+                            std.sys.IoError { .. } => { write_line("ABI header emit IO error\n"); 1u8 }
+                        }
+                    }
+                    let slot = cdsp_slot_new()
+                    let model = "/home/kobo/.cache/hexengine/v2_models/Llama-3.2-1B-Instruct-Q4_0-68c1b410666a.hex2"
+                    let gguf_path = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
+                    let prompt: Vec<u32> = [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
+                    let rc: u8 = try {
+                        run_live_npu(slot, model, gguf_path, prompt, use_sketch, verify_sketch, cpu_r, 64u32)?
+                        0u8
+                    } catch {
+                        NpuError.OpenFailed { code } => { write_line("NPU open failed: ${code}\n"); 1u8 }
+                        NpuError.AllocFailed { bytes } => { write_line("rpcmem alloc failed: ${bytes} B\n"); 2u8 }
+                        NpuError.MapFailed { code } => { write_line("fastrpc mmap failed: ${code}\n"); 3u8 }
+                        NpuError.InitFailed { code } => { write_line("cdsp init failed: ${code}\n"); 4u8 }
+                        NpuError.ServeFailed => { write_line("cdsp serve start failed\n"); 5u8 }
+                        NpuError.StepFailed { code } => { write_line("cdsp step failed: ${code}\n"); 6u8 }
+                        NpuError.InvalidHex2 { code } => { write_line("invalid .hex2: ${code}\n"); 7u8 }
+                        NpuError.GgufFailed { code } => { write_line("gguf load failed: ${code}\n"); 8u8 }
+                    }
+                    rc
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,230 @@
+namespace hexnpu
+
+// ============================================================================
+// Single-Source-of-Truth Shared Host / Hexagon DSP / Adreno GPU Binary ABIs!
+//   - `@repr(C) @derive(abi.C)` emits layout-asserted C11 declarations via `abi.c_header`
+//     so `host/`, `dsp/`, and `c_src/` can NEVER drift!
+//   - `@repr(C) @derive(abi.Wgsl)` emits layout-verified WGSL structs for Adreno GPU shaders!
+//   - `@derive(bind.Pack)` gives canonical varint wire serialization for Blood-native metadata!
+// ============================================================================
+
+pub const HEX2_MAGIC: u32 = 0x32584548u32
+pub const HEX2_VERSION: u32 = 3u32
+pub const HEX2_TILE_ROWS: u32 = 32u32
+pub const HEX2_MAX_ARENAS: u64 = 24u64
+pub const HEX2_MAX_LAYERS: u64 = 128u64
+pub const HEX2_ARENA_MAX_BYTES: u64 = 268435456u64 // 256 MiB
+
+pub const HEX2_OP_HALT: u16 = 0u16
+pub const HEX2_OP_RMSNORM: u16 = 1u16
+pub const HEX2_OP_MATMUL: u16 = 2u16
+pub const HEX2_OP_ATTENTION: u16 = 3u16
+pub const HEX2_OP_SWIGLU: u16 = 4u16
+pub const HEX2_OP_CPU_EXPORT: u16 = 5u16
+pub const HEX2_OP_CPU_ADD: u16 = 6u16
+
+pub const HEX2_W4G32_Q4_0: u16 = 1u16
+pub const HEX2_W4G32_Q4_1: u16 = 2u16
+pub const HEX2_W4G32_Q4_K: u16 = 3u16
+pub const HEX2_W6G16_Q6_K: u16 = 4u16
+
+pub const HEX2_SLOT_X: u16 = 0u16
+pub const HEX2_SLOT_XNORM: u16 = 1u16
+pub const HEX2_MM_ADD_TO_DST: u16 = 256u16 // 1 << 8
+
+pub const HEX2_STEP_PREFILL: u32 = 2u32
+pub const HEX2_KV_Q8_0: u32 = 0u32
+
+// Workspace dma-buf byte offsets (must match dsp/hex2_dsp.c!)
+pub const HEX2_WORK_STEP_OFF: u64 = 0u64
+pub const HEX2_WORK_MBOX_OFF: u64 = 4096u64
+pub const HEX2_WORK_ARENA_OFF: u64 = 8192u64
+pub const HEX2_WORK_KV_TABLE_OFF: u64 = 12288u64
+pub const HEX2_WORK_IN_OFF: u64 = 1048576u64       // 1 MiB
+pub const HEX2_WORK_OUT_OFF: u64 = 3145728u64      // 3 MiB
+pub const HEX2_WORK_EXP_OFF: u64 = 5242880u64      // 5 MiB
+pub const HEX2_WORK_PART_OFF: u64 = 7340032u64     // 7 MiB
+pub const HEX2_WORK_KV_OFF: u64 = 9437184u64       // 9 MiB
+
+// Mailbox field offsets inside HEX2_WORK_MBOX_OFF
+pub const MBOX_OFF_GO_SEQ: u64 = 0u64
+pub const MBOX_OFF_STOP: u64 = 4u64
+pub const MBOX_OFF_CPU_EVT: u64 = 8u64
+pub const MBOX_OFF_DONE_SEQ: u64 = 128u64
+pub const MBOX_OFF_STATUS: u64 = 132u64
+pub const MBOX_OFF_DSP_EVT: u64 = 136u64
+pub const MBOX_OFF_SERVING: u64 = 140u64
+
+// Step descriptor field offsets inside HEX2_WORK_STEP_OFF
+pub const STEP_OFF_T_TOTAL: u64 = 80u64
+
+// 1. Hex2Header (exact 168-byte binary header shared with dsp/ — borrowed by view, not Copy!)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2Header {
+    pub magic: u32,
+    pub version: u32,
+    pub n_layers: u32,
+    pub dim: u32,
+    pub ffn_dim: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub max_seq: u32,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub manifest_off: u64,
+    pub manifest_bytes: u64,
+    pub sram_off: u64,
+    pub sram_bytes: u64,
+    pub tiles_off: u64,
+    pub tiles_bytes: u64,
+    pub vocab_off: u64,
+    pub vocab_bytes: u64,
+    pub n_instructions: u32,
+    pub rope_dim: u32,
+    pub sram_rope_freq_off: u32,
+    pub vocab_scales_off: u32,
+    pub vocab_emb_off: u64,
+    pub vocab_rows: u32,
+    pub bos_id: i32,
+    pub eos_id: i32,
+    pub eot_id: i32,
+    pub max_k: u32,
+    pub pf_n_instructions: u32,
+    pub runtime_flags: u32,
+    pub ext_off: u32,
+}
+
+// 2. Hex2VmInst (exact 40-byte DSP layer-VM instruction)
+@repr(C)
+@derive(Copy, std.Eq, abi.C)
+pub struct Hex2VmInst {
+    pub op: u16,
+    pub layer: u16,
+    pub fmt: u16,
+    pub flags: u16,
+    pub n: u32,
+    pub k: u32,
+    pub w_off: u64,
+    pub tile_bytes: u32,
+    pub aux0: u32,
+    pub aux1: u32,
+    pub arena: u32,
+}
+
+// 3. Hex2Mbox (exact 256-byte dual-cacheline mailbox between Oryon CPU and Hexagon CDSP)
+@repr(C)
+@derive(abi.C)
+pub struct Hex2Mbox {
+    pub go_seq: u32,
+    pub stop: u32,
+    pub cpu_evt: u32,
+    pub pad0: [u32; 29],
+    pub done_seq: u32,
+    pub status: i32,
+    pub dsp_evt: u32,
+    pub serving: u32,
+    pub pad1: [u32; 28],
+}
+
+// 4. Hex2StepDesc (exact 112-byte step descriptor + QTimer telemetry)
+@repr(C)
+@derive(abi.C)
+pub struct Hex2StepDesc {
+    pub m: u32,
+    pub kv_len: u32,
+    pub flags: u32,
+    pub dump_pc: u32,
+    pub t_norm: u32,
+    pub t_quant: u32,
+    pub t_mat: u32,
+    pub t_attn: u32,
+    pub t_swiglu: u32,
+    pub t_mat_wait: u32,
+    pub t_mat_hvx: u32,
+    pub t_first: u32,
+    pub weight_bytes: u64,
+    pub n_chunks: u32,
+    pub layers_executed: u32,
+    pub t_dma_idle: u32,
+    pub t_sync_wait: u32,
+    pub t_sync_job: u32,
+    pub n_sync: u32,
+    pub t_total: u32,
+    pub t_hmx: u32,
+    pub t_pf_out: u32,
+    pub enc_len: u32,
+    pub tap_layers: [u32; 3],
+    pub n_taps: u32,
+}
+
+// 5. Arena & KV table entries shared with Hexagon CDSP
+@repr(C)
+@derive(Copy, abi.C)
+pub struct Hex2ArenaEntry {
+    pub fd: i32,
+    pub pad: u32,
+    pub bytes: u64,
+}
+
+@repr(C)
+@derive(abi.C)
+pub struct Hex2ArenaTable {
+    pub n: u32,
+    pub pad: u32,
+    pub a: [Hex2ArenaEntry; 24],
+}
+
+@repr(C)
+@derive(abi.C)
+pub struct Hex2KvTable {
+    pub slabs: Hex2ArenaTable,
+    pub arena: [u32; 128],
+    pub off: [u32; 128],
+}
+
+// 6. Adreno GPU uniform descriptor (shared Blood -> WGSL via @derive(abi.Wgsl)!)
+@repr(C)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct Hex2GpuMatmulUniform {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub fmt: u32,
+}
+
+// 7. Blood-native wire metadata (`@derive(bind.Pack)`) for sketch cache / hot-reload session snapshots!
+@derive(Copy, std.Eq, std.Show, bind.Pack)
+pub struct SketchCacheMeta {
+    pub magic: u32,
+    pub dim: u64,
+    pub vocab_size: u64,
+    pub g_nib: u64,
+    pub nblk: u64,
+    pub k_global: u64,
+}
+
+// Generate C11 header with compile-time _Static_assert layout guards directly from Blood structs!
+pub fn generate_c11_abi_header() -> str {
+    let decls: Vec<str> = [
+        abi.C.c_decl(Option<Hex2Header>.None),
+        abi.C.c_decl(Option<Hex2VmInst>.None),
+        abi.C.c_decl(Option<Hex2Mbox>.None),
+        abi.C.c_decl(Option<Hex2StepDesc>.None),
+        abi.C.c_decl(Option<Hex2ArenaEntry>.None),
+        abi.C.c_decl(Option<Hex2ArenaTable>.None),
+        abi.C.c_decl(Option<Hex2KvTable>.None),
+        abi.C.c_decl(Option<Hex2GpuMatmulUniform>.None),
+    ]
+    abi.c_header("HEX2_BLOOD_ABI_H", decls)
+}
+
+// Generate WGSL storage/uniform buffer declarations directly from Blood structs!
+pub fn generate_wgsl_abi_header() -> str {
+    let decls: Vec<str> = [
+        abi.Wgsl.wgsl_decl(Option<Hex2GpuMatmulUniform>.None),
+    ]
+    abi.wgsl_header(decls)
+}

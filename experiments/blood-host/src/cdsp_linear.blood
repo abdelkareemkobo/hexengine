@@ -1,0 +1,254 @@
+namespace hexnpu
+
+// ============================================================================
+// Compile-Time Linear Struct Hardware Pipeline for Hexagon v81 CDSP!
+//   - ZERO static mutable globals (`bnpu_state_t G` is gone!)
+//   - ZERO flag soup (`opened`, `mapped`, `inited`, `serve_started`)
+//   - Linear structs (`RpcmemArena`, `CdspOpened`, `CdspSession`) + `Vec.new_linear`
+//     make it a COMPILE-TIME ERROR to leak rpcmem, skip munmap, or teardown while serving!
+//   - Pure `NpuRuntime` typed effect decouples generation from hardware (`MockNpu` runs in VM!).
+// ============================================================================
+
+extern service FastrpcShim {
+    fn rpcmem_init() = "fshim_rpcmem_init"
+    fn rpcmem_alloc(bytes: u64) -> u64 = "fshim_rpcmem_alloc"
+    fn rpcmem_free(addr: u64) = "fshim_rpcmem_free"
+    fn rpcmem_fd(addr: u64) -> i32 = "fshim_rpcmem_fd"
+    fn rpcmem_zero(addr: u64, off: u64, len: u64) = "fshim_rpcmem_zero"
+    fn rpcmem_write(addr: u64, off: u64, @ptr src: [u8], len: u64) = "fshim_rpcmem_write"
+    fn rpcmem_write_f32(addr: u64, off: u64, @ptr src: [f32], n_f32: u64) = "fshim_rpcmem_write_f32"
+    fn rpcmem_read_f32(addr: u64, off: u64, @ptr mut dst: [f32], n_f32: u64) = "fshim_rpcmem_read_f32"
+    fn rpcmem_load_u32(addr: u64, off: u64) -> u32 = "fshim_rpcmem_load_u32"
+    fn rpcmem_store_u32(addr: u64, off: u64, val: u32) = "fshim_rpcmem_store_u32"
+    fn dc_clean(addr: u64, off: u64, len: u64) = "fshim_dc_clean"
+    fn dc_inval(addr: u64, off: u64, len: u64) = "fshim_dc_inval"
+    fn dmb_publish_u32(addr: u64, off: u64, val: u32) = "fshim_dmb_publish_u32"
+    fn cpu_yield() = "fshim_cpu_yield"
+    fn cdsp_open(@ptr mut out_handle: [u64]) -> i32 = "fshim_cdsp_open"
+    fn cdsp_close(handle: u64) -> i32 = "fshim_cdsp_close"
+    fn cdsp_mmap(fd: i32, addr: u64, bytes: u64) -> i32 = "fshim_cdsp_mmap"
+    fn cdsp_munmap(fd: i32, addr: u64, bytes: u64) -> i32 = "fshim_cdsp_munmap"
+    fn cdsp_init(handle: u64, work_fd: i32, work_bytes: u64, @ptr mut out_info: [u32]) -> i32 = "fshim_cdsp_init"
+    fn cdsp_release(handle: u64) -> i32 = "fshim_cdsp_release"
+    fn serve_start(handle: u64, mbox_addr: u64) -> u64 = "fshim_serve_start"
+    fn serve_alive(serve_ctx: u64) -> i32 = "fshim_serve_alive"
+    fn serve_stop(serve_ctx: u64, mbox_addr: u64) -> i32 = "fshim_serve_stop"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NpuError {
+    OpenFailed { code: i32 },
+    AllocFailed { bytes: u64 },
+    MapFailed { code: i32 },
+    InitFailed { code: i32 },
+    ServeFailed,
+    StepFailed { code: i32 },
+    InvalidHex2 { code: i32 },
+    GgufFailed { code: i32 },
+}
+
+@derive(Copy)
+pub struct StepMetrics {
+    pub dsp_us: u64,
+}
+
+// Pure hardware-agnostic runtime effect (swappable between Live CDSP and MockNpu!)
+pub service NpuRuntime {
+    fn forward(in_h: [f32], m: u32, pos0: u32, flags: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
+}
+
+pub layer MockNpu: NpuRuntime {
+    fn forward(in_h: [f32], m: u32, _pos0: u32, _flags: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let n = in_h.len()
+        let i: u64 = 0u64
+        while i < n && i < out_h.len() {
+            out_h[i] = in_h[i] * 0.95f32 + 0.01f32
+            i += 1u64
+        }
+        StepMetrics { dsp_us: m.to_u64() * 100u64 }
+    }
+}
+
+// --- Linear Struct 1: Unmapped rpcmem buffer (compiler-enforced free or map!) ---
+pub linear struct RpcmemBuf {
+    pub addr: u64,
+    pub fd: i32,
+    pub bytes: u64,
+}
+
+pub fn rpcmem_alloc_linear(bytes: u64) -> RpcmemBuf needs { FastrpcShim } fails { NpuError } {
+    let addr = FastrpcShim.rpcmem_alloc(bytes)
+    if addr == 0u64 { fail NpuError.AllocFailed { bytes: bytes } }
+    let fd = FastrpcShim.rpcmem_fd(addr)
+    RpcmemBuf { addr: addr, fd: fd, bytes: bytes }
+}
+
+pub fn rpcmem_free_linear(move b: RpcmemBuf) needs { FastrpcShim } {
+    let RpcmemBuf { addr, fd: _, bytes: _ } = b
+    FastrpcShim.rpcmem_free(addr)
+}
+
+// --- Linear Struct 2: CDSP-mapped rpcmem arena (compiler-enforced munmap BEFORE free!) ---
+pub linear struct MappedArena {
+    pub addr: u64,
+    pub fd: i32,
+    pub bytes: u64,
+}
+
+pub fn map_arena_to_cdsp(move b: RpcmemBuf) -> MappedArena needs { FastrpcShim } fails { NpuError } {
+    let RpcmemBuf { addr, fd, bytes } = b
+    let rc = FastrpcShim.cdsp_mmap(fd, addr, bytes)
+    if rc != 0i32 {
+        FastrpcShim.rpcmem_free(addr)
+        fail NpuError.MapFailed { code: rc }
+    }
+    MappedArena { addr: addr, fd: fd, bytes: bytes }
+}
+
+pub fn release_mapped_arena(move a: MappedArena, unmap: bool) needs { FastrpcShim } {
+    let MappedArena { addr, fd, bytes } = a
+    if unmap {
+        let _ = FastrpcShim.cdsp_munmap(fd, addr, bytes)
+        FastrpcShim.rpcmem_free(addr)
+    }
+}
+
+// --- Linear Struct 3: Live Hexagon v81 CDSP Session (Typestate: Active & Serving!) ---
+// The ONLY way to consume a `CdspSession` is `cdsp_session_close(move sess)` which enforces:
+//   1. serve_stop() BEFORE release_session()
+//   2. release_session() BEFORE fastrpc_munmap() of KV / arenas / workspace
+//   3. fastrpc_munmap() BEFORE hex2_close() and rpcmem_free()!
+pub linear struct CdspSession {
+    pub handle: u64,
+    pub serve_ctx: u64,
+    pub work: MappedArena,
+    pub arenas: Vec<MappedArena>,
+    pub kv_slabs: Vec<MappedArena>,
+    pub dim: u64,
+    pub m_cap: u32,
+    pub pf_cap: u32,
+    pub vtcm_bytes: u32,
+    pub go_seq: u32,
+}
+
+// Safe teardown enforcing exact Hexagon CDSP + FastRPC SMMU ordering!
+pub fn cdsp_session_close(move sess: CdspSession) -> i32 needs { FastrpcShim } {
+    let CdspSession { handle, serve_ctx, work, arenas, kv_slabs, dim: _, m_cap: _, pf_cap: _, vtcm_bytes: _, go_seq: _ } = sess
+    let mbox_addr = work.addr + HEX2_WORK_MBOX_OFF
+    let stuck = FastrpcShim.serve_stop(serve_ctx, mbox_addr) != 0i32
+    if !stuck {
+        let _ = FastrpcShim.cdsp_release(handle)
+    }
+    let do_unmap = !stuck
+    kv_slabs.drain_with { move a => release_mapped_arena(move a, do_unmap) }
+    arenas.drain_with { move a => release_mapped_arena(move a, do_unmap) }
+    release_mapped_arena(move work, do_unmap)
+    if do_unmap {
+        let _ = FastrpcShim.cdsp_close(handle)
+    }
+    if stuck { -1i32 } else { 0i32 }
+}
+
+// Helper to write a 32-bit little-endian u32 into a byte buffer
+priv fn put_u32_le(mut b: [u8], at: u64, v: u32) {
+    b[at] = (v & 0xFFu32).to_u8()
+    b[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+// Helper to post a step to the live CdspSession mailbox (non-blocking for co-streaming!)
+pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32) needs { FastrpcShim } fails { NpuError } {
+    if m == 0u32 || m > sess.pf_cap { fail NpuError.StepFailed { code: -1i32 } }
+    let work_addr = sess.work.addr
+    let mbox_addr = work_addr + HEX2_WORK_MBOX_OFF
+    if FastrpcShim.serve_alive(sess.serve_ctx) == 0i32 {
+        let ns = FastrpcShim.serve_start(sess.handle, mbox_addr)
+        if ns == 0u64 { fail NpuError.ServeFailed }
+        sess.serve_ctx = ns
+    }
+
+    // Write step descriptor (112 bytes, zeroed then m, kv_len, flags)
+    FastrpcShim.rpcmem_zero(work_addr, HEX2_WORK_STEP_OFF, 112u64)
+    let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    put_u32_le(mut hdr_b, 0u64, m)
+    put_u32_le(mut hdr_b, 4u64, pos0 + m)
+    put_u32_le(mut hdr_b, 8u64, flags)
+    FastrpcShim.rpcmem_write(work_addr, HEX2_WORK_STEP_OFF, hdr_b, 12u64)
+
+    let n_f32 = m.to_u64() * sess.dim
+    FastrpcShim.rpcmem_write_f32(work_addr, HEX2_WORK_IN_OFF, in_h, n_f32)
+    FastrpcShim.dc_clean(work_addr, HEX2_WORK_STEP_OFF, 112u64)
+    FastrpcShim.dc_clean(work_addr, HEX2_WORK_IN_OFF, n_f32 * 4u64)
+
+    sess.go_seq += 1u32
+    FastrpcShim.rpcmem_store_u32(mbox_addr, MBOX_OFF_GO_SEQ, sess.go_seq)
+}
+
+// Wait for DSP CPU_EXPORT event `want_evt` and read `dim` floats into `out_exp`
+@overflow(wrap)
+pub fn cdsp_wait_export(sess: CdspSession, want_evt: u32, mut out_exp: [f32]) needs { FastrpcShim } fails { NpuError } {
+    let work_addr = sess.work.addr
+    let mbox_addr = work_addr + HEX2_WORK_MBOX_OFF
+    let go = sess.go_seq
+    while true {
+        let cur = FastrpcShim.rpcmem_load_u32(mbox_addr, MBOX_OFF_DSP_EVT)
+        let diff = (cur - want_evt).to_i32()
+        if diff >= 0i32 { break }
+        if FastrpcShim.rpcmem_load_u32(mbox_addr, MBOX_OFF_DONE_SEQ) == go {
+            let cur2 = FastrpcShim.rpcmem_load_u32(mbox_addr, MBOX_OFF_DSP_EVT)
+            if (cur2 - want_evt).to_i32() >= 0i32 { break }
+            fail NpuError.StepFailed { code: -10i32 }
+        }
+        if FastrpcShim.serve_alive(sess.serve_ctx) == 0i32 { fail NpuError.StepFailed { code: -11i32 } }
+        FastrpcShim.cpu_yield()
+    }
+    FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_EXP_OFF, mut out_exp, sess.dim)
+}
+
+// Publish Pure Blood's computed FFN partial sum to Hexagon CDSP with outer-shareable barrier!
+pub fn cdsp_publish_partial(sess: CdspSession, part: [f32], want_evt: u32) needs { FastrpcShim } {
+    let work_addr = sess.work.addr
+    let mbox_addr = work_addr + HEX2_WORK_MBOX_OFF
+    FastrpcShim.rpcmem_write_f32(work_addr, HEX2_WORK_PART_OFF, part, sess.dim)
+    FastrpcShim.dmb_publish_u32(mbox_addr, MBOX_OFF_CPU_EVT, want_evt)
+}
+
+// Wait for the posted CDSP step to finish, invalidate output cache, and return `(StepMetrics, work_addr, n_f32)`
+pub fn cdsp_step_wait_addr(sess: CdspSession, m: u32) -> (StepMetrics, u64, u64) needs { FastrpcShim } fails { NpuError } {
+    let work_addr = sess.work.addr
+    let mbox_addr = work_addr + HEX2_WORK_MBOX_OFF
+    let go = sess.go_seq
+    while FastrpcShim.rpcmem_load_u32(mbox_addr, MBOX_OFF_DONE_SEQ) != go {
+        if FastrpcShim.serve_alive(sess.serve_ctx) == 0i32 { fail NpuError.StepFailed { code: -3i32 } }
+        FastrpcShim.cpu_yield()
+    }
+    let st_rc = FastrpcShim.rpcmem_load_u32(mbox_addr, MBOX_OFF_STATUS).to_i32()
+    if st_rc != 0i32 { fail NpuError.StepFailed { code: st_rc } }
+
+    FastrpcShim.dc_inval(work_addr, HEX2_WORK_STEP_OFF, 112u64)
+    let n_f32 = m.to_u64() * sess.dim
+    FastrpcShim.dc_inval(work_addr, HEX2_WORK_OUT_OFF, n_f32 * 4u64)
+    let t_total = FastrpcShim.rpcmem_load_u32(work_addr, HEX2_WORK_STEP_OFF + STEP_OFF_T_TOTAL)
+    let dsp_us = ((t_total.to_f64() * 1.0e6) / 19200000.0 + 0.5).to_u64()
+    (StepMetrics { dsp_us: dsp_us }, work_addr, n_f32)
+}
+
+// Wait for the posted CDSP step to finish and copy `out_h` + QTimer `dsp_us`
+pub fn cdsp_step_wait(sess: CdspSession, mut out_h: [f32], m: u32) -> StepMetrics needs { FastrpcShim } fails { NpuError } {
+    let (sm, work_addr, n_f32) = cdsp_step_wait_addr(sess, m)?
+    FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+    sm
+}
+
+// Synchronous step helper returning `(StepMetrics, work_addr, n_f32)` (zero outer-mut capture for Mutex layers!)
+pub fn cdsp_step_sync_addr(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32) -> (StepMetrics, u64, u64) needs { FastrpcShim } fails { NpuError } {
+    cdsp_step_post(mut sess, in_h, m, pos0, flags)?
+    cdsp_step_wait_addr(sess, m)?
+}
+
+// Synchronous step helper (post + wait)
+pub fn cdsp_step_sync(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32, mut out_h: [f32]) -> StepMetrics needs { FastrpcShim } fails { NpuError } {
+    cdsp_step_post(mut sess, in_h, m, pos0, flags)?
+    cdsp_step_wait(sess, mut out_h, m)?
+}
