@@ -29,6 +29,9 @@ pub linear struct LoadedGgufBundle {
     pub sketch_raw_bytes: u64,
     pub mixed_tensors: u32,
     pub mixed_saved_bytes: u64,
+    pub hmx_n2x_tensors: u32,
+    pub hmx_sc_tensors: u32,
+    pub hmx_saved_bytes: u64,
     pub load_ms: f64,
     pub sketch_ms: f64,
     pub costream_ms: f64,
@@ -61,8 +64,9 @@ priv fn hxmf_stat_expected_key(
         chip_hash: hexnpu_ir.chip_profile_hash(profile),
         ctx_len: opts.ctx_len,
         req_cpu_r: opts.req_cpu_r,
+        cpu_r_explicit: opts.cpu_r_explicit,
         kv_fmt_flag: hexnpu_ir.kv_fmt_flag(opts.kv_fmt),
-        mixed_prec: if opts.mixed_prec { 1u32 } else { 0u32 },
+        policy_id: hexnpu_ir.hxmf_policy_id(opts.policy),
         sketch_k_global: k_global,
     }
     let key = hexnpu_ir.hxmf_cache_key(exp)
@@ -166,6 +170,9 @@ priv fn hxmf_save_bundle(
     rope_neox: bool,
     mixed_tensors: u32,
     mixed_saved_bytes: u64,
+    hmx_n2x_tensors: u32,
+    hmx_sc_tensors: u32,
+    hmx_saved_bytes: u64,
     sk: SketchLm,
     cs: BloodCostream,
 ) -> (bool, u32, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, FastrpcShim } {
@@ -239,11 +246,15 @@ priv fn hxmf_save_bundle(
         chip_hash: exp.chip_hash,
         ctx_len: exp.ctx_len,
         req_cpu_r: exp.req_cpu_r,
+        cpu_r_explicit: if exp.cpu_r_explicit { 1u32 } else { 0u32 },
         cpu_r: cpu_r,
         kv_fmt_flag: exp.kv_fmt_flag,
-        mixed_prec: exp.mixed_prec,
+        policy_id: exp.policy_id,
         mixed_tensors: mixed_tensors,
         mixed_saved_bytes: mixed_saved_bytes,
+        hmx_n2x_tensors: hmx_n2x_tensors,
+        hmx_sc_tensors: hmx_sc_tensors,
+        hmx_saved_bytes: hmx_saved_bytes,
         pf_full: if pf_full { 1u32 } else { 0u32 },
         rope_neox: if rope_neox { 1u32 } else { 0u32 },
         n_arenas: n_arenas.to_u32(),
@@ -578,6 +589,9 @@ priv fn hxmf_try_load_cached(
         sketch_raw_bytes: man.sketch_raw_bytes,
         mixed_tensors: man.mixed_tensors,
         mixed_saved_bytes: man.mixed_saved_bytes,
+        hmx_n2x_tensors: man.hmx_n2x_tensors,
+        hmx_sc_tensors: man.hmx_sc_tensors,
+        hmx_saved_bytes: man.hmx_saved_bytes,
         load_ms: load_ms,
         sketch_ms: sketch_ms,
         costream_ms: costream_ms,
@@ -610,7 +624,10 @@ pub fn load_or_compile_gguf_bundle(
     let t_c0 = std.perf.now_ns()
     let compiled = compile_gguf_to_npu_opts(gguf_path, profile, opts)?
     let load_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
-    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox, mixed_tensors, mixed_saved_bytes } = compiled
+    let CompiledGgufNpu {
+        sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox,
+        mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors, hmx_saved_bytes,
+    } = compiled
 
     let t_sk0 = std.perf.now_ns()
     let sk = if want_sketch {
@@ -637,7 +654,7 @@ pub fn load_or_compile_gguf_bundle(
     let (saved, sk_codec, sk_disk, sk_raw): (bool, u32, u64, u64) = match cache_info {
         .Some((cdir, key, exp)) => hxmf_save_bundle(
             cdir, key, exp, sess, vocab.hdr, fit, ir_proof, cpu_r, pf_full, rope_neox,
-            mixed_tensors, mixed_saved_bytes, sk, cs,
+            mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors, hmx_saved_bytes, sk, cs,
         )
         .None => (false, 0u32, 0u64, 0u64)
     }
@@ -659,6 +676,9 @@ pub fn load_or_compile_gguf_bundle(
         sketch_raw_bytes: sk_raw,
         mixed_tensors: mixed_tensors,
         mixed_saved_bytes: mixed_saved_bytes,
+        hmx_n2x_tensors: hmx_n2x_tensors,
+        hmx_sc_tensors: hmx_sc_tensors,
+        hmx_saved_bytes: hmx_saved_bytes,
         load_ms: load_ms,
         sketch_ms: sketch_ms,
         costream_ms: costream_ms,

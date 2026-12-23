@@ -56,7 +56,9 @@ pub fn active_engine_open(
     let LoadedGgufBundle {
         sess, vocab, sk, cs, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _,
         cache_hit: _, cache_saved: _, sketch_codec: _, sketch_disk_bytes: _, sketch_raw_bytes: _,
-        mixed_tensors: _, mixed_saved_bytes: _, load_ms: _, sketch_ms: _, costream_ms: _,
+        mixed_tensors: _, mixed_saved_bytes: _,
+        hmx_n2x_tensors: _, hmx_sc_tensors: _, hmx_saved_bytes: _,
+        load_ms: _, sketch_ms: _, costream_ms: _,
     } = bundle
     ActiveServerEngine {
         proc_guard: proc_guard, permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
@@ -727,7 +729,9 @@ pub fn run_live_npu_gguf(
     let LoadedGgufBundle {
         sess, vocab, sk, cs, fit, ir_proof, cpu_r, pf_full, rope_neox,
         cache_hit, cache_saved, sketch_codec, sketch_disk_bytes, sketch_raw_bytes,
-        mixed_tensors, mixed_saved_bytes, load_ms, sketch_ms, costream_ms,
+        mixed_tensors, mixed_saved_bytes,
+        hmx_n2x_tensors, hmx_sc_tensors, hmx_saved_bytes,
+        load_ms, sketch_ms, costream_ms,
     } = bundle
     let hdr = vocab.hdr.clone()
     let dim = hdr.dim.to_u64()
@@ -753,7 +757,10 @@ pub fn run_live_npu_gguf(
     if sketch_raw_bytes > 0u64 {
         cdsp_write("  HxmfV2 Sketch [raw]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk\n")
     }
-    if opts.mixed_prec && mixed_tensors > 0u32 {
+    if hexnpu_ir.hxmf_policy_is_hmx(opts.policy) && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32) {
+        let mode_tag = hexnpu_ir.hxmf_policy_label(opts.policy)
+        cdsp_write("  HMX-Native (${mode_tag}): ${hmx_n2x_tensors} HMX N2X (4-bit), ${hmx_sc_tensors} HMX SC (2-bit) tensors packed (saved ${hmx_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+    } else if opts.policy == hexnpu_ir.HxmfPolicyMode.LegacyMixed && mixed_tensors > 0u32 {
         cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
     }
     cdsp_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) R=${cpu_r} pf_full=${pf_full} | VTCM=${vtcm_mib} MiB | Vocab RAM: on-demand mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB, emb=${vocab.emb.len() / 1048576u64} MiB)\n")

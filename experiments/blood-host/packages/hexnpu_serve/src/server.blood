@@ -862,7 +862,7 @@ priv fn server_switch_model(
     let base_ctx = if rt.max_ctx_len > 0u32 { rt.max_ctx_len } else { rt.compile_opts.ctx_len }
     let try_ctxs: Vec<u32> = [base_ctx, 16384u32, 8192u32, 4096u32, 2048u32]
     let loaded_eng: Vec<hexnpu_cdsp.ActiveServerEngine> = Vec.new_linear()
-    let chosen_opts = hexnpu_cdsp.CompileOptions { ctx_len: base_ctx, req_cpu_r: 0u32, ..rt.compile_opts }
+    let chosen_opts = hexnpu_cdsp.CompileOptions { ctx_len: base_ctx, req_cpu_r: 0u32, cpu_r_explicit: false, ..rt.compile_opts }
     let ci: u64 = 0u64
     while ci < try_ctxs.len() {
         let c = try_ctxs[ci]
@@ -870,6 +870,7 @@ priv fn server_switch_model(
             let cand_opts = hexnpu_cdsp.CompileOptions {
                 ctx_len: c,
                 req_cpu_r: 0u32,
+                cpu_r_explicit: false,
                 ..rt.compile_opts
             }
             if try { hexnpu_cdsp.active_engine_open(rt.slot, full_path, rt.cache_root, cand_opts)? } is .Ok(e) {

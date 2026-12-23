@@ -286,6 +286,8 @@ priv fn gpu_pack_one_tile(
         hexnpu_ir.TileFmt.Q8_0 => hexnpu_cdsp.pack_tile_q8_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
         hexnpu_ir.TileFmt.HxmfV2 => hexnpu_cdsp.pack_tile_q4_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
         hexnpu_ir.TileFmt.WeightF8 => hexnpu_cdsp.pack_tile_q8_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
+        hexnpu_ir.TileFmt.HmxN2x => hexnpu_cdsp.pack_tile_q4_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
+        hexnpu_ir.TileFmt.HmxSc => hexnpu_cdsp.pack_tile_q4_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
     }
 }
 
@@ -335,7 +337,7 @@ pub fn compile_gguf_to_adreno(
 ) -> CompiledGgufGpu needs { std.os.Libc, std.tasks.Tasks, hexnpu_cdsp.ArmOryonIsa, hexnpu_gpu.AdrenoVkShim } fails { hexnpu_cdsp.NpuError } {
     let ctx_len = opts.ctx_len
     let kv_fmt = opts.kv_fmt
-    let mixed_prec = opts.mixed_prec
+    let mixed_prec = hexnpu_ir.hxmf_policy_uses_mixed_q6k(opts.policy)
     let gpu_kv_type = match kv_fmt {
         hexnpu_ir.KvFmt.Q4_0 => hexnpu_gpu.GPU_KV_Q4_0
         hexnpu_ir.KvFmt.Q8_0 => hexnpu_gpu.GPU_KV_Q8_0
@@ -909,7 +911,7 @@ pub fn run_live_gpu_gguf(
     gpu_write("  Weights: ${sinfo.n_weight_chunks} SSBO chunks, ${sinfo.total_weight_bytes} B (${w_gib} GiB) | IR: ${n_ops} ops (${n_matmuls} matmuls)\n")
     gpu_write("  KV Cache [${kv_name}, ctx=${max_seq}]: ${sinfo.n_kv_chunks} SSBO chunks, ${sinfo.total_kv_bytes} B (${kv_mib} MiB)\n")
     gpu_write("  Startup: compile+upload=${compile_ms} ms, sketch=${sketch_ms} ms | total=${compile_ms + sketch_ms} ms\n")
-    if opts.mixed_prec && mixed_tensors > 0u32 {
+    if hexnpu_ir.hxmf_policy_uses_mixed_q6k(opts.policy) && mixed_tensors > 0u32 {
         gpu_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB)\n")
     }
     gpu_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} H=${hdr.n_heads}/${hdr.n_kv_heads}x${hdr.head_dim} V=${vocab_size} (rows=${vocab_rows}) | Vocab RAM: mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB)\n")

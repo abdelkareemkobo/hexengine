@@ -280,7 +280,11 @@ priv fn run_diagnose_gguf_hw(
         fail e
     }}
     let compile_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
-    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox, mixed_tensors: _, mixed_saved_bytes: _ } = compiled
+    let CompiledGgufNpu {
+        sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox,
+        mixed_tensors: _, mixed_saved_bytes: _,
+        hmx_n2x_tensors, hmx_sc_tensors, hmx_saved_bytes,
+    } = compiled
     let hdr = vocab.hdr.clone()
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
@@ -514,6 +518,10 @@ priv fn run_diagnose_gguf_hw(
     diag_write("=== HexEngine-Blood `diagnose` Report [Unified EngineRunner] ===\n")
     diag_write("  Model: ${gguf_path} (${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size}, R=${cpu_r}, compile=${compile_ms} ms)\n")
     diag_write("  Pre-flight & IR: ${fit_str} | ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, VTCM ${ir_proof.vtcm_peak / 1024u64} KiB\n")
+    if hexnpu_ir.hxmf_policy_is_hmx(opts.policy) && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32) {
+        let mode_tag = hexnpu_ir.hxmf_policy_label(opts.policy)
+        diag_write("  HMX-Native (${mode_tag}): ${hmx_n2x_tensors} HMX N2X (4-bit), ${hmx_sc_tensors} HMX SC (2-bit) tensors packed (saved ${hmx_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+    }
     diag_write("  [A] OracleGateLayer & Hidden Audit (${n_steps} steps):\n")
     diag_write("      Oracle parity: ${mismatches} mismatches / ${n_steps} steps | NaNs=${ha_acc.nan_count} Infs=${ha_acc.inf_count} Spikes(>60k)=${ha_acc.spike_count} | max |h|=${ha_acc.max_amax}\n")
     if use_spec {

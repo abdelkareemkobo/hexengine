@@ -41,6 +41,34 @@ pub const HEX2_W6G16_Q6_K: u16 = 4u16
 pub const HEX2_W8G32_Q8_0: u16 = 5u16
 pub const HEX2_W_FP32: u16 = 6u16
 pub const HEX2_W_FP16: u16 = 7u16
+pub const HEX2_W4_HMX_N2X: u16 = 8u16
+pub const HEX2_W2_HMX_SC: u16 = 9u16
+
+pub fn hex2_fmt_tile_rows(fmt: u16) -> u32 {
+    if fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC {
+        64u32
+    } else {
+        HEX2_TILE_ROWS
+    }
+}
+
+pub fn hex2_fmt_is_hmx(fmt: u16) -> bool {
+    fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC
+}
+
+pub fn hex2_hmx_tile_bytes(fmt: u16, k: u64) -> u64 {
+    if fmt == HEX2_W4_HMX_N2X {
+        32u64 * k + 1024u64
+    } else if fmt == HEX2_W2_HMX_SC {
+        16u64 * k + 384u64
+    } else {
+        0u64
+    }
+}
+
+pub fn hex2_fmt_w_align(fmt: u16) -> u64 {
+    if fmt == HEX2_W4_HMX_N2X { 1024u64 } else { 128u64 }
+}
 
 pub const GGML_T_F32: u32 = 0u32
 pub const GGML_T_F16: u32 = 1u32
@@ -66,6 +94,7 @@ pub const HEX2_NORM_ADD_TO_X: u16 = 8u16
 pub const HEX2_MM_ADD_TO_DST: u16 = 256u16 // 1 << 8
 pub const HEX2_MM_BIAS: u16 = 512u16       // 1 << 9
 pub const HEX2_MM_HALF_RES: u16 = 1024u16  // 1 << 10
+pub const HEX2_MM_FWHT128: u16 = 2048u16   // 1 << 11
 pub const HEX2_SWIGLU_SWIGLU: u16 = 0u16
 pub const HEX2_SWIGLU_SILU: u16 = 1u16
 pub const HEX2_SWIGLU_RELU: u16 = 2u16

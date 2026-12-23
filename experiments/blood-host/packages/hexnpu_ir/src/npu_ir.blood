@@ -72,6 +72,9 @@ pub enum IrError {
     DanglingCpuExport { layer: u16 },
     InvalidMoeRouter { pc: u32, n_experts: u32, top_k: u32 },
     InvalidMoeExpertFfn { pc: u32, n_experts: u32, expert_ffn_dim: u32 },
+    InvalidMatMulFmt { pc: u32, fmt: u16 },
+    InvalidTileBytes { pc: u32, fmt: u16, got: u32, expected: u32 },
+    UnalignedWeightOffset { pc: u32, w_off: u64, align: u64 },
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -229,12 +232,41 @@ pub fn verify_npu_ir(
                 }
             }
             NpuOp.MatMul { layer: _, fmt, flags, n, k, arena, w_off, tile_bytes, aux0, aux1: _ } => {
-                if n == 0u32 || n % HEX2_TILE_ROWS != 0u32 {
+                if fmt > HEX2_W2_HMX_SC || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 {
+                    return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
+                }
+                let tile_rows = hex2_fmt_tile_rows(fmt)
+                if n == 0u32 || n % tile_rows != 0u32 {
                     return .Err(IrError.UnalignedTileWidth { pc: pc.to_u32(), width: n })
                 }
-                let sbk: u32 = if fmt == HEX2_W4G32_Q4_K || fmt == HEX2_W6G16_Q6_K { 256u32 } else { 64u32 }
+                let is_hmx = hex2_fmt_is_hmx(fmt)
+                let sbk: u32 = if fmt == HEX2_W4G32_Q4_K || fmt == HEX2_W6G16_Q6_K {
+                    256u32
+                } else if is_hmx {
+                    32u32
+                } else {
+                    64u32
+                }
                 if k == 0u32 || k % sbk != 0u32 || tile_bytes == 0u32 {
                     return .Err(IrError.UnalignedK { pc: pc.to_u32(), k: k })
+                }
+                if (flags & HEX2_MM_FWHT128) != 0u16 {
+                    if !is_hmx {
+                        return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
+                    }
+                    if k % 128u32 != 0u32 {
+                        return .Err(IrError.UnalignedK { pc: pc.to_u32(), k: k })
+                    }
+                }
+                if is_hmx {
+                    let exp_tb = hex2_hmx_tile_bytes(fmt, k.to_u64())
+                    if tile_bytes.to_u64() != exp_tb {
+                        return .Err(IrError.InvalidTileBytes { pc: pc.to_u32(), fmt: fmt, got: tile_bytes, expected: exp_tb.to_u32() })
+                    }
+                    let w_align = hex2_fmt_w_align(fmt)
+                    if (w_off % w_align) != 0u64 {
+                        return .Err(IrError.UnalignedWeightOffset { pc: pc.to_u32(), w_off: w_off, align: w_align })
+                    }
                 }
                 if (flags & HEX2_MM_BIAS) != 0u16 {
                     let b_u = aux0.to_u64()
@@ -246,7 +278,7 @@ pub fn verify_npu_ir(
                 if arena >= n_arenas {
                     return .Err(IrError.ArenaOutOfBounds { pc: pc.to_u32(), arena: arena, n_arenas: n_arenas })
                 }
-                let n_tiles = (n / HEX2_TILE_ROWS).to_u64()
+                let n_tiles = (n / tile_rows).to_u64()
                 let lim = arena_sizes[arena.to_u64()]
                 if w_off > lim {
                     return .Err(IrError.DmaRangeOverflow { pc: pc.to_u32(), arena: arena })

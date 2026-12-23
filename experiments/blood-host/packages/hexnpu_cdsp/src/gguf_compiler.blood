@@ -273,10 +273,11 @@ pub fn open_gguf_vocab_source(gguf_path: str, dim: u64, vocab_size: u64) -> Gguf
 pub struct CompileOptions {
     pub ctx_len: u32,
     pub req_cpu_r: u32,
+    pub cpu_r_explicit: bool,
     pub kv_fmt: hexnpu_ir.KvFmt,
     pub need_exact_vocab: bool,
     pub use_cache: bool,
-    pub mixed_prec: bool,
+    pub policy: hexnpu_ir.HxmfPolicyMode,
 }
 
 pub linear struct CompiledGgufNpu {
@@ -289,6 +290,9 @@ pub linear struct CompiledGgufNpu {
     pub rope_neox: bool,
     pub mixed_tensors: u32,
     pub mixed_saved_bytes: u64,
+    pub hmx_n2x_tensors: u32,
+    pub hmx_sc_tensors: u32,
+    pub hmx_saved_bytes: u64,
 }
 
 @inline @overflow(wrap)
@@ -338,6 +342,8 @@ pub fn tile_fmt_spec(fmt: hexnpu_ir.TileFmt) -> (u16, u64, u64, u64, u64) {
         hexnpu_ir.TileFmt.Q8_0 => (hexnpu_ir.HEX2_W8G32_Q8_0, 64u64, 2176u64, 32u64, 34u64)
         hexnpu_ir.TileFmt.HxmfV2 => (hexnpu_ir.HEX2_W4G32_Q4_0, 64u64, 1152u64, 32u64, 18u64)
         hexnpu_ir.TileFmt.WeightF8 => (hexnpu_ir.HEX2_W8G32_Q8_0, 64u64, 2176u64, 32u64, 34u64)
+        hexnpu_ir.TileFmt.HmxN2x => (hexnpu_ir.HEX2_W4_HMX_N2X, 32u64, 1024u64, 32u64, 18u64)
+        hexnpu_ir.TileFmt.HmxSc => (hexnpu_ir.HEX2_W2_HMX_SC, 32u64, 512u64, 32u64, 18u64)
     }
 }
 
@@ -1033,8 +1039,344 @@ pub fn pack_tile_q6_k_to_q4_0(
     }
 }
 
-pub fn pack_one_tile(
+// --- M5a-2 Deterministic Randomized FWHT-128 + Native Hexagon v81 HMX Packers ---
+
+@inline @overflow(wrap)
+pub fn splitmix64_fwht_mask(word_idx: u64) -> u64 {
+    let z = 0x48584D46524E4431u64 + word_idx * 0x9E3779B97F4A7C15u64
+    let z2 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z3 = (z2 ^ (z2 >> 27u64)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+pub fn fwht128_rand_row(mut row: [f32], k_cols: u64)
+    requires row.len >= k_cols
+{
+    let inv_sqrt128: f32 = 0.08838834764831844265f32
+    let n_blk = k_cols / 128u64
+    let b: u64 = 0u64
+    while b < n_blk {
+        let base = b * 128u64
+        let h: u64 = 0u64
+        while h < 2u64 {
+            let z = splitmix64_fwht_mask(b * 2u64 + h)
+            let h_base = base + h * 64u64
+            let j: u64 = 0u64
+            while j < 64u64 {
+                if ((z >> j) & 1u64) != 0u64 {
+                    row[h_base + j] = 0.0f32 - row[h_base + j]
+                }
+                j += 1u64
+            }
+            h += 1u64
+        }
+        let step: u64 = 1u64
+        while step < 128u64 {
+            let stride = step * 2u64
+            let i: u64 = 0u64
+            while i < 128u64 {
+                let j: u64 = 0u64
+                while j < step {
+                    let a = row[base + i + j]
+                    let c = row[base + i + j + step]
+                    row[base + i + j] = a + c
+                    row[base + i + j + step] = a - c
+                    j += 1u64
+                }
+                i += stride
+            }
+            step = stride
+        }
+        let k: u64 = 0u64
+        while k < 128u64 {
+            row[base + k] = row[base + k] * inv_sqrt128
+            k += 1u64
+        }
+        b += 1u64
+    }
+}
+
+@inline @overflow(wrap)
+priv fn nibble_s4(q: i32) -> u8 {
+    (q & 15i32).to_u8()
+}
+
+@inline @overflow(wrap)
+priv fn write_i32_le(mut out: [u8], off: u64, v: i32) {
+    let u = v.to_u32()
+    out[off] = (u & 0xFFu32).to_u8()
+    out[off + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((u >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((u >> 24u32) & 0xFFu32).to_u8()
+}
+
+// Pack 64 rows x k_cols into `HEX2_W4_HMX_N2X` (`weight.n:2x`, 4-bit, tile_bytes = 32*K + 1024, 1024-B aligned).
+pub fn pack_tile_hmx_n2x(
+    raw: [u8],
+    base_off: u64,
+    row_stride: u64,
+    col_off: u64,
+    k_cols: u64,
+    src_wtype: u32,
+    use_fwht: bool,
+    mut out: [u8],
+) {
+    let w_bytes = 32u64 * k_cols
+    let total_bytes = w_bytes + 1024u64
+    let zi: u64 = 0u64
+    while zi < total_bytes {
+        out[zi] = 0u8
+        zi += 1u64
+    }
+
+    let tmp_row: Vec<f32> = Vec.with_capacity(k_cols)
+    let ki: u64 = 0u64
+    while ki < k_cols { tmp_row.push(0.0f32); ki += 1u64 }
+
+    let scale_off = w_bytes
+    let sum_off = w_bytes + 128u64
+    let n_kt = k_cols / 32u64
+
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let src_off = base_off + r * row_stride + col_off
+        dequant_ggml_row_f32(raw, src_off, src_wtype, k_cols, mut tmp_row)
+        if use_fwht {
+            fwht128_rand_row(mut tmp_row, k_cols)
+        }
+
+        let amax: f32 = 0.0f32
+        let k: u64 = 0u64
+        while k < k_cols {
+            let a = std.f32.abs(tmp_row[k])
+            if a > amax { amax = a }
+            k += 1u64
+        }
+        let d_raw = amax / 7.0f32
+        let d_clamped = if d_raw > 65504.0f32 { 65504.0f32 } else { d_raw }
+        let d_f16_val = d_clamped.to_f16()
+        let d_bits = std.f16.to_bits(d_f16_val)
+        let d_f16 = std.f16.to_f32(d_f16_val)
+        let inv_d: f32 = if d_f16 > 0.0f32 { 1.0f32 / d_f16 } else { 0.0f32 }
+
+        out[scale_off + r * 2u64] = (d_bits & 0xFFu16).to_u8()
+        out[scale_off + r * 2u64 + 1u64] = (d_bits >> 8u16).to_u8()
+
+        let w_sum: i32 = 0i32
+        let is_hi = r >= 32u64
+        let nn = if is_hi { r - 32u64 } else { r }
+        let nn4 = 4u64 * nn
+
+        let kt: u64 = 0u64
+        while kt < n_kt {
+            let tile_base = kt * 1024u64 + nn4
+            let k_base = kt * 32u64
+            let kk: u64 = 0u64
+            while kk < 32u64 {
+                let q_raw = std.f32.round_ties_even(tmp_row[k_base + kk] * inv_d).to_i32()
+                let q = if q_raw < -8i32 { -8i32 } else if q_raw > 7i32 { 7i32 } else { q_raw }
+                w_sum += q
+                let idx = tile_base + 128u64 * (kk >> 2u64) + (kk & 3u64)
+                let nib = nibble_s4(q)
+                if is_hi {
+                    out[idx] = out[idx] | (nib << 4u8)
+                } else {
+                    out[idx] = nib
+                }
+                kk += 1u64
+            }
+            kt += 1u64
+        }
+
+        write_i32_le(mut out, sum_off + r * 4u64, w_sum)
+        r += 1u64
+    }
+}
+
+// Pack 64 rows x k_cols into `HEX2_W2_HMX_SC` (`weight.sc`, 2-bit, tile_bytes = 16*K + 384, 128-B aligned).
+// Code LUT: 0 -> +2, 1 -> +1, 2 -> -2, 3 -> -1, fitted with 2 ALS iterations per row.
+pub fn pack_tile_hmx_sc(
+    raw: [u8],
+    base_off: u64,
+    row_stride: u64,
+    col_off: u64,
+    k_cols: u64,
+    src_wtype: u32,
+    use_fwht: bool,
+    mut out: [u8],
+) {
+    let w_bytes = 16u64 * k_cols
+    let total_bytes = w_bytes + 384u64
+    let zi: u64 = 0u64
+    while zi < total_bytes {
+        out[zi] = 0u8
+        zi += 1u64
+    }
+
+    let tmp_row: Vec<f32> = Vec.with_capacity(k_cols)
+    let ki: u64 = 0u64
+    while ki < k_cols { tmp_row.push(0.0f32); ki += 1u64 }
+
+    let scale_off = w_bytes
+    let sum_off = w_bytes + 128u64
+    let n_kt = k_cols / 32u64
+    let half_stride = 8u64 * k_cols
+
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let src_off = base_off + r * row_stride + col_off
+        dequant_ggml_row_f32(raw, src_off, src_wtype, k_cols, mut tmp_row)
+        if use_fwht {
+            fwht128_rand_row(mut tmp_row, k_cols)
+        }
+
+        let sum_abs: f64 = 0.0
+        let k: u64 = 0u64
+        while k < k_cols {
+            sum_abs += std.f32.abs(tmp_row[k]).to_f64()
+            k += 1u64
+        }
+        let scale: f32 = if k_cols > 0u64 { ((sum_abs / k_cols.to_f64()) / 1.5).to_f32() } else { 0.0f32 }
+
+        // 2 iterations of alternating least squares (ALS) over {-2, -1, +1, +2}
+        let iter: u32 = 0u32
+        while iter < 2u32 {
+            let thresh = 1.5f32 * scale
+            let sum_vq: f64 = 0.0
+            let sum_qq: f64 = 0.0
+            k = 0u64
+            while k < k_cols {
+                let v = tmp_row[k]
+                let qv: f64 = if v >= 0.0f32 {
+                    if v >= thresh { 2.0 } else { 1.0 }
+                } else {
+                    if (0.0f32 - v) >= thresh { -2.0 } else { -1.0 }
+                }
+                sum_vq += v.to_f64() * qv
+                sum_qq += qv * qv
+                k += 1u64
+            }
+            if sum_qq > 0.0 {
+                let next_s = (sum_vq / sum_qq).to_f32()
+                scale = if next_s > 0.0f32 { next_s } else { 0.0f32 }
+            }
+            iter += 1u32
+        }
+
+        let d_clamped = if scale > 65504.0f32 { 65504.0f32 } else if scale < 0.0f32 { 0.0f32 } else { scale }
+        let d_f16_val = d_clamped.to_f16()
+        let d_bits = std.f16.to_bits(d_f16_val)
+        let d_f16 = std.f16.to_f32(d_f16_val)
+        let final_thresh = 1.5f32 * d_f16
+
+        out[scale_off + r * 2u64] = (d_bits & 0xFFu16).to_u8()
+        out[scale_off + r * 2u64 + 1u64] = (d_bits >> 8u16).to_u8()
+
+        let w_sum: i32 = 0i32
+        let half = r / 32u64
+        let nn = r % 32u64
+        let half_base = half * half_stride
+        let nn4 = 4u64 * nn
+
+        let kt: u64 = 0u64
+        while kt < n_kt {
+            let tile_base = half_base + kt * 256u64 + nn4
+            let k_base = kt * 32u64
+            let kk: u64 = 0u64
+            while kk < 32u64 {
+                let v = tmp_row[k_base + kk]
+                let (code, qv): (u8, i32) = if v >= 0.0f32 {
+                    if v >= final_thresh { (0u8, 2i32) } else { (1u8, 1i32) }
+                } else {
+                    if (0.0f32 - v) >= final_thresh { (2u8, -2i32) } else { (3u8, -1i32) }
+                }
+                w_sum += qv
+                let off = 128u64 * (kk >> 4u64) + (kk & 3u64)
+                let sh = (2u64 * ((kk & 15u64) >> 2u64)).to_u8()
+                out[tile_base + off] = out[tile_base + off] | ((code & 3u8) << sh)
+                kk += 1u64
+            }
+            kt += 1u64
+        }
+
+        write_i32_le(mut out, sum_off + r * 4u64, w_sum)
+        r += 1u64
+    }
+}
+
+// Six-mode policy-guided matmul format selector:
+//   * `Standard` (default): native HVX Q4_0/Q4_K/Q6_K unchanged.
+//   * `LegacyMixed` (`--hxmf-mixed`): M4c SafeOracle-verified middle-layer (1 <= l < nl-1)
+//       Q6_K `ffn_down` and `attn_v` -> HEX2_W4G32_Q4_0.
+//   * `HmxA1` (`--hxmf-hmx`): every Q4_0/Q4_K matmul with N % 64 == 0 && K % 128 == 0 ->
+//       HEX2_W4_HMX_N2X (4-bit) + HEX2_MM_FWHT128; Q6_K tensors stay exact Q6_K.
+//   * `HmxA1Mixed` (`--hxmf-hmx --hxmf-mixed`): proven M4c 16/16 bit-exact middle-layer policy in
+//       4-bit HMX N2X! Packs all Q4_0/Q4_K AND middle-layer (1 <= l < nl-1) Q6_K `ffn_down` & `attn_v`
+//       -> HEX2_W4_HMX_N2X (4-bit) + HEX2_MM_FWHT128, protecting L0 and L_{N-1} in Q6_K!
+//   * `HmxScUp` (`--hxmf-hmx --hxmf-sc`): Unsloth Dynamic 2.0/3.0 conservative 2-bit sensitivity map!
+//       Same as `HmxA1Mixed` (middle Q6_K -> 4-bit N2X, L0 & L_{N-1} protected in Q6_K), PLUS packs ONLY
+//       deep-middle (4 <= l < nl-4, or 1 <= l < nl-1 when nl < 16) Q4_0/Q4_K `ffn_up` tensors to
+//       HEX2_W2_HMX_SC (2-bit) + HEX2_MM_FWHT128, keeping `ffn_gate` 100% 4-bit N2X so SiLU(gate) stays sharp!
+//   * `HmxScFull` (`--hxmf-hmx --hxmf-sc-full`): same as `HmxA1Mixed`, PLUS middle-layer (1 <= l < nl-1)
+//       Q4_0/Q4_K `ffn_gate` & `ffn_up` -> HEX2_W2_HMX_SC (2-bit) + HEX2_MM_FWHT128.
+pub fn select_matmul_tile_fmt(
+    layer: u64,
+    n_layers: u64,
+    kind: str,
+    elem_type: u32,
+    tf_orig: hexnpu_ir.TileFmt,
+    n_rows: u64,
+    k_cols: u64,
+    policy: hexnpu_ir.HxmfPolicyMode,
+) -> (hexnpu_ir.TileFmt, bool, u16) {
+    if hexnpu_ir.hxmf_policy_is_hmx(policy) {
+        let hmx_dims_ok = n_rows > 0u64 && n_rows % 64u64 == 0u64 && k_cols > 0u64 && k_cols % 128u64 == 0u64
+        if !hmx_dims_ok {
+            return (tf_orig, false, 0u16)
+        }
+        let is_q4 = elem_type == hexnpu_ir.GGML_T_Q4_0 || elem_type == hexnpu_ir.GGML_T_Q4_K
+        let is_mid = n_layers >= 3u64 && layer >= 1u64 && layer + 1u64 < n_layers
+        let is_deep_mid = if n_layers >= 16u64 {
+            layer >= 4u64 && layer + 4u64 < n_layers
+        } else {
+            is_mid
+        }
+        if is_q4 {
+            match policy {
+                hexnpu_ir.HxmfPolicyMode.HmxScUp => {
+                    if is_deep_mid && kind == "ffn_up" {
+                        return (hexnpu_ir.TileFmt.HmxSc, false, hexnpu_ir.HEX2_MM_FWHT128)
+                    }
+                    return (hexnpu_ir.TileFmt.HmxN2x, false, hexnpu_ir.HEX2_MM_FWHT128)
+                }
+                hexnpu_ir.HxmfPolicyMode.HmxScFull => {
+                    if is_mid && (kind == "ffn_gate" || kind == "ffn_up") {
+                        return (hexnpu_ir.TileFmt.HmxSc, false, hexnpu_ir.HEX2_MM_FWHT128)
+                    }
+                    return (hexnpu_ir.TileFmt.HmxN2x, false, hexnpu_ir.HEX2_MM_FWHT128)
+                }
+                _ => return (hexnpu_ir.TileFmt.HmxN2x, false, hexnpu_ir.HEX2_MM_FWHT128)
+            }
+        }
+        let downpack_mid_q6k_to_n2x = policy == hexnpu_ir.HxmfPolicyMode.HmxA1Mixed ||
+            policy == hexnpu_ir.HxmfPolicyMode.HmxScUp ||
+            policy == hexnpu_ir.HxmfPolicyMode.HmxScFull
+        if downpack_mid_q6k_to_n2x && elem_type == hexnpu_ir.GGML_T_Q6_K && is_mid && (kind == "ffn_down" || kind == "attn_v") {
+            return (hexnpu_ir.TileFmt.HmxN2x, false, hexnpu_ir.HEX2_MM_FWHT128)
+        }
+        return (tf_orig, false, 0u16)
+    }
+    let dp = should_mixed_downpack_q6k(layer, n_layers, kind, elem_type, policy == hexnpu_ir.HxmfPolicyMode.LegacyMixed)
+    if dp {
+        return (hexnpu_ir.TileFmt.Q4_0, true, 0u16)
+    }
+    (tf_orig, false, 0u16)
+}
+
+priv fn pack_one_tile_ex(
     fmt: hexnpu_ir.TileFmt,
+    src_wtype: u32,
+    use_fwht: bool,
     raw: [u8],
     base_off: u64,
     row_stride: u64,
@@ -1055,7 +1397,22 @@ pub fn pack_one_tile(
         hexnpu_ir.TileFmt.Q8_0 => pack_tile_q8_0(raw, base_off, row_stride, col_off, k_cols, mut out)
         hexnpu_ir.TileFmt.HxmfV2 => pack_tile_q4_0(raw, base_off, row_stride, col_off, k_cols, mut out)
         hexnpu_ir.TileFmt.WeightF8 => pack_tile_q8_0(raw, base_off, row_stride, col_off, k_cols, mut out)
+        hexnpu_ir.TileFmt.HmxN2x => pack_tile_hmx_n2x(raw, base_off, row_stride, col_off, k_cols, src_wtype, use_fwht, mut out)
+        hexnpu_ir.TileFmt.HmxSc => pack_tile_hmx_sc(raw, base_off, row_stride, col_off, k_cols, src_wtype, use_fwht, mut out)
     }
+}
+
+pub fn pack_one_tile(
+    fmt: hexnpu_ir.TileFmt,
+    raw: [u8],
+    base_off: u64,
+    row_stride: u64,
+    col_off: u64,
+    k_cols: u64,
+    downpack_q6k: bool,
+    mut out: [u8],
+) {
+    pack_one_tile_ex(fmt, hexnpu_ir.GGML_T_Q4_0, false, raw, base_off, row_stride, col_off, k_cols, downpack_q6k, mut out)
 }
 
 // --- Parallel 18C Host Exact INT8 Vocab Builder (`B8` + `S8` ONLY; `emb` stays zero-copy in `.gguf`!) ---
@@ -1251,6 +1608,8 @@ priv fn build_rope_inv_freq(
 // Plan item describing a tensor slice to pack directly from mmap'd GGUF into a CDSP rpcmem arena!
 priv struct GgufPackJob {
     fmt: hexnpu_ir.TileFmt,
+    src_wtype: u32,
+    use_fwht: bool,
     downpack_q6k: bool,
     file_off: u64,
     file_bytes: u64,
@@ -1465,7 +1824,7 @@ pub fn compile_gguf_to_npu_opts(
     let req_cpu_r = opts.req_cpu_r
     let kv_fmt = opts.kv_fmt
     let kv_bits = hexnpu_ir.kv_fmt_bits(kv_fmt)
-    let mixed_prec = opts.mixed_prec
+    let policy = opts.policy
 
     FastrpcShim.rpcmem_init()
     let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
@@ -1563,13 +1922,13 @@ pub fn compile_gguf_to_npu_opts(
                 fail NpuError.GgufFailed { code: -34i32 }
             }
             let (_, sbk_orig, _, _, _) = tile_fmt_spec(tf_orig)
-            let dp = should_mixed_downpack_q6k(l_est, nl_u, kinds[ni], ti.elem_type, mixed_prec)
-            let tf_eff = if dp { hexnpu_ir.TileFmt.Q4_0 } else { tf_orig }
-            let (_, sbk, sbb, _, _) = tile_fmt_spec(tf_eff)
             let k_e = ti.dims[0]
             let n_e = ti.dims[1]
+            let (tf_eff, _, _) = select_matmul_tile_fmt(l_est, nl_u, kinds[ni], ti.elem_type, tf_orig, n_e, k_e, policy)
+            let (_, sbk, _, _, _) = tile_fmt_spec(tf_eff)
+            let tr_eff = hexnpu_ir.tile_fmt_rows(tf_eff)
             let r_str_e = ggml_tensor_row_bytes(ti.elem_type, k_e)
-            if ti.n_dims != 2u32 || k_e == 0u64 || r_str_e == 0u64 || k_e % sbk_orig != 0u64 || k_e % sbk != 0u64 || k_e % 64u64 != 0u64 || n_e == 0u64 || n_e % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 {
+            if ti.n_dims != 2u32 || k_e == 0u64 || r_str_e == 0u64 || k_e % sbk_orig != 0u64 || k_e % sbk != 0u64 || k_e % 64u64 != 0u64 || n_e == 0u64 || n_e % tr_eff != 0u64 {
                 let _ = close_readmap_checked(move gmap)
                 fail NpuError.GgufFailed { code: -41i32 }
             }
@@ -1577,8 +1936,7 @@ pub fn compile_gguf_to_npu_opts(
                 let _ = close_readmap_checked(move gmap)
                 fail NpuError.GgufFailed { code: -43i32 }
             }
-            let tb = (k_e / sbk) * sbb
-            pure_tiles_est += (n_e / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb
+            pure_tiles_est += hexnpu_ir.tile_fmt_tensor_bytes(tf_eff, n_e, k_e)
             ni += 1u64
         }
         l_est += 1u64
@@ -1598,7 +1956,7 @@ pub fn compile_gguf_to_npu_opts(
         sram_bytes: sram_est, tiles_bytes: pure_tiles_est, vocab_bytes: vocab_bytes_est,
     }
     let caps = profile.caps
-    let fit = hexnpu_ir.preflight_estimate(caps, spec, ctx_len, kv_bits)
+    let fit = hexnpu_ir.preflight_estimate_for_policy(caps, spec, ctx_len, kv_bits, policy, opts.cpu_r_explicit)
     if fit is hexnpu_ir.ModelFit.Unsafe { .. } {
         let _ = close_readmap_checked(move gmap)
         fail NpuError.InvalidHex2 { code: -19i32 }
@@ -1608,8 +1966,10 @@ pub fn compile_gguf_to_npu_opts(
         fail NpuError.InvalidHex2 { code: -20i32 }
     }
 
-    // Choose `cpu_r`: explicit request overrides, else adopt `ModelFit.CoStream { cpu_r }` automatically!
-    let r_cpu: u32 = if req_cpu_r > 0u32 && req_cpu_r < ffn_dim {
+    // Choose `cpu_r`: explicit request (including `costream=0`!) overrides, else adopt `ModelFit.CoStream { cpu_r }` automatically!
+    let r_cpu: u32 = if opts.cpu_r_explicit {
+        if req_cpu_r < ffn_dim { req_cpu_r } else { 0u32 }
+    } else if req_cpu_r > 0u32 && req_cpu_r < ffn_dim {
         req_cpu_r
     } else {
         match fit {
@@ -1619,8 +1979,14 @@ pub fn compile_gguf_to_npu_opts(
     }
     let f_dsp = ffn_dim - r_cpu
     let kv_bytes = hexnpu_ir.estimate_kv_bytes(n_layers, ctx_len, n_kv_heads * head_dim, kv_bits)
-    let pure_va = pure_tiles_est + sram_est + kv_bytes + hexnpu_ir.HEX2_WORK_KV_OFF
-    let pf_full = (r_cpu > 0u32) && (pure_va <= caps.cdsp_va_budget)
+    let is_hmx_pol = hexnpu_ir.hxmf_policy_is_hmx(policy)
+    let pf_split_meta: u64 = if r_cpu > 0u32 && is_hmx_pol {
+        nl_u * ((dim.to_u64() + 63u64) / 64u64) * 1024u64
+    } else {
+        0u64
+    }
+    let pf_align_ok = !is_hmx_pol || (f_dsp % 128u32 == 0u32 && r_cpu % 128u32 == 0u32)
+    let pf_full = pf_align_ok && hexnpu_ir.preflight_pf_full_eligible(caps, pure_tiles_est + pf_split_meta, sram_est, kv_bytes, r_cpu)
 
     // 3. Build `SEG_SRAM` (128-B zero guard at offset 0, norms, biases, QK-norm, RoPE inv_freq)
     let sram: Vec<u8> = Vec.with_capacity(sram_est)
@@ -1701,6 +2067,9 @@ pub fn compile_gguf_to_npu_opts(
     let tile_bytes_tot: u64 = 0u64
     let mixed_tensors: u32 = 0u32
     let mixed_saved_bytes: u64 = 0u64
+    let hmx_n2x_tensors: u32 = 0u32
+    let hmx_sc_tensors: u32 = 0u32
+    let hmx_saved_bytes: u64 = 0u64
 
     let l: u64 = 0u64
     while l < nl_u {
@@ -1719,21 +2088,27 @@ pub fn compile_gguf_to_npu_opts(
         while qi < 3u64 {
             let .Some(ti) = t_map.lookup(qkv_names[qi]) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -35i32 } }
             let .Some(tf_orig) = tile_fmt_from_ggml(ti.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }
-            let dp = should_mixed_downpack_q6k(l, nl_u, qkv_kinds[qi], ti.elem_type, mixed_prec)
-            let tf = if dp { hexnpu_ir.TileFmt.Q4_0 } else { tf_orig }
-            let (_, sbk_orig, sbb_orig, _, _) = tile_fmt_spec(tf_orig)
-            let (hfmt, sbk, sbb, _, _) = tile_fmt_spec(tf)
             let k_u = ti.dims[0]
             let n_u = ti.dims[1]
+            let (tf, dp, extra_fl) = select_matmul_tile_fmt(l, nl_u, qkv_kinds[qi], ti.elem_type, tf_orig, n_u, k_u, policy)
+            let (hfmt, _, _, _, _) = tile_fmt_spec(tf)
             if k_u.to_u32() > max_k { max_k = k_u.to_u32() }
-            let tb = (k_u / sbk) * sbb
-            let nbytes = (n_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb
+            let tb = hexnpu_ir.tile_fmt_tile_bytes(tf, k_u)
+            let tr = hexnpu_ir.tile_fmt_rows(tf)
+            let nbytes = (n_u / tr) * tb
+            let orig_nb = hexnpu_ir.tile_fmt_tensor_bytes(tf_orig, n_u, k_u)
             if dp {
-                let orig_nb = (n_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * ((k_u / sbk_orig) * sbb_orig)
                 mixed_tensors += 1u32
                 if orig_nb > nbytes { mixed_saved_bytes += (orig_nb - nbytes) }
+            } else if tf == hexnpu_ir.TileFmt.HmxN2x {
+                hmx_n2x_tensors += 1u32
+                if orig_nb > nbytes { hmx_saved_bytes += (orig_nb - nbytes) }
+            } else if tf == hexnpu_ir.TileFmt.HmxSc {
+                hmx_sc_tensors += 1u32
+                if orig_nb > nbytes { hmx_saved_bytes += (orig_nb - nbytes) }
             }
-            let off = align_up_u64(fill[cur_arena.to_u64()], 128u64)
+            let w_align = hexnpu_ir.hex2_fmt_w_align(hfmt)
+            let off = align_up_u64(fill[cur_arena.to_u64()], w_align)
             if off + nbytes > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
                 cur_arena += 1u32
                 if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { let _ = close_readmap_checked(move gmap); fail NpuError.InvalidHex2 { code: -10i32 } }
@@ -1742,13 +2117,14 @@ pub fn compile_gguf_to_npu_opts(
             fill[cur_arena.to_u64()] = off + nbytes
             tile_bytes_tot += nbytes
             jobs.push(GgufPackJob {
-                fmt: tf, downpack_q6k: dp, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
+                fmt: tf, src_wtype: ti.elem_type, use_fwht: (extra_fl & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
+                downpack_q6k: dp, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
                 row_stride: ggml_tensor_row_bytes(ti.elem_type, k_u),
                 row0: 0u64, nrows: n_u, col_off: 0u64, k_cols: k_u, tile_bytes: tb,
                 arena: cur_arena, dst_off: off,
             })
             let b_off = qkv_bias[qi]
-            let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (qkv_dsts[qi] << 4u16) | (if b_off != 0u32 { hexnpu_ir.HEX2_MM_BIAS } else { 0u16 })
+            let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (qkv_dsts[qi] << 4u16) | (if b_off != 0u32 { hexnpu_ir.HEX2_MM_BIAS } else { 0u16 }) | extra_fl
             let mm_op = hexnpu_ir.NpuOp.MatMul {
                 layer: l16, fmt: hfmt, flags: mm_fl, n: n_u.to_u32(), k: k_u.to_u32(),
                 arena: cur_arena, w_off: off, tile_bytes: tb.to_u32(), aux0: b_off, aux1: 0u32,
@@ -1766,14 +2142,25 @@ pub fn compile_gguf_to_npu_opts(
         if pf_full { pf_ops.push(op_att) }
 
         let .Some(ti_o) = t_map.lookup("${p}attn_output.weight") else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -35i32 } }
-        let .Some(tf_o) = tile_fmt_from_ggml(ti_o.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }
-        let (hfmt_o, sbk_o, sbb_o, _, _) = tile_fmt_spec(tf_o)
+        let .Some(tf_o_orig) = tile_fmt_from_ggml(ti_o.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }
         let ko_u = ti_o.dims[0]
         let no_u = ti_o.dims[1]
+        let (tf_o, dp_o, extra_fl_o) = select_matmul_tile_fmt(l, nl_u, "attn_output", ti_o.elem_type, tf_o_orig, no_u, ko_u, policy)
+        let (hfmt_o, _, _, _, _) = tile_fmt_spec(tf_o)
         if ko_u.to_u32() > max_k { max_k = ko_u.to_u32() }
-        let tb_o = (ko_u / sbk_o) * sbb_o
-        let nb_o = (no_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb_o
-        let off_o = align_up_u64(fill[cur_arena.to_u64()], 128u64)
+        let tb_o = hexnpu_ir.tile_fmt_tile_bytes(tf_o, ko_u)
+        let tr_o = hexnpu_ir.tile_fmt_rows(tf_o)
+        let nb_o = (no_u / tr_o) * tb_o
+        let orig_nb_o = hexnpu_ir.tile_fmt_tensor_bytes(tf_o_orig, no_u, ko_u)
+        if tf_o == hexnpu_ir.TileFmt.HmxN2x {
+            hmx_n2x_tensors += 1u32
+            if orig_nb_o > nb_o { hmx_saved_bytes += (orig_nb_o - nb_o) }
+        } else if tf_o == hexnpu_ir.TileFmt.HmxSc {
+            hmx_sc_tensors += 1u32
+            if orig_nb_o > nb_o { hmx_saved_bytes += (orig_nb_o - nb_o) }
+        }
+        let w_align_o = hexnpu_ir.hex2_fmt_w_align(hfmt_o)
+        let off_o = align_up_u64(fill[cur_arena.to_u64()], w_align_o)
         if off_o + nb_o > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
             cur_arena += 1u32
             if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { let _ = close_readmap_checked(move gmap); fail NpuError.InvalidHex2 { code: -10i32 } }
@@ -1782,13 +2169,14 @@ pub fn compile_gguf_to_npu_opts(
         fill[cur_arena.to_u64()] = off_o + nb_o
         tile_bytes_tot += nb_o
         jobs.push(GgufPackJob {
-            fmt: tf_o, downpack_q6k: false, file_off: info.data_offset + ti_o.offset, file_bytes: ti_o.byte_len,
+            fmt: tf_o, src_wtype: ti_o.elem_type, use_fwht: (extra_fl_o & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
+            downpack_q6k: dp_o, file_off: info.data_offset + ti_o.offset, file_bytes: ti_o.byte_len,
             row_stride: ggml_tensor_row_bytes(ti_o.elem_type, ko_u),
             row0: 0u64, nrows: no_u, col_off: 0u64, k_cols: ko_u, tile_bytes: tb_o,
             arena: cur_arena, dst_off: off_o,
         })
         let op_ao = hexnpu_ir.NpuOp.MatMul {
-            layer: l16, fmt: hfmt_o, flags: hexnpu_ir.HEX2_SLOT_OUT | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST,
+            layer: l16, fmt: hfmt_o, flags: hexnpu_ir.HEX2_SLOT_OUT | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST | extra_fl_o,
             n: no_u.to_u32(), k: ko_u.to_u32(), arena: cur_arena, w_off: off_o, tile_bytes: tb_o.to_u32(), aux0: 0u32, aux1: 0u32,
         }
         ir_ops.push(op_ao)
@@ -1802,32 +2190,48 @@ pub fn compile_gguf_to_npu_opts(
         }
 
         let gu_names: Vec<str> = ["${p}ffn_gate.weight", "${p}ffn_up.weight"]
+        let gu_kinds: Vec<str> = ["ffn_gate", "ffn_up"]
         let gu_dsts: [u16; 2] = [hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_K]
         let gui: u64 = 0u64
         while gui < 2u64 {
             let .Some(ti) = t_map.lookup(gu_names[gui]) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -35i32 } }
-            let .Some(tf) = tile_fmt_from_ggml(ti.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }
-            let (hfmt, sbk, sbb, _, _) = tile_fmt_spec(tf)
+            let .Some(tf_orig) = tile_fmt_from_ggml(ti.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }
             let k_u = ti.dims[0]
             let n_full = ti.dims[1]
             let n_pack = if pf_full { n_full } else { f_dsp.to_u64() }
-            let tb = (k_u / sbk) * sbb
-            let nb_pack = (n_pack / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb
-            let off = align_up_u64(fill[cur_arena.to_u64()], 128u64)
+            // Ensure both decode N_dsp (`f_dsp`) and full prefill N (`n_full`) align to 64 before HMX selection
+            let n_check_gu: u64 = if f_dsp.to_u64() % 64u64 == 0u64 && n_full % 64u64 == 0u64 { n_pack } else { 0u64 }
+            let (tf, dp_gu, extra_fl_gu) = select_matmul_tile_fmt(l, nl_u, gu_kinds[gui], ti.elem_type, tf_orig, n_check_gu, k_u, policy)
+            let (hfmt, _, _, _, _) = tile_fmt_spec(tf)
+            let tb = hexnpu_ir.tile_fmt_tile_bytes(tf, k_u)
+            let tr = hexnpu_ir.tile_fmt_rows(tf)
+            let nb_pack = (n_pack / tr) * tb
+            let nb_dec = (f_dsp.to_u64() / tr) * tb
+            let orig_nb_dec = hexnpu_ir.tile_fmt_tensor_bytes(tf_orig, f_dsp.to_u64(), k_u)
+            if tf == hexnpu_ir.TileFmt.HmxN2x {
+                hmx_n2x_tensors += 1u32
+                if orig_nb_dec > nb_dec { hmx_saved_bytes += (orig_nb_dec - nb_dec) }
+            } else if tf == hexnpu_ir.TileFmt.HmxSc {
+                hmx_sc_tensors += 1u32
+                if orig_nb_dec > nb_dec { hmx_saved_bytes += (orig_nb_dec - nb_dec) }
+            }
+            let w_align = hexnpu_ir.hex2_fmt_w_align(hfmt)
+            let off = align_up_u64(fill[cur_arena.to_u64()], w_align)
             if off + nb_pack > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
                 cur_arena += 1u32
                 if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { let _ = close_readmap_checked(move gmap); fail NpuError.InvalidHex2 { code: -10i32 } }
                 off = 0u64
             }
             fill[cur_arena.to_u64()] = off + nb_pack
-            tile_bytes_tot += (f_dsp.to_u64() / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb
+            tile_bytes_tot += nb_dec
             jobs.push(GgufPackJob {
-                fmt: tf, downpack_q6k: false, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
+                fmt: tf, src_wtype: ti.elem_type, use_fwht: (extra_fl_gu & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
+                downpack_q6k: dp_gu, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
                 row_stride: ggml_tensor_row_bytes(ti.elem_type, k_u),
                 row0: 0u64, nrows: n_pack, col_off: 0u64, k_cols: k_u, tile_bytes: tb,
                 arena: cur_arena, dst_off: off,
             })
-            let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (gu_dsts[gui] << 4u16)
+            let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (gu_dsts[gui] << 4u16) | extra_fl_gu
             ir_ops.push(hexnpu_ir.NpuOp.MatMul {
                 layer: l16, fmt: hfmt, flags: mm_fl, n: f_dsp, k: k_u.to_u32(),
                 arena: cur_arena, w_off: off, tile_bytes: tb.to_u32(), aux0: 0u32, aux1: 0u32,
@@ -1846,25 +2250,34 @@ pub fn compile_gguf_to_npu_opts(
 
         let .Some(ti_d) = t_map.lookup("${p}ffn_down.weight") else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -35i32 } }
         let .Some(tf_d_orig) = tile_fmt_from_ggml(ti_d.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }
-        let dp_d = should_mixed_downpack_q6k(l, nl_u, "ffn_down", ti_d.elem_type, mixed_prec)
-        let tf_d = if dp_d { hexnpu_ir.TileFmt.Q4_0 } else { tf_d_orig }
-        let (_, sbk_d_orig, sbb_d_orig, bk_d_orig, bb_d_orig) = tile_fmt_spec(tf_d_orig)
-        let (hfmt_d, sbk_d, sbb_d, _, _) = tile_fmt_spec(tf_d)
         let kd_full = ti_d.dims[0]
         let nd_u = ti_d.dims[1]
+        let k_suf_check = kd_full - f_dsp.to_u64()
+        let k_check_dn: u64 = if f_dsp.to_u64() % 128u64 == 0u64 && (!pf_full || k_suf_check % 128u64 == 0u64) { f_dsp.to_u64() } else { 0u64 }
+        let (tf_d, dp_d, extra_fl_d) = select_matmul_tile_fmt(l, nl_u, "ffn_down", ti_d.elem_type, tf_d_orig, nd_u, k_check_dn, policy)
+        let (_, sbk_d_orig, _, bk_d_orig, bb_d_orig) = tile_fmt_spec(tf_d_orig)
+        let (hfmt_d, sbk_d, _, _, _) = tile_fmt_spec(tf_d)
         if kd_full.to_u32() > max_k { max_k = kd_full.to_u32() }
         if f_dsp.to_u64() % sbk_d_orig != 0u64 || f_dsp.to_u64() % sbk_d != 0u64 {
             let _ = close_readmap_checked(move gmap)
             fail NpuError.InvalidHex2 { code: -9i32 }
         }
-        let tb_d = (f_dsp.to_u64() / sbk_d) * sbb_d
-        let nb_d = (nd_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb_d
+        let tb_d = hexnpu_ir.tile_fmt_tile_bytes(tf_d, f_dsp.to_u64())
+        let tr_d = hexnpu_ir.tile_fmt_rows(tf_d)
+        let nb_d = (nd_u / tr_d) * tb_d
+        let orig_nb_d = hexnpu_ir.tile_fmt_tensor_bytes(tf_d_orig, nd_u, f_dsp.to_u64())
         if dp_d {
-            let orig_nb_d = (nd_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * ((f_dsp.to_u64() / sbk_d_orig) * sbb_d_orig)
             mixed_tensors += 1u32
             if orig_nb_d > nb_d { mixed_saved_bytes += (orig_nb_d - nb_d) }
+        } else if tf_d == hexnpu_ir.TileFmt.HmxN2x {
+            hmx_n2x_tensors += 1u32
+            if orig_nb_d > nb_d { hmx_saved_bytes += (orig_nb_d - nb_d) }
+        } else if tf_d == hexnpu_ir.TileFmt.HmxSc {
+            hmx_sc_tensors += 1u32
+            if orig_nb_d > nb_d { hmx_saved_bytes += (orig_nb_d - nb_d) }
         }
-        let off_d = align_up_u64(fill[cur_arena.to_u64()], 128u64)
+        let w_align_d = hexnpu_ir.hex2_fmt_w_align(hfmt_d)
+        let off_d = align_up_u64(fill[cur_arena.to_u64()], w_align_d)
         if off_d + nb_d > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
             cur_arena += 1u32
             if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { let _ = close_readmap_checked(move gmap); fail NpuError.InvalidHex2 { code: -10i32 } }
@@ -1873,12 +2286,13 @@ pub fn compile_gguf_to_npu_opts(
         fill[cur_arena.to_u64()] = off_d + nb_d
         tile_bytes_tot += nb_d
         jobs.push(GgufPackJob {
-            fmt: tf_d, downpack_q6k: dp_d, file_off: info.data_offset + ti_d.offset, file_bytes: ti_d.byte_len,
+            fmt: tf_d, src_wtype: ti_d.elem_type, use_fwht: (extra_fl_d & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
+            downpack_q6k: dp_d, file_off: info.data_offset + ti_d.offset, file_bytes: ti_d.byte_len,
             row_stride: ggml_tensor_row_bytes(ti_d.elem_type, kd_full),
             row0: 0u64, nrows: nd_u, col_off: 0u64, k_cols: f_dsp.to_u64(), tile_bytes: tb_d,
             arena: cur_arena, dst_off: off_d,
         })
-        let dn_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST
+        let dn_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST | extra_fl_d
         let op_dn = hexnpu_ir.NpuOp.MatMul {
             layer: l16, fmt: hfmt_d, flags: dn_fl, n: nd_u.to_u32(), k: f_dsp,
             arena: cur_arena, w_off: off_d, tile_bytes: tb_d.to_u32(), aux0: 0u32, aux1: 0u32,
@@ -1887,9 +2301,9 @@ pub fn compile_gguf_to_npu_opts(
         if pf_full {
             pf_ops.push(op_dn)
             let k_suf = kd_full - f_dsp.to_u64()
-            let tb_s = (k_suf / sbk_d) * sbb_d
-            let nb_s = (nd_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb_s
-            let off_s = align_up_u64(fill[cur_arena.to_u64()], 128u64)
+            let tb_s = hexnpu_ir.tile_fmt_tile_bytes(tf_d, k_suf)
+            let nb_s = (nd_u / tr_d) * tb_s
+            let off_s = align_up_u64(fill[cur_arena.to_u64()], w_align_d)
             if off_s + nb_s > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
                 cur_arena += 1u32
                 if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { let _ = close_readmap_checked(move gmap); fail NpuError.InvalidHex2 { code: -11i32 } }
@@ -1897,7 +2311,8 @@ pub fn compile_gguf_to_npu_opts(
             }
             fill[cur_arena.to_u64()] = off_s + nb_s
             jobs.push(GgufPackJob {
-                fmt: tf_d, downpack_q6k: dp_d, file_off: info.data_offset + ti_d.offset, file_bytes: 0u64,
+                fmt: tf_d, src_wtype: ti_d.elem_type, use_fwht: (extra_fl_d & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
+                downpack_q6k: dp_d, file_off: info.data_offset + ti_d.offset, file_bytes: 0u64,
                 row_stride: ggml_tensor_row_bytes(ti_d.elem_type, kd_full),
                 row0: 0u64, nrows: nd_u, col_off: (f_dsp.to_u64() / bk_d_orig) * bb_d_orig, k_cols: k_suf, tile_bytes: tb_s,
                 arena: cur_arena, dst_off: off_s,
@@ -2040,11 +2455,12 @@ pub fn compile_gguf_to_npu_opts(
     FastrpcShim.rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
     FastrpcShim.rpcmem_write(a0_addr, sram_off, sram, sram.len())
 
-    // 9. Parallel 18C HVX Tile Packing Directly into CDSP Rpcmem Arenas + `MADV_DONTNEED`!
+    // 9. Parallel 18C HVX / HMX Tile Packing Directly into CDSP Rpcmem Arenas + `MADV_DONTNEED`!
     let tile_scratch: Vec<u8> = Vec.new()
     let ji: u64 = 0u64
     while ji < jobs.len() {
-        let n_tiles = jobs[ji].nrows / hexnpu_ir.HEX2_TILE_ROWS.to_u64()
+        let tr = hexnpu_ir.tile_fmt_rows(jobs[ji].fmt)
+        let n_tiles = jobs[ji].nrows / tr
         let need_bytes = n_tiles * jobs[ji].tile_bytes
         if need_bytes > tile_scratch.len() {
             tile_scratch.reserve(need_bytes - tile_scratch.len())
@@ -2054,6 +2470,8 @@ pub fn compile_gguf_to_npu_opts(
         let dst_slice = tile_scratch.items.slice_mut(0u64, need_bytes)
         let tb = jobs[ji].tile_bytes
         let fmt = jobs[ji].fmt
+        let src_wt = jobs[ji].src_wtype
+        let use_fwht = jobs[ji].use_fwht
         let dp_j = jobs[ji].downpack_q6k
         let f_off = jobs[ji].file_off
         let r_str = jobs[ji].row_stride
@@ -2061,8 +2479,8 @@ pub fn compile_gguf_to_npu_opts(
         let c_off = jobs[ji].col_off
         let k_c = jobs[ji].k_cols
         std.tasks.par_for_chunks_mut(mut dst_slice, tb) { t_idx, mut t_buf =>
-            let base = f_off + (r0 + t_idx * 32u64) * r_str
-            pack_one_tile(fmt, gbytes, base, r_str, c_off, k_c, dp_j, mut t_buf)
+            let base = f_off + (r0 + t_idx * tr) * r_str
+            pack_one_tile_ex(fmt, src_wt, use_fwht, gbytes, base, r_str, c_off, k_c, dp_j, mut t_buf)
         }
 
         let dst_addr = av[jobs[ji].arena.to_u64()].addr
@@ -2103,5 +2521,8 @@ pub fn compile_gguf_to_npu_opts(
         rope_neox: neox,
         mixed_tensors: mixed_tensors,
         mixed_saved_bytes: mixed_saved_bytes,
+        hmx_n2x_tensors: hmx_n2x_tensors,
+        hmx_sc_tensors: hmx_sc_tensors,
+        hmx_saved_bytes: hmx_saved_bytes,
     }
 }

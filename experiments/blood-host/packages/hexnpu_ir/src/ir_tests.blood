@@ -215,3 +215,168 @@ test "verify: M4.0 typed domain errors (GgufError, SchemaError, SessionError, Pr
     assert prefill_error_http_status(PrefillError.EmptyPrompt) == 400u16
     assert prefill_error_http_status(PrefillError.PartialFailure { completed: 2u32, total: 5u32 }) == 503u16
 }
+
+test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 preflight fit" {
+    assert hex2_fmt_tile_rows(HEX2_W4G32_Q4_0) == 32u32
+    assert hex2_fmt_tile_rows(HEX2_W4_HMX_N2X) == 64u32
+    assert hex2_fmt_tile_rows(HEX2_W2_HMX_SC) == 64u32
+    assert hex2_hmx_tile_bytes(HEX2_W4_HMX_N2X, 256u64) == 32u64 * 256u64 + 1024u64
+    assert hex2_hmx_tile_bytes(HEX2_W2_HMX_SC, 256u64) == 16u64 * 256u64 + 384u64
+
+    let caps = snapdragon_x2_elite_caps()
+    let arenas: Vec<u64> = [4194304u64]
+    let sram: u64 = 65536u64
+
+    // 1. Valid HMX N2X (1024-B aligned) + HMX SC (128-B aligned) with HEX2_MM_FWHT128
+    let ops_ok: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4_HMX_N2X, flags: HEX2_MM_FWHT128,
+            n: 128u32, k: 256u32, arena: 0u32, w_off: 4096u64,
+            tile_bytes: (32u32 * 256u32 + 1024u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.MatMul {
+            layer: 1u16, fmt: HEX2_W2_HMX_SC, flags: HEX2_MM_FWHT128,
+            n: 128u32, k: 256u32, arena: 0u32, w_off: 32896u64, // 128-B aligned, not 1024-B aligned -> valid for SC!
+            tile_bytes: (16u32 * 256u32 + 384u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 1u16 },
+    ]
+    assert verify_npu_ir(ops_ok, caps, arenas, sram, 256u32, 512u32).is_ok()
+
+    // 2. Rejects misaligned w_off for N2X (must be 1024-B aligned) and SC (must be 128-B aligned)
+    let ops_bad_n2x_align: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4_HMX_N2X, flags: HEX2_MM_FWHT128,
+            n: 64u32, k: 256u32, arena: 0u32, w_off: 128u64,
+            tile_bytes: (32u32 * 256u32 + 1024u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bad_n2x_align, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.UnalignedWeightOffset { .. })
+
+    let ops_bad_sc_align: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W2_HMX_SC, flags: HEX2_MM_FWHT128,
+            n: 64u32, k: 256u32, arena: 0u32, w_off: 64u64,
+            tile_bytes: (16u32 * 256u32 + 384u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bad_sc_align, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.UnalignedWeightOffset { .. })
+
+    // 3. Rejects k % 128 != 0 when HEX2_MM_FWHT128 is set
+    let ops_bad_fwht_k: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4_HMX_N2X, flags: HEX2_MM_FWHT128,
+            n: 64u32, k: 96u32, arena: 0u32, w_off: 1024u64,
+            tile_bytes: (32u32 * 96u32 + 1024u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bad_fwht_k, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.UnalignedK { .. })
+
+    // 4. Rejects n % 64 != 0, wrong tile_bytes, and fmt > HEX2_W2_HMX_SC
+    let ops_bad_n: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W2_HMX_SC, flags: HEX2_MM_FWHT128,
+            n: 96u32, k: 128u32, arena: 0u32, w_off: 128u64,
+            tile_bytes: (16u32 * 128u32 + 384u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bad_n, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.UnalignedTileWidth { .. })
+
+    let ops_bad_tb: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4_HMX_N2X, flags: HEX2_MM_FWHT128,
+            n: 64u32, k: 128u32, arena: 0u32, w_off: 1024u64,
+            tile_bytes: (32u32 * 128u32 + 512u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bad_tb, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.InvalidTileBytes { .. })
+
+    let ops_bad_fmt: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: 10u16, flags: 0u16,
+            n: 64u32, k: 128u32, arena: 0u32, w_off: 1024u64,
+            tile_bytes: 1024u32, aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bad_fmt, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.InvalidMatMulFmt { .. })
+
+    // 5. Preflight proof: Qwen3-8B Q4_K_M (36L, D=4096, FFN=12288, Q=4096, KV=1024, 18 Q6_K ffn_down)
+    //    Verify all 6 policy modes (Standard > LegacyMixed > HmxA1 > HmxA1Mixed > HmxScUp > HmxScFull),
+    //    exact Qwen3-8B byte sizes, pf_full = true (with <= 16 arena limit), and smart Auto-CoStream R=2560!
+    let sram_8b: u64 = 2424832u64
+    let kv_8b_q8 = estimate_kv_bytes(36u32, 1024u32, 1024u32, 8u32)
+    let tiles_base = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.Standard)
+    let tiles_leg = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.LegacyMixed)
+    let tiles_a1 = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.HmxA1)
+    let tiles_a1m = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.HmxA1Mixed)
+    let tiles_sc_up = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.HmxScUp)
+    let tiles_sc_full = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.HmxScFull)
+
+    assert tiles_base > caps.cdsp_va_budget
+    assert tiles_base > tiles_leg && tiles_leg > tiles_a1 && tiles_a1 > tiles_a1m && tiles_a1m > tiles_sc_up && tiles_sc_up > tiles_sc_full
+    assert tiles_a1 == 3840344064u64
+    assert tiles_a1m == 3514466304u64
+    assert tiles_sc_up == 3158704128u64
+    assert tiles_sc_full == 2650472448u64
+
+    assert tiles_a1 + sram_8b + kv_8b_q8 + HEX2_WORK_KV_OFF <= caps.cdsp_va_budget
+    assert tiles_a1m + sram_8b + kv_8b_q8 + HEX2_WORK_KV_OFF <= caps.cdsp_va_budget
+    assert tiles_sc_up + sram_8b + kv_8b_q8 + HEX2_WORK_KV_OFF <= caps.cdsp_va_budget
+    assert tiles_sc_full + sram_8b + kv_8b_q8 + HEX2_WORK_KV_OFF <= caps.cdsp_va_budget
+
+    assert !preflight_pf_full_eligible(caps, tiles_base, sram_8b, kv_8b_q8, 2560u32)
+    assert preflight_pf_full_eligible(caps, tiles_a1, sram_8b, kv_8b_q8, 2560u32)
+    assert preflight_pf_full_eligible(caps, tiles_a1m, sram_8b, kv_8b_q8, 2560u32)
+    assert preflight_pf_full_eligible(caps, tiles_sc_up, sram_8b, kv_8b_q8, 2560u32)
+    assert preflight_pf_full_eligible(caps, tiles_sc_full, sram_8b, kv_8b_q8, 2560u32)
+    // Enforce <= 16 arenas even with a hypothetical larger VA window
+    let big_va_caps = HwCaps { cdsp_va_budget: 8000000000u64, ..caps }
+    assert !preflight_pf_full_eligible(big_va_caps, 17u64 * caps.arena_max_bytes, sram_8b, kv_8b_q8, 2560u32)
+
+    let spec_a1 = ModelSpec {
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
+        n_kv_heads: 8u32, head_dim: 128u32, vocab_size: 151936u32,
+        sram_bytes: sram_8b, tiles_bytes: tiles_a1, vocab_bytes: 156000000u64,
+    }
+    let spec_a1m = ModelSpec { tiles_bytes: tiles_a1m, ..spec_a1 }
+    let spec_sc_up = ModelSpec { tiles_bytes: tiles_sc_up, ..spec_a1 }
+    let spec_sc_full = ModelSpec { tiles_bytes: tiles_sc_full, ..spec_a1 }
+
+    // Pure `preflight_estimate` remains unchanged (PureNpu since <= 3.71 GiB)
+    assert preflight_estimate(caps, spec_a1, 1024u32, 8u32) is ModelFit.PureNpu { .. }
+    assert preflight_estimate(caps, spec_a1m, 1024u32, 8u32) is ModelFit.PureNpu { .. }
+    assert preflight_estimate(caps, spec_sc_up, 1024u32, 8u32) is ModelFit.PureNpu { .. }
+
+    // Policy-aware Auto-CoStream: large HMX models (>= 2 GiB, !cpu_r_explicit) auto-choose CoStream R=2560!
+    match preflight_estimate_for_policy(caps, spec_a1, 1024u32, 8u32, HxmfPolicyMode.HmxA1, false) {
+        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
+        _ => assert false
+    }
+    match preflight_estimate_for_policy(caps, spec_a1m, 1024u32, 8u32, HxmfPolicyMode.HmxA1Mixed, false) {
+        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
+        _ => assert false
+    }
+    match preflight_estimate_for_policy(caps, spec_sc_up, 1024u32, 8u32, HxmfPolicyMode.HmxScUp, false) {
+        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
+        _ => assert false
+    }
+    match preflight_estimate_for_policy(caps, spec_sc_full, 1024u32, 8u32, HxmfPolicyMode.HmxScFull, false) {
+        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
+        _ => assert false
+    }
+    // Explicit `costream=0` (`cpu_r_explicit = true`) forces PureNpu!
+    assert preflight_estimate_for_policy(caps, spec_a1m, 1024u32, 8u32, HxmfPolicyMode.HmxA1Mixed, true) is ModelFit.PureNpu { .. }
+    // Small HMX model (Llama-1B < 2 GiB) stays PureNpu even when `!cpu_r_explicit`!
+    let spec_1b = ModelSpec {
+        n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32,
+        n_kv_heads: 8u32, head_dim: 64u32, vocab_size: 128256u32,
+        sram_bytes: 512000u64, tiles_bytes: 540000000u64, vocab_bytes: 120000000u64,
+    }
+    assert preflight_estimate_for_policy(caps, spec_1b, 1024u32, 8u32, HxmfPolicyMode.HmxA1, false) is ModelFit.PureNpu { .. }
+}

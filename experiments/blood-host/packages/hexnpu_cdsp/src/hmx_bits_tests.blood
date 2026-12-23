@@ -1,0 +1,435 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Pure-VM Verification Proofs for M5a-2 Native HMX (`weight.n:2x` & `weight.sc`)
+// + Deterministic Randomized FWHT-128 + Unsloth Dynamic 2.0/3.0 Policy!
+//   - Zero hardware / CDSP calls: runs 100% under `BLOOD_TEST_VM=1 blood test`.
+// ============================================================================
+
+@overflow(wrap)
+priv fn test_lcg_f32(mut state: u64) -> f32 {
+    // Triangular zero-mean distribution in [-1, 1] using 2 LCG draws (fast in pure Blood VM)
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    let u0 = ((state >> 33u64) & 0x7FFFFFFFu64).to_f64() / 2147483648.0
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    let u1 = ((state >> 33u64) & 0x7FFFFFFFu64).to_f64() / 2147483648.0
+    (u0 - u1).to_f32()
+}
+
+@overflow(wrap)
+priv fn read_i32_le_test(buf: [u8], off: u64) -> i32 {
+    let u = buf[off].to_u32() |
+        (buf[off + 1u64].to_u32() << 8u32) |
+        (buf[off + 2u64].to_u32() << 16u32) |
+        (buf[off + 3u64].to_u32() << 24u32)
+    u.to_i32()
+}
+
+priv fn read_f16_le_test(buf: [u8], off: u64) -> f32 {
+    let bits = buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+    std.f16.to_f32(std.f16.from_bits(bits))
+}
+
+priv fn push_f32_le_test(mut dst: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    dst.push((bits & 0xFFu32).to_u8())
+    dst.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn cosine_sim_f64(a: [f64], b: [f64]) -> f64 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let i: u64 = 0u64
+    while i < a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+        i += 1u64
+    }
+    if na <= 0.0 || nb <= 0.0 { return 0.0 }
+    dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+}
+
+// Reference software unpacker for `HEX2_W4_HMX_N2X` (64 rows x k_cols)
+priv fn unpack_hmx_n2x_tile(tile: [u8], k_cols: u64) -> (Vec<f32>, Vec<i32>, Vec<i32>) {
+    let w_out: Vec<f32> = Vec.with_capacity(64u64 * k_cols)
+    let zi: u64 = 0u64
+    while zi < 64u64 * k_cols { w_out.push(0.0f32); zi += 1u64 }
+
+    let calc_sums: Vec<i32> = Vec.with_capacity(64u64)
+    let stored_sums: Vec<i32> = Vec.with_capacity(64u64)
+    let w_bytes = 32u64 * k_cols
+    let n_kt = k_cols / 32u64
+
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let d = read_f16_le_test(tile, w_bytes + r * 2u64)
+        let s_stored = read_i32_le_test(tile, w_bytes + 128u64 + r * 4u64)
+        stored_sums.push(s_stored)
+
+        let is_hi = r >= 32u64
+        let nn = if is_hi { r - 32u64 } else { r }
+        let sum_r: i32 = 0i32
+        let kt: u64 = 0u64
+        while kt < n_kt {
+            let kk: u64 = 0u64
+            while kk < 32u64 {
+                let idx = kt * 1024u64 + 128u64 * (kk >> 2u64) + 4u64 * nn + (kk & 3u64)
+                let byte = tile[idx]
+                let nib = if is_hi { (byte >> 4u8) & 15u8 } else { byte & 15u8 }
+                let q: i32 = if nib >= 8u8 { nib.to_i32() - 16i32 } else { nib.to_i32() }
+                sum_r += q
+                w_out[r * k_cols + kt * 32u64 + kk] = d * q.to_f32()
+                kk += 1u64
+            }
+            kt += 1u64
+        }
+        calc_sums.push(sum_r)
+        r += 1u64
+    }
+    (w_out, calc_sums, stored_sums)
+}
+
+// Reference software unpacker for `HEX2_W2_HMX_SC` (64 rows x k_cols)
+priv fn unpack_hmx_sc_tile(tile: [u8], k_cols: u64) -> (Vec<f32>, Vec<i32>, Vec<i32>) {
+    let w_out: Vec<f32> = Vec.with_capacity(64u64 * k_cols)
+    let zi: u64 = 0u64
+    while zi < 64u64 * k_cols { w_out.push(0.0f32); zi += 1u64 }
+
+    let calc_sums: Vec<i32> = Vec.with_capacity(64u64)
+    let stored_sums: Vec<i32> = Vec.with_capacity(64u64)
+    let w_bytes = 16u64 * k_cols
+    let n_kt = k_cols / 32u64
+    let lut: [i32; 4] = [2i32, 1i32, -2i32, -1i32]
+
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let d = read_f16_le_test(tile, w_bytes + r * 2u64)
+        let s_stored = read_i32_le_test(tile, w_bytes + 128u64 + r * 4u64)
+        stored_sums.push(s_stored)
+
+        let half = r / 32u64
+        let nn = r % 32u64
+        let sum_r: i32 = 0i32
+        let kt: u64 = 0u64
+        while kt < n_kt {
+            let base = half * 8u64 * k_cols + kt * 256u64
+            let kk: u64 = 0u64
+            while kk < 32u64 {
+                let off = 128u64 * (kk >> 4u64) + 4u64 * nn + (kk & 3u64)
+                let sh = (2u64 * ((kk & 15u64) >> 2u64)).to_u8()
+                let code = ((tile[base + off] >> sh) & 3u8).to_u64()
+                let q = lut[code]
+                sum_r += q
+                w_out[r * k_cols + kt * 32u64 + kk] = d * q.to_f32()
+                kk += 1u64
+            }
+            kt += 1u64
+        }
+        calc_sums.push(sum_r)
+        r += 1u64
+    }
+    (w_out, calc_sums, stored_sums)
+}
+
+test "verify: M5a-2 SplitMix64 + FWHT-128 exact orthogonality (dot parity < 1e-4)" {
+    // Verify SplitMix64 determinism & distinctness across blocks
+    let m0 = splitmix64_fwht_mask(0u64)
+    let m1 = splitmix64_fwht_mask(1u64)
+    let m2 = splitmix64_fwht_mask(2u64)
+    assert m0 == splitmix64_fwht_mask(0u64)
+    assert m0 != m1 && m1 != m2 && m0 != 0u64
+
+    // Test exact orthogonality on K = 256 (2 FWHT-128 blocks) with large outlier spikes!
+    let k: u64 = 256u64
+    let rng: u64 = 0x123456789ABCDEF1u64
+    let x: Vec<f32> = Vec.with_capacity(k)
+    let w: Vec<f32> = Vec.with_capacity(k)
+    let i: u64 = 0u64
+    while i < k {
+        let xv = test_lcg_f32(mut rng)
+        let wv = test_lcg_f32(mut rng)
+        x.push(if i == 17u64 { 25.0f32 } else { xv })
+        w.push(if i == 17u64 { -12.0f32 } else { wv })
+        i += 1u64
+    }
+
+    let dot_orig: f64 = 0.0
+    let norm_x_orig: f64 = 0.0
+    i = 0u64
+    while i < k {
+        dot_orig += x[i].to_f64() * w[i].to_f64()
+        norm_x_orig += x[i].to_f64() * x[i].to_f64()
+        i += 1u64
+    }
+
+    let x_rot = x.clone()
+    let w_rot = w.clone()
+    fwht128_rand_row(mut x_rot, k)
+    fwht128_rand_row(mut w_rot, k)
+
+    let dot_rot: f64 = 0.0
+    let norm_x_rot: f64 = 0.0
+    let max_x_rot: f32 = 0.0f32
+    i = 0u64
+    while i < k {
+        dot_rot += x_rot[i].to_f64() * w_rot[i].to_f64()
+        norm_x_rot += x_rot[i].to_f64() * x_rot[i].to_f64()
+        let a = std.f32.abs(x_rot[i])
+        if a > max_x_rot { max_x_rot = a }
+        i += 1u64
+    }
+
+    let diff = std.f64.abs(dot_rot - dot_orig)
+    let norm_diff = std.f64.abs(norm_x_rot - norm_x_orig)
+    assert diff < 1.0e-4
+    assert norm_diff < 1.0e-3
+    // Verify FWHT-128 spreads the 25.0 outlier dramatically across the 128-block!
+    assert max_x_rot < 5.0f32
+}
+
+test "verify: M5a-2 pack_tile_hmx_n2x layout, exact w_sum, zero pad & FWHT dot parity (cos > 0.99)" {
+    let k: u64 = 128u64
+    let tile_bytes = hexnpu_ir.tile_fmt_tile_bytes(hexnpu_ir.TileFmt.HmxN2x, k)
+    assert tile_bytes == 32u64 * k + 1024u64
+
+    let rng: u64 = 0xCAFEBABE11223344u64
+    let raw_f32: Vec<u8> = Vec.with_capacity(64u64 * k * 4u64)
+    let orig_w: Vec<f32> = Vec.with_capacity(64u64 * k)
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let j: u64 = 0u64
+        while j < k {
+            let v = test_lcg_f32(mut rng) * (0.25f32 + (r % 7u64).to_f32() * 0.15f32)
+            orig_w.push(v)
+            push_f32_le_test(mut raw_f32, v)
+            j += 1u64
+        }
+        r += 1u64
+    }
+
+    let tile: Vec<u8> = Vec.with_capacity(tile_bytes)
+    let zi: u64 = 0u64
+    while zi < tile_bytes { tile.push(0xAAu8); zi += 1u64 }
+
+    pack_tile_hmx_n2x(raw_f32.view_of(), 0u64, k * 4u64, 0u64, k, hexnpu_ir.GGML_T_F32, true, mut tile)
+
+    // Verify zero-fill padding in [32*K + 384 .. 32*K + 1023]
+    let pi: u64 = 32u64 * k + 384u64
+    while pi < tile_bytes {
+        assert tile[pi] == 0u8
+        pi += 1u64
+    }
+
+    let (w_hat, calc_sums, stored_sums) = unpack_hmx_n2x_tile(tile.view_of(), k)
+    r = 0u64
+    while r < 64u64 {
+        assert calc_sums[r] == stored_sums[r]
+        r += 1u64
+    }
+
+    // Activation vector x (plus FWHT-128 rotated x_rot as DSP computes online!)
+    let x: Vec<f32> = Vec.with_capacity(k)
+    let j: u64 = 0u64
+    while j < k { x.push(test_lcg_f32(mut rng)); j += 1u64 }
+    let x_rot = x.clone()
+    fwht128_rand_row(mut x_rot, k)
+
+    let y_ref: Vec<f64> = Vec.with_capacity(64u64)
+    let y_hat: Vec<f64> = Vec.with_capacity(64u64)
+    r = 0u64
+    while r < 64u64 {
+        let dr: f64 = 0.0
+        let dh: f64 = 0.0
+        j = 0u64
+        while j < k {
+            dr += orig_w[r * k + j].to_f64() * x[j].to_f64()
+            dh += w_hat[r * k + j].to_f64() * x_rot[j].to_f64()
+            j += 1u64
+        }
+        y_ref.push(dr)
+        y_hat.push(dh)
+        r += 1u64
+    }
+
+    let cos = cosine_sim_f64(y_ref.view_of(), y_hat.view_of())
+    assert cos > 0.99
+}
+
+test "verify: M5a-2 pack_tile_hmx_sc layout, exact w_sum, ALS fit & FWHT dot parity (cos > 0.95)" {
+    let k: u64 = 128u64
+    let tile_bytes = hexnpu_ir.tile_fmt_tile_bytes(hexnpu_ir.TileFmt.HmxSc, k)
+    assert tile_bytes == 16u64 * k + 384u64
+
+    // 1. Exact codebook bit-layout proof (use_fwht = false):
+    //    Any wrong byte offset, half split, or 2-bit shift drops cos well below 1.0!
+    let lut: [f32; 4] = [2.0f32, 1.0f32, -2.0f32, -1.0f32]
+    let exact_raw: Vec<u8> = Vec.with_capacity(64u64 * k * 4u64)
+    let exact_w: Vec<f32> = Vec.with_capacity(64u64 * k)
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let s = (0.25f32 + (r % 8u64).to_f32() * 0.125f32)
+        let j: u64 = 0u64
+        while j < k {
+            let c = ((r * 7u64 + j * 3u64 + (j >> 4u64)) & 3u64)
+            let v = s * lut[c]
+            exact_w.push(v)
+            push_f32_le_test(mut exact_raw, v)
+            j += 1u64
+        }
+        r += 1u64
+    }
+    let exact_tile: Vec<u8> = Vec.with_capacity(tile_bytes)
+    let zi: u64 = 0u64
+    while zi < tile_bytes { exact_tile.push(0x55u8); zi += 1u64 }
+    pack_tile_hmx_sc(exact_raw.view_of(), 0u64, k * 4u64, 0u64, k, hexnpu_ir.GGML_T_F32, false, mut exact_tile)
+    let (ew_hat, e_calc, e_stored) = unpack_hmx_sc_tile(exact_tile.view_of(), k)
+    r = 0u64
+    while r < 64u64 {
+        assert e_calc[r] == e_stored[r]
+        let j: u64 = 0u64
+        while j < k {
+            assert std.f32.abs(ew_hat[r * k + j] - exact_w[r * k + j]) < 1.0e-2f32
+            j += 1u64
+        }
+        r += 1u64
+    }
+
+    // 2. FWHT-128 + ALS dot parity proof (use_fwht = true) on structured + random weights
+    let rng: u64 = 0x55667788AABBCCDDu64
+    let raw_f32: Vec<u8> = Vec.with_capacity(64u64 * k * 4u64)
+    let orig_w: Vec<f32> = Vec.with_capacity(64u64 * k)
+    r = 0u64
+    while r < 64u64 {
+        let row_scale = 0.3f32 + (r % 5u64).to_f32() * 0.2f32
+        let bias = if (r & 1u64) == 0u64 { 0.35f32 } else { -0.35f32 }
+        let j: u64 = 0u64
+        while j < k {
+            let v = (test_lcg_f32(mut rng) + bias) * row_scale
+            orig_w.push(v)
+            push_f32_le_test(mut raw_f32, v)
+            j += 1u64
+        }
+        r += 1u64
+    }
+
+    let tile: Vec<u8> = Vec.with_capacity(tile_bytes)
+    zi = 0u64
+    while zi < tile_bytes { tile.push(0x55u8); zi += 1u64 }
+
+    pack_tile_hmx_sc(raw_f32.view_of(), 0u64, k * 4u64, 0u64, k, hexnpu_ir.GGML_T_F32, true, mut tile)
+
+    let (w_hat, calc_sums, stored_sums) = unpack_hmx_sc_tile(tile.view_of(), k)
+    r = 0u64
+    while r < 64u64 {
+        assert calc_sums[r] == stored_sums[r]
+        r += 1u64
+    }
+
+    let x: Vec<f32> = Vec.with_capacity(k)
+    let j: u64 = 0u64
+    while j < k { x.push(test_lcg_f32(mut rng) + 0.25f32); j += 1u64 }
+    let x_rot = x.clone()
+    fwht128_rand_row(mut x_rot, k)
+
+    let y_ref: Vec<f64> = Vec.with_capacity(64u64)
+    let y_hat: Vec<f64> = Vec.with_capacity(64u64)
+    r = 0u64
+    while r < 64u64 {
+        let dr: f64 = 0.0
+        let dh: f64 = 0.0
+        j = 0u64
+        while j < k {
+            dr += orig_w[r * k + j].to_f64() * x[j].to_f64()
+            dh += w_hat[r * k + j].to_f64() * x_rot[j].to_f64()
+            j += 1u64
+        }
+        y_ref.push(dr)
+        y_hat.push(dh)
+        r += 1u64
+    }
+
+    let cos = cosine_sim_f64(y_ref.view_of(), y_hat.view_of())
+    assert cos > 0.95
+}
+
+test "verify: M5a-2 6-mode HMX & Unsloth Dynamic 2.0/3.0 policy (Standard, LegacyMixed, HmxA1, HmxA1Mixed, HmxScUp, HmxScFull)" {
+    let nl: u64 = 36u64
+
+    // 1. Standard (default): HVX formats untouched
+    let (s_g, s_dp1, s_fl1) = select_matmul_tile_fmt(10u64, nl, "ffn_gate", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.Standard)
+    let (s_dn, s_dp2, s_fl2) = select_matmul_tile_fmt(10u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.Standard)
+    assert s_g == hexnpu_ir.TileFmt.Q4_K && !s_dp1 && s_fl1 == 0u16
+    assert s_dn == hexnpu_ir.TileFmt.Q6_K && !s_dp2 && s_fl2 == 0u16
+
+    // 2. LegacyMixed (--hxmf-mixed alone): unchanged M4c middle Q6_K -> Q4_0; L0/L35 Q6_K protected
+    let (m4c_dn, m4c_dp, m4c_fl) = select_matmul_tile_fmt(10u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.LegacyMixed)
+    let (m4c_v, m4c_v_dp, _) = select_matmul_tile_fmt(10u64, nl, "attn_v", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 1024u64, 4096u64, hexnpu_ir.HxmfPolicyMode.LegacyMixed)
+    let (m4c_l0, m4c_l0_dp, _) = select_matmul_tile_fmt(0u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.LegacyMixed)
+    assert m4c_dn == hexnpu_ir.TileFmt.Q4_0 && m4c_dp && m4c_fl == 0u16
+    assert m4c_v == hexnpu_ir.TileFmt.Q4_0 && m4c_v_dp
+    assert m4c_l0 == hexnpu_ir.TileFmt.Q6_K && !m4c_l0_dp
+
+    // 3. HmxA1 (--hxmf-hmx alone): all Q4_0/Q4_K -> HmxN2x + FWHT128; ALL Q6_K kept exact
+    let (f1, dp1, fl1) = select_matmul_tile_fmt(10u64, nl, "ffn_gate", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxA1)
+    let (f2, dp2, fl2) = select_matmul_tile_fmt(10u64, nl, "attn_v", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 1024u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxA1)
+    let (f3, dp3, fl3) = select_matmul_tile_fmt(10u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.HmxA1)
+    assert f1 == hexnpu_ir.TileFmt.HmxN2x && !dp1 && fl1 == hexnpu_ir.HEX2_MM_FWHT128
+    assert f2 == hexnpu_ir.TileFmt.Q6_K && !dp2 && fl2 == 0u16
+    assert f3 == hexnpu_ir.TileFmt.Q6_K && !dp3 && fl3 == 0u16
+
+    // 4. HmxA1Mixed (--hxmf-hmx --hxmf-mixed): safe 4-bit N2X everywhere in middle layers (zero 2-bit!),
+    //    packs all Q4_0/Q4_K AND middle Q6_K (attn_v, ffn_down) -> HmxN2x + FWHT128; protects L0 & L_{N-1} Q6_K!
+    let (am_g, _, am_fl_g) = select_matmul_tile_fmt(10u64, nl, "ffn_gate", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxA1Mixed)
+    let (am_u, _, am_fl_u) = select_matmul_tile_fmt(10u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxA1Mixed)
+    let (am_v_mid, am_v_dp, am_v_fl) = select_matmul_tile_fmt(10u64, nl, "attn_v", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 1024u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxA1Mixed)
+    let (am_dn_mid, am_dn_dp, am_dn_fl) = select_matmul_tile_fmt(10u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.HmxA1Mixed)
+    let (am_v_l0, _, am_v_l0_fl) = select_matmul_tile_fmt(0u64, nl, "attn_v", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 1024u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxA1Mixed)
+    let (am_dn_ln, _, am_dn_ln_fl) = select_matmul_tile_fmt(35u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.HmxA1Mixed)
+    assert am_g == hexnpu_ir.TileFmt.HmxN2x && am_fl_g == hexnpu_ir.HEX2_MM_FWHT128
+    assert am_u == hexnpu_ir.TileFmt.HmxN2x && am_fl_u == hexnpu_ir.HEX2_MM_FWHT128
+    assert am_v_mid == hexnpu_ir.TileFmt.HmxN2x && !am_v_dp && am_v_fl == hexnpu_ir.HEX2_MM_FWHT128
+    assert am_dn_mid == hexnpu_ir.TileFmt.HmxN2x && !am_dn_dp && am_dn_fl == hexnpu_ir.HEX2_MM_FWHT128
+    assert am_v_l0 == hexnpu_ir.TileFmt.Q6_K && am_v_l0_fl == 0u16
+    assert am_dn_ln == hexnpu_ir.TileFmt.Q6_K && am_dn_ln_fl == 0u16
+
+    // 5. HmxScUp (--hxmf-hmx --hxmf-sc): Unsloth Dynamic 2.0/3.0 conservative 2-bit!
+    //    Deep-middle (4 <= l < nl-4) ffn_up -> HmxSc (2-bit); L1..3 & L32..34 ffn_up -> HmxN2x;
+    //    ALL ffn_gate -> 4-bit HmxN2x (SiLU stays sharp!); middle Q6_K -> HmxN2x; L0/L35 Q6_K protected!
+    let (su_u_deep, _, su_u_fl) = select_matmul_tile_fmt(10u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_u_l4, _, _) = select_matmul_tile_fmt(4u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_u_l31, _, _) = select_matmul_tile_fmt(31u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_u_l3, _, _) = select_matmul_tile_fmt(3u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_u_l32, _, _) = select_matmul_tile_fmt(32u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_g_deep, _, _) = select_matmul_tile_fmt(10u64, nl, "ffn_gate", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_dn_mid, _, su_dn_fl) = select_matmul_tile_fmt(10u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_v_l0, _, su_v_l0_fl) = select_matmul_tile_fmt(0u64, nl, "attn_v", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 1024u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    assert su_u_deep == hexnpu_ir.TileFmt.HmxSc && su_u_fl == hexnpu_ir.HEX2_MM_FWHT128
+    assert su_u_l4 == hexnpu_ir.TileFmt.HmxSc && su_u_l31 == hexnpu_ir.TileFmt.HmxSc
+    assert su_u_l3 == hexnpu_ir.TileFmt.HmxN2x && su_u_l32 == hexnpu_ir.TileFmt.HmxN2x
+    assert su_g_deep == hexnpu_ir.TileFmt.HmxN2x
+    assert su_dn_mid == hexnpu_ir.TileFmt.HmxN2x && su_dn_fl == hexnpu_ir.HEX2_MM_FWHT128
+    assert su_v_l0 == hexnpu_ir.TileFmt.Q6_K && su_v_l0_fl == 0u16
+
+    // HmxScUp fallback when nl < 16: 1 <= l < nl - 1 uses HmxSc for ffn_up
+    let (su_small_u1, _, _) = select_matmul_tile_fmt(1u64, 12u64, "ffn_up", hexnpu_ir.GGML_T_Q4_0, hexnpu_ir.TileFmt.Q4_0, 8192u64, 2048u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_small_u0, _, _) = select_matmul_tile_fmt(0u64, 12u64, "ffn_up", hexnpu_ir.GGML_T_Q4_0, hexnpu_ir.TileFmt.Q4_0, 8192u64, 2048u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    let (su_small_g1, _, _) = select_matmul_tile_fmt(1u64, 12u64, "ffn_gate", hexnpu_ir.GGML_T_Q4_0, hexnpu_ir.TileFmt.Q4_0, 8192u64, 2048u64, hexnpu_ir.HxmfPolicyMode.HmxScUp)
+    assert su_small_u1 == hexnpu_ir.TileFmt.HmxSc && su_small_u0 == hexnpu_ir.TileFmt.HmxN2x && su_small_g1 == hexnpu_ir.TileFmt.HmxN2x
+
+    // 6. HmxScFull (--hxmf-hmx --hxmf-sc-full): middle (1 <= l < nl-1) ffn_gate + ffn_up -> HmxSc,
+    //    L0/L35 gate+up -> HmxN2x, middle Q6_K -> HmxN2x, L0/L35 Q6_K protected!
+    let (sf_g1, _, sf_fl_g) = select_matmul_tile_fmt(1u64, nl, "ffn_gate", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScFull)
+    let (sf_u34, _, sf_fl_u) = select_matmul_tile_fmt(34u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScFull)
+    let (sf_g0, _, _) = select_matmul_tile_fmt(0u64, nl, "ffn_gate", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScFull)
+    let (sf_u35, _, _) = select_matmul_tile_fmt(35u64, nl, "ffn_up", hexnpu_ir.GGML_T_Q4_K, hexnpu_ir.TileFmt.Q4_K, 12288u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScFull)
+    let (sf_v_mid, _, _) = select_matmul_tile_fmt(10u64, nl, "attn_v", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 1024u64, 4096u64, hexnpu_ir.HxmfPolicyMode.HmxScFull)
+    let (sf_dn_l0, _, _) = select_matmul_tile_fmt(0u64, nl, "ffn_down", hexnpu_ir.GGML_T_Q6_K, hexnpu_ir.TileFmt.Q6_K, 4096u64, 12288u64, hexnpu_ir.HxmfPolicyMode.HmxScFull)
+    assert sf_g1 == hexnpu_ir.TileFmt.HmxSc && sf_fl_g == hexnpu_ir.HEX2_MM_FWHT128
+    assert sf_u34 == hexnpu_ir.TileFmt.HmxSc && sf_fl_u == hexnpu_ir.HEX2_MM_FWHT128
+    assert sf_g0 == hexnpu_ir.TileFmt.HmxN2x && sf_u35 == hexnpu_ir.TileFmt.HmxN2x
+    assert sf_v_mid == hexnpu_ir.TileFmt.HmxN2x && sf_dn_l0 == hexnpu_ir.TileFmt.Q6_K
+}

@@ -61,6 +61,7 @@ pub fn main() -> u8 {
         let json_schema = ""
         let prompt_text = ""
         let cpu_r: u32 = 0u32
+        let cpu_r_explicit = false
         let n_gen: u32 = 64u32
         let n_gen_explicit = false
         let ctx_len: u32 = 1024u32
@@ -68,6 +69,9 @@ pub fn main() -> u8 {
         let kv_fmt = hexnpu_ir.KvFmt.Q8_0
         let use_cache = true
         let mixed_prec = false
+        let hmx_native = false
+        let hmx_sc = false
+        let hmx_sc_full = false
         let do_test_moe = false
         let use_gpu_backend = false
         let safetensors_dir = ""
@@ -193,6 +197,9 @@ pub fn main() -> u8 {
             }
             if a == "--no-cache" { use_cache = false }
             if a == "--hxmf-mixed" { mixed_prec = true }
+            if a == "--hxmf-hmx" { hmx_native = true }
+            if a == "--hxmf-sc" { hmx_sc = true }
+            if a == "--hxmf-sc-full" { hmx_sc_full = true }
             if a == "gguf-1b" {
                 gguf_target = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
                 gguf_explicit = true
@@ -265,17 +272,19 @@ pub fn main() -> u8 {
                     n_gen_explicit = true
                 }
             }
-            if a == "costream=1024" { cpu_r = 1024u32 }
-            if a == "costream=1280" { cpu_r = 1280u32 }
-            if a == "costream=1408" { cpu_r = 1408u32 }
-            if a == "costream" { cpu_r = 1536u32 }
-            if a == "costream=1792" { cpu_r = 1792u32 }
-            if a == "costream=2048" { cpu_r = 2048u32 }
-            if a == "costream=2304" { cpu_r = 2304u32 }
-            if a == "costream=2560" { cpu_r = 2560u32 }
-            if a == "costream=3072" { cpu_r = 3072u32 }
-            if a == "costream=3584" { cpu_r = 3584u32 }
-            if a == "costream=4096" { cpu_r = 4096u32 }
+            if a == "costream=0" { cpu_r = 0u32; cpu_r_explicit = true }
+            if a == "costream=1024" { cpu_r = 1024u32; cpu_r_explicit = true }
+            if a == "costream=1280" { cpu_r = 1280u32; cpu_r_explicit = true }
+            if a == "costream=1408" { cpu_r = 1408u32; cpu_r_explicit = true }
+            if a == "costream" { cpu_r = 1536u32; cpu_r_explicit = true }
+            if a == "costream=1792" { cpu_r = 1792u32; cpu_r_explicit = true }
+            if a == "costream=2048" { cpu_r = 2048u32; cpu_r_explicit = true }
+            if a == "costream=2304" { cpu_r = 2304u32; cpu_r_explicit = true }
+            if a == "costream=2560" { cpu_r = 2560u32; cpu_r_explicit = true }
+            if a == "costream=2816" { cpu_r = 2816u32; cpu_r_explicit = true }
+            if a == "costream=3072" { cpu_r = 3072u32; cpu_r_explicit = true }
+            if a == "costream=3584" { cpu_r = 3584u32; cpu_r_explicit = true }
+            if a == "costream=4096" { cpu_r = 4096u32; cpu_r_explicit = true }
             i += 1u64
         }
         if do_emit_abi {
@@ -305,13 +314,27 @@ pub fn main() -> u8 {
                 eagle3_path: eagle3_path.clone(),
                 json_schema: json_schema.clone(),
             }
+            let policy = if hmx_sc_full {
+                hexnpu_ir.HxmfPolicyMode.HmxScFull
+            } else if hmx_sc {
+                hexnpu_ir.HxmfPolicyMode.HmxScUp
+            } else if hmx_native && mixed_prec {
+                hexnpu_ir.HxmfPolicyMode.HmxA1Mixed
+            } else if hmx_native {
+                hexnpu_ir.HxmfPolicyMode.HmxA1
+            } else if mixed_prec {
+                hexnpu_ir.HxmfPolicyMode.LegacyMixed
+            } else {
+                hexnpu_ir.HxmfPolicyMode.Standard
+            }
             let compile_opts = hexnpu_cdsp.CompileOptions {
                 ctx_len: ctx_len,
                 req_cpu_r: cpu_r,
+                cpu_r_explicit: cpu_r_explicit,
                 kv_fmt: kv_fmt,
                 need_exact_vocab: !do_serve && (!use_sketch || verify_sketch),
                 use_cache: use_cache,
-                mixed_prec: mixed_prec,
+                policy: policy,
             }
             if use_gpu_backend {
                 return provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa, hexnpu_gpu.AdrenoVkShim } {
