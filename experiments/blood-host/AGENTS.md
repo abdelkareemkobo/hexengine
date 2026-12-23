@@ -90,3 +90,20 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
    - NEVER `kill -9` a live CDSP process; NEVER `rmmod fastrpc`; strictly ONE CDSP session at a time (`ActiveCdspSlot`).
    - Always restore `powerprofilesctl set power-saver` via shell `trap` after `performance` benchmarks.
    - Leave `/home/kobo/Projects/hexengine-public/host/` completely untouched.
+
+---
+
+## 5. Production Blood Author Idioms (From `anomalyco/blood/apps/{bgrep,bfd,bdu,bjq,bawk2}`)
+
+1. **Subtraction-Form `requires` Bounds Proofs (`bgrep/prefilter.blood`):**
+   - Always write `requires at <= d.len && d.len - at >= N` instead of `at + N <= d.len`. Addition can overflow `u64` and blocks Blood's prover from eliminating bounds checks; subtraction form lets `blood profile --prove` hit **`100%` trap-free** on `sketch_score_block32` and `fwht128_blocks`.
+2. **Hygienic Compile-Time `@deriver` + `quote { ... }` (`bawk2/defs.blood`):**
+   - Use `@deriver` over `std.meta.Schema` + `quote { ... }` to auto-generate bidirectional opcode/tag codecs (`NpuOp`, `TileFmt`, `GgmlType`) with compile-time variant caps—zero manual magic tag constants or encode/decode drift.
+3. **`@cold` Slow-Path + `@inline(always)` Fast-Path Splitting (`bdu/sum_fast.blood`, `bgrep/prefilter.blood`):**
+   - Mark error handling, fallback paths, and startup setup `@cold` while keeping hot decode/SIMD helpers `@inline(always)` + `@overflow(wrap)` so hot loops stay compact inside ARM64's `64 KiB` L1I cache.
+4. **Compiled Fast-Path Plans With Explicit Deoptimization Points (`bjq/plan.blood`, `bawk2/ir.blood`):**
+   - Compile a typed execution `Plan` upfront that takes the zero-alloc streaming fast path (`Sketch2Bit`, `CoStream`, `StepBatch`) and deoptimizes cleanly to `SafeOracle` only on rare triggers (e.g., outlier spikes `amax > 60000`, NaN logits, or unsupported ops).
+5. **`mtime`/`ctime`-Validated On-Disk Artifact Cache (`bgrep/fragments.blood`):**
+   - Cache packed `.gguf` tiles and 2-bit FWHT sketches keyed by source `mtime`/`ctime` + `ChipProfile` hash (`@derive(bind.Pack)`) so repeat runs drop `Qwen3-8B` cold start from `~1.36 s` to `<80 ms` automatically without manual offline `.hex2` scripts.
+6. **Explicit `caps` / `test_caps` Sandboxing & Numbered Dependency Layers (`bawk2/package.blood`):**
+   - Declare minimal `caps` / `test_caps` in `package.blood` and structure modules in acyclic layers (`Layer 0 std-only → Layer N host/edge`) so `preflight` and `npu_ir` stay strictly pure and zero-C.

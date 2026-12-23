@@ -280,3 +280,42 @@ Beyond raw `tok/s`, 80% of real inference engineering is answering three questio
 3. **Exploit HMX's flat `M=4..64` wall (`weight.n:2x` `82.71 TOPS`, `36L = 27.68 ms` @ `M=64` vs `27.19 ms` @ `M=1`):** Feed speculative (`EAGLE-3`/`Suffix64`/forced-grammar) and multi-request batches into `StepBatch(M)` for `2×–3×` real decode gain.
 4. **Wire HMX native `weight.f8` (`20.64 TFLOPS`, `0%` wired yet) & `weight.c` (BitNet ternary, `256 B/tile`):** Halves FP16 KV/outlier payload at identical compute rate and unlocks zero-unpack ternary drafters/models.
 5. **Lock-free 64-slot SPSC ring (`0.156 µs` submit, `1.5–3.3 µs` RTT) + `PF03` overlapped host rotation:** Overlap `H_128·D` rotation + U8 packing on Oryon while CDSP runs the prior slab (`-46 ms` at `pp512` HXMF), keeping `dcvs_v3.latency >= 2` + `HAP_DCVS_VCORNER_MAX` pinned only during active bursts (avoiding the `8.7×` DDR cold-ramp dip) and releasing cleanly after 6s idle.
+
+---
+
+## 12. Pre-M4 Blood-Native Cleanup & Parallel Compute Upgrades (Audited Post-M3)
+
+Before implementing `M4a` (`StepBatch(M)` continuous batching + speculative decode), eliminate the remaining C-era habits audited in the M3 codebase and adopt Blood's untapped parallel compute primitives.
+
+### A. 5 Old-C Habits to Eliminate Before M4a
+1. **Workspace Capability Firewall & Separate `hexnpu.cabi` (Blood's `bsqlite` / `bsqlite.cabi` Pattern):**
+   - Split the single FFI-privileged `package.blood` into a Blood workspace:
+     - `hexnpu-ir` (`caps: []`) — preflight, NPU IR verifier, `.hex2` codec, GGUF graph compiler
+     - `hexnpu-tok` (`caps: []`) — BPE tokenizer, chat templates, JSON Schema automaton
+     - `hexnpu-cdsp` (`ffi` only) — linear CDSP/DMA/Oryon hardware layer
+     - `hexnpu-serve` (`.Net`, `.Clock`) — native Blood wire interop (`pkg/http` HTTP/2 + SSE + WebSockets, `pkg/grpc`, `pkg/jsonrpc`, `pkg/arrow` IPC)
+     - `hexnpu-cabi` *(optional, separate)* — only if an external caller needs an in-process `.so` via `blood build hexnpu.cabi --emit cdylib --emit-header`; zero `@export` restrictions or C lock glue inside the core engine.
+   - Custom model architecture recipes and sampling plugins load via Blood-native `blood build --emit dylib --export-rt` instead of a C-ABI plugin boundary.
+2. **Typed Per-Domain Error Enums (Delete Negative `errno` Codes):**
+   - Replace catch-all `NpuError.* { code: -37i32 | -61i32 | -70i32 }` with typed per-domain enums (`GgufError.UnsupportedArch { arch }`, `SchemaError.InvalidJson`, `SessionError.Busy`, `PrefillError.EmptyPrompt`) for exhaustive `catch` and direct HTTP status mapping.
+3. **One Effect-Driven Core Loop (`EngineRunner` / `StepBatch(M)`):**
+   - Collapse the 4 duplicated `prefill -> decode -> sample` loops (`pipeline.blood`, `diagnose.blood`, `server.blood`, `capi.blood`) into one core runner parameterized by `needs { Telemetry, Sampler, StopPolicy }`.
+   - `hexnpu diagnose` becomes `provide { Telemetry = QTimerProfiler }` around the exact same engine loop—preventing drift bugs (like M3 `P0-8`) and letting SSE reuse the persistent worker pool (`WorkerLane`).
+4. **Single-Owner CDSP Actor + Blood Task/`Waker` (Delete Global C Lock & `pthread_t`):**
+   - Replace `g_cdsp_process_lock` and `fshim_serve_start`'s `pthread_t` + `usleep(50)` polling loop in `c_src/fastrpc_shim.c` with a single Blood channel/actor owning the `linear CdspSession` exclusively (clean queueing for HTTP/WebSockets/gRPC/`StepBatch(M)`).
+5. **Use Blood Stdlib/Packages Instead of Hand-Rolled Plumbing:**
+   - Replace manual JSON string building, manual CLI loops, and ad-hoc cache/logging code with `@derive(std.Json)` request/response structs, `pkg/cache` (bounded LRU/TinyLFU), `pkg/metrics` (Prometheus TTFT/TPOT/thermal histograms), `pkg/log`/`pkg/otel`, and `pkg/config`.
+
+### B. 6 Untapped Blood Parallel & Compute Primitives for M4
+1. **`std.tasks.par_map_dynamic` (Work-Stealing Across Heterogeneous Oryon Cores):**
+   - Snapdragon X2 Elite pairs **12 Prime + 6 Performance** cores; replace static `par_for_chunks_mut` in GGUF packing, LM-head rows, and `StepBatch(M)` slots where P-core stragglers stall Prime cores.
+2. **Structured Heterogeneous Orchestration (`all { ... }` / `race { ... }` / `with_timeout`):**
+   - Express concurrent NPU + CPU co-stream + GPU offload branches and 30s hardware timeouts with structured cancellation and guaranteed sibling join instead of manual epoch/timeout state machines.
+3. **`@derive(std.SoA)` + `std.simd.*`:**
+   - Store `StepBatch(M)` sequence state, KV page tables, top-K candidates, and grammar mask tables as compiler-generated Struct-of-Arrays for L1/L2 cache-line density and direct SIMD loads.
+4. **`std.tasks.Tasks.Deterministic` + `std.tasks.SimClock`:**
+   - Test `server.blood` (6s idle CDSP release/resume, SSE cancellation, `429` busy bursts) and the M4 `StepBatch(M)` scheduler deterministically in `<1 ms` with virtual time and zero real-time sleeps.
+5. **`pkg/gpu` (With Built-In CPU Simulator) + `abi.Wgsl`:**
+   - Build and formally test the M4b Adreno X2-90 (`HybridGpu`) backend deterministically on CPU before running on live Turnip/Vulkan.
+6. **`std.sys.Uring` (`io_uring`) + `blood profile --profdata` (PGO) + `--compare TAG`:**
+   - Async non-blocking GGUF shard / KV disk streaming (`Poll` fallback built in), Profile-Guided Optimization on hot decode/tokenizer/LM-head paths, and automated exit-code-2 CI performance regression gates.
