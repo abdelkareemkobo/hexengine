@@ -126,6 +126,14 @@
   - Direct Linux `/dev/fastrpc-cdsp` `ioctl`s in pure Blood (drops `fastrpc_shim.c` + `libcdsprpc.so` + `LD_LIBRARY_PATH`).
   - [x] **Pure-Blood Cohere Transcribe ASR (`cohere_asr` Arabic `9.40× RT` + English `10.47× RT` on live Hexagon v81):** Zero-Python WAV/Mel/Subsampling frontend (`asr_audio.blood`) + direct GGUF→CDSP compiler (`asr_compiler.blood`) + biased LM argmax (`exact_lm_argmax_bias_scratch`), audited (`4` P0 + `5` P1 closed, `82/82` tests, `0` lint, `0` dead defs).
   - [ ] Remaining multimodal: `cohere_v2` (bidirectional RoPE + QK-Norm DSP op) + `POST /v1/audio/transcriptions` + `pkg/image` vision/VLMs + native Blood WebSockets / `pkg/grpc` / `pkg/arrow` IPC.
+- **M5c — `HXMF-IR`: Beyond-GGUF Executable Progressive, Base-3 Ternary & In-VTCM Sub-Entropy Format (Direct BF16 `.safetensors`):**
+  - *Prior art explicitly credited:* **BitNet b1.58** (Base-3 ternary `log2(3)=1.585 bpw`), **QTIP / EXL3** (Hadamard incoherence + trellis/lattice coding + Hessian sensitivity), **Any-Precision / T-MAC** (progressive bit-planes + LUT-GEMM), **Unsloth Dynamic 2.0/3.0** (per-tensor sensitivity), and **ExecuTorch / MLIR** (embedded graph IR).
+  - **Executable Typed Graph IR + Content-Addressed Atoms:** Pure `caps: []` `@derive(bind.Pack)` logical compute graph + tokenizer + page-aligned immutable weight atoms shared across Hexagon NPU, Oryon CPU, and Adreno GPU (`0` duplicate `costream.bin`, `0 ms` recompile on `ctx`/`kv`/split changes, works across dense, MoE, hybrid SWA, audio, vision, and looped models).
+  - **Direct BF16 `.safetensors` → Progressive & Sub-Entropy Codecs (Trading Idle On-Chip Compute for Effective DRAM Bandwidth):**
+    1. **Progressive Bit-Planes + `<0.1%` VTCM FP16 Super-Weights + Baked Sensitivity Map:** One single file serves `2.0–4.1+ bpw` dynamically (`PrecisionPolicy` / `ThermalPolicy` Blood effect handlers).
+    2. **Base-3 Ternary (`{-1, 0, +1}`, `5 trits/byte = 1.60 bpw`):** Native 243-entry HVX LUT (`Q6_vgather_ARMVh` `85 GB/s` / `vlut4` `1.83 TB/s`) + Hexagon v81 HMX `weight.c` (`256 B` tile) for native ternary models (BitNet b1.58 / TriLM) and sparse ternary residual planes.
+    3. **In-VTCM Gaussian Entropy / Lattice-Trellis Decompression (`~2.3–2.6 bpw` on LPDDR5X → exact 4-bit in VTCM):** Exploits Gaussian weight entropy (`H(W) ≈ 2.4–2.8` bits after `FWHT-128`) by streaming compressed codes over LPDDR5X (`134 GB/s`) and decoding in `8 MiB VTCM` on `8× HVX` (`0` extra wall time) to push **effective bandwidth to `~200–230 GB/s`** without losing 4-bit accuracy!
+  - **Falsification Gate (Before Full Rollout):** Measure real PPL/KLD + live `19.2 MHz` QTimer decompression overhead on clean BF16 `.safetensors` — ship ONLY codecs that strictly beat static 4-bit `N2X` on the `(quality, tok/s, RAM)` Pareto frontier!
   - `pkg/ui` live `19.2 MHz` QTimer SoC Studio (`studio/`) visualizing NPU/HMX/HVX/DMA/CPU/GPU/thermals live.
 
 ### ⬜ M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`
