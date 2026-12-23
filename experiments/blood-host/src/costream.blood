@@ -39,7 +39,12 @@ pub struct LayerSync {
 pub struct WorkerScratch {
     pub xq: Vec<i8>,
     pub xs: Vec<f32>,
+    pub xsum: Vec<f32>,
     pub xbsum: Vec<i16>,
+    pub uxq: Vec<i8>,
+    pub uxs: Vec<f32>,
+    pub uxsum: Vec<f32>,
+    pub uxbsum: Vec<i16>,
     pub hq: Vec<i8>,
     pub hs: Vec<f32>,
     pub hsum: Vec<f32>,
@@ -56,7 +61,12 @@ pub struct CostreamShared {
     pub layers: Vec<Q4LayerWeights>,
     pub xq_a: Vec<std.sync.Atomic<i8>>,
     pub xs_a: Vec<std.sync.Atomic<u32>>,
+    pub xsum_a: Vec<std.sync.Atomic<u32>>,
     pub xbsum_a: Vec<std.sync.Atomic<i32>>,
+    pub uxq_a: Vec<std.sync.Atomic<i8>>,
+    pub uxs_a: Vec<std.sync.Atomic<u32>>,
+    pub uxsum_a: Vec<std.sync.Atomic<u32>>,
+    pub uxbsum_a: Vec<std.sync.Atomic<i32>>,
     pub h_a: Vec<std.sync.Atomic<u32>>,
     pub hq_a: Vec<std.sync.Atomic<i8>>,
     pub hs_a: Vec<std.sync.Atomic<u32>>,
@@ -85,6 +95,13 @@ pub struct BloodCostream {
 @inline
 pub fn wtype_uses_q8_k(wtype: u32) -> bool {
     wtype == GGML_T_Q4_K || wtype == GGML_T_Q6_K
+}
+
+@inline
+pub fn wtype_act_kind(wtype: u32) -> u32 {
+    if wtype == GGML_T_Q4_K || wtype == GGML_T_Q6_K { return 2u32 } // Q8_K
+    if wtype == GGML_T_Q4_1 { return 1u32 }                        // Q8_1
+    0u32                                                           // Q8_0
 }
 
 @inline
@@ -642,10 +659,12 @@ priv fn copy_raw_strided_i8(raw: [u8], base_off: u64, rows: u64, src_stride: u64
     out
 }
 
-priv fn load_costream_rows(raw: [u8], base_off: u64, wtype: u32, row0: u64, nrows: u64, k_full: u64) -> CostreamMatrix {
+priv fn load_costream_rows(raw: [u8], base_off: u64, wtype: u32, row0: u64, nrows: u64, k_full: u64) -> CostreamMatrix fails { NpuError } {
     let (bk, bb) = ggml_block_info(wtype)
+    if bk == 0u64 || k_full % bk != 0u64 { fail NpuError.GgufFailed { code: -25i32 } }
     let nb = k_full / bk
     let row_b = nb * bb
+    if base_off + (row0 + nrows) * row_b > raw.len() { fail NpuError.GgufFailed { code: -26i32 } }
     if wtype == GGML_T_Q4_0 {
         let (q, s) = unpack_q4_0_slice(raw, base_off + row0 * row_b, nrows * nb)
         return CostreamMatrix { wtype: wtype, row_stride: 0u64, q: q, s: s, m: Vec.new() }
@@ -658,9 +677,13 @@ priv fn load_costream_rows(raw: [u8], base_off: u64, wtype: u32, row0: u64, nrow
     CostreamMatrix { wtype: wtype, row_stride: row_b, q: q, s: Vec.new(), m: Vec.new() }
 }
 
-priv fn load_costream_cols(raw: [u8], base_off: u64, wtype: u32, rows: u64, k_full: u64, col0: u64, cols: u64) -> CostreamMatrix {
+priv fn load_costream_cols(raw: [u8], base_off: u64, wtype: u32, rows: u64, k_full: u64, col0: u64, cols: u64) -> CostreamMatrix fails { NpuError } {
     let (bk, bb) = ggml_block_info(wtype)
+    if bk == 0u64 || k_full % bk != 0u64 || col0 % bk != 0u64 || cols % bk != 0u64 || col0 + cols > k_full {
+        fail NpuError.GgufFailed { code: -27i32 }
+    }
     let src_stride = (k_full / bk) * bb
+    if base_off + rows * src_stride > raw.len() { fail NpuError.GgufFailed { code: -28i32 } }
     let col_off = (col0 / bk) * bb
     let nb_c = cols / bk
     let dst_stride = nb_c * bb
@@ -681,24 +704,33 @@ pub fn make_worker_scratch(dim: u64, nb_dim: u64, cpu_r: u64, nb_r: u64) -> Work
     let n_hbs = cpu_r / 16u64
     let wxq: Vec<i8> = Vec.with_capacity(dim)
     let wxs: Vec<f32> = Vec.with_capacity(nb_dim)
+    let wxsum: Vec<f32> = Vec.with_capacity(nb_dim)
     let wxbs: Vec<i16> = Vec.with_capacity(n_xbs)
+    let wuxq: Vec<i8> = Vec.with_capacity(dim)
+    let wuxs: Vec<f32> = Vec.with_capacity(nb_dim)
+    let wuxsum: Vec<f32> = Vec.with_capacity(nb_dim)
+    let wuxbs: Vec<i16> = Vec.with_capacity(n_xbs)
     let whq: Vec<i8> = Vec.with_capacity(cpu_r)
     let whs: Vec<f32> = Vec.with_capacity(nb_r)
     let whsum: Vec<f32> = Vec.with_capacity(nb_r)
     let whbs: Vec<i16> = Vec.with_capacity(n_hbs)
     let ii: u64 = 0u64
-    while ii < dim { wxq.push(0i8); ii += 1u64 }
+    while ii < dim { wxq.push(0i8); wuxq.push(0i8); ii += 1u64 }
     ii = 0u64
-    while ii < nb_dim { wxs.push(0.0f32); ii += 1u64 }
+    while ii < nb_dim { wxs.push(0.0f32); wxsum.push(0.0f32); wuxs.push(0.0f32); wuxsum.push(0.0f32); ii += 1u64 }
     ii = 0u64
-    while ii < n_xbs { wxbs.push(0i16); ii += 1u64 }
+    while ii < n_xbs { wxbs.push(0i16); wuxbs.push(0i16); ii += 1u64 }
     ii = 0u64
     while ii < cpu_r { whq.push(0i8); ii += 1u64 }
     ii = 0u64
     while ii < nb_r { whs.push(0.0f32); whsum.push(0.0f32); ii += 1u64 }
     ii = 0u64
     while ii < n_hbs { whbs.push(0i16); ii += 1u64 }
-    WorkerScratch { xq: wxq, xs: wxs, xbsum: wxbs, hq: whq, hs: whs, hsum: whsum, hbsum: whbs }
+    WorkerScratch {
+        xq: wxq, xs: wxs, xsum: wxsum, xbsum: wxbs,
+        uxq: wuxq, uxs: wuxs, uxsum: wuxsum, uxbsum: wuxbs,
+        hq: whq, hs: whs, hsum: whsum, hbsum: whbs,
+    }
 }
 
 pub fn costream_empty() -> BloodCostream {
@@ -706,14 +738,16 @@ pub fn costream_empty() -> BloodCostream {
         shared: CostreamShared {
             n_layers: 0u64, dim: 0u64, ffn_dim: 0u64, cpu_r: 0u64, n_workers: 0u64,
             layers: Vec.new(),
-            xq_a: Vec.new(), xs_a: Vec.new(), xbsum_a: Vec.new(),
+            xq_a: Vec.new(), xs_a: Vec.new(), xsum_a: Vec.new(), xbsum_a: Vec.new(),
+            uxq_a: Vec.new(), uxs_a: Vec.new(), uxsum_a: Vec.new(), uxbsum_a: Vec.new(),
             h_a: Vec.new(), hq_a: Vec.new(), hs_a: Vec.new(), hsum_a: Vec.new(), hbsum_a: Vec.new(),
             part_a: Vec.new(), syncs: Vec.new(),
         },
         main: CostreamMain {
             exp_buf: Vec.new(), h_buf: Vec.new(), part_buf: Vec.new(),
             w0: WorkerScratch {
-                xq: Vec.new(), xs: Vec.new(), xbsum: Vec.new(),
+                xq: Vec.new(), xs: Vec.new(), xsum: Vec.new(), xbsum: Vec.new(),
+                uxq: Vec.new(), uxs: Vec.new(), uxsum: Vec.new(), uxbsum: Vec.new(),
                 hq: Vec.new(), hs: Vec.new(), hsum: Vec.new(), hbsum: Vec.new(),
             },
             evt_next: 0u32, sum_wait_ns: 0u64, sum_work_ns: 0u64,
@@ -801,9 +835,15 @@ pub fn costream_load_gguf_mmap(
     let layers: Vec<Q4LayerWeights> = Vec.with_capacity(n_layers)
     let l: u64 = 0u64
     while l < n_layers {
-        let gm = load_costream_rows(gbytes, gate_off[l], gate_ty[l], f_dsp, cpu_r, dim)
-        let um = load_costream_rows(gbytes, up_off[l], up_ty[l], f_dsp, cpu_r, dim)
-        let dm = load_costream_cols(gbytes, down_off[l], down_ty[l], dim, ffn_dim, f_dsp, cpu_r)
+        let gm = try { load_costream_rows(gbytes, gate_off[l], gate_ty[l], f_dsp, cpu_r, dim)? } catch { e => {
+            let _ = close_readmap_checked(move gmap); fail e
+        }}
+        let um = try { load_costream_rows(gbytes, up_off[l], up_ty[l], f_dsp, cpu_r, dim)? } catch { e => {
+            let _ = close_readmap_checked(move gmap); fail e
+        }}
+        let dm = try { load_costream_cols(gbytes, down_off[l], down_ty[l], dim, ffn_dim, f_dsp, cpu_r)? } catch { e => {
+            let _ = close_readmap_checked(move gmap); fail e
+        }}
         layers.push(Q4LayerWeights { gate: gm, up: um, down: dm })
         l += 1u64
     }
@@ -823,7 +863,12 @@ pub fn costream_load_gguf_mmap(
     let part_buf: Vec<f32> = Vec.with_capacity(dim)
     let xq_a: Vec<std.sync.Atomic<i8>> = Vec.with_capacity(dim)
     let xs_a: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(nb_dim)
+    let xsum_a: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(nb_dim)
     let xbsum_a: Vec<std.sync.Atomic<i32>> = Vec.with_capacity(n_xbs)
+    let uxq_a: Vec<std.sync.Atomic<i8>> = Vec.with_capacity(dim)
+    let uxs_a: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(nb_dim)
+    let uxsum_a: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(nb_dim)
+    let uxbsum_a: Vec<std.sync.Atomic<i32>> = Vec.with_capacity(n_xbs)
     let h_a: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(cpu_r)
     let hq_a: Vec<std.sync.Atomic<i8>> = Vec.with_capacity(cpu_r)
     let hs_a: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(nb_r)
@@ -837,13 +882,24 @@ pub fn costream_load_gguf_mmap(
         exp_buf.push(0.0f32)
         part_buf.push(0.0f32)
         xq_a.push(std.sync.Atomic.new(0i8))
+        uxq_a.push(std.sync.Atomic.new(0i8))
         part_a.push(std.sync.Atomic.new(0u32))
         i += 1u64
     }
     i = 0u64
-    while i < nb_dim { xs_a.push(std.sync.Atomic.new(0u32)); i += 1u64 }
+    while i < nb_dim {
+        xs_a.push(std.sync.Atomic.new(0u32))
+        xsum_a.push(std.sync.Atomic.new(0u32))
+        uxs_a.push(std.sync.Atomic.new(0u32))
+        uxsum_a.push(std.sync.Atomic.new(0u32))
+        i += 1u64
+    }
     i = 0u64
-    while i < n_xbs { xbsum_a.push(std.sync.Atomic.new(0i32)); i += 1u64 }
+    while i < n_xbs {
+        xbsum_a.push(std.sync.Atomic.new(0i32))
+        uxbsum_a.push(std.sync.Atomic.new(0i32))
+        i += 1u64
+    }
     i = 0u64
     while i < cpu_r {
         h_buf.push(0.0f32)
@@ -875,7 +931,8 @@ pub fn costream_load_gguf_mmap(
         shared: CostreamShared {
             n_layers: n_layers, dim: dim, ffn_dim: ffn_dim, cpu_r: cpu_r, n_workers: n_workers,
             layers: layers,
-            xq_a: xq_a, xs_a: xs_a, xbsum_a: xbsum_a,
+            xq_a: xq_a, xs_a: xs_a, xsum_a: xsum_a, xbsum_a: xbsum_a,
+            uxq_a: uxq_a, uxs_a: uxs_a, uxsum_a: uxsum_a, uxbsum_a: uxbsum_a,
             h_a: h_a, hq_a: hq_a, hs_a: hs_a, hsum_a: hsum_a, hbsum_a: hbsum_a,
             part_a: part_a, syncs: syncs,
         },
@@ -884,6 +941,53 @@ pub fn costream_load_gguf_mmap(
             w0: make_worker_scratch(dim, nb_dim, cpu_r, nb_r),
             evt_next: 0u32, sum_wait_ns: 0u64, sum_work_ns: 0u64,
         },
+    }
+}
+
+// Helper: quantize `src` into `(q, s, sum, bsum)` according to activation kind (0=Q8_0, 1=Q8_1, 2=Q8_K) and publish to atomic banks!
+@overflow(wrap)
+priv fn quant_and_publish_act(
+    kind: u32,
+    src: [f32],
+    dim: u64,
+    mut q: [i8],
+    mut s: [f32],
+    mut sum: [f32],
+    mut bsum: [i16],
+    q_a: [std.sync.Atomic<i8>],
+    s_a: [std.sync.Atomic<u32>],
+    sum_a: [std.sync.Atomic<u32>],
+    bsum_a: [std.sync.Atomic<i32>],
+)
+    requires src.len >= dim && q.len >= dim && s.len >= dim / 32u64 && sum.len >= dim / 32u64 && bsum.len >= dim / 16u64 && q_a.len >= dim && s_a.len >= dim / 32u64 && sum_a.len >= dim / 32u64 && bsum_a.len >= dim / 16u64
+{
+    let nb = dim / 32u64
+    let n_bs = dim / 16u64
+    if kind == 2u32 {
+        blood_quant_q8_k(src, mut q, mut s, mut bsum, dim)
+        let n_sb = dim / 256u64
+        let k: u64 = 0u64
+        while k < dim { q_a[k].store(q[k], std.sync.Ordering.Relaxed); k += 1u64 }
+        k = 0u64
+        while k < n_sb { s_a[k].store(std.f32.to_bits(s[k]), std.sync.Ordering.Relaxed); k += 1u64 }
+        k = 0u64
+        while k < n_bs { bsum_a[k].store(bsum[k].to_i32(), std.sync.Ordering.Relaxed); k += 1u64 }
+    } else if kind == 1u32 {
+        blood_quant_q8_1(src, mut q, mut s, mut sum, dim)
+        let k: u64 = 0u64
+        while k < dim { q_a[k].store(q[k], std.sync.Ordering.Relaxed); k += 1u64 }
+        k = 0u64
+        while k < nb {
+            s_a[k].store(std.f32.to_bits(s[k]), std.sync.Ordering.Relaxed)
+            sum_a[k].store(std.f32.to_bits(sum[k]), std.sync.Ordering.Relaxed)
+            k += 1u64
+        }
+    } else {
+        blood_quant_q8_0(src, mut q, mut s, dim)
+        let k: u64 = 0u64
+        while k < dim { q_a[k].store(q[k], std.sync.Ordering.Relaxed); k += 1u64 }
+        k = 0u64
+        while k < nb { s_a[k].store(std.f32.to_bits(s[k]), std.sync.Ordering.Relaxed); k += 1u64 }
     }
 }
 
@@ -902,29 +1006,31 @@ pub fn costream_reset_barriers(sh: CostreamShared) {
     }
 }
 
-// Run ONE M=1 decode step driving the already-woken reusable unbounded `SoCWorkerPool` wave!
+// Run ONE M=1 decode step driving the reusable unbounded `SoCWorkerPool` wave with strict end-of-wave barrier!
 @overflow(wrap)
 pub fn costream_decode_step_wave_addr(
     mut sess: CdspSession,
     sh: CostreamShared,
     mut cm: CostreamMain,
+    ctrl: SoCWaveControl,
     in_h: [f32],
     pos: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let n_layers = sh.n_layers
     let dim = sh.dim
     let cpu_r = sh.cpu_r
-    let nb_dim = dim / 32u64
-    let nb_r = cpu_r / 32u64
-    let n_xbs = dim / 16u64
-    let n_hbs = cpu_r / 16u64
     let gu_chunk: u32 = 8u32
     let dn_chunk: u32 = 16u32
 
     let layers_v = sh.layers.view_of()
     let xq_v = sh.xq_a.view_of()
     let xs_v = sh.xs_a.view_of()
+    let xsum_v = sh.xsum_a.view_of()
     let xbsum_v = sh.xbsum_a.view_of()
+    let uxq_v = sh.uxq_a.view_of()
+    let uxs_v = sh.uxs_a.view_of()
+    let uxsum_v = sh.uxsum_a.view_of()
+    let uxbsum_v = sh.uxbsum_a.view_of()
     let h_v = sh.h_a.view_of()
     let hq_v = sh.hq_a.view_of()
     let hs_v = sh.hs_a.view_of()
@@ -933,8 +1039,17 @@ pub fn costream_decode_step_wave_addr(
     let part_v = sh.part_a.view_of()
     let syncs_v = sh.syncs.view_of()
 
-    // Post CDSP step immediately (barriers already reset and helper pool already woken!)
-    cdsp_step_post(mut sess, in_h, 1u32, pos, 0u32)?
+    // Reset barriers BEFORE waking the wave, then post CDSP step!
+    // If `cdsp_step_post` fails, abort wave with stage=99 and wait for all helpers before returning error!
+    costream_reset_barriers(sh)
+    let _ = soc_wave_wake_step(ctrl)
+    if try { cdsp_step_post(mut sess, in_h, 1u32, pos, 0u32)? } is .Err(e) {
+        if n_layers > 0u64 {
+            syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
+        }
+        soc_wave_wait_done(ctrl)
+        fail e
+    }
     let evt_base = cm.evt_next
     cm.evt_next = evt_base + n_layers.to_u32()
 
@@ -963,34 +1078,34 @@ pub fn costream_decode_step_wave_addr(
             break
         }
 
-        let gu_k = wtype_uses_q8_k(layers_v[l].gate.wtype)
-        if gu_k {
-            blood_quant_q8_k(cm.exp_buf, mut cm.w0.xq, mut cm.w0.xs, mut cm.w0.xbsum, dim)
-            let n_sb = dim / 256u64
-            let k: u64 = 0u64
-            while k < dim { xq_v[k].store(cm.w0.xq[k], std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < n_sb { xs_v[k].store(std.f32.to_bits(cm.w0.xs[k]), std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < n_xbs { xbsum_v[k].store(cm.w0.xbsum[k].to_i32(), std.sync.Ordering.Relaxed); k += 1u64 }
-        } else {
-            blood_quant_q8_0(cm.exp_buf, mut cm.w0.xq, mut cm.w0.xs, dim)
-            let k: u64 = 0u64
-            while k < dim { xq_v[k].store(cm.w0.xq[k], std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < nb_dim { xs_v[k].store(std.f32.to_bits(cm.w0.xs[k]), std.sync.Ordering.Relaxed); k += 1u64 }
+        let gk = wtype_act_kind(layers_v[l].gate.wtype)
+        let uk = wtype_act_kind(layers_v[l].up.wtype)
+        quant_and_publish_act(
+            gk, cm.exp_buf, dim,
+            mut cm.w0.xq, mut cm.w0.xs, mut cm.w0.xsum, mut cm.w0.xbsum,
+            xq_v, xs_v, xsum_v, xbsum_v,
+        )
+        if uk != gk {
+            quant_and_publish_act(
+                uk, cm.exp_buf, dim,
+                mut cm.w0.uxq, mut cm.w0.uxs, mut cm.w0.uxsum, mut cm.w0.uxbsum,
+                uxq_v, uxs_v, uxsum_v, uxbsum_v,
+            )
         }
         syncs_v[l].stage.value.store(1u32, std.sync.Ordering.Release)
 
-        let empty_f32: [f32] = cm.w0.hsum
         while true {
             let r0 = syncs_v[l].claim_gu.value.fetch_add(gu_chunk, std.sync.Ordering.Relaxed).to_u64()
             if r0 >= cpu_r { break }
             let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
             let r = r0
             while r < r1 {
-                let g = costream_dot_row(layers_v[l].gate, r, dim, cm.w0.xq, cm.w0.xs, empty_f32, cm.w0.xbsum)
-                let u = costream_dot_row(layers_v[l].up, r, dim, cm.w0.xq, cm.w0.xs, empty_f32, cm.w0.xbsum)
+                let g = costream_dot_row(layers_v[l].gate, r, dim, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum)
+                let u = if uk == gk {
+                    costream_dot_row(layers_v[l].up, r, dim, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum)
+                } else {
+                    costream_dot_row(layers_v[l].up, r, dim, cm.w0.uxq, cm.w0.uxs, cm.w0.uxsum, cm.w0.uxbsum)
+                }
                 h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
                 r += 1u64
             }
@@ -1001,33 +1116,12 @@ pub fn costream_decode_step_wave_addr(
         let r: u64 = 0u64
         while r < cpu_r { cm.h_buf[r] = std.f32.from_bits(h_v[r].load(std.sync.Ordering.Relaxed)); r += 1u64 }
 
-        let dn_ty = layers_v[l].down.wtype
-        if wtype_uses_q8_k(dn_ty) {
-            blood_quant_q8_k(cm.h_buf, mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hbsum, cpu_r)
-            let n_sb_r = cpu_r / 256u64
-            let k: u64 = 0u64
-            while k < cpu_r { hq_v[k].store(cm.w0.hq[k], std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < n_sb_r { hs_v[k].store(std.f32.to_bits(cm.w0.hs[k]), std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < n_hbs { hbsum_v[k].store(cm.w0.hbsum[k].to_i32(), std.sync.Ordering.Relaxed); k += 1u64 }
-        } else if dn_ty == GGML_T_Q4_1 {
-            blood_quant_q8_1(cm.h_buf, mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hsum, cpu_r)
-            let k: u64 = 0u64
-            while k < cpu_r { hq_v[k].store(cm.w0.hq[k], std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < nb_r {
-                hs_v[k].store(std.f32.to_bits(cm.w0.hs[k]), std.sync.Ordering.Relaxed)
-                hsum_v[k].store(std.f32.to_bits(cm.w0.hsum[k]), std.sync.Ordering.Relaxed)
-                k += 1u64
-            }
-        } else {
-            blood_quant_q8_0(cm.h_buf, mut cm.w0.hq, mut cm.w0.hs, cpu_r)
-            let k: u64 = 0u64
-            while k < cpu_r { hq_v[k].store(cm.w0.hq[k], std.sync.Ordering.Relaxed); k += 1u64 }
-            k = 0u64
-            while k < nb_r { hs_v[k].store(std.f32.to_bits(cm.w0.hs[k]), std.sync.Ordering.Relaxed); k += 1u64 }
-        }
+        let dk = wtype_act_kind(layers_v[l].down.wtype)
+        quant_and_publish_act(
+            dk, cm.h_buf, cpu_r,
+            mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hsum, mut cm.w0.hbsum,
+            hq_v, hs_v, hsum_v, hbsum_v,
+        )
         syncs_v[l].stage.value.store(2u32, std.sync.Ordering.Release)
 
         while true {
@@ -1051,6 +1145,8 @@ pub fn costream_decode_step_wave_addr(
         l += 1u64
     }
 
+    // Strict end-of-wave barrier: wait for ALL helpers to exit `while l < n_layers` BEFORE any barrier reset!
+    soc_wave_wait_done(ctrl)
     if err_code != 0i32 { fail NpuError.StepFailed { code: err_code } }
     cdsp_step_wait_addr(sess, 1u32)?
 }

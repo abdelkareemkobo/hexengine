@@ -215,29 +215,14 @@ pub fn hexengine_generate_gguf(
                                 let BloodCostream { shared: sh, main: cm } = cs
                                 let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
                                 let (pool, ctrl) = soc_pool_create(n_helpers)
-                                let layers_v = sh.layers.view_of()
-                                let xq_v = sh.xq_a.view_of()
-                                let xs_v = sh.xs_a.view_of()
-                                let xbsum_v = sh.xbsum_a.view_of()
-                                let h_v = sh.h_a.view_of()
-                                let hq_v = sh.hq_a.view_of()
-                                let hs_v = sh.hs_a.view_of()
-                                let hsum_v = sh.hsum_a.view_of()
-                                let hbsum_v = sh.hbsum_a.view_of()
-                                let part_v = sh.part_a.view_of()
-                                let syncs_v = sh.syncs.view_of()
-                                let nl_u = sh.n_layers
-                                let cr_u = cpu_r.to_u64()
                                 let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cm })
                                 let r = scope {
                                     let workers = Vec.new_linear()
                                     let wi: u64 = 0u64
                                     while wi < n_helpers {
+                                        let w_id = wi
                                         let t = fork {
-                                            soc_worker_loop(
-                                                layers_v, xq_v, xs_v, xbsum_v, h_v, hq_v, hs_v, hsum_v, hbsum_v, part_v, syncs_v,
-                                                ctrl, cs_src, nl_u, dim, cr_u,
-                                            )
+                                            soc_worker_loop(w_id, sh, ctrl, cs_src)
                                         }
                                         workers.push_linear(move t)
                                         wi += 1u64

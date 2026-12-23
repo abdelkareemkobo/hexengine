@@ -3,7 +3,7 @@
  * Narrow Oryon Gen-3 ARM64 ISA micro-leaves (`extern service ArmOryonIsa`).
  * Audited with `hwkb audit --strict`:
  *   - NO global `+sve` (SME isolated per-function with target("+sme") + __arm_locally_streaming)
- *   - NO `-march=native` (explicit `-march=armv8.6-a+dotprod+i8mm+lse+rcpc+bf16`)
+ *   - NO `-march=native` (Blood forbids `-march=` in c_flags; each micro-leaf pins explicit per-function `__attribute__((target("+...")))`)
  *   - NO spin-pinning on `cpu0` (hardware `wfxt` WFET wait sleeps on cache line with QTimer deadline)
  */
 
@@ -32,13 +32,17 @@ uint64_t oryon_qtimer_now(void) {
 }
 
 /* 3. ARMv8.7 `wfxt` (WFET) + `lrcpc3` acquire hardware cache-line wait with QTimer deadline.
- * Fast-path uses plain `lrcpc3` acquire load (zero `ldaxr` interconnect contention on hot path);
- * only enters low-power hardware `WFET` sleep when the mailbox/counter has not yet advanced. */
+ * Fast-path polls plain `lrcpc3` acquire loads first (zero `ldaxr` interconnect contention on hot path);
+ * only enters low-power hardware `WFET` sleep when the mailbox/counter does not advance promptly. */
 __attribute__((target("+rcpc3")))
 uint32_t oryon_wfet_wait_ge_seq(uint64_t addr, uint32_t want_seq, uint32_t timeout_ticks) {
     const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)addr;
-    uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-    if ((int32_t)(cur - want_seq) >= 0) return cur;
+    for (uint32_t spin = 0; spin < 32U; ++spin) {
+        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if ((int32_t)(cur - want_seq) >= 0) return cur;
+        __asm__ volatile("yield" ::: "memory");
+    }
+    uint32_t cur = 0;
     __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
     if ((int32_t)(cur - want_seq) >= 0) {
         __asm__ volatile("clrex" ::: "memory");
@@ -52,8 +56,12 @@ uint32_t oryon_wfet_wait_ge_seq(uint64_t addr, uint32_t want_seq, uint32_t timeo
 __attribute__((target("+rcpc3")))
 uint32_t oryon_wfet_wait_eq(uint64_t addr, uint32_t want, uint32_t timeout_ticks) {
     const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)addr;
-    uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-    if (cur == want) return cur;
+    for (uint32_t spin = 0; spin < 32U; ++spin) {
+        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (cur == want) return cur;
+        __asm__ volatile("yield" ::: "memory");
+    }
+    uint32_t cur = 0;
     __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
     if (cur == want) {
         __asm__ volatile("clrex" ::: "memory");
@@ -66,8 +74,12 @@ uint32_t oryon_wfet_wait_eq(uint64_t addr, uint32_t want, uint32_t timeout_ticks
 
 __attribute__((target("+rcpc3")))
 uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old_val, uint32_t timeout_ticks) {
-    uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-    if (cur != old_val) return cur;
+    for (uint32_t spin = 0; spin < 32U; ++spin) {
+        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (cur != old_val) return cur;
+        __asm__ volatile("yield" ::: "memory");
+    }
+    uint32_t cur = 0;
     __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
     if (cur != old_val) {
         __asm__ volatile("clrex" ::: "memory");
@@ -162,8 +174,9 @@ float oryon_bf16_dot_f32(const uint16_t *restrict a, const uint16_t *restrict b,
     return sum;
 }
 
-/* 8. Hardware `fcma` complex multiply-accumulate for RoPE (`(x0 + i*x1)*(cos + i*sin)`). */
-__attribute__((target("arch=armv8.3-a")))
+/* 8. Hardware `fcma` complex multiply-accumulate for RoPE (`(x0 + i*x1)*(cos + i*sin)`).
+ * Clang 23's <arm_neon.h> gates `vcmlaq_f32` on `v8.3a`, so pin `arch=armv8.6-a+fcma` (never downgrades Oryon ISA!). */
+__attribute__((target("arch=armv8.6-a+fcma")))
 void oryon_fcma_rope_f32(const float *restrict x, const float *restrict cs, float *restrict out, uint64_t n_pairs) {
     uint64_t p = 0;
     const float32x4_t zero = vdupq_n_f32(0.0f);

@@ -24,6 +24,7 @@ pub fn close_readmap_checked(move m: std.ReadMap) -> i32 needs { std.os.Libc } {
     }
 }
 
+@cold
 pub fn mapped_hex2_open(path: str) -> MappedHex2 needs { std.os.Libc } fails { NpuError } {
     let m = try { std.os.mmap_ro(path)? } catch { std.os.Errno { code } => fail NpuError.OpenFailed { code: code } }
     let bytes = m.view_of()
@@ -253,6 +254,7 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
     let caps = snapdragon_x2_elite_caps()
     let fit = preflight_estimate(caps, model_spec_from_hex2(fh), ctx_len, 8u32)
     if fit is ModelFit.Unsafe { .. } { fail NpuError.InvalidHex2 { code: -19i32 } }
+    if fit is ModelFit.HybridGpu { .. } { fail NpuError.InvalidHex2 { code: -20i32 } }
 
     let nl = fh.n_layers
     let dim = fh.dim
@@ -553,8 +555,20 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
 
     // Allocate & map Q8_0 KV slabs inside a linear Vec<MappedArena>!
     let layer_b = kv_layer_bytes_q8(ctx_len, fh.n_kv_heads * fh.head_dim)
+    if layer_b == 0u32 || layer_b.to_u64() > HEX2_ARENA_MAX_BYTES {
+        arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
+        release_mapped_arena(move work, true)
+        let _ = FastrpcShim.cdsp_close(handle)
+        fail NpuError.InvalidHex2 { code: -21i32 }
+    }
     let per = (HEX2_ARENA_MAX_BYTES / layer_b.to_u64()).to_u32()
     let n_kv = ((nl + per - 1u32) / per).to_u64()
+    if n_kv == 0u64 || n_kv > HEX2_MAX_ARENAS {
+        arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
+        release_mapped_arena(move work, true)
+        let _ = FastrpcShim.cdsp_close(handle)
+        fail NpuError.InvalidHex2 { code: -22i32 }
+    }
     let kv_sizes: Vec<u64> = Vec.with_capacity(n_kv)
     let ki: u64 = 0u64
     while ki < n_kv { kv_sizes.push(0u64); ki += 1u64 }
@@ -651,6 +665,7 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         arenas: arenas,
         kv_slabs: kv_slabs,
         dim: dim.to_u64(),
+        max_seq: ctx_len,
         m_cap: info[1],
         pf_cap: info[2],
         vtcm_bytes: info[0],

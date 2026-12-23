@@ -142,8 +142,14 @@ uint64_t fshim_serve_start(uint64_t handle, uint64_t mbox_addr) {
         if (!__atomic_load_n(&s->alive, __ATOMIC_ACQUIRE)) break;
         usleep(50);
     }
-    pthread_join(s->th, NULL);
-    free(s);
+    fshim_rpcmem_store_u32(mbox_addr, (uint64_t)offsetof(Hex2Mbox, stop), 1U);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    if (pthread_timedjoin_np(s->th, NULL, &ts) == 0) {
+        fshim_rpcmem_store_u32(mbox_addr, (uint64_t)offsetof(Hex2Mbox, stop), 0U);
+        free(s);
+    }
     return 0;
 }
 

@@ -1696,3 +1696,224 @@ test "verify: hexnpu diagnose QTimer bottleneck classifier, outlier audit, and p
     let unrelated: Vec<u32> = [999u32, 1u32, 2u32]
     assert compute_reusable_prefix(tr, turn1, unrelated) == 0u64
 }
+
+// --- 14. Independent Audit Regression Proofs (P0-1..P0-5 & P1-4..P1-5) ---
+
+test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K, and u64 DMA overflow" {
+    let caps = snapdragon_x2_elite_caps()
+    let arenas: Vec<u64> = [4194304u64]
+    let sram: u64 = 65536u64
+
+    // 1. NpuOp.Raw must be rejected!
+    let ops_raw: Vec<NpuOp> = [
+        NpuOp.Raw { op: 99u16, layer: 0u16, fmt: 0u16, flags: 0u16, n: 32u32, k: 64u32, w_off: 0u64, tile_bytes: 64u32, aux0: 0u32, aux1: 0u32, arena: 0u32 },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_raw, caps, arenas, sram, 2048u32, 8192u32) is .Err(IrError.UnsupportedRawOp { .. })
+
+    // 2. RmsNorm with gamma_off + dim*4 > sram_bytes must be rejected!
+    let ops_sram: Vec<NpuOp> = [
+        NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 2048u32, gamma_off: 64000u32, beta_off: 0u32 },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_sram, caps, arenas, sram, 2048u32, 8192u32) is .Err(IrError.SramOutOfBounds { .. })
+
+    // 3. MatMul with HEX2_MM_BIAS pointing past sram_bytes must be rejected!
+    let ops_bias: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4G32_Q4_0, flags: HEX2_MM_BIAS, n: 2048u32, k: 2048u32,
+            arena: 0u32, w_off: 0u64, tile_bytes: 1152u32, aux0: 65000u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_bias, caps, arenas, sram, 2048u32, 8192u32) is .Err(IrError.SramOutOfBounds { .. })
+
+    // 4. MatMul with unaligned K (not divisible by 64, or Q4_K not divisible by 256) must be rejected!
+    let ops_k: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4G32_Q4_K, flags: 0u16, n: 32u32, k: 128u32,
+            arena: 0u32, w_off: 0u64, tile_bytes: 4736u32, aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_k, caps, arenas, sram, 2048u32, 8192u32) is .Err(IrError.UnalignedK { .. })
+
+    // 5. MatMul with huge w_off near u64::MAX must be caught without wraparound!
+    let ops_ovf: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4G32_Q4_0, flags: 0u16, n: 64u32, k: 128u32,
+            arena: 0u32, w_off: 18446744073709551600u64, tile_bytes: 2304u32, aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert verify_npu_ir(ops_ovf, caps, arenas, sram, 2048u32, 8192u32) is .Err(IrError.DmaRangeOverflow { .. })
+
+    // 6. P0-5 supported arch & quant validation helpers
+    assert is_supported_model_arch("llama")
+    assert is_supported_model_arch("qwen2")
+    assert is_supported_model_arch("qwen3")
+    assert !is_supported_model_arch("gpt2")
+    assert !is_supported_model_arch("mamba")
+    assert is_supported_dequant_wtype(GGML_T_Q4_K)
+    assert is_supported_dequant_wtype(GGML_T_Q6_K)
+    assert !is_supported_dequant_wtype(99u32)
+}
+
+test "verify: P1-4 OracleGateLayer fallback keeps Sampler repeat-penalty ring synced to exact token" {
+    let p = SamplerParams {
+        temp: 0.0f32, top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32,
+        repeat_penalty: 2.0f32, repeat_last_n: 8u32, seed: 1u64,
+    }
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(p))
+    let mm_m = std.sync.Mutex.new(0u64)
+    let hidden: Vec<f32> = [0.5f32, 0.1f32]
+
+    let chosen = provide {
+        PureSamplerLayer(std.sync.Shared.share(samp_s)),
+        MockLmHead(50u32),
+        MockOracleGateLayer(777u32, mm_m, true),
+    } {
+        try { LmHeadService.select_next(hidden)? } catch {
+            SamplerError.EmptyInput => 0u32
+            SamplerError.NanLogit { .. } => 0u32
+        }
+    }
+    assert chosen == 777u32
+    let mm_got = std.sync.Mutex.into_inner(move mm_m)
+    assert mm_got == 1u64
+
+    // Inspect the Sampler's repeat-penalty ring directly: must contain 777, NOT the overridden fast_tok (100)!
+    let (rlen, r0) = std.sync.Shared.with_mutex(samp_s) { s => (s.ring_len, s.ring[0]) }
+    std.sync.Shared.release_mutex(move samp_s)
+    assert rlen == 1u64
+    assert r0 == 777u32
+}
+
+test "verify: P0-2 mixed-quant gate/up (Q4_1 + Q4_K) activation routing matches exact GGML scalar ref" {
+    assert wtype_act_kind(GGML_T_Q4_0) == 0u32
+    assert wtype_act_kind(GGML_T_Q8_0) == 0u32
+    assert wtype_act_kind(GGML_T_Q4_1) == 1u32
+    assert wtype_act_kind(GGML_T_Q4_K) == 2u32
+    assert wtype_act_kind(GGML_T_Q6_K) == 2u32
+
+    // Build a 1-row Q4_1 weight (k=256 -> 8 blocks x 20B) with non-zero mins (m = 0.25f16) so missing xsum fails loudly!
+    let k: u64 = 256u64
+    let raw_q4_1: Vec<u8> = Vec.with_capacity(8u64 * 20u64)
+    let q_q4_1: Vec<i8> = Vec.with_capacity(8u64 * 16u64)
+    let s_q4_1: Vec<f16> = Vec.with_capacity(8u64)
+    let m_q4_1: Vec<f16> = Vec.with_capacity(8u64)
+    let d16 = std.f16.to_bits(0.125f32.to_f16())
+    let m16 = std.f16.to_bits(0.5f32.to_f16())
+    let ib: u64 = 0u64
+    while ib < 8u64 {
+        raw_q4_1.push((d16 & 0xFFu16).to_u8()); raw_q4_1.push((d16 >> 8u16).to_u8())
+        raw_q4_1.push((m16 & 0xFFu16).to_u8()); raw_q4_1.push((m16 >> 8u16).to_u8())
+        s_q4_1.push(std.f16.from_bits(d16))
+        m_q4_1.push(std.f16.from_bits(m16))
+        let j: u64 = 0u64
+        while j < 16u64 {
+            let b = (((ib + j) & 15u64) | (((ib * 3u64 + j) & 15u64) << 4u64)).to_u8()
+            raw_q4_1.push(b)
+            q_q4_1.push(b.to_i8())
+            j += 1u64
+        }
+        ib += 1u64
+    }
+    let mat_q4_1 = CostreamMatrix { wtype: GGML_T_Q4_1, row_stride: 0u64, q: q_q4_1, s: s_q4_1, m: m_q4_1 }
+
+    // Non-zero mean input `x` so Q4_1 `m * sum(x)` term is large and unmistakable!
+    let x: Vec<f32> = Vec.with_capacity(k)
+    let xi: u64 = 0u64
+    while xi < k { x.push(1.0f32 + (xi % 7u64).to_f32() * 0.1f32); xi += 1u64 }
+
+    let ws = make_worker_scratch(k, k / 32u64, 32u64, 1u64)
+    blood_quant_q8_1(x, mut ws.xq, mut ws.xs, mut ws.xsum, k)
+    let got_q4_1 = costream_dot_row(mat_q4_1, 0u64, k, ws.xq, ws.xs, ws.xsum, ws.xbsum)
+    let ref_q4_1 = scalar_ref_dot_ggml(raw_q4_1, GGML_T_Q4_1, x, k)
+    assert std.f32.abs(got_q4_1 - ref_q4_1) < 1.0e-2f32
+
+    // Also verify Q4_1 fails badly if xsum were zeroed (proving the test truly catches P0-2!)
+    let zero_sum: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let broken_q4_1 = costream_dot_row(mat_q4_1, 0u64, k, ws.xq, ws.xs, zero_sum, ws.xbsum)
+    assert std.f32.abs(broken_q4_1 - ref_q4_1) > 50.0f32
+}
+
+test "verify: P0-1 SoCWorkerPool multi-wave end-of-wave barrier and cancel exit cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let n_helpers: u64 = 4u64
+        let (pool, ctrl) = soc_pool_create(n_helpers)
+        let cancel_src = std.tasks.CancelSource.new()
+        let syncs: Vec<LayerSync> = [LayerSync {
+            stage: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+            claim_gu: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+            done_gu: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+            claim_dn: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+            done_dn: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+        }]
+        let empty_mat = CostreamMatrix { wtype: GGML_T_Q4_0, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() }
+        let sh = CostreamShared {
+            n_layers: 1u64, dim: 32u64, ffn_dim: 64u64, cpu_r: 32u64, n_workers: 5u64,
+            layers: [Q4LayerWeights {
+                gate: empty_mat,
+                up: CostreamMatrix { wtype: GGML_T_Q4_0, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() },
+                down: CostreamMatrix { wtype: GGML_T_Q4_0, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() },
+            }],
+            xq_a: Vec.new(), xs_a: Vec.new(), xsum_a: Vec.new(), xbsum_a: Vec.new(),
+            uxq_a: Vec.new(), uxs_a: Vec.new(), uxsum_a: Vec.new(), uxbsum_a: Vec.new(),
+            h_a: Vec.new(), hq_a: Vec.new(), hs_a: Vec.new(), hsum_a: Vec.new(), hbsum_a: Vec.new(),
+            part_a: Vec.new(), syncs: syncs,
+        }
+        // Populate minimal atomic arrays (dim=32, cpu_r=32 -> nb=1, nbs=2)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            sh.xq_a.push(std.sync.Atomic.new(0i8)); sh.uxq_a.push(std.sync.Atomic.new(0i8))
+            sh.h_a.push(std.sync.Atomic.new(0u32)); sh.hq_a.push(std.sync.Atomic.new(0i8))
+            sh.part_a.push(std.sync.Atomic.new(0u32))
+            i += 1u64
+        }
+        sh.xs_a.push(std.sync.Atomic.new(0u32)); sh.xsum_a.push(std.sync.Atomic.new(0u32))
+        sh.uxs_a.push(std.sync.Atomic.new(0u32)); sh.uxsum_a.push(std.sync.Atomic.new(0u32))
+        sh.hs_a.push(std.sync.Atomic.new(0u32)); sh.hsum_a.push(std.sync.Atomic.new(0u32))
+        sh.xbsum_a.push(std.sync.Atomic.new(0i32)); sh.xbsum_a.push(std.sync.Atomic.new(0i32))
+        sh.uxbsum_a.push(std.sync.Atomic.new(0i32)); sh.uxbsum_a.push(std.sync.Atomic.new(0i32))
+        sh.hbsum_a.push(std.sync.Atomic.new(0i32)); sh.hbsum_a.push(std.sync.Atomic.new(0i32))
+
+        scope {
+            let workers = Vec.new_linear()
+            let wi: u64 = 0u64
+            while wi < n_helpers {
+                let w_id = wi
+                let t = fork { soc_worker_loop(w_id, sh, ctrl, cancel_src) }
+                workers.push_linear(move t)
+                wi += 1u64
+            }
+
+            // Drive 8 consecutive waves where main claims all work (claim = 32), verifying EVERY wave waits for all 4 helpers!
+            let syncs_v = sh.syncs.view_of()
+            let wave: u64 = 0u64
+            while wave < 8u64 {
+                costream_reset_barriers(sh)
+                syncs_v[0].claim_gu.value.store(32u32, std.sync.Ordering.Relaxed)
+                syncs_v[0].claim_dn.value.store(32u32, std.sync.Ordering.Relaxed)
+                let _ = soc_wave_wake_step(ctrl)
+                syncs_v[0].stage.value.store(2u32, std.sync.Ordering.Release)
+                soc_wave_wait_done(ctrl)
+                assert ctrl.workers_done.value.load(std.sync.Ordering.Acquire) == 4u32
+                wave += 1u64
+            }
+
+            // Final wave: trigger cancellation while helpers are waiting on stage==0, verifying clean wakeup & exit!
+            costream_reset_barriers(sh)
+            let _ = soc_wave_wake_step(ctrl)
+            cancel_src.cancel()
+            soc_wave_wait_done(ctrl)
+            let done_tot = ctrl.workers_done.value.load(std.sync.Ordering.Acquire) + ctrl.exited_workers.value.load(std.sync.Ordering.Acquire)
+            assert done_tot == 4u32
+
+            soc_wave_shutdown(ctrl)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        std.tasks.CancelSource.close(move cancel_src)
+        soc_pool_shutdown_and_close(move pool, move ctrl)
+    }
+}

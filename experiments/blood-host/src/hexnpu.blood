@@ -114,30 +114,15 @@ priv fn execute_live_session(
         let BloodCostream { shared: cs_shared, main: cs_main } = cs
         let n_helpers: u64 = if cs_shared.n_workers > 1u64 { cs_shared.n_workers - 1u64 } else { 1u64 }
         let (pool, ctrl) = soc_pool_create(n_helpers)
-        let layers_v = cs_shared.layers.view_of()
-        let xq_v = cs_shared.xq_a.view_of()
-        let xs_v = cs_shared.xs_a.view_of()
-        let xbsum_v = cs_shared.xbsum_a.view_of()
-        let h_v = cs_shared.h_a.view_of()
-        let hq_v = cs_shared.hq_a.view_of()
-        let hs_v = cs_shared.hs_a.view_of()
-        let hsum_v = cs_shared.hsum_a.view_of()
-        let hbsum_v = cs_shared.hbsum_a.view_of()
-        let part_v = cs_shared.part_a.view_of()
-        let syncs_v = cs_shared.syncs.view_of()
-        let nl_u = hdr.n_layers.to_u64()
-        let cr_u = cpu_r.to_u64()
         let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
 
         let res = scope {
             let workers = Vec.new_linear()
             let wi: u64 = 0u64
             while wi < n_helpers {
+                let w_id = wi
                 let t = fork {
-                    soc_worker_loop(
-                        layers_v, xq_v, xs_v, xbsum_v, h_v, hq_v, hs_v, hsum_v, hbsum_v, part_v, syncs_v,
-                        ctrl, cancel_src, nl_u, dim, cr_u,
-                    )
+                    soc_worker_loop(w_id, cs_shared, ctrl, cancel_src)
                 }
                 workers.push_linear(move t)
                 wi += 1u64

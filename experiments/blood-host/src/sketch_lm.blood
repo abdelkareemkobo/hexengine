@@ -248,13 +248,13 @@ pub fn blood_lm_argmax_zerocopy(
     best.id
 }
 
-// Trap-free orthonormal FWHT-128 over consecutive 128-float blocks (100% loop-proved!)
+// Trap-free orthonormal FWHT-128 over consecutive 128-float blocks (subtraction-form bounds proof!)
 @overflow(wrap)
 pub fn fwht128_blocks(mut x: [f32], n: u64)
-    requires x.len >= n
+    requires n % 128u64 == 0u64 && x.len >= n
 {
     let b: u64 = 0u64
-    while b + 128u64 <= n {
+    while b <= n && n - b >= 128u64 {
         let tmp: [f32; 128] = [
             0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
             0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
@@ -280,7 +280,7 @@ pub fn fwht128_blocks(mut x: [f32], n: u64)
         while h < 128u64 {
             let step = h * 2u64
             let i: u64 = 0u64
-            while i + step <= 128u64 {
+            while i <= 128u64 && 128u64 - i >= step {
                 let j: u64 = 0u64
                 while j < h {
                     let p0 = i + j
@@ -313,7 +313,7 @@ priv fn code2(r: f32, d: f32) -> f32 {
 
 @inline @overflow(wrap)
 priv fn read_f32_le(bytes: [u8], at: u64) -> f32
-    requires bytes.len >= at + 4u64
+    requires at <= bytes.len && bytes.len - at >= 4u64
 {
     let b0 = bytes[at].to_u32()
     let b1 = bytes[at + 1u64].to_u32() << 8u32
@@ -647,7 +647,7 @@ pub fn sketch_score_block32(
     g_nib: u64,
     mut out_sc: [f32],
 ) -> f32
-    requires w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64 && alpha_blk.len >= 32u64 && s8p_blk.len >= 32u64 && out_sc.len >= 32u64
+    requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64 && alpha_blk.len >= 32u64 && s8p_blk.len >= 32u64 && out_sc.len >= 32u64
 {
     let c_acc: [i32; 32] = [
         0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
@@ -696,7 +696,7 @@ pub fn sketch_score_block32(
         let lo = ex_line[j]
         let sub = ex_sub[j]
         let av = ex_a[j]
-        if lo + 64u64 <= b8_blk0.len() && lo + 64u64 <= b8_blk1.len() && sub < 4u64 {
+        if lo <= b8_blk0.len() && b8_blk0.len() - lo >= 64u64 && lo <= b8_blk1.len() && b8_blk1.len() - lo >= 64u64 && sub < 4u64 {
             let r: u64 = 0u64
             while r < 16u64 {
                 let idx = lo + r * 4u64 + sub
@@ -739,17 +739,18 @@ pub fn exact_row_logit_i8_bytes(
     dim: u64,
     v: u64,
 ) -> f32
-    requires q0.len >= dim && q1.len >= dim && s8p.len > v
+    requires dim % 16u64 == 0u64 && q0.len >= dim && q1.len >= dim && s8p.len > v
 {
     let k4 = dim / 4u64
-    let rb_base = (v >> 4u64) * k4 * 64u64
-    if rb_base + k4 * 64u64 > b8_bytes.len() { return -1.0e30f32 }
-    let blk = b8_bytes[rb_base..rb_base + k4 * 64u64]
+    let span = k4 * 64u64
+    let rb_base = (v >> 4u64) * span
+    if rb_base > b8_bytes.len() || b8_bytes.len() - rb_base < span { return -1.0e30f32 }
+    let blk = b8_bytes[rb_base..rb_base + span]
     let row_off = (v & 15u64) * 4u64
     let c0 = std.simd.i32x4.splat(0i32)
     let c1 = std.simd.i32x4.splat(0i32)
     let ki: u64 = 0u64
-    while ki + 4u64 <= k4 {
+    while ki <= k4 && k4 - ki >= 4u64 {
         let p0 = row_off + ki * 64u64
         let p1 = p0 + 64u64
         let p2 = p0 + 128u64

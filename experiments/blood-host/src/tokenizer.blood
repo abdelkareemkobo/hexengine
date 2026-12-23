@@ -1101,4 +1101,8 @@ pub layer GrammarMaskSamplerLayer(
             let _ = grammar_session_accept(mut gs, tok)
         }
     }
+
+    fn replace_last_accepted(tok: u32) {
+        SamplerService.replace_last_accepted(tok)
+    }
 }

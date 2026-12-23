@@ -101,6 +101,13 @@ pub fn sampler_accept(mut s: Sampler, id: u32) {
     if s.ring_len < s.ring_cap { s.ring_len += 1u64 }
 }
 
+// Replace the most recently accepted token in the repeat-penalty ring (keeps OracleGateLayer fallback in sync!).
+pub fn sampler_replace_last(mut s: Sampler, id: u32) {
+    if s.ring_cap == 0u64 || s.ring_len == 0u64 { return }
+    let last_pos = if s.ring_pos == 0u64 { s.ring_cap - 1u64 } else { s.ring_pos - 1u64 }
+    s.ring[last_pos] = id
+}
+
 @overflow(wrap)
 pub fn sampler_uniform01(mut rng_s: [u64]) -> f64
     requires rng_s.len >= 4u64

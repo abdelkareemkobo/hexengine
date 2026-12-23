@@ -133,6 +133,7 @@ pub service ComputeBackend {
 pub service SamplerService {
     fn pick_and_accept(cands: [LogitPair]) -> u32 fails { SamplerError }
     fn accept_only(tok: u32)
+    fn replace_last_accepted(tok: u32)
 }
 
 pub service LmHeadService {
@@ -153,10 +154,15 @@ pub linear struct LmHeadAssets {
     pub vocab: VocabBacking,
     pub sk: SketchLm,
     pub ex: ExactLmScratch,
+    pub emb_tmp: Vec<f32>,
 }
 
 pub fn lm_assets_from_hex2(move mf: MappedHex2, move sk: SketchLm, move ex: ExactLmScratch) -> LmHeadAssets {
     let hdr = mf.hdr.clone()
+    let dim = hdr.dim.to_u64()
+    let emb_tmp: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim { emb_tmp.push(0.0f32); i += 1u64 }
     let list: Vec<MappedHex2> = Vec.new_linear()
     list.push_linear(move mf)
     LmHeadAssets {
@@ -166,10 +172,15 @@ pub fn lm_assets_from_hex2(move mf: MappedHex2, move sk: SketchLm, move ex: Exac
         },
         sk: sk,
         ex: ex,
+        emb_tmp: emb_tmp,
     }
 }
 
 pub fn lm_assets_from_compiled(move vocab: CompiledVocab, move sk: SketchLm, move ex: ExactLmScratch) -> LmHeadAssets {
+    let dim = vocab.hdr.dim.to_u64()
+    let emb_tmp: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim { emb_tmp.push(0.0f32); i += 1u64 }
     LmHeadAssets {
         vocab: VocabBacking {
             mf_list: Vec.new_linear(),
@@ -177,6 +188,7 @@ pub fn lm_assets_from_compiled(move vocab: CompiledVocab, move sk: SketchLm, mov
         },
         sk: sk,
         ex: ex,
+        emb_tmp: emb_tmp,
     }
 }
 
@@ -197,7 +209,7 @@ pub fn vocab_emb(v: VocabBacking) -> [u8] {
 
 pub fn drop_lm_assets_shared(move s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) needs { std.os.Libc } {
     std.sync.Shared.release_mutex_with(move s) { move a =>
-        let LmHeadAssets { vocab, sk: _, ex: _ } = a
+        let LmHeadAssets { vocab, sk: _, ex: _, emb_tmp: _ } = a
         let VocabBacking { mf_list, compiled: _ } = vocab
         mf_list.drain_with { move mf => let _ = mapped_hex2_close(move mf) }
     }
@@ -212,20 +224,15 @@ priv fn drop_mm_shared(move s: std.sync.Shared<std.sync.Atomic<u64>>) {
 pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>): EmbedService needs { std.os.Libc } {
     defer drop_lm_assets_shared(move assets_s)
     fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
-        let v = std.sync.Shared.with_mutex(assets_s) { mut a =>
+        std.sync.Shared.with_mutex(assets_s) { mut a =>
             let dim = a.vocab.compiled.hdr.dim.to_u64()
             let vocab_size = a.vocab.compiled.hdr.vocab_size
             let emb = vocab_emb(a.vocab)
-            let tmp: Vec<f32> = Vec.with_capacity(dim)
+            hex2_read_emb_slice(emb, dim, vocab_size, tok, mut a.emb_tmp)?
+            if dst.len() < dim { fail NpuError.InvalidHex2 { code: -4i32 } }
             let i: u64 = 0u64
-            while i < dim { tmp.push(0.0f32); i += 1u64 }
-            hex2_read_emb_slice(emb, dim, vocab_size, tok, mut tmp)?
-            tmp
+            while i < dim { dst[i] = a.emb_tmp[i]; i += 1u64 }
         }
-        let n = v.len()
-        if dst.len() < n { fail NpuError.InvalidHex2 { code: -4i32 } }
-        let i: u64 = 0u64
-        while i < n { dst[i] = v[i]; i += 1u64 }
     }
 }
 
@@ -243,11 +250,37 @@ pub layer MockEmbed(dim: u64): EmbedService {
 
 pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
-            cdsp_step_sync_addr(mut s, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
+        let (dim, pf_cap) = sess_m.with { s => (s.dim, s.pf_cap) }
+        let need = n_prompt.to_u64() * dim
+        if in_h.len() < need || out_h.len() < need { fail NpuError.StepFailed { code: -5i32 } }
+        let max_buf_m = ((HEX2_WORK_OUT_OFF - HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+        let use_pf = pf_cap > 0u32 && max_buf_m > 0u32
+        let chunk_cap: u32 = if use_pf {
+            if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
+        } else {
+            1u32
         }
-        FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
-        sm
+        let flags: u32 = if use_pf { HEX2_STEP_PREFILL } else { 0u32 }
+        let tot_us: u64 = 0u64
+        let done: u32 = 0u32
+        let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
+        let zi: u64 = 0u64
+        while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
+        while done < n_prompt {
+            let rem = n_prompt - done
+            let m = if rem < chunk_cap { rem } else { chunk_cap }
+            let off = done.to_u64() * dim
+            let len = m.to_u64() * dim
+            let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
+                cdsp_step_sync_addr(mut s, in_h[off..off + len], m, done, flags)?
+            }
+            FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
+            let k: u64 = 0u64
+            while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
+            tot_us += sm.dsp_us
+            done += m
+        }
+        StepMetrics { dsp_us: tot_us }
     }
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
@@ -271,10 +304,8 @@ priv fn costream_session_decode(
     in_h: [f32],
     pos: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    costream_reset_barriers(sh)
-    let _ = soc_wave_wake_step(ctrl)
     cs_sess_m.with_try { mut pair =>
-        costream_decode_step_wave_addr(mut pair.sess, sh, mut pair.cm, in_h, pos)?
+        costream_decode_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, in_h, pos)?
     }
 }
 
@@ -285,16 +316,36 @@ pub layer LiveCoStreamBackend(
     pf_full: bool,
 ): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        if pf_full {
-            let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
-                cdsp_step_sync_addr(mut pair.sess, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
-            }
-            FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut out_h, n_f32)
-            return sm
-        }
-        // When full FFN weights exceed CDSP 3.71 GiB VA (e.g. Qwen3-8B), prefill sequentially
-        // through the live NPU+CPU co-streamed decode pipeline so CDSP VA stays safely bounded!
         let dim = sh.dim
+        let need = n_prompt.to_u64() * dim
+        if in_h.len() < need || out_h.len() < need { fail NpuError.StepFailed { code: -5i32 } }
+        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
+        let max_buf_m = ((HEX2_WORK_OUT_OFF - HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+        if pf_full && pf_cap > 0u32 && max_buf_m > 0u32 {
+            let chunk_cap = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
+            let tot_us: u64 = 0u64
+            let done: u32 = 0u32
+            let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
+            let zi: u64 = 0u64
+            while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
+            while done < n_prompt {
+                let rem = n_prompt - done
+                let m = if rem < chunk_cap { rem } else { chunk_cap }
+                let off = done.to_u64() * dim
+                let len = m.to_u64() * dim
+                let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
+                    cdsp_step_sync_addr(mut pair.sess, in_h[off..off + len], m, done, HEX2_STEP_PREFILL)?
+                }
+                FastrpcShim.rpcmem_read_f32(work_addr, HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
+                let k: u64 = 0u64
+                while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
+                tot_us += sm.dsp_us
+                done += m
+            }
+            return StepMetrics { dsp_us: tot_us }
+        }
+        // When full FFN weights exceed CDSP 3.71 GiB VA (e.g. Qwen3-8B) or pf_cap == 0, prefill sequentially
+        // through the live NPU+CPU co-streamed decode pipeline so CDSP VA stays safely bounded!
         let tot_us: u64 = 0u64
         let tmp_out: Vec<f32> = Vec.with_capacity(dim)
         let di: u64 = 0u64
@@ -361,6 +412,10 @@ pub layer PureSamplerLayer(move samp_s: std.sync.Shared<std.sync.Mutex<Sampler>>
     fn accept_only(tok: u32) {
         std.sync.Shared.with_mutex(samp_s) { mut s => sampler_accept(mut s, tok) }
     }
+
+    fn replace_last_accepted(tok: u32) {
+        std.sync.Shared.with_mutex(samp_s) { mut s => sampler_replace_last(mut s, tok) }
+    }
 }
 
 pub layer Sketch2BitLmHead(
@@ -399,7 +454,7 @@ pub layer OracleGateLayer(
     move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
     move mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
     fallback_to_exact: bool,
-): LmHeadService needs { LmHeadService, std.tasks.Tasks, std.os.Libc } {
+): LmHeadService needs { LmHeadService, SamplerService, std.tasks.Tasks, std.os.Libc } {
     defer drop_lm_assets_shared(move assets_s)
     defer drop_mm_shared(move mm_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
@@ -414,7 +469,12 @@ pub layer OracleGateLayer(
         }
         let chosen = if exact_tok != fast_tok {
             std.sync.Shared.with(mm_s) { mm => let _ = mm.fetch_add(1u64, std.sync.Ordering.AcqRel) }
-            if fallback_to_exact { exact_tok } else { fast_tok }
+            if fallback_to_exact {
+                SamplerService.replace_last_accepted(exact_tok)
+                exact_tok
+            } else {
+                fast_tok
+            }
         } else {
             fast_tok
         }
@@ -439,12 +499,17 @@ pub layer MockOracleGateLayer(
     expected_tok: u32,
     mismatches_m: view std.sync.Mutex<u64>,
     fallback_to_expected: bool,
-): LmHeadService needs { LmHeadService } {
+): LmHeadService needs { LmHeadService, SamplerService } {
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let fast_tok = LmHeadService.select_next(hidden)?
         let chosen = if fast_tok != expected_tok {
             mismatches_m.with { mut mm => mm += 1u64 }
-            if fallback_to_expected { expected_tok } else { fast_tok }
+            if fallback_to_expected {
+                SamplerService.replace_last_accepted(expected_tok)
+                expected_tok
+            } else {
+                fast_tok
+            }
         } else {
             fast_tok
         }
