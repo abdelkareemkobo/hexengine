@@ -46,6 +46,7 @@ pub fn main() -> u8 {
         let prompt_text = ""
         let cpu_r: u32 = 0u32
         let n_gen: u32 = 64u32
+        let ctx_len: u32 = 1024u32
         let kv_fmt = hexnpu_ir.KvFmt.Q8_0
         let use_cache = true
         let mixed_prec = false
@@ -64,6 +65,11 @@ pub fn main() -> u8 {
             }
             if a == "--serve" || a == "serve" {
                 do_serve = true
+            }
+            if a == "--ctx" && i + 1u64 < args.len() {
+                i += 1u64
+                let cv = parse_u64_default(args[i], 1024u64)
+                if cv >= 256u64 && cv <= 49152u64 { ctx_len = cv.to_u32() }
             }
             if a == "--port" && i + 1u64 < args.len() {
                 i += 1u64
@@ -193,7 +199,7 @@ pub fn main() -> u8 {
                     json_schema: json_schema.clone(),
                 }
                 let compile_opts = hexnpu_cdsp.CompileOptions {
-                    ctx_len: 1024u32,
+                    ctx_len: ctx_len,
                     req_cpu_r: cpu_r,
                     kv_fmt: kv_fmt,
                     need_exact_vocab: !do_serve && (!use_sketch || verify_sketch),

@@ -81,12 +81,25 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
         ApiProtocol.OpenAi,
     ) is .Err(hexnpu_ir.SchemaError.InvalidSchema)
 
-    // 3. Valid request clamps max_tokens cleanly (9999 -> 512) and extracts tool_call fields
+    // 3. Valid request clamps max_tokens cleanly (9999 -> 2048), supports OpenCode max_completion_tokens
+    //    + array content parts + deep JSON tool schemas, and extracts tool_call fields
     match parse_chat_request(
         std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":9999}"),
         ApiProtocol.OpenAi,
     ) {
-        .Ok(p) => assert p.max_tokens == 512u32
+        .Ok(p) => assert p.max_tokens == 2048u32
+        .Err(_) => assert false
+    }
+    match parse_chat_request(
+        std.bytes.of_str("{\"model\":\"Qwen3-8B-Q4_K_M\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"text\",\"text\":\"world\"}]}],\"max_completion_tokens\":300,\"tool_choice\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"noop\",\"parameters\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":{\"k\":{\"l\":{\"m\":{\"n\":1}}}}}}}}}}}}}}}}]}"),
+        ApiProtocol.OpenAi,
+    ) {
+        .Ok(p) => {
+            assert p.req_model == "Qwen3-8B-Q4_K_M"
+            assert p.max_tokens == 300u32
+            assert p.msgs.len() == 1u64 && p.msgs[0].content.contains("hello") && p.msgs[0].content.contains("world")
+            assert p.json_schema.is_none()
+        }
         .Err(_) => assert false
     }
     let (tn, ta) = extract_tool_call_fields("{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Cairo\"}}")
