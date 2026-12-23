@@ -71,19 +71,33 @@
 - [x] **M4a Audit Hardening (9 P0s + 5 P1s Closed):** Wire-exact OpenAI `"type":"function"` & Anthropic `"type":"message"`/`"type":"text"` encoders; full-distribution lossless Leviathan rejection sampling (`max(0, p-q)`, NaN-safe, positive-support fallback); `suffix64_propose` small/zero-window underflow guard; EAGLE-3 `q_dim` O-projection scratch + full GGUF compatibility checks (`target_hidden`, `GQA`, `tap_layers`, `fc_norm.weight`, `rope_neox`) + `HEX2_WORK_TAP_BYTES` batch bound; `SoCWorkerPool` transient `stage=99` wave-abort recovery + per-layer `evt_next`; bounds-checked `cdsp_read_out_checked` & `cdsp_publish_partial*` (+ `dc_clean`); non-ASCII UTF-8 schema guard + precomputed `forced_cand_toks` + LM-head skip on forced JSON tokens; negative C-ABI error normalization (`capi_neg_err`); process-wide `ProcessCdspGuard` across CLI/diagnose/server/C-ABI; non-stream `last_activity_ms` refresh; dead `sketch_lm_batch_argmax_dynamic` deleted.
   - **`43/43` `pkg/verify` proofs PASS**, `0` lint across all 5 packages, `hwkb audit --strict` clean, `capi_smoke` `-Werror` PASS, `host/` untouched, `power-saver` restored.
 
-### ⬜ M4b–M4c — Remaining High-Impact Speed & Memory Multipliers (One at a Time, Paired vs M4a)
-- **M4b — Adreno X2-90 Offload (`dp4acc` + `21 MiB` GMEM local-read + `UBWC v6` sparse) + `ThermalWrap`:**
-  - **Gate:** `30B MoE` or `48K` context runs `>= 1.5×` faster than DDR-only baseline at `<75 °C` NPU / `<68 °C` GPU, with zero CDSP restart on thermal ramp.
-- **M4c — On-Device `HxmfV2` Mixed-Precision Packing + `PF03` Overlapped Rotation:**
-  - **Gate:** `Qwen3-8B` runs `<= 3.0 GiB` RSS at `>= 42 tok/s` `M=1` with verified PPL parity vs `SafeOracle`.
+### ⬜ M4b–M4d — Remaining Speed, Memory, GPU & Serving Multipliers (One at a Time, Paired)
+- **M4c — `HxmfV2` Automatic Compiled Shader-Cache + Zero-Copy Memory Diet + `HEX2_KV_Q4_0` + `2 MiB` THP Sketch *(IN PROGRESS)*:**
+  - Zero-copy `mmap_ro` `token_embd` & on-demand exact FP32 candidate rerank, native DSP `HEX2_KV_Q4_0` (`48K` context), `@derive(bind.Pack)` + `pkg/lz4` automatic `HxmfV2` disk cache (`<80–250 ms` warm start), `--hxmf-mixed` `SafeOracle`-verified down-packing, `--lto thin --opt 3`, and `2 MiB` THP sketch (`MADV_HUGEPAGE`).
+  - **Gate:** `Qwen3-8B <= 3.0 GiB` RSS, dramatic warm-load speedup over `~2.3 s` cold compile, verified `SafeOracle` parity (`0` mismatches), and parity/win vs `v0.3-dev` `M=1`.
+- **M4b — Pure-Blood Adreno X2-90 GPU Offload (`pkg/gpu` + `abi.Wgsl` + `dp4acc` + `21 MiB` GMEM `1,281 GB/s`) + Sparse MoE + `ThermalWrap`:**
+  - Wire Adreno X2-90 Vulkan `dp4acc` + `GMEM` local-read + `UBWC v6` sparse tiles (`pkg/gpu` CPU simulator tested first) for `Muse-Glimmer-1.5-30B` (`34.9 GiB` UMA) and `48K` context, wire DSP Sparse MoE opcodes (`OP_ROUTER_TOPK` + `OP_EXPERT_FFN`), and add live `ThermalWrap` throttling without CDSP restart.
+  - **Gate:** `Muse-30B` or `48K` context runs `>= 1.5×` faster than DDR-only baseline at `<75 °C` NPU / `<68 °C` GPU with zero CDSP restart on thermal ramp.
+- **M4d — True Multi-Request Continuous Batching (`--serve` `StepBatch(M)`) + Qwen3-8B Neural Drafter (`EAGLE-3`):**
+  - Batch `4–8` concurrent client requests on HMX's flat `M=4..64` wall inside `--serve` (`>= 4×` aggregate throughput), and wire a Qwen3-8B `EAGLE-3` drafter for `3–4 tok/round` speedup on natural prose (not just code/repetitive text).
+  - **Gate:** `4` concurrent `--serve` streams achieve `>= 3.2×` aggregate `tok/s` with exact per-client parity; Qwen3-8B prose spec decode achieves `>= 1.8×` vs `M=1`.
 
-### ⬜ M5 — Blood-on-DSP & Multimodal Platform (Only After M3 + M4a Clear)
-- **M5a:** Port `dsp/hex2_vm.c` control plane to shared `vm_core.blood` (`--emit ir → hexagon-clang -mv81`) and delete `host/hex2_ref_vm.c` — **Gate:** bit-exact + `>=` current DSP step speed.
-- **M5b:** Native multimodal (`pkg/audio` Cohere Nano / Parakeet, `pkg/image`) + `pkg/ui` live `19.2 MHz` QTimer SoC Studio (`studio/`).
+### ⬜ M5 — Blood-on-DSP, Native HMX Formats, Zero-C FastRPC & Multimodal `v0.4` Platform
+- **M5a — Blood-on-DSP (`vm_core.blood` → `hexagon-clang -mv81`) + Native HMX Formats (`weight.n:2x` / `weight.f8` / `weight.c`) + `PF03`:**
+  - Port `dsp/hex2_vm.c` control plane to shared `vm_core.blood` (deleting `host/hex2_ref_vm.c`) with linear `VtcmLease`/`DmaInFlight` double-buffering (`DMA64_BYPASS_CACHES=1` enforced by type) and single-process Host+DSP deterministic `blood test`.
+  - Wire true HMX-native `weight.n:2x` (`82.71 TOPS`, `row-sc + FWHT + <0.1% SEG_SRAM` outliers), `weight.f8` (`20.64 TFLOPS` E4M3 FP8), `weight.c` (`256 B` BitNet ternary), and `PF03` overlapped host rotation to eliminate the `9×–30×` grouped-scale HMX penalty.
+  - **Gate:** Bit-exact VM parity + `Qwen3-8B` reaches `>= 42–50 tok/s` `M=1` at `<= 3.0 GiB` RSS with verified PPL parity vs `SafeOracle`.
+- **M5b — Zero-C `/dev/fastrpc-cdsp` (`pkg/fastrpc-blood`), Native Multimodal & SoC Studio:**
+  - Direct Linux `/dev/fastrpc-cdsp` `ioctl`s in pure Blood (drops `fastrpc_shim.c` + `libcdsprpc.so` + `LD_LIBRARY_PATH`).
+  - Native multimodal serving: `pkg/audio` (`Cohere Transcribe 2.0` Arabic/English `>= 7.4×` RT via DSP `OP_CONV_DW`/`OP_REL_POS_ATTN`/`OP_CROSS_ATTN`) + `pkg/image` vision/VLMs + native Blood WebSockets / `pkg/grpc` / `pkg/arrow` IPC.
+  - `pkg/ui` live `19.2 MHz` QTimer SoC Studio (`studio/`) visualizing NPU/HMX/HVX/DMA/CPU/GPU/thermals live.
+
+### ⬜ M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`
+- Tag `v0.3-c` in git history as the archived C reference ruler and promote the 5-package pure-Blood workspace to repo root as `HexEngine v0.4`.
 
 ---
 
 ## 3. Anti-Bloat Rules (Every PR / Commit)
 1. **Measured wins only:** Any optimization that loses in paired runs (e.g., `LDXR`/`WFET` cache-line ping-pong) gets deleted immediately.
 2. **Every change updates Section 1's table** with exact command, power profile, peak temp, RSS, and parity count.
-3. **Never touch `host/`** until M3 clears daily-driver reliability.
+3. **Blood is `v0.4`:** Keep `v0.3-dev` C untouched in git history as a clean benchmark reference until M6 promotion.
