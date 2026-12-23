@@ -126,6 +126,8 @@ typedef struct {
     uint32_t  n_chunks;
     uint32_t *inst_chunk0;  /* [n_instructions + 1]: first chunk of each instruction */
     uint32_t  attn_group;
+    uint32_t  cross_kv_heads;
+    uint32_t  cross_attn_group;
 
     /* Prefill (HMX) path: pf.mp == 0 when unavailable */
     hex2_pf_plan_t pf;
@@ -166,10 +168,25 @@ typedef struct {
     const hex2_vm_inst_t *enc_prog;
     uint32_t          enc_n_inst;
     uint32_t          enc_layers, enc_dim, enc_ffn_dim, enc_heads, enc_head_dim, enc_max_seq, enc_conv_kernel;
+    uint32_t          enc_has_rel_pos;
     float             enc_ln_eps;
+    float             enc_rope_theta;
     hex2_chunk_t     *enc_chunks;
     uint32_t         *enc_inst_chunk0;
     uint32_t          enc_n_chunks;
+    /* Encoder native HMX (weight.n:2x / weight.sc) VTCM overlay */
+    uint32_t          enc_hmx_ready;
+    uint32_t          enc_t_blk;
+    uint32_t          enc_e_bytes;
+    uint32_t          enc_slot_bytes;
+    uint32_t          enc_kv_rows;
+    uint32_t          enc_ring_slots;
+    uint8_t          *enc_bias;
+    uint8_t          *enc_kv_stage;
+    uint8_t          *enc_au8;
+    uint8_t          *enc_e[2];
+    uint8_t          *enc_ring[HEX2_RING_SLOTS];
+    float            *enc_a_scale;
 
     hex2_dmaq_t dmaq;
     hex2_hvx_pool_t hvx_pool;
@@ -184,7 +201,7 @@ typedef struct {
     hex2_ctx_t *ctx;
     const hex2_vm_inst_t *prog;
     uint32_t n_inst;
-    uint32_t kv_dim, kv_rows, kv_fmt, M, pos0, enc_len;
+    uint32_t kv_dim, cross_kv_dim, kv_rows, kv_fmt, M, pos0, enc_len;
     /* layout of this step (decode or prefill) */
     const hex2_chunk_t *chunks;
     const uint32_t *inst_chunk0;
@@ -293,9 +310,26 @@ static void ctx_cleanup(hex2_ctx_t *ctx) {
     ctx->enc_chunks = NULL;
     free(ctx->enc_inst_chunk0);
     ctx->enc_inst_chunk0 = NULL;
+    free(ctx->enc_a_scale);
+    ctx->enc_a_scale = NULL;
     ctx->enc_prog = NULL;
     ctx->enc_n_inst = 0U;
+    ctx->enc_has_rel_pos = 0U;
     ctx->enc_n_chunks = 0U;
+    ctx->enc_hmx_ready = 0U;
+    ctx->enc_t_blk = 0U;
+    ctx->enc_e_bytes = 0U;
+    ctx->enc_slot_bytes = 0U;
+    ctx->enc_kv_rows = 0U;
+    ctx->enc_ring_slots = 0U;
+    ctx->enc_bias = NULL;
+    ctx->enc_kv_stage = NULL;
+    ctx->enc_au8 = NULL;
+    ctx->enc_e[0] = ctx->enc_e[1] = NULL;
+    for (uint32_t i = 0U; i < HEX2_RING_SLOTS; ++i) ctx->enc_ring[i] = NULL;
+    ctx->cross_kv_heads = 0U;
+    ctx->cross_attn_group = 0U;
+    ctx->enc_rope_theta = 0.0f;
     ctx->is_asr = 0U;
     ctx->sram_stream = 0U;
     ctx->sram_base = NULL;
@@ -344,7 +378,7 @@ static uint32_t layout_bytes(const hex2_header_t *hdr, uint32_t sram_pin_bytes, 
  * e_bytes > 0 (prefill): a chunk's FP16 expansion (32 x K x 2 bytes per tile) or native HMX digit
  * tiles (mt64 * 8192/12288 bytes per 64-row tile) must also fit e_bytes. */
 static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_inst,
-                        uint32_t slot_bytes, uint32_t e_bytes, uint32_t pf_mp,
+                        uint32_t slot_bytes, uint32_t e_bytes, uint32_t pf_mp, uint32_t native_only_e,
                         hex2_chunk_t **chunks_out, uint32_t **inst_chunk0_out, uint32_t *n_out) {
     uint32_t total = 0U;
     hex2_chunk_t *chunks = NULL;
@@ -386,7 +420,8 @@ static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_
             if (ins->fmt == HEX2_W4_HMX_N2X && ins->tile_bytes != 32U * ins->k + 1024U) return -1;
             if (ins->fmt == HEX2_W2_HMX_SC  && ins->tile_bytes != 16U * ins->k + 384U)  return -1;
             uint32_t tpc = slot_bytes / ins->tile_bytes;
-            if (e_bytes) {
+            const uint32_t use_e = (e_bytes != 0U) && (is_native || !native_only_e);
+            if (use_e) {
                 const uint32_t tile_e = is_native
                     ? ((mt64 ? mt64 : 1U) * ((ins->fmt == HEX2_W4_HMX_N2X) ? 8192U : 12288U))
                     : (HEX2_TILE_ROWS * ins->k * 2U);
@@ -399,7 +434,7 @@ static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_
             const uint32_t nc = (ntiles + tpc - 1U) / tpc;
             /* even split, rounded up to the worker count */
             uint32_t per = (ntiles + nc - 1U) / nc;
-            if (!e_bytes && per >= HEX2_HVX_WORKERS) per = (per + HEX2_HVX_WORKERS - 1U) & ~(HEX2_HVX_WORKERS - 1U);
+            if (!use_e && per >= HEX2_HVX_WORKERS) per = (per + HEX2_HVX_WORKERS - 1U) & ~(HEX2_HVX_WORKERS - 1U);
             if (per > tpc) per = tpc;
             for (uint32_t t0 = 0U; t0 < ntiles; t0 += per, ++c) {
                 if (!pass) continue;
@@ -604,7 +639,7 @@ AEEResult hex2_init_session(
     const hex2_header_t *hdr = (const hex2_header_t *)ctx->arena_map[0];
     if (hdr->magic != HEX2_MAGIC || hdr->version != HEX2_VERSION ||
         hdr->manifest_off + hdr->manifest_bytes > ctx->arena_bytes[0] || hdr->sram_off + hdr->sram_bytes > ctx->arena_bytes[0] ||
-        (uint64_t)(hdr->n_instructions + hdr->pf_n_instructions) * sizeof(hex2_vm_inst_t) > hdr->manifest_bytes ||
+        ((uint64_t)hdr->n_instructions + (uint64_t)hdr->pf_n_instructions) * sizeof(hex2_vm_inst_t) > hdr->manifest_bytes ||
         hdr->max_seq < 128U || hdr->max_seq > HEX2_MAX_SEQ || hdr->max_seq % 32U ||
         (hdr->head_dim != 64U && hdr->head_dim != 128U) || !hdr->n_layers || hdr->n_layers > HEX2_MAX_LAYERS ||
         !hdr->n_kv_heads || !hdr->n_heads || hdr->n_heads % hdr->n_kv_heads || hdr->n_heads > 8192U / hdr->head_dim ||
@@ -641,12 +676,13 @@ AEEResult hex2_init_session(
         }
         if (hdr->runtime_flags & HEX2_HDR_ASR) {
             if (!ext->enc_layers || !ext->enc_dim || !ext->enc_ffn_dim || !ext->enc_heads || !ext->enc_head_dim ||
-                !ext->enc_max_seq || !ext->enc_n_inst || !ext->enc_conv_kernel ||
+                !ext->enc_max_seq || !ext->enc_n_inst ||
+                hdr->pf_n_instructions != 0U ||
                 (ext->enc_dim % 32U) || (ext->enc_ffn_dim % 32U) ||
                 (ext->enc_head_dim % 32U) || ext->enc_head_dim > 256U ||
                 ext->enc_heads * ext->enc_head_dim != ext->enc_dim ||
                 2U * hdr->n_layers > HEX2_MAX_LAYERS ||
-                (uint64_t)(hdr->n_instructions + ext->enc_n_inst) * sizeof(hex2_vm_inst_t) > hdr->manifest_bytes) {
+                ((uint64_t)hdr->n_instructions + (uint64_t)ext->enc_n_inst) * sizeof(hex2_vm_inst_t) > hdr->manifest_bytes) {
                 ctx_cleanup(ctx);
                 return AEE_EBADPARM;
             }
@@ -660,12 +696,21 @@ AEEResult hex2_init_session(
             ctx->enc_n_inst = ext->enc_n_inst;
             ctx->enc_conv_kernel = ext->enc_conv_kernel;
             ctx->enc_ln_eps = ext->enc_ln_eps > 0.0f ? ext->enc_ln_eps : 1e-5f;
+            ctx->enc_rope_theta = ext->enc_rope_theta > 0.0f ? ext->enc_rope_theta : 10000.0f;
         }
+    }
+    ctx->cross_kv_heads = (ext && ext->cross_kv_heads) ? ext->cross_kv_heads : hdr->n_kv_heads;
+    if (!ctx->cross_kv_heads || (hdr->n_heads % ctx->cross_kv_heads) ||
+        (ctx->cross_kv_heads * hdr->head_dim) % 128U) {
+        ctx_cleanup(ctx);
+        return AEE_EBADPARM;
     }
     const uint32_t ffn_max = umax(hdr->ffn_dim, ctx->ext_expert_ffn_dim);
     ctx->kv_fmt = kv_fmt;
-    const uint32_t kv_dim = hdr->n_kv_heads * hdr->head_dim;
-    const uint32_t kv_full = hex2_kv_layer_bytes_fmt(hdr->max_seq, kv_dim, kv_fmt);
+    const uint32_t self_kv_dim = hdr->n_kv_heads * hdr->head_dim;
+    const uint32_t cross_kv_dim = ctx->cross_kv_heads * hdr->head_dim;
+    const uint32_t kv_alloc_dim = umax(self_kv_dim, cross_kv_dim);
+    const uint32_t kv_full = hex2_kv_layer_bytes_fmt(hdr->max_seq, kv_alloc_dim, kv_fmt);
     const hex2_kv_table_t *kt = (const hex2_kv_table_t *)((uint8_t *)w + HEX2_WORK_KV_TABLE_OFF);
     dc_inv_range(kt, sizeof(*kt));
     if (!kt->slabs.n || kt->slabs.n > HEX2_MAX_ARENAS) { ctx_cleanup(ctx); return AEE_EBADPARM; }
@@ -685,28 +730,34 @@ AEEResult hex2_init_session(
             ctx_cleanup(ctx);
             return AEE_EBADPARM;
         }
-        hex2_kv_t view = hex2_kv_view_fmt((uint8_t *)ctx->slab[a] + off, hdr->max_seq, kv_dim, kv_fmt);
-        if (l < hdr->n_layers) ctx->kv[l] = view;
-        else ctx->cross_kv[l - hdr->n_layers] = view;
+        if (l < hdr->n_layers) {
+            ctx->kv[l] = hex2_kv_view_fmt((uint8_t *)ctx->slab[a] + off, hdr->max_seq, self_kv_dim, kv_fmt);
+        } else {
+            ctx->cross_kv[l - hdr->n_layers] = hex2_kv_view_fmt((uint8_t *)ctx->slab[a] + off, hdr->max_seq, cross_kv_dim, kv_fmt);
+        }
     }
     ctx->sram_stream = ((hdr->runtime_flags & HEX2_HDR_SRAM_STREAM) != 0U || hdr->sram_bytes > 1536U * 1024U) ? 1U : 0U;
     const uint32_t sram_pin_bytes = ctx->sram_stream ? 0U : (uint32_t)hdr->sram_bytes;
 
-    /* VTCM as one 8 MiB page with HMX (HMX deep reads stay inside one mapping); without HMX (prefill off)
-     * fall back to the previous request: >= 4 MiB pages, any size */
+    /* VTCM as one 8 MiB page with HMX (HMX deep reads stay inside one mapping); on 4 MiB VTCM
+     * devices (e.g. v79) try one 4 MiB page with HMX before falling back to 4 MiB without HMX. */
     const uint32_t want = 8U * 1024U * 1024U;
+    const uint32_t want4 = 4U * 1024U * 1024U;
     compute_res_attr_t attr;
     unsigned int id = 0U;
     int with_hmx = 0;
-    for (int attempt = 0; attempt < 2 && !id; ++attempt) {
+    for (int attempt = 0; attempt < 3 && !id; ++attempt) {
         if (HAP_compute_res_attr_init(&attr) != 0) { ctx_cleanup(ctx); return AEE_EFAILED; }
         HAP_compute_res_attr_set_serialize(&attr, 0);
         HAP_compute_res_attr_set_cache_mode(&attr, 1);
         if (attempt == 0) {
             HAP_compute_res_attr_set_vtcm_param_v2(&attr, want, want, want);
             with_hmx = HAP_compute_res_attr_set_hmx_param(&attr, 1) == 0;
+        } else if (attempt == 1) {
+            HAP_compute_res_attr_set_vtcm_param_v2(&attr, want4, want4, want4);
+            with_hmx = HAP_compute_res_attr_set_hmx_param(&attr, 1) == 0;
         } else {
-            HAP_compute_res_attr_set_vtcm_param_v2(&attr, want, 4U * 1024U * 1024U, 4096U);
+            HAP_compute_res_attr_set_vtcm_param_v2(&attr, want, want4, 4096U);
             with_hmx = 0;
         }
         id = HAP_compute_res_acquire(&attr, 1000000);
@@ -733,14 +784,46 @@ AEEResult hex2_init_session(
     /* Pick the token capacity and KV staging so that the ring keeps >= 4 slots of >= 512 KiB
      * (and every tile fits a slot). KV is staged in VTCM when it fits; otherwise streamed in two DMA windows. */
     const hex2_vm_inst_t *prog = (const hex2_vm_inst_t *)((const uint8_t *)ctx->arena_map[0] + hdr->manifest_off);
-    if (ctx->is_asr) ctx->enc_prog = prog + hdr->n_instructions;
+    if (ctx->is_asr) {
+        ctx->enc_prog = prog + hdr->n_instructions;
+        uint32_t enc_has_rel_pos = 0U;
+        for (uint32_t pc = 0U; pc < ctx->enc_n_inst; ++pc) {
+            if (ctx->enc_prog[pc].op == HEX2_OP_REL_POS_ATTN) {
+                enc_has_rel_pos = 1U;
+                break;
+            }
+        }
+        ctx->enc_has_rel_pos = enc_has_rel_pos;
+        const uint32_t enc_slot_lim = enc_has_rel_pos ? 8U : HEX2_N_SLOTS;
+        for (uint32_t pc = 0U; pc < ctx->enc_n_inst; ++pc) {
+            const hex2_vm_inst_t *ins = &ctx->enc_prog[pc];
+            if (ins->op == HEX2_OP_RMSNORM) {
+                if (HEX2_NORM_SRC(ins->flags) >= enc_slot_lim) {
+                    ctx_cleanup(ctx);
+                    return AEE_EBADPARM;
+                }
+            } else if (ins->op == HEX2_OP_MATMUL) {
+                if (HEX2_MM_SRC(ins->flags) >= enc_slot_lim || HEX2_MM_DST(ins->flags) >= enc_slot_lim) {
+                    ctx_cleanup(ctx);
+                    return AEE_EBADPARM;
+                }
+            }
+        }
+    }
     uint32_t max_tile = 0U, max_e = 0U, has_moe_ffn = 0U;
     const uint64_t moe_tbl_bytes = (ext && ext->moe_table_off)
         ? (uint64_t)ext->n_moe_layers * ext->n_experts * sizeof(hex2_expert_loc_t) : 0ULL;
-    const uint32_t scan_n_inst = hdr->n_instructions + hdr->pf_n_instructions + ctx->enc_n_inst;
+    const uint32_t dec_scan_n = hdr->n_instructions + hdr->pf_n_instructions;
+    const uint32_t scan_n_inst = dec_scan_n + ctx->enc_n_inst;
     for (uint32_t pc = 0U; pc < scan_n_inst; ++pc) {
         const hex2_vm_inst_t *ins = &prog[pc];
-        if ((ins->op == HEX2_OP_ATTENTION || ins->op == HEX2_OP_CROSS_ATTN) && ins->layer >= hdr->n_layers) {
+        if (ins->op == HEX2_OP_ATTENTION) {
+            const uint32_t layer_lim = (ctx->is_asr && pc >= dec_scan_n) ? ctx->enc_layers : hdr->n_layers;
+            if (ins->layer >= layer_lim) {
+                ctx_cleanup(ctx);
+                return AEE_EBADPARM;
+            }
+        } else if (ins->op == HEX2_OP_CROSS_ATTN && ins->layer >= hdr->n_layers) {
             ctx_cleanup(ctx);
             return AEE_EBADPARM;
         }
@@ -788,11 +871,11 @@ AEEResult hex2_init_session(
     }
     const uint32_t min_slot = umax(max_tile, 512U * 1024U);
     static const uint32_t m_opts[] = { HEX2_GEMV_MAX_M, 8U, 4U, 1U };
-    const uint32_t tile_rows = (hex2_kv_q_stride(kv_dim, kv_fmt) <= 512U) ? HEX2_KV_TILE_POS : HEX2_KV_TILE_POS / 2U;
+    const uint32_t tile_rows = (hex2_kv_q_stride(kv_alloc_dim, kv_fmt) <= 512U) ? HEX2_KV_TILE_POS : HEX2_KV_TILE_POS / 2U;
     uint32_t m_cap = 0U, kv_bytes = 0U;
     for (uint32_t i = 0; i < 4U && !m_cap; ++i) {
         for (uint32_t tiled = 0; tiled < 2U; ++tiled) {
-            const uint32_t kvb = tiled ? 2U * hex2_kv_layer_bytes_fmt(tile_rows, kv_dim, kv_fmt) : kv_full;
+            const uint32_t kvb = tiled ? 2U * hex2_kv_layer_bytes_fmt(tile_rows, kv_alloc_dim, kv_fmt) : kv_full;
             const uint32_t need = layout_bytes(hdr, sram_pin_bytes, ffn_max, m_opts[i], kvb);
             if (need < usable && (usable - need) / HEX2_RING_SLOTS >= min_slot) {
                 m_cap = m_opts[i];
@@ -812,7 +895,7 @@ AEEResult hex2_init_session(
     {
         const uint32_t q_dim = hdr->n_heads * hdr->head_dim, ffn = ffn_max, dim = hdr->dim;
         const uint32_t widths[HEX2_N_SLOTS] = {
-            dim, (dim > ffn) ? dim : ffn, (q_dim > ffn) ? q_dim : ffn, (kv_dim > ffn) ? kv_dim : ffn, kv_dim, q_dim,
+            dim, (dim > ffn) ? dim : ffn, (q_dim > ffn) ? q_dim : ffn, (self_kv_dim > ffn) ? self_kv_dim : ffn, self_kv_dim, q_dim,
         };
         for (uint32_t s = 0U; s < HEX2_N_SLOTS; ++s) {
             ctx->slot[s] = (float *)(v + off);
@@ -879,18 +962,79 @@ AEEResult hex2_init_session(
     for (uint32_t s = 0U; s < HEX2_RING_SLOTS; ++s) ctx->ring[s] = v + off + s * ctx->slot_bytes;
     ctx->m_cap = m_cap;
 
-    if (build_chunks(ctx, prog, hdr->n_instructions, ctx->slot_bytes, 0U, 0U, &ctx->chunks, &ctx->inst_chunk0, &ctx->n_chunks) != 0) {
+    if (build_chunks(ctx, prog, hdr->n_instructions, ctx->slot_bytes, 0U, 0U, 0U, &ctx->chunks, &ctx->inst_chunk0, &ctx->n_chunks) != 0) {
         ctx_cleanup(ctx);
         return AEE_ENOMEMORY;
     }
-    if (ctx->is_asr && build_chunks(ctx, ctx->enc_prog, ctx->enc_n_inst, ctx->slot_bytes, 0U, 0U,
-                                    &ctx->enc_chunks, &ctx->enc_inst_chunk0, &ctx->enc_n_chunks) != 0) {
-        ctx_cleanup(ctx);
-        return AEE_ENOMEMORY;
+    if (ctx->is_asr) {
+        uint32_t enc_has_native = 0U, enc_max_native_k = 0U, enc_max_tile = 0U;
+        for (uint32_t pc = 0U; pc < ctx->enc_n_inst; ++pc) {
+            const hex2_vm_inst_t *ins = &ctx->enc_prog[pc];
+            if (ins->op != HEX2_OP_MATMUL) continue;
+            enc_max_tile = umax(enc_max_tile, ins->tile_bytes);
+            if (hex2_is_native_hmx_fmt(ins->fmt)) {
+                enc_has_native = 1U;
+                enc_max_native_k = umax(enc_max_native_k, ins->k);
+            }
+        }
+        if (with_hmx && enc_has_native) {
+            const uint32_t enc_kv_rows = 128U;
+            const uint32_t enc_kv_bytes = align4k(hex2_kv_layer_bytes_fmt(enc_kv_rows, kv_alloc_dim, kv_fmt));
+            const uint32_t enc_base = pf_base;
+            const uint32_t enc_slot_floor = umax(enc_max_tile, 256U * 1024U);
+            static const uint32_t enc_opts[5][2] = {
+                { 512U * 1024U, 256U },
+                { 512U * 1024U, 128U },
+                { 256U * 1024U, 128U },
+                { 256U * 1024U,  64U },
+                { 128U * 1024U,  64U },
+            };
+            for (uint32_t i = 0U; i < 5U; ++i) {
+                const uint32_t eb = enc_opts[i][0];
+                const uint32_t tb = enc_opts[i][1];
+                if (tb > 128U && enc_max_native_k > 4096U) continue;
+                const uint32_t e_gap = ((eb & (eb - 1U)) == 0U) ? 4096U : 0U;
+                const uint32_t au8_bytes = align4k(tb * enc_max_native_k);
+                uint32_t eoff = enc_base;
+                const uint32_t off_bias = eoff; eoff += 4096U;
+                const uint32_t off_kv = eoff;   eoff += enc_kv_bytes;
+                const uint32_t off_e0 = eoff;   eoff += eb + e_gap;
+                const uint32_t off_e1 = eoff;   eoff += eb;
+                const uint32_t off_au8 = eoff;  eoff += au8_bytes;
+                if (eoff >= usable) continue;
+                const uint32_t sb = ((usable - eoff) / 3U) & ~4095U;
+                if (sb < enc_slot_floor) continue;
+                ctx->hmx_voted = hex2_vote_hmx(ctx, 1) == 0;
+                if (!ctx->hmx_voted) break;
+                ctx->enc_a_scale = (float *)memalign(128, tb * sizeof(float));
+                if (!ctx->enc_a_scale) { ctx_cleanup(ctx); return AEE_ENOMEMORY; }
+                ctx->enc_hmx_ready = 1U;
+                ctx->enc_t_blk = tb;
+                ctx->enc_e_bytes = eb;
+                ctx->enc_slot_bytes = sb;
+                ctx->enc_kv_rows = enc_kv_rows;
+                ctx->enc_ring_slots = 3U;
+                ctx->enc_bias = v + off_bias;
+                ctx->enc_kv_stage = v + off_kv;
+                ctx->enc_e[0] = v + off_e0;
+                ctx->enc_e[1] = v + off_e1;
+                ctx->enc_au8 = v + off_au8;
+                for (uint32_t rs = 0U; rs < 3U; ++rs) ctx->enc_ring[rs] = v + eoff + rs * sb;
+                break;
+            }
+        }
+        const uint32_t enc_sb = ctx->enc_hmx_ready ? ctx->enc_slot_bytes : ctx->slot_bytes;
+        const uint32_t enc_eb = ctx->enc_hmx_ready ? ctx->enc_e_bytes : 0U;
+        const uint32_t enc_mp = ctx->enc_hmx_ready ? 64U : 0U;
+        if (build_chunks(ctx, ctx->enc_prog, ctx->enc_n_inst, enc_sb, enc_eb, enc_mp, ctx->enc_hmx_ready,
+                         &ctx->enc_chunks, &ctx->enc_inst_chunk0, &ctx->enc_n_chunks) != 0) {
+            ctx_cleanup(ctx);
+            return AEE_ENOMEMORY;
+        }
     }
     if (ctx->pf.mp) {
         const hex2_pf_plan_t *pl = &ctx->pf;
-        if (build_chunks(ctx, ctx->pf_prog, ctx->pf_n_inst, pl->slot_bytes, pl->e_bytes, pl->mp,
+        if (build_chunks(ctx, ctx->pf_prog, ctx->pf_n_inst, pl->slot_bytes, pl->e_bytes, pl->mp, 0U,
                          &ctx->pf_chunks, &ctx->pf_inst_chunk0, &ctx->pf_n_chunks) != 0) {
             ctx_cleanup(ctx);
             return AEE_ENOMEMORY;
@@ -929,6 +1073,17 @@ AEEResult hex2_init_session(
         }
         ctx->attn_group = best_g;
     }
+    {
+        const uint32_t rep = hdr->n_heads / ctx->cross_kv_heads, nv = hdr->head_dim / 32U;
+        uint32_t best_g = 1U, best_cost = 0xFFFFFFFFU;
+        for (uint32_t g = 1U; g <= 4U; g <<= 1) {
+            if (rep % g || g * nv > 8U) continue;
+            const uint32_t items = ctx->cross_kv_heads * (rep / g);
+            const uint32_t cost = ((items + HEX2_HVX_WORKERS - 1U) / HEX2_HVX_WORKERS) * g;
+            if (cost <= best_cost) { best_cost = cost; best_g = g; }
+        }
+        ctx->cross_attn_group = best_g;
+    }
 
     if (hex2_hvx_pool_init(&ctx->hvx_pool) != 0) {
         ctx_cleanup(ctx);
@@ -943,21 +1098,30 @@ AEEResult hex2_init_session(
 
 /* ------------------------------------------------------------------ weight / KV stream */
 
-static hex2_kv_t kv_window(const hex2_stream_t *s, uint32_t slot) {
-    return hex2_kv_view_fmt(s->kv_stage + slot * hex2_kv_layer_bytes_fmt(s->kv_rows, s->kv_dim, s->kv_fmt),
-                            s->kv_rows, s->kv_dim, s->kv_fmt);
+static hex2_kv_t kv_window_dim(const hex2_stream_t *s, uint32_t slot, uint32_t dim) {
+    return hex2_kv_view_fmt(s->kv_stage + slot * hex2_kv_layer_bytes_fmt(s->kv_rows, dim, s->kv_fmt),
+                            s->kv_rows, dim, s->kv_fmt);
 }
 
-static uint32_t kv_copy(hex2_stream_t *s, hex2_kv_t dst, uint32_t dr, hex2_kv_t src, uint32_t sr, uint32_t rows) {
+static hex2_kv_t kv_window(const hex2_stream_t *s, uint32_t slot) {
+    return kv_window_dim(s, slot, s->kv_dim);
+}
+
+static uint32_t kv_copy_dim(hex2_stream_t *s, hex2_kv_t dst, uint32_t dr, hex2_kv_t src, uint32_t sr,
+                            uint32_t rows, uint32_t dim) {
     hex2_dmaq_t *q = &s->ctx->dmaq;
-    const uint32_t q_stride = hex2_kv_q_stride(s->kv_dim, s->kv_fmt);
+    const uint32_t q_stride = hex2_kv_q_stride(dim, s->kv_fmt);
     const uint32_t dq = dr * q_stride, sq = sr * q_stride, nq = rows * q_stride;
-    const uint32_t ds = dr * (s->kv_dim >> 5), ss = sr * (s->kv_dim >> 5), ns = rows * (s->kv_dim >> 4);
+    const uint32_t ds = dr * (dim >> 5), ss = sr * (dim >> 5), ns = rows * (dim >> 4);
     hex2_dmaq_push(q, dst.kq + dq, src.kq + sq, nq);
     hex2_dmaq_push(q, dst.ks + ds, src.ks + ss, ns);
     hex2_dmaq_push(q, dst.vq + dq, src.vq + sq, nq);
     /* HEX2_DMA_ORDER on the trailing plane ensures kq, ks, vq complete before this seq retires. */
     return hex2_dmaq_push_flags(q, dst.vs + ds, src.vs + ss, ns, HEX2_DMA_ORDER);
+}
+
+static uint32_t kv_copy(hex2_stream_t *s, hex2_kv_t dst, uint32_t dr, hex2_kv_t src, uint32_t sr, uint32_t rows) {
+    return kv_copy_dim(s, dst, dr, src, sr, rows, s->kv_dim);
 }
 
 /* Issue every DMA whose destination is free, in program order */
@@ -979,18 +1143,18 @@ static void stream_pump(hex2_stream_t *s) {
             s->pq++;
             continue;
         }
-        if (ins->op == HEX2_OP_ATTENTION && (s->staged || !s->prefill)) {
+        if (ins->op == HEX2_OP_ATTENTION && !(ins->flags & HEX2_ATT_BIDIR) && (s->staged || !s->prefill)) {
             if (s->kv_issued != s->attn_done) return;
             /* A single-block prefill borrows the up buffer after the previous FFN. */
             if (s->prefill && !ctx->pf.kv_staged && ins->layer != s->pf_layer) return;
             const uint32_t rows = s->pos0 < s->kv_rows ? s->pos0 : s->kv_rows;
-            if (rows) s->kv_seq = kv_copy(s, kv_window(s, 0), 0, ctx->kv[ins->layer], 0, rows);
+            if (rows) s->kv_seq = kv_copy_dim(s, kv_window_dim(s, 0, s->kv_dim), 0, ctx->kv[ins->layer], 0, rows, s->kv_dim);
             s->kv_has_seq = rows != 0;
             s->kv_issued++;
         } else if (ins->op == HEX2_OP_CROSS_ATTN && !(ins->flags & HEX2_XATTN_WRITE_KV) && !s->prefill) {
             if (s->kv_issued != s->attn_done) return;
             const uint32_t rows = s->enc_len < s->kv_rows ? s->enc_len : s->kv_rows;
-            if (rows) s->kv_seq = kv_copy(s, kv_window(s, 0), 0, ctx->cross_kv[ins->layer], 0, rows);
+            if (rows) s->kv_seq = kv_copy_dim(s, kv_window_dim(s, 0, s->cross_kv_dim), 0, ctx->cross_kv[ins->layer], 0, rows, s->cross_kv_dim);
             s->kv_has_seq = rows != 0;
             s->kv_issued++;
         }
@@ -1047,7 +1211,8 @@ static void run_matmul_ext(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
         while (s->pq <= q) {
             stream_pump(s);
         }
-        stream_wait(s, s->chunk_seq[q % HEX2_RING_SLOTS]);
+        const uint32_t rslot = q % s->ring_slots;
+        stream_wait(s, s->chunk_seq[rslot]);
         uint64_t t1 = HAP_perf_get_qtimer_count();
         if (q == 0U) prof->first += t1 - t0;
         else prof->wait += t1 - t0;
@@ -1066,7 +1231,7 @@ static void run_matmul_ext(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
         pool->dst_stride = ins->n;
         pool->accumulate = (ins->flags & HEX2_MM_ADD_TO_DST) ? 1U : 0U;
         pool->half_res = (ins->flags & HEX2_MM_HALF_RES) ? 1U : 0U;
-        pool->tiles = s->ring[q % HEX2_RING_SLOTS];
+        pool->tiles = s->ring[rslot];
         pool->bias = (ins->flags & HEX2_MM_BIAS) ? (const float *)(sram + ins->aux0) : NULL;
         pool->ksplit = allow_ksplit ? ch->ksplit : 1U;
         pool->part = ctx->gemv_part;
@@ -1103,7 +1268,7 @@ static void run_router_topk(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t 
         const hex2_chunk_t *ch = &s->chunks[q];
         const uint64_t t0 = HAP_perf_get_qtimer_count();
         while (s->pq <= q) stream_pump(s);
-        const uint32_t rslot = q % HEX2_RING_SLOTS;
+        const uint32_t rslot = q % s->ring_slots;
         stream_wait(s, s->chunk_seq[rslot]);
         const uint64_t t1 = HAP_perf_get_qtimer_count();
         if (q == 0U) prof->first += t1 - t0;
@@ -1476,16 +1641,16 @@ static void hmx_i8_load_bias(uint8_t *table) {
     __asm__ volatile("syncht" ::: "memory");
 }
 
-static void hmx_ensure_bias(hex2_ctx_t *ctx, uint32_t mode, uint32_t shift) {
+static void hmx_ensure_bias(hex2_ctx_t *ctx, uint8_t *bias_buf, uint32_t mode, uint32_t shift) {
     if (ctx->hmx_bias_mode == mode && (mode != HEX2_HMX_BIAS_N2X || ctx->hmx_w4_shift == shift))
         return;
     if (mode == HEX2_HMX_BIAS_FP16) {
-        hmx_identity_bias(ctx->pf_bias);
+        hmx_identity_bias(bias_buf);
     } else if (mode == HEX2_HMX_BIAS_N2X) {
-        hmx_w4_load_bias(ctx->pf_bias, shift);
+        hmx_w4_load_bias(bias_buf, shift);
         ctx->hmx_w4_shift = shift;
     } else if (mode == HEX2_HMX_BIAS_SC) {
-        hmx_i8_load_bias(ctx->pf_bias);
+        hmx_i8_load_bias(bias_buf);
     }
     ctx->hmx_bias_mode = mode;
 }
@@ -1660,6 +1825,171 @@ static void pf_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
     }
 }
 
+/* Native HMX (N2X / SC) overlapped encoder matmul for step_exec_encode.
+ * Fast path (M_total <= ctx->enc_t_blk): activations are pre-quantized in ctx->enc_au8 / enc_a_scale,
+ * and HMX overlaps with HVX across both 64-row blocks AND weight chunk boundaries while ring[(q-1)%3]
+ * is released ONLY after HVX completes the last row block of chunk (q-1) (zero DMA-over-HVX race).
+ * Long-clip path (M_total > ctx->enc_t_blk): streams each weight chunk q ONCE from DDR and quantizes
+ * enc_t_blk strips inside chunk q so DDR weight traffic stays 1x even for long audio clips. */
+static void enc_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *ins,
+                            const float *__restrict src_f32, uint32_t M_total, uint32_t fwht,
+                            float *__restrict dst_f32, const uint8_t *__restrict sram, uint32_t shift,
+                            hex2_mm_prof_t *prof, uint64_t *t_quant, uint64_t *t_pf_out) {
+    hex2_ctx_t *ctx = s->ctx;
+    hex2_hvx_pool_t *pool = &ctx->hvx_pool;
+    const uint32_t is_n2x = (ins->fmt == HEX2_W4_HMX_N2X);
+    const uint32_t q0 = s->inst_chunk0[pc], q1 = s->inst_chunk0[pc + 1U];
+    const float *bias_ptr = (ins->flags & HEX2_MM_BIAS) ? (const float *)(sram + ins->aux0) : NULL;
+    const uint32_t accum = (ins->flags & HEX2_MM_ADD_TO_DST) ? 1U : 0U;
+    const uint32_t half_r = (ins->flags & HEX2_MM_HALF_RES) ? 1U : 0U;
+
+    if (M_total <= ctx->enc_t_blk) {
+        uint32_t hvx_inflight = 0U, hvx_last_of_q = 0U, hvx_q = 0U, ping = 0U;
+        for (uint32_t q = q0; q < q1; ++q) {
+            const hex2_chunk_t *ch = &s->chunks[q];
+            const uint64_t t0 = HAP_perf_get_qtimer_count();
+            while (s->pq <= q) stream_pump(s);
+            const uint32_t rslot = q % s->ring_slots;
+            stream_wait(s, s->chunk_seq[rslot]);
+            const uint64_t t1 = HAP_perf_get_qtimer_count();
+            if (q == 0U) prof->first += t1 - t0;
+            else prof->wait += t1 - t0;
+
+            for (uint32_t row_blk = 0U; row_blk < M_total; row_blk += 64U) {
+                const uint32_t cur_m = (M_total - row_blk < 64U) ? (M_total - row_blk) : 64U;
+                const uint32_t is_last_blk = (row_blk + 64U >= M_total) ? 1U : 0U;
+                const uint8_t *a_blk = ctx->enc_au8 + (size_t)row_blk * ins->k;
+                const uint64_t th = HAP_perf_get_qtimer_count();
+                if (is_n2x) hmx_bits_n2x_panel_strided(a_blk, s->ring[rslot], ins->tile_bytes, ctx->enc_e[ping], 64U, ch->ntiles, ins->k);
+                else        hmx_bits_sc_panel_strided(a_blk, s->ring[rslot], ins->tile_bytes, ctx->enc_e[ping], 64U, ch->ntiles, ins->k);
+                prof->hmx += HAP_perf_get_qtimer_count() - th;
+
+                if (hvx_inflight) {
+                    const uint64_t tw = HAP_perf_get_qtimer_count();
+                    pool_wait(s);
+                    *t_pf_out += HAP_perf_get_qtimer_count() - tw;
+                    if (hvx_last_of_q) {
+                        s->consumed = hvx_q + 1U;
+                        stream_pump(s);
+                    }
+                }
+
+                pool->M = cur_m;
+                pool->K = ins->k;
+                pool->fmt = ins->fmt;
+                pool->ntiles = ch->ntiles;
+                pool->tile_bytes = ins->tile_bytes;
+                pool->row0 = ch->tile0 * 64U;
+                pool->tiles = s->ring[rslot];
+                pool->c_in = ctx->enc_e[ping];
+                pool->bits_a_scale = ctx->enc_a_scale + row_blk;
+                pool->bits_shift = shift;
+                pool->bits_round_shift = is_n2x ? 1U : 0U;
+                pool->bits_out_fp16 = 0U;
+                pool->bits_dst_fp16 = NULL;
+                pool->dst = dst_f32 + (size_t)row_blk * ins->n;
+                pool->dst_stride = ins->n;
+                pool->accumulate = accum;
+                pool->half_res = half_r;
+                pool->bias = bias_ptr;
+                hex2_hvx_pool_kick(pool, HEX2_JOB_PF_BITS_OUT);
+                hvx_inflight = 1U;
+                hvx_last_of_q = is_last_blk;
+                hvx_q = q;
+                ping ^= 1U;
+            }
+        }
+        if (hvx_inflight) {
+            const uint64_t tw = HAP_perf_get_qtimer_count();
+            pool_wait(s);
+            *t_pf_out += HAP_perf_get_qtimer_count() - tw;
+            s->consumed = q1;
+            stream_pump(s);
+        }
+        return;
+    }
+
+    for (uint32_t q = q0; q < q1; ++q) {
+        const hex2_chunk_t *ch = &s->chunks[q];
+        const uint64_t t0 = HAP_perf_get_qtimer_count();
+        while (s->pq <= q) stream_pump(s);
+        const uint32_t rslot = q % s->ring_slots;
+        stream_wait(s, s->chunk_seq[rslot]);
+        const uint64_t t1 = HAP_perf_get_qtimer_count();
+        if (q == 0U) prof->first += t1 - t0;
+        else prof->wait += t1 - t0;
+
+        uint32_t hvx_inflight = 0U, ping = 0U;
+        for (uint32_t t0_row = 0U; t0_row < M_total; t0_row += ctx->enc_t_blk) {
+            const uint32_t cur_T = (M_total - t0_row < ctx->enc_t_blk) ? (M_total - t0_row) : ctx->enc_t_blk;
+            if (hvx_inflight) {
+                const uint64_t tw = HAP_perf_get_qtimer_count();
+                pool_wait(s);
+                *t_pf_out += HAP_perf_get_qtimer_count() - tw;
+                hvx_inflight = 0U;
+            }
+            const uint64_t tq0 = HAP_perf_get_qtimer_count();
+            pool->M = cur_T;
+            pool->K = ins->k;
+            pool->bits_src_fp16 = 0U;
+            pool->bits_src_stride = ins->k;
+            pool->bits_k0 = 0U;
+            pool->bits_fwht = fwht;
+            pool->src0 = src_f32 + (size_t)t0_row * ins->k;
+            pool->bits_a_fp16 = NULL;
+            pool->a_out = ctx->enc_au8;
+            pool->bits_a_scale = ctx->enc_a_scale;
+            pool->row_scale = NULL;
+            pool_run(s, HEX2_JOB_PF_QUANT_U8_SM);
+            *t_quant += HAP_perf_get_qtimer_count() - tq0;
+
+            for (uint32_t row_blk = 0U; row_blk < cur_T; row_blk += 64U) {
+                const uint32_t cur_m = (cur_T - row_blk < 64U) ? (cur_T - row_blk) : 64U;
+                const uint8_t *a_blk = ctx->enc_au8 + (size_t)row_blk * ins->k;
+                const uint64_t th = HAP_perf_get_qtimer_count();
+                if (is_n2x) hmx_bits_n2x_panel_strided(a_blk, s->ring[rslot], ins->tile_bytes, ctx->enc_e[ping], 64U, ch->ntiles, ins->k);
+                else        hmx_bits_sc_panel_strided(a_blk, s->ring[rslot], ins->tile_bytes, ctx->enc_e[ping], 64U, ch->ntiles, ins->k);
+                prof->hmx += HAP_perf_get_qtimer_count() - th;
+
+                if (hvx_inflight) {
+                    const uint64_t tw = HAP_perf_get_qtimer_count();
+                    pool_wait(s);
+                    *t_pf_out += HAP_perf_get_qtimer_count() - tw;
+                }
+
+                pool->M = cur_m;
+                pool->K = ins->k;
+                pool->fmt = ins->fmt;
+                pool->ntiles = ch->ntiles;
+                pool->tile_bytes = ins->tile_bytes;
+                pool->row0 = ch->tile0 * 64U;
+                pool->tiles = s->ring[rslot];
+                pool->c_in = ctx->enc_e[ping];
+                pool->bits_a_scale = ctx->enc_a_scale + row_blk;
+                pool->bits_shift = shift;
+                pool->bits_round_shift = is_n2x ? 1U : 0U;
+                pool->bits_out_fp16 = 0U;
+                pool->bits_dst_fp16 = NULL;
+                pool->dst = dst_f32 + (size_t)(t0_row + row_blk) * ins->n;
+                pool->dst_stride = ins->n;
+                pool->accumulate = accum;
+                pool->half_res = half_r;
+                pool->bias = bias_ptr;
+                hex2_hvx_pool_kick(pool, HEX2_JOB_PF_BITS_OUT);
+                hvx_inflight = 1U;
+                ping ^= 1U;
+            }
+        }
+        if (hvx_inflight) {
+            const uint64_t tw = HAP_perf_get_qtimer_count();
+            pool_wait(s);
+            *t_pf_out += HAP_perf_get_qtimer_count() - tw;
+        }
+        s->consumed = q + 1U;
+        stream_pump(s);
+    }
+}
+
 static inline void hmx_dot_k(const uint8_t *__restrict a, const uint8_t *__restrict w, uint32_t k_bytes) {
     const uint32_t deep = 32U * HEX2_HMX_TILE_BYTES;
     uint32_t off = 0U;
@@ -1752,6 +2082,7 @@ static void stream_init(hex2_stream_t *s, hex2_ctx_t *ctx, const hex2_step_desc_
     s->prog = prefill ? ctx->pf_prog : (const hex2_vm_inst_t *)((const uint8_t *)ctx->arena_map[0] + hdr->manifest_off);
     s->n_inst = prefill ? ctx->pf_n_inst : hdr->n_instructions;
     s->kv_dim = hdr->n_kv_heads * hdr->head_dim;
+    s->cross_kv_dim = ctx->cross_kv_heads * hdr->head_dim;
     s->kv_rows = prefill ? (ctx->pf.kv_staged ? hdr->max_seq : 32U * HEX2_PF_LT_BLK) : ctx->kv_rows;
     s->kv_fmt = ctx->kv_fmt;
     s->staged = step->kv_len <= s->kv_rows;
@@ -1880,15 +2211,18 @@ static void run_cross_attn(hex2_stream_t *s, const hex2_header_t *hdr, const hex
     hex2_hvx_pool_t *p = &ctx->hvx_pool;
     const hex2_kv_t layer = ctx->cross_kv[ins->layer];
     const uint32_t enc_len = s->enc_len;
+    const uint32_t cross_dim = s->cross_kv_dim;
     p->M = s->M;
     p->n_heads = hdr->n_heads;
-    p->n_kv = hdr->n_kv_heads;
+    p->n_kv = ctx->cross_kv_heads;
     p->hd = hdr->head_dim;
     p->neox = 0U;
-    p->qk_norm = 0U;
+    p->qk_norm = (ins->flags & HEX2_ATT_QK_NORM) ? 1U : 0U;
+    p->q_gamma = p->qk_norm ? (const float *)(ctx->sram_base + ins->aux0) : NULL;
+    p->eps = hdr->rms_eps;
     p->no_rope = 1U;
     p->non_causal = 1U;
-    p->group = ctx->attn_group;
+    p->group = ctx->cross_attn_group;
     p->kv_fmt = ctx->kv_fmt;
     p->pos0 = 0U;
     p->q_buf = slot[HEX2_SLOT_Q];
@@ -1902,7 +2236,7 @@ static void run_cross_attn(hex2_stream_t *s, const hex2_header_t *hdr, const hex
         s->wb_pending = 0;
     }
     if (enc_len <= s->kv_rows) {
-        p->kv = kv_window(s, 0);
+        p->kv = kv_window_dim(s, 0, cross_dim);
         p->tile_start = 0U;
         p->tile_rows = enc_len;
         pool_run(s, HEX2_JOB_ATTN_TILE);
@@ -1914,9 +2248,9 @@ static void run_cross_attn(hex2_stream_t *s, const hex2_header_t *hdr, const hex
             const uint32_t next = t + tile;
             if (next < enc_len) {
                 const uint32_t n = enc_len - next;
-                seq = kv_copy(s, kv_window(s, slot_id ^ 1U), 0U, layer, next, n < tile ? n : tile);
+                seq = kv_copy_dim(s, kv_window_dim(s, slot_id ^ 1U, cross_dim), 0U, layer, next, n < tile ? n : tile, cross_dim);
             }
-            p->kv = kv_window(s, slot_id);
+            p->kv = kv_window_dim(s, slot_id, cross_dim);
             p->tile_start = t;
             p->tile_rows = next < enc_len ? tile : enc_len - t;
             pool_run(s, HEX2_JOB_ATTN_TILE);
@@ -2228,7 +2562,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
                 }
                 const uint32_t is_n2x = (ins->fmt == HEX2_W4_HMX_N2X);
                 const uint32_t shift = is_n2x ? ((ins->k <= 512U) ? 4U : (ins->k <= 2048U) ? 5U : 6U) : 0U;
-                hmx_ensure_bias(ctx, is_n2x ? HEX2_HMX_BIAS_N2X : HEX2_HMX_BIAS_SC, shift);
+                hmx_ensure_bias(ctx, ctx->pf_bias, is_n2x ? HEX2_HMX_BIAS_N2X : HEX2_HMX_BIAS_SC, shift);
                 if (role == HEX2_PF_FP32 && d_id == HEX2_SLOT_X) tap_wait_x(&tap, &s);
                 uint8_t *dst_fp16 = (role == HEX2_PF_GATE) ? ctx->pf_g : (role == HEX2_PF_UP) ? ctx->pf_u : NULL;
                 float *dst_f32 = (role == HEX2_PF_FP32) ? slot[d_id] : NULL;
@@ -2258,7 +2592,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
                 if (ins->aux1 % 32U || ins->aux1 + ins->k > a_k) return AEE_EBADSTATE;
                 A += (size_t)(ins->aux1 / 32U) * HEX2_HMX_TILE_BYTES;
                 uint8_t *C = role == HEX2_PF_GATE ? ctx->pf_g : role == HEX2_PF_UP ? ctx->pf_u : ctx->pf_c;
-                hmx_ensure_bias(ctx, HEX2_HMX_BIAS_FP16, 0U);
+                hmx_ensure_bias(ctx, ctx->pf_bias, HEX2_HMX_BIAS_FP16, 0U);
                 pf_matmul(&s, pc, ins, A, Mt, (a_k / 32U) * HEX2_HMX_TILE_BYTES, C, &mprof);
                 if ((role == HEX2_PF_FP32 && d_id == HEX2_SLOT_X && au8_sid == HEX2_SLOT_X) ||
                     (au8_ptr == ctx->pf_u && (role == HEX2_PF_UP || role == HEX2_PF_FP32))) {
@@ -2287,7 +2621,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
             }
         } else if (ins->op == HEX2_OP_ATTENTION) {
             /* the output lands in pf_a as the o-proj's activation tiles */
-            hmx_ensure_bias(ctx, HEX2_HMX_BIAS_FP16, 0U);
+            hmx_ensure_bias(ctx, ctx->pf_bias, HEX2_HMX_BIAS_FP16, 0U);
             run_attention_pf(&s, hdr, ins, &mprof.hmx);
             a_holds_out = 1U;
             if (xn_a == ctx->pf_a) xn_a = NULL;
@@ -2337,52 +2671,76 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
     return AEE_SUCCESS;
 }
 
-/* Track C ASR encoder step (HEX2_STEP_ENCODE): runs enc_prog (48L Conformer + enc_dec_proj +
- * cross_kv[0..dec_layers-1] population) over [enc_len x enc_dim] FP32 input at HEX2_WORK_IN_OFF.
- * Encoder activations live in cached DDR (sized dynamically to enc_len) while weights stream via
- * DMA64 through the full 4-slot VTCM ring and SEG_SRAM stays in cached arena 0 (SRAM_STREAM). */
+/* Track C ASR encoder step (HEX2_STEP_ENCODE): runs enc_prog (Conformer or Cohere v2 RoPE
+ * Transformer + enc_dec_proj + cross_kv[0..dec_layers-1] population) over [enc_len x enc_dim]
+ * FP32 input at HEX2_WORK_IN_OFF. Native HMX (N2X / SC) matmuls run on HMX at 82.71 TOPS
+ * overlapped with 8x HVX epilogues and 3-slot DMA64 streaming when enc_hmx_ready && hmx_locked. */
 static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_step0) {
     if (!ctx->is_asr || !ctx->enc_prog || !ctx->enc_n_inst) return AEE_EUNSUPPORTED;
     const hex2_header_t *hdr = (const hex2_header_t *)ctx->arena_map[0];
     uint8_t *work = (uint8_t *)ctx->work_map;
     const uint32_t T = step->enc_len;
     const uint32_t enc_dim = ctx->enc_dim, enc_ffn = ctx->enc_ffn_dim;
+    const uint32_t cross_kv_dim = ctx->cross_kv_heads * hdr->head_dim;
     const uint32_t max_in_bytes = HEX2_WORK_KV_OFF - HEX2_WORK_IN_OFF;
     if (T == 0U || T > ctx->enc_max_seq || T > hdr->max_seq ||
         (uint64_t)T * enc_dim * 4U > max_in_bytes) return AEE_EBADPARM;
 
+    const uint32_t enc_has_rel_pos = ctx->enc_has_rel_pos;
+    uint32_t enc_has_bidir = 0U, enc_bidir_neox = 1U, enc_has_non_native = 0U;
+    for (uint32_t pc = 0U; pc < ctx->enc_n_inst; ++pc) {
+        const hex2_vm_inst_t *ins = &ctx->enc_prog[pc];
+        if (ins->op == HEX2_OP_ATTENTION && (ins->flags & HEX2_ATT_BIDIR)) {
+            if (!enc_has_bidir) enc_bidir_neox = (ins->flags & HEX2_ATT_NEOX) ? 1U : 0U;
+            enc_has_bidir = 1U;
+        } else if (ins->op == HEX2_OP_MATMUL && !hex2_is_native_hmx_fmt(ins->fmt)) {
+            enc_has_non_native = 1U;
+        }
+    }
+    const uint32_t use_enc_hmx = (ctx->enc_hmx_ready && ctx->hmx_locked) ? 1U : 0U;
+    const uint32_t need_hvx_q = (!use_enc_hmx || enc_has_non_native) ? 1U : 0U;
+
     const uint32_t pos_len = 2U * T - 1U;
-    const uint32_t big_w = umax(enc_ffn, 4U * enc_dim);
-    const uint32_t act_st = umax(hdr->max_k, umax(enc_dim, enc_ffn));
+    const uint32_t enc_qkv = umax(enc_dim, cross_kv_dim);
+    const uint32_t xn_w = umax(hdr->dim, umax(enc_dim, enc_ffn));
+    const uint32_t k_off_w = umax(3U * enc_qkv, enc_ffn);
+    const uint32_t big_w = k_off_w + umax(enc_qkv, enc_ffn);
+    const uint32_t act_st = (umax(hdr->max_k, xn_w) + 127U) & ~127U;
 
     float   *enc_x      = (float *)memalign(128, (size_t)T * enc_dim * sizeof(float));
-    float   *enc_xn     = (float *)memalign(128, (size_t)T * enc_dim * sizeof(float));
+    float   *enc_xn     = (float *)memalign(128, (size_t)T * xn_w * sizeof(float));
     float   *enc_big    = (float *)memalign(128, (size_t)T * big_w * sizeof(float));
-    float   *enc_pos    = (float *)memalign(128, (size_t)pos_len * enc_dim * sizeof(float));
-    float   *enc_pos_p  = (float *)memalign(128, (size_t)pos_len * enc_dim * sizeof(float));
-    int8_t  *enc_aq     = (int8_t *)memalign(128, (size_t)T * act_st);
-    float   *enc_as     = (float *)memalign(128, (size_t)T * (act_st / 32U) * sizeof(float));
-    int32_t *enc_asum16 = (int32_t *)memalign(128, (size_t)T * (act_st / 16U) * sizeof(int32_t));
-    int8_t  *pos_aq     = (int8_t *)memalign(128, (size_t)pos_len * enc_dim);
-    float   *pos_as     = (float *)memalign(128, (size_t)pos_len * (enc_dim / 32U) * sizeof(float));
-    int32_t *pos_asum16 = (int32_t *)memalign(128, (size_t)pos_len * (enc_dim / 16U) * sizeof(int32_t));
-    float   *div_term   = (float *)malloc((enc_dim / 2U) * sizeof(float));
+    float   *enc_pos    = enc_has_rel_pos ? (float *)memalign(128, (size_t)pos_len * enc_dim * sizeof(float)) : NULL;
+    float   *enc_pos_p  = enc_has_rel_pos ? (float *)memalign(128, (size_t)pos_len * enc_dim * sizeof(float)) : NULL;
+    int8_t  *enc_aq     = need_hvx_q ? (int8_t *)memalign(128, (size_t)T * act_st) : NULL;
+    float   *enc_as     = need_hvx_q ? (float *)memalign(128, (size_t)T * (act_st / 32U) * sizeof(float)) : NULL;
+    int32_t *enc_asum16 = need_hvx_q ? (int32_t *)memalign(128, (size_t)T * (act_st / 16U) * sizeof(int32_t)) : NULL;
+    int8_t  *pos_aq     = (enc_has_rel_pos && need_hvx_q) ? (int8_t *)memalign(128, (size_t)pos_len * enc_dim) : NULL;
+    float   *pos_as     = (enc_has_rel_pos && need_hvx_q) ? (float *)memalign(128, (size_t)pos_len * (enc_dim / 32U) * sizeof(float)) : NULL;
+    int32_t *pos_asum16 = (enc_has_rel_pos && need_hvx_q) ? (int32_t *)memalign(128, (size_t)pos_len * (enc_dim / 16U) * sizeof(int32_t)) : NULL;
+    float   *div_term   = enc_has_rel_pos ? (float *)malloc((enc_dim / 2U) * sizeof(float)) : NULL;
+    float   *enc_rope_c = enc_has_bidir ? (float *)memalign(128, (size_t)T * ctx->enc_head_dim * sizeof(float)) : NULL;
+    float   *enc_rope_s = enc_has_bidir ? (float *)memalign(128, (size_t)T * ctx->enc_head_dim * sizeof(float)) : NULL;
 
     int rc = AEE_SUCCESS;
-    if (!enc_x || !enc_xn || !enc_big || !enc_pos || !enc_pos_p ||
-        !enc_aq || !enc_as || !enc_asum16 || !pos_aq || !pos_as || !pos_asum16 || !div_term) {
+    if (!enc_x || !enc_xn || !enc_big ||
+        (enc_has_rel_pos && (!enc_pos || !enc_pos_p || !div_term)) ||
+        (need_hvx_q && (!enc_aq || !enc_as || !enc_asum16)) ||
+        (enc_has_rel_pos && need_hvx_q && (!pos_aq || !pos_as || !pos_asum16)) ||
+        (enc_has_bidir && (!enc_rope_c || !enc_rope_s))) {
         rc = AEE_ENOMEMORY;
         goto cleanup;
     }
 
-    /* Slot table: Q/K/V/OUT share enc_big (disjoint lifetimes vs [T x enc_ffn] Q). */
+    /* Slot table: Q/V/OUT live in [0 .. 3*enc_qkv), K lives at k_off_w = max(3*enc_qkv, enc_ffn)
+     * so SwiGLU gate (Q: [T x enc_ffn]) and up (K: [T x enc_ffn]) never overlap. */
     float *eslot[8];
     eslot[HEX2_SLOT_X]     = enc_x;
     eslot[HEX2_SLOT_XNORM] = enc_xn;
     eslot[HEX2_SLOT_Q]     = enc_big;
-    eslot[HEX2_SLOT_K]     = enc_big + (size_t)T * enc_dim;
-    eslot[HEX2_SLOT_V]     = enc_big + (size_t)2U * T * enc_dim;
-    eslot[HEX2_SLOT_OUT]   = enc_big + (size_t)3U * T * enc_dim;
+    eslot[HEX2_SLOT_V]     = enc_big + (size_t)T * enc_qkv;
+    eslot[HEX2_SLOT_OUT]   = enc_big + (size_t)2U * T * enc_qkv;
+    eslot[HEX2_SLOT_K]     = enc_big + (size_t)T * k_off_w;
     eslot[HEX2_SLOT_POS]   = enc_pos;
     eslot[HEX2_SLOT_POS_P] = enc_pos_p;
 
@@ -2392,8 +2750,8 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
     memcpy(enc_x, work + HEX2_WORK_IN_OFF, in_bytes);
     dc_clean_range_dsp(enc_x, in_bytes);
 
-    /* Sinusoidal relative positional embedding (NeMo/Cohere exact): pos = (T-1) - i. */
-    {
+    /* Sinusoidal relative positional embedding (NeMo/Cohere v1): pos = (T-1) - i. */
+    if (enc_has_rel_pos) {
         const uint32_t half = enc_dim / 2U;
         const float neg_ln = -logf(10000.0f) / (float)enc_dim;
         for (uint32_t k = 0U; k < half; ++k) div_term[k] = expf((float)(2U * k) * neg_ln);
@@ -2410,28 +2768,62 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
         __asm__ volatile("syncht" ::: "memory");
     }
 
+    /* Encoder RoPE tables [T x enc_head_dim] for bidirectional NeoX/pair attention (Cohere v2). */
+    if (enc_has_bidir) {
+        const uint32_t hd = ctx->enc_head_dim, half = hd / 2U;
+        const float neg_ln = -logf(ctx->enc_rope_theta) / (float)hd;
+        float inv_f[128];
+        for (uint32_t i = 0U; i < half; ++i) inv_f[i] = expf((float)(2U * i) * neg_ln);
+        for (uint32_t r = 0U; r < T; ++r) {
+            const float pos = (float)r;
+            float *C = enc_rope_c + (size_t)r * hd;
+            float *S = enc_rope_s + (size_t)r * hd;
+            for (uint32_t i = 0U; i < half; ++i) {
+                const float ang = pos * inv_f[i];
+                const float c = cosf(ang), sn = sinf(ang);
+                const uint32_t a = enc_bidir_neox ? i : (2U * i);
+                const uint32_t b = enc_bidir_neox ? (i + half) : (2U * i + 1U);
+                C[a] = c;
+                C[b] = c;
+                S[a] = -sn;
+                S[b] = sn;
+            }
+        }
+        dc_clean_range_dsp(enc_rope_c, T * hd * 4U);
+        dc_clean_range_dsp(enc_rope_s, T * hd * 4U);
+        __asm__ volatile("syncht" ::: "memory");
+    }
+
+    if (use_enc_hmx) {
+        ctx->hmx_bias_mode = HEX2_HMX_BIAS_NONE;
+        ctx->hmx_w4_shift = 0xFFFFFFFFU;
+    }
+
     hex2_stream_t s;
     memset(&s, 0, sizeof(s));
     s.ctx = ctx;
     s.prog = ctx->enc_prog;
     s.n_inst = ctx->enc_n_inst;
     s.kv_dim = hdr->n_kv_heads * hdr->head_dim;
-    s.kv_rows = ctx->kv_rows;
+    s.cross_kv_dim = cross_kv_dim;
+    s.kv_rows = ctx->enc_hmx_ready ? ctx->enc_kv_rows : ctx->kv_rows;
     s.kv_fmt = ctx->kv_fmt;
     s.staged = 1U;
     s.M = T;
     s.enc_len = T;
     s.chunks = ctx->enc_chunks;
     s.inst_chunk0 = ctx->enc_inst_chunk0;
-    s.ring = ctx->ring;
-    s.kv_stage = ctx->kv_stage;
-    s.ring_slots = HEX2_RING_SLOTS;
+    s.ring = ctx->enc_hmx_ready ? ctx->enc_ring : ctx->ring;
+    s.kv_stage = ctx->enc_hmx_ready ? ctx->enc_kv_stage : ctx->kv_stage;
+    s.ring_slots = ctx->enc_hmx_ready ? ctx->enc_ring_slots : HEX2_RING_SLOTS;
     stream_pump(&s);
 
     hex2_hvx_pool_t *pool = &ctx->hvx_pool;
     const uint8_t *sram = ctx->sram_base;
     uint32_t pos_ablk = 0U;
     uint32_t qsrc = 0xFFFFFFFFU;
+    uint32_t qsrc_k = 0U;
+    uint32_t enc_au8_valid = 0U, enc_au8_sid = 0U, enc_au8_m = 0U, enc_au8_k = 0U, enc_au8_fwht = 0U;
     uint32_t max_layer = 0U;
     uint64_t tm[8] = { 0 };
     hex2_mm_prof_t mprof = { 0, 0, 0, 0 };
@@ -2443,65 +2835,117 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
         uint64_t ts = HAP_perf_get_qtimer_count();
 
         if (ins->op == HEX2_OP_RMSNORM) {
+            const uint32_t s_id = HEX2_NORM_SRC(ins->flags);
             const uint32_t d_id = (ins->flags & HEX2_NORM_INPLACE) ? HEX2_SLOT_X : HEX2_SLOT_XNORM;
+            if (s_id >= 8U || !eslot[s_id] || !eslot[d_id]) {
+                hex2_dmaq_drain(&ctx->dmaq);
+                rc = AEE_EBADPARM;
+                goto cleanup;
+            }
             const uint32_t is_ln = (ins->flags & HEX2_NORM_LAYERNORM) != 0U;
             pool->M = T;
             pool->K = ins->k ? ins->k : enc_dim;
-            pool->src0 = eslot[HEX2_SLOT_X];
+            pool->src0 = eslot[s_id];
             pool->dst = eslot[d_id];
             pool->gamma = (const float *)(sram + ins->aux0);
             pool->beta = (is_ln && ins->aux1) ? (const float *)(sram + ins->aux1) : NULL;
             pool->eps = ctx->enc_ln_eps;
             pool_run(&s, is_ln ? HEX2_JOB_LAYERNORM : HEX2_JOB_RMSNORM);
             if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+            if (enc_au8_valid && enc_au8_sid == d_id) enc_au8_valid = 0U;
             tm[0] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_MATMUL) {
             const uint32_t s_id = HEX2_MM_SRC(ins->flags), d_id = HEX2_MM_DST(ins->flags);
+            if (s_id >= 8U || d_id >= 8U || !eslot[s_id] || !eslot[d_id]) {
+                hex2_dmaq_drain(&ctx->dmaq);
+                rc = AEE_EBADPARM;
+                goto cleanup;
+            }
             const uint32_t is_native = hex2_is_native_hmx_fmt(ins->fmt);
-            const uint32_t ablk = is_native ? HEX2_ABLK_PER_ROW
-                : ((ins->fmt == HEX2_W4G32_Q4_K || ins->fmt == HEX2_W6G16_Q6_K) ? 256U : 32U);
             const uint32_t fwht = (ins->flags & HEX2_MM_FWHT128) ? 1U : 0U;
-            if (s_id == HEX2_SLOT_POS) {
-                const uint32_t pkey = ablk | (fwht << 20);
-                if (pos_ablk != pkey) {
-                    pool->M = pos_len;
-                    pool->K = ins->k;
-                    pool->src0 = enc_pos;
-                    pool->act_stride = enc_dim;
-                    pool->ablk = ablk;
-                    pool->bits_fwht = fwht;
-                    pool->aq = pos_aq;
-                    pool->as = pos_as;
-                    pool->asum16 = pos_asum16;
-                    pool_run(&s, HEX2_JOB_QUANT);
-                    pos_ablk = pkey;
-                    const uint64_t tq = HAP_perf_get_qtimer_count();
-                    tm[1] += tq - ts;
-                    ts = tq;
+            if (is_native && use_enc_hmx) {
+                const uint32_t M_mm = (s_id == HEX2_SLOT_POS) ? pos_len : T;
+                if (M_mm <= ctx->enc_t_blk) {
+                    if (!enc_au8_valid || enc_au8_sid != s_id || enc_au8_m != M_mm ||
+                        enc_au8_k != ins->k || enc_au8_fwht != fwht) {
+                        const uint64_t tq0 = HAP_perf_get_qtimer_count();
+                        pool->M = M_mm;
+                        pool->K = ins->k;
+                        pool->bits_src_fp16 = 0U;
+                        pool->bits_src_stride = ins->k;
+                        pool->bits_k0 = 0U;
+                        pool->bits_fwht = fwht;
+                        pool->src0 = eslot[s_id];
+                        pool->bits_a_fp16 = NULL;
+                        pool->a_out = ctx->enc_au8;
+                        pool->bits_a_scale = ctx->enc_a_scale;
+                        pool->row_scale = NULL;
+                        pool_run(&s, HEX2_JOB_PF_QUANT_U8_SM);
+                        enc_au8_valid = 1U;
+                        enc_au8_sid = s_id;
+                        enc_au8_m = M_mm;
+                        enc_au8_k = ins->k;
+                        enc_au8_fwht = fwht;
+                        const uint64_t tq1 = HAP_perf_get_qtimer_count();
+                        tm[1] += tq1 - tq0;
+                        ts = tq1;
+                    }
+                } else {
+                    enc_au8_valid = 0U;
                 }
-                run_matmul_ext(&s, pc, ins, eslot[d_id], sram, pos_len, enc_dim,
-                               pos_aq, pos_as, pos_asum16, 0U, &mprof);
-            } else {
-                const uint32_t qkey = s_id | (ablk << 8) | (fwht << 20);
-                if (qsrc != qkey) {
-                    pool->M = T;
-                    pool->K = ins->k;
-                    pool->src0 = eslot[s_id];
-                    pool->act_stride = act_st;
-                    pool->ablk = ablk;
-                    pool->bits_fwht = fwht;
-                    pool->aq = enc_aq;
-                    pool->as = enc_as;
-                    pool->asum16 = enc_asum16;
-                    pool_run(&s, HEX2_JOB_QUANT);
-                    qsrc = qkey;
-                    const uint64_t tq = HAP_perf_get_qtimer_count();
-                    tm[1] += tq - ts;
-                    ts = tq;
-                }
-                run_matmul_ext(&s, pc, ins, eslot[d_id], sram, T, act_st,
-                               enc_aq, enc_as, enc_asum16, 0U, &mprof);
+                const uint32_t is_n2x = (ins->fmt == HEX2_W4_HMX_N2X);
+                const uint32_t shift = is_n2x ? ((ins->k <= 512U) ? 4U : (ins->k <= 2048U) ? 5U : 6U) : 0U;
+                hmx_ensure_bias(ctx, ctx->enc_bias, is_n2x ? HEX2_HMX_BIAS_N2X : HEX2_HMX_BIAS_SC, shift);
+                enc_matmul_bits(&s, pc, ins, eslot[s_id], M_mm, fwht, eslot[d_id], sram, shift, &mprof, &tm[1], &tm[7]);
                 if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+                if (enc_au8_valid && enc_au8_sid == d_id) enc_au8_valid = 0U;
+            } else {
+                const uint32_t ablk = is_native ? HEX2_ABLK_PER_ROW
+                    : ((ins->fmt == HEX2_W4G32_Q4_K || ins->fmt == HEX2_W6G16_Q6_K) ? 256U : 32U);
+                if (s_id == HEX2_SLOT_POS) {
+                    const uint32_t pkey = ablk | (fwht << 20);
+                    if (pos_ablk != pkey) {
+                        pool->M = pos_len;
+                        pool->K = ins->k;
+                        pool->src0 = enc_pos;
+                        pool->act_stride = enc_dim;
+                        pool->ablk = ablk;
+                        pool->bits_fwht = fwht;
+                        pool->aq = pos_aq;
+                        pool->as = pos_as;
+                        pool->asum16 = pos_asum16;
+                        pool_run(&s, HEX2_JOB_QUANT);
+                        pos_ablk = pkey;
+                        const uint64_t tq = HAP_perf_get_qtimer_count();
+                        tm[1] += tq - ts;
+                        ts = tq;
+                    }
+                    run_matmul_ext(&s, pc, ins, eslot[d_id], sram, pos_len, enc_dim,
+                                   pos_aq, pos_as, pos_asum16, 0U, &mprof);
+                } else {
+                    const uint32_t qkey = s_id | (ablk << 8) | (fwht << 20);
+                    if (qsrc != qkey || qsrc_k != ins->k) {
+                        pool->M = T;
+                        pool->K = ins->k;
+                        pool->src0 = eslot[s_id];
+                        pool->act_stride = act_st;
+                        pool->ablk = ablk;
+                        pool->bits_fwht = fwht;
+                        pool->aq = enc_aq;
+                        pool->as = enc_as;
+                        pool->asum16 = enc_asum16;
+                        pool_run(&s, HEX2_JOB_QUANT);
+                        qsrc = qkey;
+                        qsrc_k = ins->k;
+                        const uint64_t tq = HAP_perf_get_qtimer_count();
+                        tm[1] += tq - ts;
+                        ts = tq;
+                    }
+                    run_matmul_ext(&s, pc, ins, eslot[d_id], sram, T, act_st,
+                                   enc_aq, enc_as, enc_asum16, 0U, &mprof);
+                    if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+                    if (enc_au8_valid && enc_au8_sid == d_id) enc_au8_valid = 0U;
+                }
             }
             tm[2] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_SWIGLU) {
@@ -2516,6 +2960,7 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
             pool->dst = eslot[d_id];
             pool_run(&s, HEX2_JOB_SWIGLU);
             if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+            if (enc_au8_valid && enc_au8_sid == d_id) enc_au8_valid = 0U;
             tm[4] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_CONV_DW) {
             pool->M = T;
@@ -2528,8 +2973,14 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
             pool->bias = ins->aux1 ? (const float *)(sram + ins->aux1) : NULL;
             pool_run(&s, HEX2_JOB_CONV_DW);
             if ((qsrc & 0xFFU) == HEX2_SLOT_Q) qsrc = 0xFFFFFFFFU;
+            if (enc_au8_valid && enc_au8_sid == HEX2_SLOT_Q) enc_au8_valid = 0U;
             tm[4] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_REL_POS_ATTN) {
+            if (!eslot[HEX2_SLOT_POS_P]) {
+                hex2_dmaq_drain(&ctx->dmaq);
+                rc = AEE_EBADPARM;
+                goto cleanup;
+            }
             pool->M = T;
             pool->n_heads = ctx->enc_heads;
             pool->hd = ctx->enc_head_dim;
@@ -2542,24 +2993,53 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
             pool->k_gamma = (const float *)(sram + ins->aux1);
             pool_run(&s, HEX2_JOB_REL_POS_ATTN);
             if ((qsrc & 0xFFU) == HEX2_SLOT_OUT) qsrc = 0xFFFFFFFFU;
+            if (enc_au8_valid && enc_au8_sid == HEX2_SLOT_OUT) enc_au8_valid = 0U;
+            tm[3] += HAP_perf_get_qtimer_count() - ts;
+        } else if (ins->op == HEX2_OP_ATTENTION && (ins->flags & HEX2_ATT_BIDIR)) {
+            pool->M = T;
+            pool->n_heads = ctx->enc_heads;
+            pool->hd = ctx->enc_head_dim;
+            pool->neox = (ins->flags & HEX2_ATT_NEOX) ? 1U : 0U;
+            pool->qk_norm = (ins->flags & HEX2_ATT_QK_NORM) ? 1U : 0U;
+            pool->no_rope = (ins->flags & HEX2_ATT_NO_ROPE) ? 1U : 0U;
+            pool->q_gamma = pool->qk_norm ? (const float *)(sram + ins->aux0) : NULL;
+            pool->k_gamma = pool->qk_norm ? (const float *)(sram + ins->aux1) : NULL;
+            pool->eps = ctx->enc_ln_eps;
+            pool->rope_c = enc_rope_c;
+            pool->rope_s = enc_rope_s;
+            pool->q_buf = eslot[HEX2_SLOT_Q];
+            pool->k_buf = eslot[HEX2_SLOT_K];
+            pool->v_buf = eslot[HEX2_SLOT_V];
+            pool->attn_out = eslot[HEX2_SLOT_OUT];
+            pool_run(&s, HEX2_JOB_BIDIR_ATTN);
+            if ((qsrc & 0xFFU) == HEX2_SLOT_OUT || (qsrc & 0xFFU) == HEX2_SLOT_Q || (qsrc & 0xFFU) == HEX2_SLOT_K)
+                qsrc = 0xFFFFFFFFU;
+            if (enc_au8_valid && (enc_au8_sid == HEX2_SLOT_OUT || enc_au8_sid == HEX2_SLOT_Q || enc_au8_sid == HEX2_SLOT_K))
+                enc_au8_valid = 0U;
             tm[3] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_CROSS_ATTN && (ins->flags & HEX2_XATTN_WRITE_KV)) {
-            const uint32_t kv_dim = hdr->n_kv_heads * hdr->head_dim;
-            const uint32_t tile = ctx->kv_rows;
+            const uint32_t tile = s.kv_rows;
             const hex2_kv_t dst_layer = ctx->cross_kv[ins->layer];
+            const uint32_t qkn = (ins->flags & HEX2_ATT_QK_NORM) ? 1U : 0U;
+            const float *kg = qkn ? (const float *)(sram + ins->aux1) : NULL;
             for (uint32_t t0 = 0U; t0 < T; t0 += tile) {
                 const uint32_t n = (T - t0 < tile) ? (T - t0) : tile;
                 pool->M = n;
-                pool->n_kv = hdr->n_kv_heads;
+                pool->n_kv = ctx->cross_kv_heads;
                 pool->hd = hdr->head_dim;
                 pool->kv_fmt = ctx->kv_fmt;
+                pool->qk_norm = qkn;
+                pool->k_gamma = kg;
+                pool->eps = hdr->rms_eps;
                 pool->append = 0U;
-                pool->k_buf = eslot[HEX2_SLOT_K] + (size_t)t0 * kv_dim;
-                pool->v_buf = eslot[HEX2_SLOT_V] + (size_t)t0 * kv_dim;
-                pool->kv = kv_window(&s, 0);
+                pool->k_buf = eslot[HEX2_SLOT_K] + (size_t)t0 * cross_kv_dim;
+                pool->v_buf = eslot[HEX2_SLOT_V] + (size_t)t0 * cross_kv_dim;
+                pool->kv = kv_window_dim(&s, 0, cross_kv_dim);
                 pool_run(&s, HEX2_JOB_CROSS_KV_WRITE);
-                stream_wait(&s, kv_copy(&s, dst_layer, t0, kv_window(&s, 0), 0U, n));
+                stream_wait(&s, kv_copy_dim(&s, dst_layer, t0, kv_window_dim(&s, 0, cross_kv_dim), 0U, n, cross_kv_dim));
             }
+            if ((qsrc & 0xFFU) == HEX2_SLOT_K) qsrc = 0xFFFFFFFFU;
+            if (enc_au8_valid && enc_au8_sid == HEX2_SLOT_K) enc_au8_valid = 0U;
             tm[3] += HAP_perf_get_qtimer_count() - ts;
         }
     }
@@ -2571,6 +3051,8 @@ static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_
     hex2_dmaq_drain(&ctx->dmaq);
 
 cleanup:
+    free(enc_rope_s);
+    free(enc_rope_c);
     free(div_term);
     free(pos_asum16);
     free(pos_as);
@@ -2687,7 +3169,7 @@ static int step_exec(hex2_ctx_t *ctx) {
             tm[3] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_CROSS_ATTN) {
             run_cross_attn(&s, hdr, ins, ctx->slot);
-            if ((qsrc & 0xFFU) == HEX2_SLOT_OUT) qsrc = 0xFFFFFFFFU;
+            if ((qsrc & 0xFFU) == HEX2_SLOT_OUT || (qsrc & 0xFFU) == HEX2_SLOT_Q) qsrc = 0xFFFFFFFFU;
             dump_slot = HEX2_SLOT_OUT; dump_width = hdr->n_heads * hdr->head_dim;
             tm[3] += HAP_perf_get_qtimer_count() - ts;
         } else if (ins->op == HEX2_OP_SWIGLU) {
@@ -2784,7 +3266,7 @@ AEEResult hex2_serve(remote_handle64 h, uint32 *steps_done) {
             memcpy(ctx->vtcm_base, (const uint8_t *)ctx->arena_map[0] + hdr->sram_off, (size_t)hdr->sram_bytes);
     }
     /* HMX belongs to this (VM) thread for the whole serve() call */
-    ctx->hmx_locked = ctx->pf.mp && ctx->hmx_voted && HAP_compute_res_hmx_lock(ctx->vtcm_id) == 0;
+    ctx->hmx_locked = (ctx->pf.mp || ctx->enc_hmx_ready) && ctx->hmx_voted && HAP_compute_res_hmx_lock(ctx->vtcm_id) == 0;
     ctx->hmx_bias_mode = HEX2_HMX_BIAS_NONE;
     ctx->hmx_w4_shift = 0xFFFFFFFFU;
     mb->serving = 1U;

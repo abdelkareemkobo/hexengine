@@ -153,6 +153,7 @@ typedef enum {
 #define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */
 #define HEX2_ATT_NO_ROPE    (1U << 2)  /* skip RoPE (ASR decoder with additive sinusoidal/learned pos emb) */
 #define HEX2_ATT_SWA        (1U << 3)  /* sliding-window causal attention (window = ext_hdr.sliding_window) */
+#define HEX2_ATT_BIDIR      (1U << 4)  /* bidirectional encoder self-attention (no causal mask, no KV cache) */
 
 /* VTCM / DDR activation slot IDs (FP32, [M x width]) */
 #define HEX2_SLOT_X         0U /* residual stream, width dim */
@@ -245,7 +246,9 @@ typedef struct {
     float    post_norm_eps;        /* epsilon for HEX2_NORM_POST_EPS (0 -> hdr->rms_eps) */
     float    output_multiplier;    /* pre-softcap logit multiplier (0 -> 1.0) */
     float    final_logit_softcap;  /* T * tanh(z / T) softcap (0 -> disabled) */
-    uint32_t _pad[7];
+    uint32_t cross_kv_heads;       /* bytes 100..103: 0 -> hdr->n_kv_heads (v1 compat); 8 for cohere_v2 */
+    float    enc_rope_theta;       /* bytes 104..107: 0.0f -> 10000.0f */
+    uint32_t _pad[5];              /* bytes 108..127 */
 } hex2_ext_hdr_t;
 
 /* Per-(moe_layer, expert) tile location (24 B).

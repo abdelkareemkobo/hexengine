@@ -39,6 +39,7 @@ typedef enum {
     HEX2_JOB_CROSS_KV_WRITE = 23, /* Track C ASR: quantize K/V rows into VTCM KV staging buffer */
     HEX2_JOB_PF_QUANT_U8_SM = 24, /* Prefill native HMX: FP32/FP16 tiles -> optional FWHT-128 -> U8 spatial-major */
     HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC 3-plane digits -> FP32 or FP16 tiles */
+    HEX2_JOB_BIDIR_ATTN     = 26, /* Track C ASR: bidirectional QK-Norm + NeoX-RoPE encoder MHSA (any hd % 32 == 0) */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
