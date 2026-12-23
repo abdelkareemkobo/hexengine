@@ -146,11 +146,14 @@ pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: 
         }
     }
 
-    // Try Megatron FFN CPU Co-Streaming (20%..50% of FFN neurons, rounded to 256!)
+    // Try Megatron FFN CPU Co-Streaming (prefer throughput-optimal ~30% FFN first on Snapdragon X2 Elite,
+    // e.g. R=3584 on Qwen3-8B -> ~32+ tok/s, falling back across 25/35/40/50/20%, rounded to 256!)
     // Approximate FFN weight fraction ~75% of dense tiles_bytes
     let ffn_frac_num: u64 = 75u64
-    let frac: u64 = 20u64
-    while frac <= 50u64 {
+    let fracs: [u64; 6] = [30u64, 25u64, 35u64, 40u64, 50u64, 20u64]
+    let fi: u64 = 0u64
+    while fi < 6u64 {
+        let frac = fracs[fi]
         let cpu_r_raw = (spec.ffn_dim.to_u64() * frac) / 100u64
         let cpu_r = ((cpu_r_raw / 256u64) * 256u64).to_u32()
         if cpu_r > 0u32 && cpu_r < spec.ffn_dim {
@@ -169,7 +172,7 @@ pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: 
                 }
             }
         }
-        frac += 10u64
+        fi += 1u64
     }
 
     // Too large for CDSP alone: offload excess layers to Adreno GPU if available

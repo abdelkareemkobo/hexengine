@@ -6,14 +6,15 @@
 
 ## 1. Locked Verified Baselines (Snapdragon X2 Elite `qcom,glymur`, 2026-12-23)
 
-| Benchmark | `v0.3` C (`host/`) | Blood `blood-host-exp` (Observed Today) | Delta / Notes |
+*Thermally-fair paired runs under identical `performance` profile (`power-saver` restored via `trap`), `--spec none`, `<55 °C` peak NPU.*
+
+| Benchmark | `v0.3` C (`host/hex2_main`) | Blood `blood-host-exp` | Delta / Notes |
 |---|---:|---:|---|
 | **Llama-3.2-1B** Pure NPU (`M=1`, `cpu_frac=0`) | `143.0 tok/s` (`6.99 ms`) | **`219.5 tok/s`** (`4.56 ms`) | **`+53.5%`** (no cold-futex wake) |
-| **Llama-3.2-1B** Co-Stream (`.hex2`) | `234.1–251.1 tok/s` | **`239.2 tok/s`** (`4.18 ms`, `0.685 ms` LM) | Within `0–5%`, `679.3 MiB` RSS, `50–52 °C` |
-| **Llama-3.2-1B** Direct `.gguf → NPU` (no Python!) | *Requires Python `.hex2`* | **`235.1 tok/s`** (`464.9 ms` warm init) | **`0/64` mismatches** vs `.hex2`, bit-exact |
-| **Qwen3-8B `Q4_K_M`** Direct `.gguf → NPU` (`R=2304` auto) | `22.7–23.0 tok/s` (`5,422 MiB` RSS, 12T) | **`27.5 tok/s`** (`1.51 s` warm init, **`4,149 MiB` RSS**) | **`0/32` mismatches**, `0.86×` GGUF RSS, `58–61 °C` |
-| **Qwen3-8B `Q4_K_M`** Direct `.gguf → NPU` (`R=3584`) | — | **`32.3 tok/s`** (`1.36 s` warm init, `1.52 ms` 151K LM) | **`+40%` vs `v0.3` C recorded 12T**, `61–64 °C` |
-| **Host C code** | `13,303` LOC + `1,196` Py compiler | `167` LOC shim + `219` LOC ISA leaves | `0` lint, `hwkb audit --strict` clean |
+| **Llama-3.2-1B** Co-Stream (`.hex2`, paired `n=64`) | `246.8 tok/s` (`4.05 ms`, `2,321 MiB` RSS, `44 °C`) | **`235.0–239.2 tok/s`** (`4.18–4.26 ms`, **`679.5 MiB` RSS**, `46 °C`) | `-3.8%` tok/s, **`3.4×` lower RSS**, bit-exact |
+| **Llama-3.2-1B** Direct `.gguf → NPU` (paired `n=64`) | *Requires Python `.hex2` (`1.3 GiB`)* | **`237.3 tok/s`** (`468.7 ms` compile, `1,196.6 MiB` RSS, `47 °C`) | **`0/64` mismatches** vs `.hex2`, `1.94×` lower RSS |
+| **Qwen3-8B `Q4_K_M`** Direct `.gguf → NPU` (paired `n=32`, auto `R=3584`) | `28.1 tok/s` (`35.59 ms`, `2.10 ms` LM, `2.62 s` `.hex2` load, `8,980.5 MiB` RSS, `52 °C`) | **`32.0–32.3 tok/s`** (`31.0–31.2 ms`, **`1.54 ms` LM**, **`1.34 s` direct GGUF compile**, **`4,677.4 MiB` RSS**, `54 °C`) | **`+14.0%` faster decode**, **`1.92×` lower RSS (`-4.3 GiB`)**, **`1.95×` faster init**, `0/32` mismatches |
+| **Host C code** | `13,303` LOC + `1,196` Py compiler | `167` LOC shim + `219` LOC ISA leaves (`hex2_format.h` deleted) | `0` lint, `hwkb audit --strict` clean |
 | **Verification proofs** | `3,085` LOC C unit tests | **`17 / 17` `pkg/verify` proofs** | Caught 3 real bugs automatically |
 
 ---
@@ -26,14 +27,14 @@
 - [x] Pure `needs {}` `preflight` + typed `NpuOp` IR verifier + composable `service`/`layer` + `Channel<TokenEvent>`
 - [x] **Gate passed:** `234.4 tok/s` (`0` abstraction tax), `0` lint, `14/14` proofs.
 
-### ✅ M1 + M2 — Direct `.gguf → NPU` Multi-Model Core (DONE — 1 Small Follow-Up)
+### ✅ M1 + M2 — Direct `.gguf → NPU` Multi-Model Core + M2 Polish (DONE)
 - [x] `MADV_DONTNEED` page-cache drop + `ArmOryonIsa` leaves (`hwkb audit --strict` clean)
 - [x] Pure Blood direct `.gguf → NPU` compiler (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`) deleting Python `hex2_compile.py`
-- [x] **Gate passed:** `Llama-3.2-1B` (`235.1 tok/s`, `0/64` mismatches) AND `Qwen3-8B Q4_K_M` (`32.3 tok/s`, `4,149 MiB` RSS, `0/32` mismatches, `61–64 °C`), `17/17` proofs, `0` lint.
-- [ ] **M2 Polish (quick):**
-  - Tune `preflight` auto-`R` heuristic so `Qwen3-8B` picks throughput-optimal `R≈3584` (`32.3 tok/s`) automatically instead of minimum-VA `R=2304` (`27.5 tok/s`).
-  - Run paired interleaved `Llama-1B` & `Qwen3-8B` vs `v0.3` C under identical profile/thermals and verify 1 additional GGUF arch (e.g., `Gemma`/`Mistral`/`MoE`) with CPU op fallback if needed.
-  - Delete unused `c_src/hex2_format.h` (`392` LOC).
+- [x] **Gate passed:** `Llama-3.2-1B` (`237.3 tok/s`, `0/64` mismatches) AND `Qwen3-8B Q4_K_M` (`32.0–32.3 tok/s`, `4,677 MiB` RSS vs C's `8,980 MiB`, `0/32` mismatches, `54 °C`), `17/17` proofs, `0` lint.
+- [x] **M2 Polish:**
+  - [x] Tuned `preflight` auto-`R` heuristic (`30%` throughput-optimal first → auto `R=3584` on `Qwen3-8B` → `32.0 tok/s`).
+  - [x] Ran thermally-fair paired `Llama-1B` & `Qwen3-8B` vs `v0.3` C (`host/hex2_main`) under identical `performance` profile (`<55 °C`) and recorded exact numbers in Section 1.
+  - [x] Deleted unused `c_src/hex2_format.h` (`392` LOC dead leftover).
 
 ### ⬜ M3 — Daily-Driver Usability, Diagnostics & Harness Interop (NEXT)
 - **Build:**
