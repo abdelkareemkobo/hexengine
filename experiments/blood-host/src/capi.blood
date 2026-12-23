@@ -1,0 +1,338 @@
+namespace hexnpu
+
+// ============================================================================
+// M3 C-ABI Harness Library (`--emit cdylib --emit-header generated/hexengine.h`)!
+//   - Exports clean C11 functions (`libhexengine.so` + `generated/hexengine.h`)
+//     so llama.cpp, Python ctypes, Go cgo, or any C11 harness can plug directly
+//     into HexEngine-Blood with zero manual C glue!
+// ============================================================================
+
+priv const HEXENGINE_CAPI_VERSION: u32 = 1u32
+
+@export("hexengine_abi_version")
+pub fn hexengine_abi_version() -> u32 {
+    HEXENGINE_CAPI_VERSION
+}
+
+// Pure preflight check directly from a `.gguf` file path!
+// Writes:
+//   out_fit_kind[0]: 1 = PureNpu, 2 = CoStream, 3 = HybridGpu, 4 = Unsafe
+//   out_cpu_r[0]:    recommended CPU FFN neurons (0 for PureNpu)
+//   out_dsp_mib[0]:  estimated CDSP weight footprint in MiB
+@export("hexengine_preflight_gguf")
+pub fn hexengine_preflight_gguf(
+    path_utf8: [u8],
+    ctx_len: u32,
+    mut out_fit_kind: [u32],
+    mut out_cpu_r: [u32],
+    mut out_dsp_mib: [u64],
+) -> i32 {
+    if out_fit_kind.len() == 0u64 || out_cpu_r.len() == 0u64 || out_dsp_mib.len() == 0u64 {
+        return -22i32
+    }
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    provide { std.os.Libc } {
+        provide { ArmOryonIsa } {
+            let gmap = try { std.os.mmap_ro(path)? } catch { std.os.Errno { code } => return if code > 0i32 { 0i32 - code } else { -2i32 } }
+            let gbytes = gmap.view_of()
+            let info = gguf.inspect(gbytes, gbytes.len())
+            if !info.is_ok() {
+                let _ = close_readmap_checked(move gmap)
+                return -22i32
+            }
+            let arch = gguf.get_str(gbytes, "general.architecture") ?? "llama"
+            let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
+            let dim = gguf.get_u32(gbytes, "${arch}.embedding_length") ?? 0u32
+            let ffn_dim = gguf.get_u32(gbytes, "${arch}.feed_forward_length") ?? 0u32
+            let n_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count") ?? 0u32
+            let n_kv_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count_kv") ?? n_heads
+            let head_dim = gguf.get_u32(gbytes, "${arch}.attention.key_length") ?? (if n_heads > 0u32 { dim / n_heads } else { 0u32 })
+            let vocab_size = match gguf.find_tensor(gbytes, info, "token_embd.weight") {
+                .Some(ti) => ti.dims[1].to_u32()
+                .None => 0u32
+            }
+
+            let tiles_est: u64 = 0u64
+            let tit = gguf.TensorIter.new(info)
+            while true {
+                let .Some(ti) = tit.next(gbytes) else { break }
+                if ti.name.to_str(gbytes) is .Some(nm) {
+                    if nm.starts_with("blk.") && nm.ends_with(".weight") && ti.n_dims == 2u32 {
+                        if tile_fmt_from_ggml(ti.elem_type) is .Some(tf) {
+                            let (_, sbk, sbb, _, _) = tile_fmt_spec(tf)
+                            let tb = (ti.dims[0] / sbk) * sbb
+                            tiles_est += (ti.dims[1] / HEX2_TILE_ROWS.to_u64()) * tb
+                        }
+                    }
+                }
+            }
+            let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
+            let _ = close_readmap_checked(move gmap)
+
+            let sram_est = (n_layers.to_u64() * 4u64 + 4u64) * (((dim.to_u64() * 4u64 + 127u64) / 128u64) * 128u64)
+            let vocab_est = vocab_size.to_u64() * dim.to_u64() * 3u64
+            let spec = ModelSpec {
+                n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
+                n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
+                sram_bytes: sram_est, tiles_bytes: tiles_est, vocab_bytes: vocab_est,
+            }
+            let fit = preflight_estimate(snapdragon_x2_elite_caps(), spec, ctx_len, 8u32)
+            match fit {
+                ModelFit.PureNpu { dsp_bytes, .. } => {
+                    out_fit_kind[0] = 1u32
+                    out_cpu_r[0] = 0u32
+                    out_dsp_mib[0] = dsp_bytes / 1048576u64
+                }
+                ModelFit.CoStream { cpu_r, dsp_bytes, .. } => {
+                    out_fit_kind[0] = 2u32
+                    out_cpu_r[0] = cpu_r
+                    out_dsp_mib[0] = dsp_bytes / 1048576u64
+                }
+                ModelFit.HybridGpu { dsp_bytes, .. } => {
+                    out_fit_kind[0] = 3u32
+                    out_cpu_r[0] = 0u32
+                    out_dsp_mib[0] = dsp_bytes / 1048576u64
+                }
+                ModelFit.Unsafe { .. } => {
+                    out_fit_kind[0] = 4u32
+                    out_cpu_r[0] = 0u32
+                    out_dsp_mib[0] = 0u64
+                }
+            }
+            0i32
+        }
+    }
+}
+
+// Tokenize UTF-8 text directly using a GGUF model's embedded BPE vocabulary & merges!
+@export("hexengine_tokenize_gguf")
+pub fn hexengine_tokenize_gguf(
+    path_utf8: [u8],
+    text_utf8: [u8],
+    add_bos: u32,
+    mut out_ids: [u32],
+) -> i32 {
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    let text = try { std.text.from_utf8_slice(text_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    provide { std.os.Libc } {
+        provide { ArmOryonIsa } {
+            let tok = match try { tokenizer_load_gguf(path)? } {
+                .Ok(t) => t
+                .Err(_) => return -5i32
+            }
+            let ids = tokenizer_encode(tok, text, add_bos != 0u32)
+            let n = if ids.len() < out_ids.len() { ids.len() } else { out_ids.len() }
+            let i: u64 = 0u64
+            while i < n { out_ids[i] = ids[i]; i += 1u64 }
+            ids.len().to_i32()
+        }
+    }
+}
+
+// Detokenize token IDs back to UTF-8 text using a GGUF model's embedded BPE vocabulary!
+@export("hexengine_detokenize_gguf")
+pub fn hexengine_detokenize_gguf(
+    path_utf8: [u8],
+    ids: [u32],
+    mut out_utf8: [u8],
+) -> i32 {
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    provide { std.os.Libc } {
+        provide { ArmOryonIsa } {
+            let tok = match try { tokenizer_load_gguf(path)? } {
+                .Ok(t) => t
+                .Err(_) => return -5i32
+            }
+            let text = tokenizer_decode(tok, ids, true)
+            let raw = std.bytes.of_str(text)
+            let n = if raw.len() < out_utf8.len() { raw.len() } else { out_utf8.len() }
+            let i: u64 = 0u64
+            while i < n { out_utf8[i] = raw[i]; i += 1u64 }
+            n.to_i32()
+        }
+    }
+}
+
+// Validate a JSON payload against a JSON Schema (1 = valid complete, 0 = rejected, <0 = schema error)!
+@export("hexengine_grammar_check_json")
+pub fn hexengine_grammar_check_json(
+    schema_utf8: [u8],
+    candidate_utf8: [u8],
+) -> i32 {
+    grammar_validate_json_complete(schema_utf8, candidate_utf8)
+}
+
+// End-to-end live Hexagon v81 text generation directly from `.gguf`!
+@export("hexengine_generate_gguf")
+pub fn hexengine_generate_gguf(
+    path_utf8: [u8],
+    prompt_utf8: [u8],
+    max_tokens: u32,
+    req_cpu_r: u32,
+    mut out_utf8: [u8],
+) -> i32 {
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    let prompt_str = try { std.text.from_utf8_slice(prompt_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    let n_gen = if max_tokens > 0u32 && max_tokens <= 256u32 { max_tokens } else { 16u32 }
+
+    provide { std.os.Libc } {
+        provide { FastrpcShim } {
+            provide { ArmOryonIsa } {
+                provide { std.tasks.PoolTasks } {
+                    let tok = match try { tokenizer_load_gguf(path)? } {
+                        .Ok(t) => t
+                        .Err(_) => return -5i32
+                    }
+                    let prompt_ids = tokenizer_encode(tok, prompt_str, tok.add_bos)
+                    if prompt_ids.len() == 0u64 { return -22i32 }
+
+                    let slot = cdsp_slot_new()
+                    let permit = match try { cdsp_slot_acquire(slot)? } {
+                        .Ok(p) => p
+                        .Err(_) => return -16i32
+                    }
+                    let compiled = match try { compile_gguf_to_npu(path, snapdragon_x2_elite_profile(), 1024u32, req_cpu_r)? } {
+                        .Ok(c) => c
+                        .Err(_) => {
+                            cdsp_slot_release(slot, move permit)
+                            return -6i32
+                        }
+                    }
+                    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full } = compiled
+                    let dim = vocab.hdr.dim.to_u64()
+                    let vocab_size = vocab.hdr.vocab_size.to_u64()
+                    let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
+                    let ex_scratch = exact_lm_scratch_new(128u64, 32u64)
+                    let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
+                    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+                    let cs_src = std.tasks.CancelSource.new()
+                    let ctok = cs_src.token()
+
+                    let gen_res: Result<Vec<u32>, NpuError> = if cpu_r > 0u32 {
+                        let cs_load = try { costream_load_gguf_mmap(path, assets_s_nl(assets_s), dim, assets_s_ffn(assets_s), cpu_r.to_u64())? }
+                        match cs_load {
+                            .Ok(cs) => {
+                                let BloodCostream { shared: sh, main: cm } = cs
+                                let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
+                                let (pool, ctrl) = soc_pool_create(n_helpers)
+                                let layers_v = sh.layers.view_of()
+                                let xq_v = sh.xq_a.view_of()
+                                let xs_v = sh.xs_a.view_of()
+                                let xbsum_v = sh.xbsum_a.view_of()
+                                let h_v = sh.h_a.view_of()
+                                let hq_v = sh.hq_a.view_of()
+                                let hs_v = sh.hs_a.view_of()
+                                let hsum_v = sh.hsum_a.view_of()
+                                let hbsum_v = sh.hbsum_a.view_of()
+                                let part_v = sh.part_a.view_of()
+                                let syncs_v = sh.syncs.view_of()
+                                let nl_u = sh.n_layers
+                                let cr_u = cpu_r.to_u64()
+                                let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cm })
+                                let r = scope {
+                                    let workers = Vec.new_linear()
+                                    let wi: u64 = 0u64
+                                    while wi < n_helpers {
+                                        let t = fork {
+                                            soc_worker_loop(
+                                                layers_v, xq_v, xs_v, xbsum_v, h_v, hq_v, hs_v, hsum_v, hbsum_v, part_v, syncs_v,
+                                                ctrl, cs_src, nl_u, dim, cr_u,
+                                            )
+                                        }
+                                        workers.push_linear(move t)
+                                        wi += 1u64
+                                    }
+                                    let inner = try {
+                                        provide {
+                                            LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                                            LiveCoStreamBackend(cs_sess_m, sh, ctrl, pf_full),
+                                            PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                                            Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+                                            NoopTelemetry,
+                                        } {
+                                            try { generate_stream(prompt_ids, dim, n_gen, ctok)? } catch {
+                                                NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                                                NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                                                NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                                                NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                                                NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                                                NpuError.ServeFailed => fail NpuError.ServeFailed
+                                                NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                                                NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                                                SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                                                SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                                            }
+                                        }
+                                    }
+                                    soc_wave_shutdown(ctrl)
+                                    workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                                    inner
+                                }
+                                let CoStreamSession { sess: s_out, cm: _ } = std.sync.Mutex.into_inner(move cs_sess_m)
+                                soc_pool_shutdown_and_close(move pool, move ctrl)
+                                let _ = cdsp_session_close(move s_out)
+                                r
+                            }
+                            .Err(e) => {
+                                let _ = cdsp_session_close(move sess)
+                                .Err(e)
+                            }
+                        }
+                    } else {
+                        let sess_m = std.sync.Mutex.new(move sess)
+                        let r = try {
+                            provide {
+                                LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                                LivePureNpuBackend(sess_m),
+                                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                                Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+                                NoopTelemetry,
+                            } {
+                                try { generate_stream(prompt_ids, dim, n_gen, ctok)? } catch {
+                                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                                }
+                            }
+                        }
+                        let s_out = std.sync.Mutex.into_inner(move sess_m)
+                        let _ = cdsp_session_close(move s_out)
+                        r
+                    }
+
+                    std.tasks.CancelSource.close(move cs_src)
+                    std.sync.Shared.release_mutex(move samp_s)
+                    drop_lm_assets_shared(move assets_s)
+                    cdsp_slot_release(slot, move permit)
+
+                    match gen_res {
+                        .Ok(toks) => {
+                            let text = tokenizer_decode(tok, toks, true)
+                            let raw = std.bytes.of_str(text)
+                            let n = if raw.len() < out_utf8.len() { raw.len() } else { out_utf8.len() }
+                            let i: u64 = 0u64
+                            while i < n { out_utf8[i] = raw[i]; i += 1u64 }
+                            n.to_i32()
+                        }
+                        .Err(_) => -7i32
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn assets_s_nl(assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) -> u64 {
+    std.sync.Shared.with_mutex(assets_s) { a => a.vocab.compiled.hdr.n_layers.to_u64() }
+}
+
+priv fn assets_s_ffn(assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) -> u64 {
+    std.sync.Shared.with_mutex(assets_s) { a => a.vocab.compiled.hdr.ffn_dim.to_u64() }
+}

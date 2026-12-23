@@ -3,12 +3,19 @@ Package {
     deps: [
         Dep { name: "abi", source: .Blood },
         Dep { name: "gguf", source: .Blood },
+        Dep { name: "trie", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ],
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
     ],
     test_deps: [
         Dep { name: "verify", source: .Blood },
     ],
     ffi: Ffi {
-        symbols: ["fshim_*", "oryon_*"],
+        symbols: ["fshim_*", "oryon_*", "hexengine_*"],
         linux: Link {
             c_sources: [
                 "c_src/fastrpc_shim.c",

@@ -400,6 +400,10 @@ pub fn main() -> u8 {
                 provide { ArmOryonIsa } {
                     let args = std.os.args()
                     let do_emit_abi = false
+                    let do_diagnose = false
+                    let do_serve = false
+                    let serve_port: u16 = 8089u16
+                    let serve_idle_ms: u64 = 6000u64
                     let use_sketch = true
                     let verify_sketch = false
                     let direct_gguf = false
@@ -410,6 +414,30 @@ pub fn main() -> u8 {
                     while i < args.len() {
                         let a = args[i]
                         if a == "emit-abi" { do_emit_abi = true }
+                        if a == "diagnose" {
+                            do_diagnose = true
+                            direct_gguf = true
+                        }
+                        if a == "--serve" || a == "serve" {
+                            do_serve = true
+                            direct_gguf = true
+                        }
+                        if a == "--port" && i + 1u64 < args.len() {
+                            i += 1u64
+                            let p = try { std.num.parse_u64(args[i])? } catch {
+                                std.Malformed { .. } => 8089u64
+                                std.Overflow { .. } => 8089u64
+                            }
+                            if p > 0u64 && p <= 65535u64 { serve_port = p.to_u16() }
+                        }
+                        if a == "--idle-ms" && i + 1u64 < args.len() {
+                            i += 1u64
+                            let ms = try { std.num.parse_u64(args[i])? } catch {
+                                std.Malformed { .. } => 6000u64
+                                std.Overflow { .. } => 6000u64
+                            }
+                            if ms >= 500u64 { serve_idle_ms = ms }
+                        }
                         if a == "exact-lm" { use_sketch = false }
                         if a == "verify-sketch" { verify_sketch = true }
                         if a == "gguf-1b" {
@@ -455,7 +483,11 @@ pub fn main() -> u8 {
                         let llama_prompt: Vec<u32> = [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
                         let empty_prompt: Vec<u32> = []
                         try {
-                            if direct_gguf {
+                            if do_serve {
+                                run_http_server(gguf_target, serve_port, cpu_r, serve_idle_ms)?
+                            } else if do_diagnose {
+                                run_diagnose_gguf(slot, gguf_target, cpu_r, if n_gen > 32u32 { 16u32 } else { n_gen })?
+                            } else if direct_gguf {
                                 run_live_npu_gguf(slot, gguf_target, empty_prompt, use_sketch, verify_sketch, cpu_r, n_gen)?
                             } else {
                                 run_live_npu_hex2(slot, model, gguf_target, llama_prompt, use_sketch, verify_sketch, cpu_r, n_gen)?

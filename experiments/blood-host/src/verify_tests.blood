@@ -1546,3 +1546,153 @@ test "verify: Pure Blood SIMD Q4_K, Q6_K, and Q8_0 co-stream dot kernels match s
         { _inp => true },
     )
 }
+
+// --- 13. M3 Verification: BPE Tokenizer Round-Trip, Chat Templates, pkg/grammar JSON Schema, Diagnose & Trie Prefix KV ---
+
+test "verify: BPE tokenizer round-trip + Llama-3 & Qwen3 ChatML templates + stop tokens" {
+    // Build a synthetic GPT-2 BPE vocab covering ASCII + space (`Ġ`) + merged words + special tokens!
+    let vocab: Vec<str> = [
+        "<|begin_of_text|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>",
+        "H", "e", "l", "o", "W", "r", "d", "!", "Ġ", "Ċ",
+        "He", "ll", "lo", "Hello", "ĠW", "or", "ld", "ĠWorld",
+    ]
+    let merges: Vec<str> = [
+        "H e", "l l", "l o", "He l", "Hel l", "He ll", "Hell o", "He lo",
+        "Ġ W", "o r", "l d", "ĠW or", "ĠWor ld",
+    ]
+    let stops: Vec<u32> = [1u32, 3u32]
+    let tok = tokenizer_from_vocab_and_merges(vocab, merges, stops, ChatTemplate.Llama3)
+
+    // Special token detection & stop check
+    assert tokenizer_is_stop(tok, 1u32)
+    assert tokenizer_is_stop(tok, 3u32)
+    assert !tokenizer_is_stop(tok, 4u32)
+
+    // Encode + decode lossless round-trip
+    let ids = tokenizer_encode(tok, "<|begin_of_text|>Hello World!", false)
+    assert ids.len() >= 3u64
+    assert ids[0] == 0u32 // <|begin_of_text|>
+    let dec = tokenizer_decode(tok, ids, true)
+    assert dec == "Hello World!"
+
+    // Chat templates
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "Be concise." },
+        ChatMessage { role: "user", content: "Hi" },
+    ]
+    let l3 = format_chat_prompt(ChatTemplate.Llama3, msgs, true)
+    assert l3.contains("<|begin_of_text|>")
+    assert l3.contains("<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>")
+    assert l3.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n")
+
+    let q3 = format_chat_prompt(ChatTemplate.Qwen3ChatMl, msgs, true)
+    assert q3.contains("<|im_start|>system\nBe concise.<|im_end|>\n")
+    assert q3.ends_with("<|im_start|>assistant\n")
+}
+
+test "verify: pkg/grammar JSON Schema masking forces 100% valid JSON even under adversarial logits" {
+    // Minimal vocab containing JSON syntax tokens + adversarial non-JSON tokens + stop token!
+    let vocab: Vec<str> = [
+        "<|eos|>", "{", "}", "\"", ":", ",", "a", "b", "1", "2", "BAD_NON_JSON", "<<<",
+    ]
+    let merges: Vec<str> = []
+    let stops: Vec<u32> = [0u32]
+    let tok = tokenizer_from_vocab_and_merges(vocab, merges, stops, ChatTemplate.Raw)
+
+    let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    let gv = grammar_vocab_from_tokenizer(tok)
+    let gs = match try { grammar_session_json_schema(gv, schema)? } {
+        .Ok(s) => s
+        .Err(_) => { grammar_vocab_close(move gv); assert false; return }
+    }
+
+    let gs_s = std.sync.Shared.new_mutex(move gs)
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+
+    // Adversarial candidate list puts invalid tokens (`BAD_NON_JSON`=10, `<<<`=11) at highest logits (100.0)!
+    // GrammarMaskSamplerLayer MUST mask them out and emit ONLY valid JSON tokens until termination!
+    let emitted: Vec<u32> = Vec.new()
+    provide {
+        PureSamplerLayer(std.sync.Shared.share(samp_s)),
+        GrammarMaskSamplerLayer(std.sync.Shared.share(gs_s)),
+    } {
+        let step: u64 = 0u64
+        while step < 24u64 {
+            let term = std.sync.Shared.with_mutex(gs_s) { g => grammar_session_is_terminated(g) }
+            if term { break }
+            let adv_cands: Vec<LogitPair> = [
+                LogitPair { id: 10u32, logit: 100.0f32 }, // BAD_NON_JSON (must be rejected!)
+                LogitPair { id: 11u32, logit: 99.0f32 },  // <<< (must be rejected!)
+                LogitPair { id: 0u32, logit: 10.0f32 },   // <|eos|> (must be rejected until complete!)
+                LogitPair { id: 1u32, logit: 5.0f32 },    // {
+                LogitPair { id: 3u32, logit: 4.5f32 },    // "
+                LogitPair { id: 6u32, logit: 4.0f32 },    // a
+                LogitPair { id: 4u32, logit: 3.5f32 },    // :
+                LogitPair { id: 2u32, logit: 3.2f32 },    // } (must be rejected until integer present!)
+                LogitPair { id: 8u32, logit: 3.0f32 },    // 1
+            ]
+            let picked = try { SamplerService.pick_and_accept(adv_cands)? } catch {
+                SamplerError.EmptyInput => 0u32
+                SamplerError.NanLogit { .. } => 0u32
+            }
+            if picked == 0u32 { break }
+            emitted.push(picked)
+            step += 1u64
+        }
+    }
+
+    std.sync.Shared.release_mutex_with(move gs_s) { move g => grammar_session_close(move g) }
+    std.sync.Shared.release_mutex(move samp_s)
+    grammar_vocab_close(move gv)
+
+    let out_json = tokenizer_decode(tok, emitted, true)
+    assert out_json == "{\"a\":1}"
+    assert grammar_validate_json_complete(std.bytes.of_str(schema), std.bytes.of_str(out_json)) == 1i32
+    assert grammar_validate_json_complete(std.bytes.of_str(schema), std.bytes.of_str("{\"wrong\":1}")) == 0i32
+}
+
+test "verify: hexnpu diagnose QTimer bottleneck classifier, outlier audit, and pkg/trie prefix KV" {
+    // 1. Outlier audit catches NaN, Inf, and >60000 activation spikes
+    let h_bad: Vec<f32> = [1.0f32, std.f32.NAN, std.f32.INFINITY, 75000.0f32, -2.0f32]
+    let ha = audit_hidden_outliers(h_bad)
+    assert ha.nan_count == 1u32
+    assert ha.inf_count == 1u32
+    assert ha.spike_count == 1u32
+    assert ha.amax >= 75000.0f32
+
+    // 2. QTimer bottleneck classifier covers DRAM-bound, DMA-stalled, Sync-starved, LM-bound, Thermal
+    let base_p = StepProfile {
+        t_norm: 500u32, t_quant: 2000u32, t_mat: 57600u32, t_attn: 2000u32, t_swiglu: 800u32,
+        t_mat_wait: 15000u32, t_mat_hvx: 42000u32, t_first: 60u32, weight_bytes: 460000000u64,
+        n_chunks: 416u32, layers_executed: 16u32, t_dma_idle: 100u32, t_sync_wait: 200u32,
+        t_sync_job: 400u32, n_sync: 32u32, t_total: 67200u32, t_hmx: 0u32, t_pf_out: 0u32,
+    }
+    let rep_dram = classify_bottleneck(base_p, 0.7, 52i32)
+    assert rep_dram.primary.starts_with("DRAM_BANDWIDTH_BOUND")
+    assert rep_dram.dram_gbps > 150.0
+
+    let rep_therm = classify_bottleneck(base_p, 0.7, 76i32)
+    assert rep_therm.primary.starts_with("THERMAL_THROTTLE")
+
+    let rep_lm = classify_bottleneck(base_p, 4.0, 52i32)
+    assert rep_lm.primary.starts_with("LM_HEAD_BOUND")
+
+    let p_sync = StepProfile {
+        t_norm: 500u32, t_quant: 2000u32, t_mat: 57600u32, t_attn: 2000u32, t_swiglu: 800u32,
+        t_mat_wait: 15000u32, t_mat_hvx: 42000u32, t_first: 60u32, weight_bytes: 460000000u64,
+        n_chunks: 416u32, layers_executed: 16u32, t_dma_idle: 100u32, t_sync_wait: 15000u32,
+        t_sync_job: 400u32, n_sync: 32u32, t_total: 67200u32, t_hmx: 0u32, t_pf_out: 0u32,
+    }
+    let rep_sync = classify_bottleneck(p_sync, 0.7, 52i32)
+    assert rep_sync.primary.starts_with("CPU_COSTREAM_SYNC_STARVED")
+
+    // 3. `pkg/trie` RadixMap prefix KV reuse across multi-turn prompts
+    let tr: trie.RadixMap<u32> = trie.RadixMap.new()
+    let turn1: Vec<u32> = [128000u32, 10u32, 20u32, 30u32, 40u32]
+    tr.insert(encode_token_prefix_key(turn1), turn1.len().to_u32())
+    let turn2: Vec<u32> = [128000u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u32]
+    let reused = compute_reusable_prefix(tr, turn1, turn2)
+    assert reused == 5u64
+    let unrelated: Vec<u32> = [999u32, 1u32, 2u32]
+    assert compute_reusable_prefix(tr, turn1, unrelated) == 0u64
+}

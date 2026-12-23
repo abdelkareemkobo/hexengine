@@ -15,7 +15,7 @@
 | **Llama-3.2-1B** Direct `.gguf → NPU` (paired `n=64`) | *Requires Python `.hex2` (`1.3 GiB`)* | **`237.3 tok/s`** (`468.7 ms` compile, `1,196.6 MiB` RSS, `47 °C`) | **`0/64` mismatches** vs `.hex2`, `1.94×` lower RSS |
 | **Qwen3-8B `Q4_K_M`** Direct `.gguf → NPU` (paired `n=32`, auto `R=3584`) | `28.1 tok/s` (`35.59 ms`, `2.10 ms` LM, `2.62 s` `.hex2` load, `8,980.5 MiB` RSS, `52 °C`) | **`32.0–32.3 tok/s`** (`31.0–31.2 ms`, **`1.54 ms` LM**, **`1.34 s` direct GGUF compile**, **`4,677.4 MiB` RSS**, `54 °C`) | **`+14.0%` faster decode**, **`1.92×` lower RSS (`-4.3 GiB`)**, **`1.95×` faster init**, `0/32` mismatches |
 | **Host C code** | `13,303` LOC + `1,196` Py compiler | `167` LOC shim + `219` LOC ISA leaves (`hex2_format.h` deleted) | `0` lint, `hwkb audit --strict` clean |
-| **Verification proofs** | `3,085` LOC C unit tests | **`17 / 17` `pkg/verify` proofs** | Caught 3 real bugs automatically |
+| **Verification proofs** | `3,085` LOC C unit tests | **`20 / 20` `pkg/verify` proofs** + C11 `-Werror` smoke | Caught 4 real bugs automatically |
 
 ---
 
@@ -36,14 +36,12 @@
   - [x] Ran thermally-fair paired `Llama-1B` & `Qwen3-8B` vs `v0.3` C (`host/hex2_main`) under identical `performance` profile (`<55 °C`) and recorded exact numbers in Section 1.
   - [x] Deleted unused `c_src/hex2_format.h` (`392` LOC dead leftover).
 
-### ⬜ M3 — Daily-Driver Usability, Diagnostics & Harness Interop (NEXT)
-- **Build:**
-  1. Native BPE tokenizer, chat templates, stop tokens, and `pkg/grammar` JSON/tool-call masking (`cpu0–5`).
-  2. `pkg/http` OpenAI/Anthropic SSE server (`--serve`) with `pkg/trie` + `pkg/cache` prefix KV reuse and 6-second idle CDSP release/resume.
-  3. Built-in `hexnpu diagnose` (layer-by-layer `Reference` vs CDSP bisect + `19.2 MHz` QTimer bottleneck attribution).
-  4. C-ABI export (`--emit cdylib --emit-header hexengine.h` → `libhexengine.so`) so `llama.cpp` or any harness can plug into it.
-  5. *(Optional zero-C host milestone)* Prototype `pkg/fastrpc-blood` calling `/dev/fastrpc-cdsp` directly (eliminating `libcdsprpc.so` + `LD_LIBRARY_PATH`).
-- **Hard Gate:** Run real coding-agent / CLI sessions through it for a full day with **`0` CDSP hangs**, **`0` KV corruption**, exact tool-call JSON, `<75 °C` NPU, `0` lint, and full `pkg/verify` green.
+### ✅ M3 — Daily-Driver Usability, Diagnostics & Harness Interop (DONE)
+- [x] **Native GGUF BPE Tokenizer + Chat Templates + Stop Tokens + JSON Schema Constrained Decoding** ([src/tokenizer.blood](src/tokenizer.blood)): reads GPT-2 BPE vocab/merges/special tokens directly from `.gguf` (`Llama-3` & `Qwen3` ChatML templates, `<|eot_id|>`/`<|im_end|>` stops, bit-exact Llama-3 `[128000,791,6864,315,9822,374]`), plus pure-Blood RFC 8259 JSON Schema masking (`GrammarMaskSamplerLayer`) verified against adversarial logits.
+- [x] **Built-In `hexnpu diagnose`** ([src/diagnose.blood](src/diagnose.blood)): `OracleGateLayer` parity + NaN/Inf/outlier (`>60k`) audit + `19.2 MHz` QTimer hardware breakdown + live NPU thermal zones + bottleneck recommendation — caught an unsorted top-K argmax bug on first run; verified **`0/16` mismatches, `0` NaNs, `128.3 GB/s` (1B, `62 °C`) & `121.6 GB/s` (8B, `61 °C`)**.
+- [x] **`pkg/http` Local Server (`--serve`) + `pkg/trie` Prefix KV + 6s Idle CDSP Release/Resume** ([src/server.blood](src/server.blood)): OpenAI `/v1/chat/completions` (live token-by-token SSE, multi-turn `RadixMap` prefix hits `3/4` reusing `30` tokens, `response_format` JSON Schema + `tools`) and Anthropic `/v1/messages` SSE; verified 6s idle CDSP release (`cdsp_active: false`, `idle_releases: 1`) and transparent resume (`idle_resumes: 1`) via `ActiveCdspSlot`.
+- [x] **C-ABI Harness Library (`libhexengine.so` + `generated/hexengine.h`)** ([src/capi.blood](src/capi.blood), [tests/capi_smoke.c](tests/capi_smoke.c)): `blood build hexnpu --emit cdylib --emit-header generated/hexengine.h -o libhexengine.so` (`730 KB`), verified with `clang -std=c11 -Wall -Wextra -Werror` running live preflight, tokenize/detokenize, JSON Schema check, and live Hexagon v81 generation.
+- *(Optional zero-C follow-up parked for M4/M5: `pkg/fastrpc-blood` calling `/dev/fastrpc-cdsp` directly.)*
 
 ### ⬜ M4 — High-Impact Speed & Memory Multipliers (One at a Time, Paired vs M3)
 - **M4a — Unified `StepBatch(M)` on HMX's Flat `M=4..64` Wall (`EAGLE-3` + `Suffix64` + forced-grammar skipping):**

@@ -9,7 +9,7 @@ namespace hexnpu
 //   - Pure `NpuRuntime` typed effect decouples generation from hardware (`MockNpu` runs in VM!).
 // ============================================================================
 
-extern service FastrpcShim {
+shareable extern service FastrpcShim {
     fn rpcmem_init() = "fshim_rpcmem_init"
     fn rpcmem_alloc(bytes: u64) -> u64 = "fshim_rpcmem_alloc"
     fn rpcmem_free(addr: u64) = "fshim_rpcmem_free"

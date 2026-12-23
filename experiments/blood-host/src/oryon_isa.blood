@@ -12,7 +12,7 @@ namespace hexnpu
 //   - Every compute leaf has a pure Blood `Reference` below verified via `pkg/verify.compare`!
 // ============================================================================
 
-extern service ArmOryonIsa {
+shareable extern service ArmOryonIsa {
     fn madv_dontneed(@ptr base: [u8], off: u64, len: u64) -> i32 = "oryon_madv_dontneed"
     fn qtimer_now() -> u64 = "oryon_qtimer_now"
     fn wfet_wait_ge_seq(addr: u64, want_seq: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_ge_seq"

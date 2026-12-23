@@ -1,0 +1,487 @@
+namespace hexnpu
+
+// ============================================================================
+// Built-In `hexnpu diagnose` — OracleGateLayer Parity + Hidden Outlier Audit
+// + 19.2 MHz QTimer Hardware Bottleneck Attribution!
+//   - Reads all 18 hardware QTimer counters from `Hex2StepDesc` (112 B)
+//   - Checks every decode step against Exact INT8 via `OracleGateLayer`
+//   - Audits final hidden activations for NaNs, Infs, and `amax > 60000` spikes
+//   - Reads live Snapdragon X2 `nsphvx`/`nsphmx` thermal zones
+//   - Emits plain-English bottleneck diagnosis & next-knob recommendation!
+// ============================================================================
+
+@derive(std.Eq, std.Show)
+pub struct StepProfile {
+    pub t_norm: u32,
+    pub t_quant: u32,
+    pub t_mat: u32,
+    pub t_attn: u32,
+    pub t_swiglu: u32,
+    pub t_mat_wait: u32,
+    pub t_mat_hvx: u32,
+    pub t_first: u32,
+    pub weight_bytes: u64,
+    pub n_chunks: u32,
+    pub layers_executed: u32,
+    pub t_dma_idle: u32,
+    pub t_sync_wait: u32,
+    pub t_sync_job: u32,
+    pub n_sync: u32,
+    pub t_total: u32,
+    pub t_hmx: u32,
+    pub t_pf_out: u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HiddenAudit {
+    pub nan_count: u32,
+    pub inf_count: u32,
+    pub spike_count: u32,
+    pub amax: f32,
+    pub rms: f32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BottleneckReport {
+    pub dsp_ms: f64,
+    pub mat_ms: f64,
+    pub dma_wait_ms: f64,
+    pub hvx_ms: f64,
+    pub hmx_ms: f64,
+    pub attn_ms: f64,
+    pub sync_wait_ms: f64,
+    pub norm_ms: f64,
+    pub quant_ms: f64,
+    pub swiglu_ms: f64,
+    pub dram_gbps: f64,
+    pub primary: str,
+    pub recommendation: str,
+}
+
+pub fn read_step_profile(work_addr: u64) -> StepProfile needs { FastrpcShim } {
+    let base = work_addr + HEX2_WORK_STEP_OFF
+    let wb_lo = FastrpcShim.rpcmem_load_u32(base, 48u64).to_u64()
+    let wb_hi = FastrpcShim.rpcmem_load_u32(base, 52u64).to_u64()
+    StepProfile {
+        t_norm: FastrpcShim.rpcmem_load_u32(base, 16u64),
+        t_quant: FastrpcShim.rpcmem_load_u32(base, 20u64),
+        t_mat: FastrpcShim.rpcmem_load_u32(base, 24u64),
+        t_attn: FastrpcShim.rpcmem_load_u32(base, 28u64),
+        t_swiglu: FastrpcShim.rpcmem_load_u32(base, 32u64),
+        t_mat_wait: FastrpcShim.rpcmem_load_u32(base, 36u64),
+        t_mat_hvx: FastrpcShim.rpcmem_load_u32(base, 40u64),
+        t_first: FastrpcShim.rpcmem_load_u32(base, 44u64),
+        weight_bytes: wb_lo | (wb_hi << 32u64),
+        n_chunks: FastrpcShim.rpcmem_load_u32(base, 56u64),
+        layers_executed: FastrpcShim.rpcmem_load_u32(base, 60u64),
+        t_dma_idle: FastrpcShim.rpcmem_load_u32(base, 64u64),
+        t_sync_wait: FastrpcShim.rpcmem_load_u32(base, 68u64),
+        t_sync_job: FastrpcShim.rpcmem_load_u32(base, 72u64),
+        n_sync: FastrpcShim.rpcmem_load_u32(base, 76u64),
+        t_total: FastrpcShim.rpcmem_load_u32(base, 80u64),
+        t_hmx: FastrpcShim.rpcmem_load_u32(base, 84u64),
+        t_pf_out: FastrpcShim.rpcmem_load_u32(base, 88u64),
+    }
+}
+
+pub fn audit_hidden_outliers(h: [f32]) -> HiddenAudit {
+    let n = h.len()
+    let nans: u32 = 0u32
+    let infs: u32 = 0u32
+    let spikes: u32 = 0u32
+    let amax: f32 = 0.0f32
+    let sum_sq: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let v = h[i]
+        if std.f32.is_nan(v) {
+            nans += 1u32
+        } else if std.f32.is_infinite(v) {
+            infs += 1u32
+        } else {
+            let a = std.f32.abs(v)
+            if a > amax { amax = a }
+            if a > 60000.0f32 { spikes += 1u32 }
+            let vf = v.to_f64()
+            sum_sq += vf * vf
+        }
+        i += 1u64
+    }
+    let rms = if n > 0u64 { std.f64.sqrt(sum_sq / n.to_f64()).to_f32() } else { 0.0f32 }
+    HiddenAudit { nan_count: nans, inf_count: infs, spike_count: spikes, amax: amax, rms: rms }
+}
+
+@inline
+priv fn qticks_to_ms(ticks: u32) -> f64 {
+    ticks.to_f64() / 19200.0
+}
+
+// 100% Pure `needs {}` QTimer Bottleneck Classifier!
+pub fn classify_bottleneck(prof: StepProfile, lm_ms: f64, peak_temp_c: i32) -> BottleneckReport {
+    let dsp_ms = qticks_to_ms(prof.t_total)
+    let mat_ms = qticks_to_ms(prof.t_mat)
+    let dma_wait_ms = qticks_to_ms(prof.t_mat_wait)
+    let hvx_ms = qticks_to_ms(prof.t_mat_hvx)
+    let hmx_ms = qticks_to_ms(prof.t_hmx)
+    let attn_ms = qticks_to_ms(prof.t_attn)
+    let sync_wait_ms = qticks_to_ms(prof.t_sync_wait)
+    let norm_ms = qticks_to_ms(prof.t_norm)
+    let quant_ms = qticks_to_ms(prof.t_quant)
+    let swiglu_ms = qticks_to_ms(prof.t_swiglu)
+    let dram_gbps = if mat_ms > 0.0 {
+        (prof.weight_bytes.to_f64() / 1.0e9) / (mat_ms / 1000.0)
+    } else {
+        0.0
+    }
+
+    let tot_wall = dsp_ms + lm_ms
+    let (primary, recommendation) = if peak_temp_c >= 74i32 {
+        (
+            "THERMAL_THROTTLE (${peak_temp_c} C NPU)",
+            "NPU is near 75 C limit: lower cpu_r / throttle burst or let chassis cool before benchmarking.",
+        )
+    } else if tot_wall > 0.0 && lm_ms / tot_wall > 0.25 {
+        (
+            "LM_HEAD_BOUND (${lm_ms} ms / ${tot_wall} ms)",
+            "Host LM head exceeds 25% of token wall: ensure 2-bit FWHT sketch is active and 18C PoolTasks are unthrottled.",
+        )
+    } else if dsp_ms > 0.0 && sync_wait_ms / dsp_ms > 0.12 {
+        (
+            "CPU_COSTREAM_SYNC_STARVED (t_sync_wait=${sync_wait_ms} ms)",
+            "DSP is waiting on Oryon CPU FFN partials: decrease cpu_r by 256-512 neurons to re-balance the SoC split.",
+        )
+    } else if mat_ms > 0.0 && dram_gbps >= 115.0 {
+        (
+            "DRAM_BANDWIDTH_BOUND (${dram_gbps} GB/s effective)",
+            "Near Snapdragon X2 LPDDR5X ceiling: next real multiplier is M>1 batching (EAGLE-3 / Suffix64 on HMX flat wall) or lower bpw (HxmfV2).",
+        )
+    } else if mat_ms > 0.0 && dma_wait_ms / mat_ms > 0.45 {
+        (
+            "DMA_STALLED (t_mat_wait=${dma_wait_ms} ms, ${dram_gbps} GB/s)",
+            "HVX is waiting on DMA64 transfers: check DMA64_BYPASS_CACHES=1, DCVS_v3 latency>=2, and longer pre-chained dmlink rings.",
+        )
+    } else if mat_ms > 0.0 && hvx_ms / mat_ms > 0.55 {
+        (
+            "HVX_COMPUTE_BOUND (t_mat_hvx=${hvx_ms} ms, ${dram_gbps} GB/s)",
+            "Matmul is HVX dequant/MAC limited: offload more FFN neurons to Oryon CPU (raise cpu_r) or move M>=4 decode onto HMX.",
+        )
+    } else {
+        (
+            "BALANCED_SOC (${dram_gbps} GB/s, DSP=${dsp_ms} ms, LM=${lm_ms} ms)",
+            "NPU and Oryon CPU are well-balanced; next step is M4a speculative StepBatch(M) on HMX.",
+        )
+    }
+
+    BottleneckReport {
+        dsp_ms: dsp_ms, mat_ms: mat_ms, dma_wait_ms: dma_wait_ms,
+        hvx_ms: hvx_ms, hmx_ms: hmx_ms, attn_ms: attn_ms,
+        sync_wait_ms: sync_wait_ms, norm_ms: norm_ms, quant_ms: quant_ms, swiglu_ms: swiglu_ms,
+        dram_gbps: dram_gbps, primary: primary, recommendation: recommendation,
+    }
+}
+
+pub fn read_peak_npu_temp_c() -> i32 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/class/thermal")? } catch { std.sys.IoError { .. } => return -1i32 }
+    let peak: i32 = -1i32
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name.starts_with("thermal_zone") {
+            let ty_opt: Option<str> = try { std.sys.Fs.read_text("/sys/class/thermal/${name}/type")? }
+            let ty = ty_opt ?? ""
+            if ty.contains("nsphvx") || ty.contains("nsphmx") {
+                let raw_opt: Option<str> = try { std.sys.Fs.read_text("/sys/class/thermal/${name}/temp")? }
+                let raw_t = raw_opt ?? ""
+                let mc = try { std.num.parse_i64(raw_t.trim())? } catch {
+                    std.Malformed { .. } => -1000i64
+                    std.Overflow { .. } => -1000i64
+                }
+                let c = (mc / 1000i64).to_i32()
+                if c > peak { peak = c }
+            }
+        }
+        i += 1u64
+    }
+    peak
+}
+
+priv fn diag_write(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
+}
+
+// Run one-command `hexnpu diagnose <path.gguf>`:
+//   1. Pre-flight ModelFit + Typed NpuOp IR proof
+//   2. Live Hexagon v81 prefill + decode with OracleGateLayer parity + Hidden Outlier Audit
+//   3. 19.2 MHz QTimer bottleneck attribution + live NPU thermal reading + recommendation!
+pub fn run_diagnose_gguf(
+    slot: CdspSlot,
+    gguf_path: str,
+    req_cpu_r: u32,
+    n_steps: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let slot_permit = cdsp_slot_acquire(slot)?
+    let t0 = std.perf.now_ns()
+    let profile = snapdragon_x2_elite_profile()
+    let compiled = try { compile_gguf_to_npu(gguf_path, profile, 1024u32, req_cpu_r)? } catch { e => {
+        cdsp_slot_release(slot, move slot_permit)
+        fail e
+    }}
+    let compile_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full } = compiled
+    let hdr = vocab.hdr.clone()
+    let dim = hdr.dim.to_u64()
+    let vocab_size = hdr.vocab_size.to_u64()
+    let vocab_rows = hdr.vocab_rows.to_u64()
+
+    let tok = try { tokenizer_load_gguf(gguf_path)? } catch { e => {
+        let _ = cdsp_session_close(move sess)
+        cdsp_slot_release(slot, move slot_permit)
+        fail e
+    }}
+
+    let prompt_text = "The capital of France is"
+    let prompt_ids = tokenizer_encode(tok, prompt_text, tok.add_bos)
+
+    let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
+    let ex_scratch = exact_lm_scratch_new(dim, vocab_rows)
+
+    let cs = if cpu_r > 0u32 {
+        try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
+            let _ = cdsp_session_close(move sess)
+            cdsp_slot_release(slot, move slot_permit)
+            fail e
+        }}
+    } else {
+        costream_empty()
+    }
+
+    let in_h: Vec<f32> = Vec.with_capacity(prompt_ids.len() * dim)
+    let out_h: Vec<f32> = Vec.with_capacity(prompt_ids.len() * dim)
+    let i: u64 = 0u64
+    while i < prompt_ids.len() * dim { in_h.push(0.0f32); out_h.push(0.0f32); i += 1u64 }
+    let tmp_emb: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { tmp_emb.push(0.0f32); i += 1u64 }
+
+    let p: u64 = 0u64
+    while p < prompt_ids.len() {
+        let emb_r = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, prompt_ids[p], mut tmp_emb)? }
+        if emb_r is .Err(e) {
+            let _ = cdsp_session_close(move sess)
+            cdsp_slot_release(slot, move slot_permit)
+            fail e
+        }
+        let d: u64 = 0u64
+        while d < dim { in_h[p * dim + d] = tmp_emb[d]; d += 1u64 }
+        p += 1u64
+    }
+
+    let step_in: Vec<f32> = Vec.with_capacity(dim)
+    let step_out: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { step_in.push(0.0f32); step_out.push(0.0f32); i += 1u64 }
+
+    let gen_ids: Vec<u32> = Vec.with_capacity(n_steps.to_u64())
+    let diag_samp = sampler_new(default_greedy_params())
+    let mismatches: u64 = 0u64
+    let sum_nan: u32 = 0u32
+    let sum_inf: u32 = 0u32
+    let sum_spikes: u32 = 0u32
+    let max_amax: f32 = 0.0f32
+    let sum_lm_ns: u64 = 0u64
+    let last_prof = StepProfile {
+        t_norm: 0u32, t_quant: 0u32, t_mat: 0u32, t_attn: 0u32, t_swiglu: 0u32,
+        t_mat_wait: 0u32, t_mat_hvx: 0u32, t_first: 0u32, weight_bytes: 0u64,
+        n_chunks: 0u32, layers_executed: 0u32, t_dma_idle: 0u32, t_sync_wait: 0u32,
+        t_sync_job: 0u32, n_sync: 0u32, t_total: 0u32, t_hmx: 0u32, t_pf_out: 0u32,
+    }
+
+    let work_addr = sess.work.addr
+    let sess_done = if cpu_r > 0u32 {
+        let BloodCostream { shared: cs_sh, main: cs_main } = cs
+        let n_helpers: u64 = if cs_sh.n_workers > 1u64 { cs_sh.n_workers - 1u64 } else { 1u64 }
+        let (pool, ctrl) = soc_pool_create(n_helpers)
+        let cancel_src = std.tasks.CancelSource.new()
+        let layers_v = cs_sh.layers.view_of()
+        let xq_v = cs_sh.xq_a.view_of()
+        let xs_v = cs_sh.xs_a.view_of()
+        let xbsum_v = cs_sh.xbsum_a.view_of()
+        let h_v = cs_sh.h_a.view_of()
+        let hq_v = cs_sh.hq_a.view_of()
+        let hs_v = cs_sh.hs_a.view_of()
+        let hsum_v = cs_sh.hsum_a.view_of()
+        let hbsum_v = cs_sh.hbsum_a.view_of()
+        let part_v = cs_sh.part_a.view_of()
+        let syncs_v = cs_sh.syncs.view_of()
+        let nl_u = hdr.n_layers.to_u64()
+        let cr_u = cpu_r.to_u64()
+        let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
+
+        scope {
+            let workers = Vec.new_linear()
+            let wi: u64 = 0u64
+            while wi < n_helpers {
+                let t = fork {
+                    soc_worker_loop(
+                        layers_v, xq_v, xs_v, xbsum_v, h_v, hq_v, hs_v, hsum_v, hbsum_v, part_v, syncs_v,
+                        ctrl, cancel_src, nl_u, dim, cr_u,
+                    )
+                }
+                workers.push_linear(move t)
+                wi += 1u64
+            }
+
+            // Prefill
+            let diag_err: i32 = 0i32
+            if pf_full {
+                let pf_r = try {
+                    let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
+                        cdsp_step_sync_addr(mut pair.sess, in_h, prompt_ids.len().to_u32(), 0u32, HEX2_STEP_PREFILL)?
+                    }
+                    FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
+                }
+                if pf_r is .Err(_) { diag_err = -1i32 }
+            } else {
+                let pi: u32 = 0u32
+                while pi.to_u64() < prompt_ids.len() && diag_err == 0i32 {
+                    let pu = pi.to_u64()
+                    costream_reset_barriers(cs_sh)
+                    let _ = soc_wave_wake_step(ctrl)
+                    let sr = try {
+                        let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
+                            costream_decode_step_wave_addr(mut pair.sess, cs_sh, mut pair.cm, in_h[pu * dim..(pu + 1u64) * dim], pi)?
+                        }
+                        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
+                        let d: u64 = 0u64
+                        while d < dim { out_h[pu * dim + d] = step_out[d]; d += 1u64 }
+                    }
+                    if sr is .Err(_) { diag_err = -2i32 }
+                    pi += 1u32
+                }
+            }
+
+            let last_off = (prompt_ids.len() - 1u64) * dim
+            let d: u64 = 0u64
+            while d < dim { step_out[d] = out_h[last_off + d]; d += 1u64 }
+
+            let g: u32 = 0u32
+            while g < n_steps && diag_err == 0i32 {
+                let ha = audit_hidden_outliers(step_out)
+                sum_nan += ha.nan_count
+                sum_inf += ha.inf_count
+                sum_spikes += ha.spike_count
+                if ha.amax > max_amax { max_amax = ha.amax }
+
+                let tlm0 = std.perf.now_ns()
+                let nc = sketch_lm_topk_zerocopy(mut sk, vocab.b8.view_of(), step_out)
+                let fast_tok = match try { sampler_sample_candidates(mut diag_samp, sk.top_pairs.view_of()[0u64..nc])? } {
+                    .Ok(p) => p.id
+                    .Err(_) => 0u32
+                }
+                let tlm1 = std.perf.now_ns()
+                if g > 0u32 { sum_lm_ns += (tlm1 - tlm0) }
+                let exact_tok = exact_lm_argmax_scratch(mut ex_scratch, vocab.b8.view_of(), vocab.s8.view_of(), step_out, dim, vocab_size, vocab_rows)
+                if fast_tok != exact_tok { mismatches += 1u64 }
+                gen_ids.push(fast_tok)
+
+                if g + 1u32 < n_steps {
+                    let er = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, fast_tok, mut step_in)? }
+                    if er is .Err(_) { diag_err = -3i32; break }
+                    costream_reset_barriers(cs_sh)
+                    let _ = soc_wave_wake_step(ctrl)
+                    let dr = try {
+                        let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
+                            costream_decode_step_wave_addr(mut pair.sess, cs_sh, mut pair.cm, step_in, prompt_ids.len().to_u32() + g)?
+                        }
+                        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
+                        last_prof = read_step_profile(wa)
+                    }
+                    if dr is .Err(_) { diag_err = -4i32 }
+                }
+                g += 1u32
+            }
+            let _ = diag_err
+
+            soc_wave_shutdown(ctrl)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        std.tasks.CancelSource.close(move cancel_src)
+        let CoStreamSession { sess: s_out, cm: _ } = std.sync.Mutex.into_inner(move cs_sess_m)
+        soc_pool_shutdown_and_close(move pool, move ctrl)
+        s_out
+    } else {
+        let diag_err2: i32 = 0i32
+        let pf_r2 = try {
+            let (_, wa, nf) = cdsp_step_sync_addr(mut sess, in_h, prompt_ids.len().to_u32(), 0u32, HEX2_STEP_PREFILL)?
+            FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
+        }
+        if pf_r2 is .Err(_) { diag_err2 = -1i32 }
+        let last_off = (prompt_ids.len() - 1u64) * dim
+        let d: u64 = 0u64
+        while d < dim { step_out[d] = out_h[last_off + d]; d += 1u64 }
+
+        let g: u32 = 0u32
+        while g < n_steps && diag_err2 == 0i32 {
+            let ha = audit_hidden_outliers(step_out)
+            sum_nan += ha.nan_count
+            sum_inf += ha.inf_count
+            sum_spikes += ha.spike_count
+            if ha.amax > max_amax { max_amax = ha.amax }
+
+            let tlm0 = std.perf.now_ns()
+            let nc = sketch_lm_topk_zerocopy(mut sk, vocab.b8.view_of(), step_out)
+            let fast_tok = match try { sampler_sample_candidates(mut diag_samp, sk.top_pairs.view_of()[0u64..nc])? } {
+                .Ok(p) => p.id
+                .Err(_) => 0u32
+            }
+            let tlm1 = std.perf.now_ns()
+            if g > 0u32 { sum_lm_ns += (tlm1 - tlm0) }
+            let exact_tok = exact_lm_argmax_scratch(mut ex_scratch, vocab.b8.view_of(), vocab.s8.view_of(), step_out, dim, vocab_size, vocab_rows)
+            if fast_tok != exact_tok { mismatches += 1u64 }
+            gen_ids.push(fast_tok)
+
+            if g + 1u32 < n_steps {
+                let er2 = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, fast_tok, mut step_in)? }
+                if er2 is .Err(_) { diag_err2 = -3i32; break }
+                let dr2 = try {
+                    let (_, wa, nf) = cdsp_step_sync_addr(mut sess, step_in, 1u32, prompt_ids.len().to_u32() + g, 0u32)?
+                    FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
+                    last_prof = read_step_profile(wa)
+                }
+                if dr2 is .Err(_) { diag_err2 = -4i32 }
+            }
+            g += 1u32
+        }
+        let _ = diag_err2
+        sess
+    }
+
+    let _ = work_addr
+    let peak_temp = read_peak_npu_temp_c()
+    let _ = cdsp_session_close(move sess_done)
+    cdsp_slot_release(slot, move slot_permit)
+
+    let dec_steps = if n_steps > 1u32 { (n_steps - 1u32).to_f64() } else { 1.0 }
+    let lm_ms = (sum_lm_ns.to_f64() / 1.0e6) / dec_steps
+    let rep = classify_bottleneck(last_prof, lm_ms, peak_temp)
+    let decoded = tokenizer_decode(tok, gen_ids, true)
+    let fit_str = match fit {
+        ModelFit.PureNpu { arenas, .. } => "PureNpu (${arenas} arenas)"
+        ModelFit.CoStream { cpu_r: cr, arenas, .. } => "CoStream (R=${cr}, ${arenas} arenas)"
+        ModelFit.HybridGpu { gpu_layers, .. } => "HybridGpu (${gpu_layers} GPU layers)"
+        ModelFit.Unsafe { .. } => "Unsafe"
+    }
+
+    diag_write("=== HexEngine-Blood `diagnose` Report ===\n")
+    diag_write("  Model: ${gguf_path} (${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size}, R=${cpu_r}, compile=${compile_ms} ms)\n")
+    diag_write("  Pre-flight & IR: ${fit_str} | ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, VTCM ${ir_proof.vtcm_peak / 1024u64} KiB\n")
+    diag_write("  [A] OracleGateLayer & Hidden Audit (${n_steps} steps):\n")
+    diag_write("      Oracle parity: ${mismatches} mismatches / ${n_steps} steps | NaNs=${sum_nan} Infs=${sum_inf} Spikes(>60k)=${sum_spikes} | max |h|=${max_amax}\n")
+    diag_write("      Prompt: \"${prompt_text}\" -> \"${decoded}\"\n")
+    diag_write("  [B] 19.2 MHz QTimer Breakdown (last decode token):\n")
+    diag_write("      DSP total=${rep.dsp_ms} ms | mat=${rep.mat_ms} ms [dma_wait=${rep.dma_wait_ms} ms, hvx=${rep.hvx_ms} ms, hmx=${rep.hmx_ms} ms]\n")
+    diag_write("      norm=${rep.norm_ms} ms | quant=${rep.quant_ms} ms | attn=${rep.attn_ms} ms | swiglu=${rep.swiglu_ms} ms | sync_wait=${rep.sync_wait_ms} ms\n")
+    diag_write("      Effective DRAM=${rep.dram_gbps} GB/s (${last_prof.weight_bytes / 1048576u64} MiB, ${last_prof.n_chunks} chunks) | LM head=${lm_ms} ms | Peak NPU=${peak_temp} C\n")
+    diag_write("  [C] Bottleneck Verdict: ${rep.primary}\n")
+    diag_write("      Next knob: ${rep.recommendation}\n")
+}
