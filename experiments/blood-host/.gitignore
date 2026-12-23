@@ -2,6 +2,7 @@
 .blood/
 hexnpu_blood
 *.so
+*.so.*
 *.dylib
 *.a
 *.o
@@ -12,3 +13,7 @@ default.profraw
 # Host-staged Qualcomm FastRPC runtime library (copy locally via scripts or cp -L)
 c_src/lib/libcdsprpc.so
 c_src/lib/libcdsprpc.so.*
+packages/hexnpu/c_src/lib/libcdsprpc.so
+packages/hexnpu/c_src/lib/libcdsprpc.so.*
+packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so
+packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.*

@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_cdsp
 
 // ============================================================================
 // Reusable Streaming `SoCWorkerPool` for Unbounded Multi-Quant NPU+CPU Co-Streaming!

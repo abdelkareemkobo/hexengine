@@ -1,0 +1,131 @@
+namespace hexnpu_cabi
+
+// ============================================================================
+// Separate Optional C-ABI Harness Package (`packages/hexnpu_cabi`)!
+//   - Core packages (`hexnpu_ir`, `hexnpu_tok`, `hexnpu_cdsp`, `hexnpu_serve`)
+//     have ZERO `@export("hexengine_*")` symbols!
+//   - `hexnpu_cabi` NEVER touches `std.os.Libc`, `FastrpcShim`, or `ArmOryonIsa`
+//     directly — all hardware FFI stays quarantined inside `hexnpu_cdsp`!
+// ============================================================================
+
+priv const HEXENGINE_CAPI_VERSION: u32 = 1u32
+
+@export("hexengine_abi_version")
+pub fn hexengine_abi_version() -> u32 {
+    HEXENGINE_CAPI_VERSION
+}
+
+pub fn preflight_validate_gguf_bytes(gbytes: [u8], ctx_len: u32) -> Result<(u32, u32, u64), i32> {
+    hexnpu_cdsp.preflight_validate_gguf_bytes_core(gbytes, ctx_len)
+}
+
+@export("hexengine_preflight_gguf")
+pub fn hexengine_preflight_gguf(
+    path_utf8: [u8],
+    ctx_len: u32,
+    mut out_fit_kind: [u32],
+    mut out_cpu_r: [u32],
+    mut out_dsp_mib: [u64],
+) -> i32 {
+    if out_fit_kind.len() == 0u64 || out_cpu_r.len() == 0u64 || out_dsp_mib.len() == 0u64 {
+        return -22i32
+    }
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    provide { hexnpu_cdsp.CdspHw } {
+        match hexnpu_cdsp.preflight_gguf_file(path, ctx_len) {
+            .Ok((fk, cr, mib)) => {
+                out_fit_kind[0] = fk
+                out_cpu_r[0] = cr
+                out_dsp_mib[0] = mib
+                0i32
+            }
+            .Err(rc) => rc
+        }
+    }
+}
+
+pub fn capi_write_utf8_buf(text: str, mut out_utf8: [u8]) -> i32 {
+    let raw = std.bytes.of_str(text)
+    if raw.len() <= out_utf8.len() {
+        let i: u64 = 0u64
+        while i < raw.len() { out_utf8[i] = raw[i]; i += 1u64 }
+        return raw.len().to_i32()
+    }
+    let n = hexnpu_tok.utf8_truncate_char_boundary(raw, out_utf8.len())
+    let i: u64 = 0u64
+    while i < n { out_utf8[i] = raw[i]; i += 1u64 }
+    -34i32
+}
+
+@export("hexengine_tokenize_gguf")
+pub fn hexengine_tokenize_gguf(
+    path_utf8: [u8],
+    text_utf8: [u8],
+    add_bos: u32,
+    mut out_ids: [u32],
+) -> i32 {
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    let text = try { std.text.from_utf8_slice(text_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    provide { hexnpu_cdsp.CdspHw } {
+        let tok = match try { hexnpu_cdsp.load_gguf_tokenizer(path)? } {
+            .Ok(t) => t
+            .Err(_) => return -5i32
+        }
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, add_bos != 0u32)
+        if ids.len() > out_ids.len() { return -34i32 }
+        let i: u64 = 0u64
+        while i < ids.len() { out_ids[i] = ids[i]; i += 1u64 }
+        ids.len().to_i32()
+    }
+}
+
+@export("hexengine_detokenize_gguf")
+pub fn hexengine_detokenize_gguf(
+    path_utf8: [u8],
+    ids: [u32],
+    mut out_utf8: [u8],
+) -> i32 {
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    provide { hexnpu_cdsp.CdspHw } {
+        let tok = match try { hexnpu_cdsp.load_gguf_tokenizer(path)? } {
+            .Ok(t) => t
+            .Err(_) => return -5i32
+        }
+        let text = hexnpu_tok.tokenizer_decode(tok, ids, true)
+        capi_write_utf8_buf(text, mut out_utf8)
+    }
+}
+
+@export("hexengine_grammar_check_json")
+pub fn hexengine_grammar_check_json(
+    schema_utf8: [u8],
+    candidate_utf8: [u8],
+) -> i32 {
+    hexnpu_tok.grammar_validate_json_complete(schema_utf8, candidate_utf8)
+}
+
+@export("hexengine_generate_gguf")
+pub fn hexengine_generate_gguf(
+    path_utf8: [u8],
+    prompt_utf8: [u8],
+    max_tokens: u32,
+    req_cpu_r: u32,
+    mut out_utf8: [u8],
+) -> i32 {
+    if max_tokens == 0u32 { return -22i32 }
+    let path = try { std.text.from_utf8_slice(path_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    let prompt_str = try { std.text.from_utf8_slice(prompt_utf8)? } catch { std.Malformed { .. } => return -22i32 }
+    let n_gen = if max_tokens > 256u32 { 256u32 } else { max_tokens }
+
+    provide { std.tasks.PoolTasks } {
+        provide { hexnpu_cdsp.CdspHw } {
+            match hexnpu_cdsp.run_one_shot_gguf_gen_safe(path, prompt_str, n_gen, req_cpu_r) {
+                .Ok(text) => capi_write_utf8_buf(text, mut out_utf8)
+                .Err(hexnpu_cdsp.NpuError.OpenFailed { code }) => code
+                .Err(hexnpu_cdsp.NpuError.InvalidHex2 { code }) => code
+                .Err(hexnpu_cdsp.NpuError.GgufFailed { .. }) => -5i32
+                .Err(_) => -7i32
+            }
+        }
+    }
+}

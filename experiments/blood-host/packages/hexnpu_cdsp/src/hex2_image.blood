@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_cdsp
 
 // ============================================================================
 // 100% Pure Blood Zero-Copy `.hex2` Reader, VM Program Patcher & Arena Builder!
@@ -12,7 +12,7 @@ namespace hexnpu
 
 pub linear struct MappedHex2 {
     pub map: std.ReadMap,
-    pub hdr: Hex2Header,
+    pub hdr: hexnpu_ir.Hex2Header,
 }
 
 pub fn close_readmap_checked(move m: std.ReadMap) -> i32 needs { std.os.Libc } {
@@ -37,7 +37,7 @@ pub fn mapped_hex2_open(path: str) -> MappedHex2 needs { std.os.Libc } fails { N
         let _ = close_readmap_checked(move m)
         fail NpuError.InvalidHex2 { code: -2i32 }
     }
-    if hdr.magic != HEX2_MAGIC || hdr.version != HEX2_VERSION {
+    if hdr.magic != hexnpu_ir.HEX2_MAGIC || hdr.version != hexnpu_ir.HEX2_VERSION {
         let _ = close_readmap_checked(move m)
         fail NpuError.InvalidHex2 { code: -3i32 }
     }
@@ -101,7 +101,7 @@ pub fn hex2_read_emb_zerocopy(mf: MappedHex2, tok: u32, mut dst: [f32]) fails { 
 }
 
 // Decode 168-byte Hex2Header using `std.bytes.Reader`
-pub fn parse_hex2_header(src: [u8]) -> Option<Hex2Header> {
+pub fn parse_hex2_header(src: [u8]) -> Option<hexnpu_ir.Hex2Header> {
     if src.len() < 168u64 { return .None }
     let r = std.bytes.Reader.new(src)
     let magic = r.u32_le() ?? 0u32
@@ -137,7 +137,7 @@ pub fn parse_hex2_header(src: [u8]) -> Option<Hex2Header> {
     let pf_n_instructions = r.u32_le() ?? 0u32
     let runtime_flags = r.u32_le() ?? 0u32
     let ext_off = r.u32_le() ?? 0u32
-    .Some(Hex2Header {
+    .Some(hexnpu_ir.Hex2Header {
         magic: magic, version: version, n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
         n_heads: n_heads, n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
         max_seq: max_seq, rms_eps: rms_eps, rope_theta: rope_theta,
@@ -153,7 +153,7 @@ pub fn parse_hex2_header(src: [u8]) -> Option<Hex2Header> {
     })
 }
 
-pub fn encode_hex2_header(h: Hex2Header) -> Vec<u8> {
+pub fn encode_hex2_header(h: hexnpu_ir.Hex2Header) -> Vec<u8> {
     let w = std.bytes.Writer.with_capacity(168u64)
     w.push_u32_le(h.magic)
     w.push_u32_le(h.version)
@@ -191,9 +191,9 @@ pub fn encode_hex2_header(h: Hex2Header) -> Vec<u8> {
     w.into_vec()
 }
 
-pub fn parse_vm_inst(src: [u8], at: u64) -> Hex2VmInst {
+pub fn parse_vm_inst(src: [u8], at: u64) -> hexnpu_ir.Hex2VmInst {
     let r = std.bytes.Reader.new(src[at..at + 40u64])
-    Hex2VmInst {
+    hexnpu_ir.Hex2VmInst {
         op: r.u16_le() ?? 0u16,
         layer: r.u16_le() ?? 0u16,
         fmt: r.u16_le() ?? 0u16,
@@ -208,7 +208,7 @@ pub fn parse_vm_inst(src: [u8], at: u64) -> Hex2VmInst {
     }
 }
 
-priv fn push_vm_inst(mut w: std.bytes.Writer, ins: Hex2VmInst) {
+priv fn push_vm_inst(mut w: std.bytes.Writer, ins: hexnpu_ir.Hex2VmInst) {
     w.push_u16_le(ins.op)
     w.push_u16_le(ins.layer)
     w.push_u16_le(ins.fmt)
@@ -251,10 +251,10 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
     FastrpcShim.rpcmem_init()
     let file = mf.map.view_of()
     let fh = mf.hdr.clone()
-    let caps = snapdragon_x2_elite_caps()
-    let fit = preflight_estimate(caps, model_spec_from_hex2(fh), ctx_len, 8u32)
-    if fit is ModelFit.Unsafe { .. } { fail NpuError.InvalidHex2 { code: -19i32 } }
-    if fit is ModelFit.HybridGpu { .. } { fail NpuError.InvalidHex2 { code: -20i32 } }
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let fit = hexnpu_ir.preflight_estimate(caps, hexnpu_ir.model_spec_from_hex2(fh), ctx_len, 8u32)
+    if fit is hexnpu_ir.ModelFit.Unsafe { .. } { fail NpuError.InvalidHex2 { code: -19i32 } }
+    if fit is hexnpu_ir.ModelFit.HybridGpu { .. } { fail NpuError.InvalidHex2 { code: -20i32 } }
 
     let nl = fh.n_layers
     let dim = fh.dim
@@ -269,13 +269,13 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
     let manifest_off: u64 = 4096u64
     let sram_off = align_up64(manifest_off + (n_max + np_max).to_u64() * 40u64, 4096u64)
 
-    let fill: Vec<u64> = Vec.with_capacity(HEX2_MAX_ARENAS)
+    let fill: Vec<u64> = Vec.with_capacity(hexnpu_ir.HEX2_MAX_ARENAS)
     fill.push(align_up64(sram_off + fh.sram_bytes, 4096u64))
     let ai: u64 = 1u64
-    while ai < HEX2_MAX_ARENAS { fill.push(0u64); ai += 1u64 }
+    while ai < hexnpu_ir.HEX2_MAX_ARENAS { fill.push(0u64); ai += 1u64 }
 
-    let ir_ops: Vec<NpuOp> = Vec.with_capacity(n_max.to_u64())
-    let pf_ops: Vec<NpuOp> = Vec.with_capacity(np_max.to_u64())
+    let ir_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(n_max.to_u64())
+    let pf_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(np_max.to_u64())
     let cps: Vec<TileCopy> = Vec.with_capacity(2u64 * fh.n_instructions.to_u64())
 
     let cur_arena: u32 = 0u32
@@ -297,34 +297,34 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         }
         let split = r_cpu > 0u32 && in_layer < nl
 
-        if ins.op == HEX2_OP_RMSNORM {
-            let op_n = lift_vm_inst(ins)
+        if ins.op == hexnpu_ir.HEX2_OP_RMSNORM {
+            let op_n = hexnpu_ir.lift_vm_inst(ins)
             ir_ops.push(op_n)
             if pf_full { pf_ops.push(op_n) }
             norms += 1u32
             if norms == 2u32 && split {
                 sec = 1u32
-                ir_ops.push(NpuOp.CpuExport { layer: ins.layer, flags: HEX2_SLOT_XNORM, n: dim })
+                ir_ops.push(hexnpu_ir.NpuOp.CpuExport { layer: ins.layer, flags: hexnpu_ir.HEX2_SLOT_XNORM, n: dim })
             }
             pc += 1u32
             continue
         }
 
-        if ins.op == HEX2_OP_SWIGLU {
-            if pf_full { pf_ops.push(lift_vm_inst(ins)) }
+        if ins.op == hexnpu_ir.HEX2_OP_SWIGLU {
+            if pf_full { pf_ops.push(hexnpu_ir.lift_vm_inst(ins)) }
             let mod_ins = ins
             if split {
                 if sec != 1u32 || ffn_mm != 2u32 || ins.n != ffn { fail NpuError.InvalidHex2 { code: -6i32 } }
                 mod_ins.n = f_dsp
                 sec = 2u32
             }
-            ir_ops.push(lift_vm_inst(mod_ins))
+            ir_ops.push(hexnpu_ir.lift_vm_inst(mod_ins))
             pc += 1u32
             continue
         }
 
-        if ins.op != HEX2_OP_MATMUL {
-            let op_o = lift_vm_inst(ins)
+        if ins.op != hexnpu_ir.HEX2_OP_MATMUL {
+            let op_o = hexnpu_ir.lift_vm_inst(ins)
             ir_ops.push(op_o)
             if pf_full { pf_ops.push(op_o) }
             pc += 1u32
@@ -335,7 +335,7 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         let c = TileCopy {
             src_off: fh.tiles_off + ins.w_off,
             src_stride: ins.tile_bytes.to_u64(),
-            rows: (ins.n / HEX2_TILE_ROWS).to_u64(),
+            rows: (ins.n / hexnpu_ir.HEX2_TILE_ROWS).to_u64(),
             row_bytes: ins.tile_bytes.to_u64(),
             arena: 0u32,
             off: 0u64,
@@ -351,7 +351,7 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
             ffn_mm += 1u32
         } else if split && sec == 2u32 {
             if ins.k != ffn || ins.n != dim { fail NpuError.InvalidHex2 { code: -8i32 } }
-            let sbk: u32 = if ins.fmt == HEX2_W4G32_Q4_K || ins.fmt == HEX2_W6G16_Q6_K { 256u32 } else { 64u32 }
+            let sbk: u32 = if ins.fmt == hexnpu_ir.HEX2_W4G32_Q4_K || ins.fmt == hexnpu_ir.HEX2_W6G16_Q6_K { 256u32 } else { 64u32 }
             let sbb = ins.tile_bytes / (ffn / sbk)
             if f_dsp % sbk != 0u32 { fail NpuError.InvalidHex2 { code: -9i32 } }
             mod_ins.k = f_dsp
@@ -372,7 +372,7 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
                 pin_b.k = ffn - f_dsp
                 pin_b.tile_bytes = suf_rb
                 pin_b.aux1 = f_dsp
-                pin_b.flags = mod_ins.flags | HEX2_MM_ADD_TO_DST
+                pin_b.flags = mod_ins.flags | hexnpu_ir.HEX2_MM_ADD_TO_DST
             }
             sec = 3u32
             add_after = true
@@ -380,9 +380,9 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
 
         let bytes = c.rows * c.row_bytes
         let off = align_up64(fill[cur_arena.to_u64()], 128u64)
-        if off + bytes > HEX2_ARENA_MAX_BYTES {
+        if off + bytes > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
             cur_arena += 1u32
-            if cur_arena.to_u64() >= HEX2_MAX_ARENAS { fail NpuError.InvalidHex2 { code: -10i32 } }
+            if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { fail NpuError.InvalidHex2 { code: -10i32 } }
             off = 0u64
         }
         c.arena = cur_arena
@@ -391,20 +391,20 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         mod_ins.arena = c.arena
         mod_ins.w_off = c.off
         cps.push(c)
-        tile_bytes_tot += (mod_ins.n / HEX2_TILE_ROWS).to_u64() * mod_ins.tile_bytes.to_u64()
-        ir_ops.push(lift_vm_inst(mod_ins))
+        tile_bytes_tot += (mod_ins.n / hexnpu_ir.HEX2_TILE_ROWS).to_u64() * mod_ins.tile_bytes.to_u64()
+        ir_ops.push(hexnpu_ir.lift_vm_inst(mod_ins))
 
         if pf_full {
             let pin = mod_ins
             if split && sec == 1u32 { pin.n = ffn }
             pin.aux1 = 0u32
-            pf_ops.push(lift_vm_inst(pin))
+            pf_ops.push(hexnpu_ir.lift_vm_inst(pin))
             if has_suffix {
                 let sbytes = suffix.rows * suffix.row_bytes
                 let soff = align_up64(fill[cur_arena.to_u64()], 128u64)
-                if soff + sbytes > HEX2_ARENA_MAX_BYTES {
+                if soff + sbytes > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
                     cur_arena += 1u32
-                    if cur_arena.to_u64() >= HEX2_MAX_ARENAS { fail NpuError.InvalidHex2 { code: -11i32 } }
+                    if cur_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS { fail NpuError.InvalidHex2 { code: -11i32 } }
                     soff = 0u64
                 }
                 suffix.arena = cur_arena
@@ -413,11 +413,11 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
                 pin_b.arena = suffix.arena
                 pin_b.w_off = suffix.off
                 cps.push(suffix)
-                pf_ops.push(lift_vm_inst(pin_b))
+                pf_ops.push(hexnpu_ir.lift_vm_inst(pin_b))
             }
         }
         if add_after {
-            ir_ops.push(NpuOp.CpuAdd { layer: ins.layer, flags: HEX2_SLOT_X << 4u16, n: dim })
+            ir_ops.push(hexnpu_ir.NpuOp.CpuAdd { layer: ins.layer, flags: hexnpu_ir.HEX2_SLOT_X << 4u16, n: dim })
         }
         pc += 1u32
     }
@@ -431,16 +431,16 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
     }
 
     // PURE `needs {}` IR VERIFICATION GATE: proves VTCM <= 8 MiB, DMA bounds, and balanced CpuExport/CpuAdd!
-    let ir_check = verify_npu_ir(ir_ops, caps, arena_sizes, fh.sram_bytes, dim, ffn)
+    let ir_check = hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, fh.sram_bytes, dim, ffn)
     if ir_check is .Err(_) { fail NpuError.InvalidHex2 { code: -18i32 } }
     if pf_full {
-        let pf_check = verify_npu_ir(pf_ops, caps, arena_sizes, fh.sram_bytes, dim, ffn)
+        let pf_check = hexnpu_ir.verify_npu_ir(pf_ops, caps, arena_sizes, fh.sram_bytes, dim, ffn)
         if pf_check is .Err(_) { fail NpuError.InvalidHex2 { code: -17i32 } }
     }
 
     // Lower verified typed NpuOp IR -> Hex2VmInst bytecode!
-    let prog = lower_npu_ir(ir_ops)
-    let pprog = lower_npu_ir(pf_ops)
+    let prog = hexnpu_ir.lower_npu_ir(ir_ops)
+    let pprog = hexnpu_ir.lower_npu_ir(pf_ops)
 
     // Open CDSP handle first
     let h_out: Vec<u64> = [0u64]
@@ -449,11 +449,11 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
     let handle = h_out[0]
 
     // Allocate & map workspace as a linear MappedArena
-    let work_buf = try { rpcmem_alloc_linear(HEX2_WORK_KV_OFF)? } catch { e => {
+    let work_buf = try { rpcmem_alloc_linear(hexnpu_ir.HEX2_WORK_KV_OFF)? } catch { e => {
         let _ = FastrpcShim.cdsp_close(handle)
         fail e
     }}
-    FastrpcShim.rpcmem_zero(work_buf.addr, 0u64, HEX2_WORK_KV_OFF)
+    FastrpcShim.rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
     let work = try { map_arena_to_cdsp(move work_buf)? } catch { e => {
         let _ = FastrpcShim.cdsp_close(handle)
         fail e
@@ -533,11 +533,11 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
     let _ = ArmOryonIsa.madv_dontneed(file, fh.tiles_off, fh.tiles_bytes)
 
     // Write Hex2ArenaTable into workspace (HEX2_WORK_ARENA_OFF)
-    let atw = std.bytes.Writer.with_capacity(8u64 + HEX2_MAX_ARENAS * 16u64)
+    let atw = std.bytes.Writer.with_capacity(8u64 + hexnpu_ir.HEX2_MAX_ARENAS * 16u64)
     atw.push_u32_le(n_arenas.to_u32())
     atw.push_u32_le(0u32)
     a = 0u64
-    while a < HEX2_MAX_ARENAS {
+    while a < hexnpu_ir.HEX2_MAX_ARENAS {
         if a < n_arenas {
             atw.push_u32_le(av[a].fd.to_u32())
             atw.push_u32_le(0u32)
@@ -551,19 +551,19 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         a += 1u64
     }
     let at_bytes = atw.into_vec()
-    FastrpcShim.rpcmem_write(work.addr, HEX2_WORK_ARENA_OFF, at_bytes, at_bytes.len())
+    FastrpcShim.rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_ARENA_OFF, at_bytes, at_bytes.len())
 
     // Allocate & map Q8_0 KV slabs inside a linear Vec<MappedArena>!
     let layer_b = kv_layer_bytes_q8(ctx_len, fh.n_kv_heads * fh.head_dim)
-    if layer_b == 0u32 || layer_b.to_u64() > HEX2_ARENA_MAX_BYTES {
+    if layer_b == 0u32 || layer_b.to_u64() > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
         let _ = FastrpcShim.cdsp_close(handle)
         fail NpuError.InvalidHex2 { code: -21i32 }
     }
-    let per = (HEX2_ARENA_MAX_BYTES / layer_b.to_u64()).to_u32()
+    let per = (hexnpu_ir.HEX2_ARENA_MAX_BYTES / layer_b.to_u64()).to_u32()
     let n_kv = ((nl + per - 1u32) / per).to_u64()
-    if n_kv == 0u64 || n_kv > HEX2_MAX_ARENAS {
+    if n_kv == 0u64 || n_kv > hexnpu_ir.HEX2_MAX_ARENAS {
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
         let _ = FastrpcShim.cdsp_close(handle)
@@ -605,11 +605,11 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
 
     // Write Hex2KvTable into workspace (HEX2_WORK_KV_TABLE_OFF)
     let kvv = kv_slabs.view_linear()
-    let ktw = std.bytes.Writer.with_capacity(8u64 + HEX2_MAX_ARENAS * 16u64 + HEX2_MAX_LAYERS * 8u64)
+    let ktw = std.bytes.Writer.with_capacity(8u64 + hexnpu_ir.HEX2_MAX_ARENAS * 16u64 + hexnpu_ir.HEX2_MAX_LAYERS * 8u64)
     ktw.push_u32_le(n_kv.to_u32())
     ktw.push_u32_le(0u32)
     a = 0u64
-    while a < HEX2_MAX_ARENAS {
+    while a < hexnpu_ir.HEX2_MAX_ARENAS {
         if a < n_kv {
             ktw.push_u32_le(kvv[a].fd.to_u32())
             ktw.push_u32_le(0u32)
@@ -622,20 +622,20 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         a += 1u64
     }
     l = 0u32
-    while l.to_u64() < HEX2_MAX_LAYERS {
+    while l.to_u64() < hexnpu_ir.HEX2_MAX_LAYERS {
         let a_idx = if l < nl { l / per } else { 0u32 }
         ktw.push_u32_le(a_idx)
         l += 1u32
     }
     l = 0u32
-    while l.to_u64() < HEX2_MAX_LAYERS {
+    while l.to_u64() < hexnpu_ir.HEX2_MAX_LAYERS {
         let l_off = if l < nl { (l % per) * layer_b } else { 0u32 }
         ktw.push_u32_le(l_off)
         l += 1u32
     }
     let kt_bytes = ktw.into_vec()
-    FastrpcShim.rpcmem_write(work.addr, HEX2_WORK_KV_TABLE_OFF, kt_bytes, kt_bytes.len())
-    FastrpcShim.dc_clean(work.addr, 0u64, HEX2_WORK_IN_OFF)
+    FastrpcShim.rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_KV_TABLE_OFF, kt_bytes, kt_bytes.len())
+    FastrpcShim.dc_clean(work.addr, 0u64, hexnpu_ir.HEX2_WORK_IN_OFF)
 
     // Init CDSP session & start persistent serve() loop!
     let info: Vec<u32> = [0u32, 0u32, 0u32]
@@ -648,7 +648,7 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         fail NpuError.InitFailed { code: rc_init }
     }
 
-    let serve_ctx = FastrpcShim.serve_start(handle, work.addr + HEX2_WORK_MBOX_OFF)
+    let serve_ctx = FastrpcShim.serve_start(handle, work.addr + hexnpu_ir.HEX2_WORK_MBOX_OFF)
     if serve_ctx == 0u64 {
         let _ = FastrpcShim.cdsp_release(handle)
         kv_slabs.drain_with { move ar => release_mapped_arena(move ar, true) }

@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_cdsp
 
 // 100% Pure Blood Token Sampler:
 // - SplitMix64 + xoshiro256** PRNG
@@ -9,12 +9,6 @@ namespace hexnpu
 pub enum SamplerError {
     EmptyInput,
     NanLogit { token_id: u32 },
-}
-
-@derive(Copy, std.Eq, std.Show)
-pub struct LogitPair {
-    pub id: u32,
-    pub logit: f32,
 }
 
 @derive(Copy)
@@ -47,7 +41,7 @@ pub struct Sampler {
     pub ring_cap: u64,
     pub ring_len: u64,
     pub ring_pos: u64,
-    pub scratch: Vec<LogitPair>,
+    pub scratch: Vec<hexnpu_ir.LogitPair>,
 }
 
 @inline @overflow(wrap)
@@ -78,9 +72,9 @@ pub fn sampler_new(p: SamplerParams) -> Sampler {
     i = 0u64
     while i < cap { ring.push(0u32); i += 1u64 }
 
-    let scratch: Vec<LogitPair> = Vec.with_capacity(256u64)
+    let scratch: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(256u64)
     i = 0u64
-    while i < 256u64 { scratch.push(LogitPair { id: 0u32, logit: 0.0f32 }); i += 1u64 }
+    while i < 256u64 { scratch.push(hexnpu_ir.LogitPair { id: 0u32, logit: 0.0f32 }); i += 1u64 }
 
     Sampler {
         p: p,
@@ -125,7 +119,7 @@ pub fn sampler_uniform01(mut rng_s: [u64]) -> f64
 }
 
 @inline
-priv fn pair_better(a: LogitPair, b: LogitPair) -> bool {
+priv fn pair_better(a: hexnpu_ir.LogitPair, b: hexnpu_ir.LogitPair) -> bool {
     a.logit > b.logit || (a.logit == b.logit && a.id < b.id)
 }
 
@@ -138,7 +132,7 @@ priv fn in_ring(ring: [u32], ring_len: u64, id: u32) -> bool {
     false
 }
 
-priv fn sift_down(mut a: [LogitPair], start: u64, n: u64)
+priv fn sift_down(mut a: [hexnpu_ir.LogitPair], start: u64, n: u64)
     requires a.len >= n
 {
     let i = start
@@ -155,7 +149,7 @@ priv fn sift_down(mut a: [LogitPair], start: u64, n: u64)
     a[i] = x
 }
 
-priv fn sort_pairs_desc(mut a: [LogitPair], n: u64)
+priv fn sort_pairs_desc(mut a: [hexnpu_ir.LogitPair], n: u64)
     requires a.len >= n
 {
     let i: u64 = 1u64
@@ -171,7 +165,7 @@ priv fn sort_pairs_desc(mut a: [LogitPair], n: u64)
     }
 }
 
-pub fn sampler_sample_candidates(mut s: Sampler, cands: [LogitPair]) -> LogitPair fails { SamplerError } {
+pub fn sampler_sample_candidates(mut s: Sampler, cands: [hexnpu_ir.LogitPair]) -> hexnpu_ir.LogitPair fails { SamplerError } {
     let n = cands.len()
     if n == 0u64 { fail SamplerError.EmptyInput }
     let greedy = s.p.temp <= 0.0f32
@@ -196,7 +190,7 @@ pub fn sampler_sample_candidates(mut s: Sampler, cands: [LogitPair]) -> LogitPai
             } else {
                 x.logit * s.p.repeat_penalty
             }
-            x = LogitPair { id: x.id, logit: nl }
+            x = hexnpu_ir.LogitPair { id: x.id, logit: nl }
         }
         if i < k_eff {
             s.scratch[i] = x
@@ -236,7 +230,7 @@ pub fn sampler_sample_candidates(mut s: Sampler, cands: [LogitPair]) -> LogitPai
             keep = i
             break
         }
-        s.scratch[i] = LogitPair { id: s.scratch[i].id, logit: w }
+        s.scratch[i] = hexnpu_ir.LogitPair { id: s.scratch[i].id, logit: w }
         sum += w.to_f64()
         i += 1u64
     }
@@ -273,5 +267,5 @@ pub fn sampler_sample_candidates(mut s: Sampler, cands: [LogitPair]) -> LogitPai
         }
         i += 1u64
     }
-    LogitPair { id: chosen_id, logit: mx }
+    hexnpu_ir.LogitPair { id: chosen_id, logit: mx }
 }

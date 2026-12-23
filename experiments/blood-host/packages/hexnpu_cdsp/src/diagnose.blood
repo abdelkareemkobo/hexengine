@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_cdsp
 
 // ============================================================================
 // Built-In `hexnpu diagnose` — OracleGateLayer Parity + Hidden Outlier Audit
@@ -59,7 +59,7 @@ pub struct BottleneckReport {
 }
 
 pub fn read_step_profile(work_addr: u64) -> StepProfile needs { FastrpcShim } {
-    let base = work_addr + HEX2_WORK_STEP_OFF
+    let base = work_addr + hexnpu_ir.HEX2_WORK_STEP_OFF
     let wb_lo = FastrpcShim.rpcmem_load_u32(base, 48u64).to_u64()
     let wb_hi = FastrpcShim.rpcmem_load_u32(base, 52u64).to_u64()
     StepProfile {
@@ -205,15 +205,60 @@ pub fn read_peak_npu_temp_c() -> i32 needs { std.sys.Fs } {
     peak
 }
 
+pub fn empty_step_profile() -> StepProfile {
+    StepProfile {
+        t_norm: 0u32, t_quant: 0u32, t_mat: 0u32, t_attn: 0u32, t_swiglu: 0u32,
+        t_mat_wait: 0u32, t_mat_hvx: 0u32, t_first: 0u32, weight_bytes: 0u64,
+        n_chunks: 0u32, layers_executed: 0u32, t_dma_idle: 0u32, t_sync_wait: 0u32,
+        t_sync_job: 0u32, n_sync: 0u32, t_total: 0u32, t_hmx: 0u32, t_pf_out: 0u32,
+    }
+}
+
+@derive(Copy)
+pub struct HiddenAuditAcc {
+    pub nan_count: u32,
+    pub inf_count: u32,
+    pub spike_count: u32,
+    pub max_amax: f32,
+}
+
+priv fn drop_audit_shared(move s: std.sync.Shared<std.sync.Mutex<HiddenAuditAcc>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+// Composable WRAPPING LAYER: Audits every hidden vector passing into `LmHeadService`!
+pub layer HiddenAuditLmWrap(
+    move audit_s: std.sync.Shared<std.sync.Mutex<HiddenAuditAcc>>,
+): LmHeadService needs { LmHeadService } {
+    defer drop_audit_shared(move audit_s)
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let ha = audit_hidden_outliers(hidden)
+        std.sync.Shared.with_mutex(audit_s) { mut acc =>
+            acc.nan_count += ha.nan_count
+            acc.inf_count += ha.inf_count
+            acc.spike_count += ha.spike_count
+            if ha.amax > acc.max_amax { acc.max_amax = ha.amax }
+        }
+        LmHeadService.select_next(hidden)?
+    }
+}
+
 priv fn diag_write(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
 }
 
-// Run one-command `hexnpu diagnose <path.gguf>`:
-//   1. Pre-flight ModelFit + Typed NpuOp IR proof
-//   2. Live Hexagon v81 prefill + decode with OracleGateLayer parity + Hidden Outlier Audit
-//   3. 19.2 MHz QTimer bottleneck attribution + live NPU thermal reading + recommendation!
+// Run one-command `hexnpu diagnose <path.gguf>` through the SINGLE unified `EngineRunner`!
+// Wraps `generate_stream_with_stops` with `OracleGateLayer` + `HiddenAuditLmWrap` + `TelemetryStatsWrap`!
 pub fn run_diagnose_gguf(
+    slot: CdspSlot,
+    gguf_path: str,
+    req_cpu_r: u32,
+    n_steps: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    run_diagnose_gguf_hw(slot, gguf_path, req_cpu_r, n_steps)?
+}
+
+priv fn run_diagnose_gguf_hw(
     slot: CdspSlot,
     gguf_path: str,
     req_cpu_r: u32,
@@ -221,7 +266,7 @@ pub fn run_diagnose_gguf(
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let slot_permit = cdsp_slot_acquire(slot)?
     let t0 = std.perf.now_ns()
-    let profile = snapdragon_x2_elite_profile()
+    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
     let compiled = try { compile_gguf_to_npu(gguf_path, profile, 1024u32, req_cpu_r)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
         fail e
@@ -233,14 +278,17 @@ pub fn run_diagnose_gguf(
     let vocab_size = hdr.vocab_size.to_u64()
     let vocab_rows = hdr.vocab_rows.to_u64()
 
-    let tok = try { tokenizer_load_gguf(gguf_path)? } catch { e => {
-        let _ = cdsp_session_close(move sess)
-        cdsp_slot_release(slot, move slot_permit)
-        fail e
-    }}
+    let tok = match try { tokenizer_load_gguf(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => {
+            let _ = cdsp_session_close(move sess)
+            cdsp_slot_release(slot, move slot_permit)
+            fail NpuError.GgufFailed { code: -50i32 }
+        }
+    }
 
     let prompt_text = "The capital of France is"
-    let prompt_ids = tokenizer_encode(tok, prompt_text, tok.add_bos)
+    let prompt_ids = hexnpu_tok.tokenizer_encode(tok, prompt_text, tok.add_bos)
     if prompt_ids.len() == 0u64 {
         let _ = cdsp_session_close(move sess)
         cdsp_slot_release(slot, move slot_permit)
@@ -249,9 +297,23 @@ pub fn run_diagnose_gguf(
 
     let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
     let ex_scratch = exact_lm_scratch_new(dim, vocab_rows)
+    let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+    let mm_s = std.sync.Shared.new_atomic(0u64)
+    let stats_m = std.sync.Mutex.new(stream_stats_new())
+    let audit_s = std.sync.Shared.new_mutex(HiddenAuditAcc { nan_count: 0u32, inf_count: 0u32, spike_count: 0u32, max_amax: 0.0f32 })
+    let cs_src = std.tasks.CancelSource.new()
+    let ctok = cs_src.token()
+    let no_stops: Vec<u32> = Vec.new()
 
     let cs = if cpu_r > 0u32 {
         try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
+            let _ = std.sync.Mutex.into_inner(move stats_m)
+            std.sync.Shared.release_mutex(move audit_s)
+            std.tasks.CancelSource.close(move cs_src)
+            std.sync.Shared.release_atomic(move mm_s)
+            std.sync.Shared.release_mutex(move samp_s)
+            drop_lm_assets_shared(move assets_s)
             let _ = cdsp_session_close(move sess)
             cdsp_slot_release(slot, move slot_permit)
             fail e
@@ -260,249 +322,122 @@ pub fn run_diagnose_gguf(
         costream_empty()
     }
 
-    let in_h: Vec<f32> = Vec.with_capacity(prompt_ids.len() * dim)
-    let out_h: Vec<f32> = Vec.with_capacity(prompt_ids.len() * dim)
-    let i: u64 = 0u64
-    while i < prompt_ids.len() * dim { in_h.push(0.0f32); out_h.push(0.0f32); i += 1u64 }
-    let tmp_emb: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { tmp_emb.push(0.0f32); i += 1u64 }
-
-    let p: u64 = 0u64
-    while p < prompt_ids.len() {
-        let emb_r = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, prompt_ids[p], mut tmp_emb)? }
-        if emb_r is .Err(e) {
-            let _ = cdsp_session_close(move sess)
-            cdsp_slot_release(slot, move slot_permit)
-            fail e
-        }
-        let d: u64 = 0u64
-        while d < dim { in_h[p * dim + d] = tmp_emb[d]; d += 1u64 }
-        p += 1u64
-    }
-
-    let step_in: Vec<f32> = Vec.with_capacity(dim)
-    let step_out: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { step_in.push(0.0f32); step_out.push(0.0f32); i += 1u64 }
-
-    let gen_ids: Vec<u32> = Vec.with_capacity(n_steps.to_u64())
-    let diag_samp = sampler_new(default_greedy_params())
-    let mismatches: u64 = 0u64
-    let sum_nan: u32 = 0u32
-    let sum_inf: u32 = 0u32
-    let sum_spikes: u32 = 0u32
-    let max_amax: f32 = 0.0f32
-    let sum_lm_ns: u64 = 0u64
-    let last_prof = StepProfile {
-        t_norm: 0u32, t_quant: 0u32, t_mat: 0u32, t_attn: 0u32, t_swiglu: 0u32,
-        t_mat_wait: 0u32, t_mat_hvx: 0u32, t_first: 0u32, weight_bytes: 0u64,
-        n_chunks: 0u32, layers_executed: 0u32, t_dma_idle: 0u32, t_sync_wait: 0u32,
-        t_sync_job: 0u32, n_sync: 0u32, t_total: 0u32, t_hmx: 0u32, t_pf_out: 0u32,
-    }
-
-    let diag_err_final: i32 = 0i32
-    let n_pr = prompt_ids.len().to_u32()
-    let max_buf_m = ((HEX2_WORK_OUT_OFF - HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-    let sess_done = if cpu_r > 0u32 {
+    let last_prof = empty_step_profile()
+    let (run_res, sess_done): (Result<Vec<u32>, NpuError>, CdspSession) = if cpu_r > 0u32 {
         let BloodCostream { shared: cs_sh, main: cs_main } = cs
         let n_helpers: u64 = if cs_sh.n_workers > 1u64 { cs_sh.n_workers - 1u64 } else { 1u64 }
         let (pool, ctrl) = soc_pool_create(n_helpers)
-        let cancel_src = std.tasks.CancelSource.new()
         let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
 
-        scope {
+        let r = scope {
             let workers = Vec.new_linear()
             let wi: u64 = 0u64
             while wi < n_helpers {
                 let w_id = wi
-                let t = fork {
-                    soc_worker_loop(w_id, cs_sh, ctrl, cancel_src)
-                }
+                let t = fork { soc_worker_loop(w_id, cs_sh, ctrl, cs_src) }
                 workers.push_linear(move t)
                 wi += 1u64
             }
-
-            // Prefill (chunked by `pf_cap` and 2 MiB buffer limit when `pf_full`, else M=1 co-streamed!)
-            let diag_err: i32 = 0i32
-            let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
-            if pf_full && pf_cap > 0u32 && max_buf_m > 0u32 {
-                let chunk_cap = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-                let tmp_ch: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-                let zi: u64 = 0u64
-                while zi < chunk_cap.to_u64() * dim { tmp_ch.push(0.0f32); zi += 1u64 }
-                let done: u32 = 0u32
-                while done < n_pr && diag_err == 0i32 {
-                    let rem = n_pr - done
-                    let m = if rem < chunk_cap { rem } else { chunk_cap }
-                    let off = done.to_u64() * dim
-                    let len = m.to_u64() * dim
-                    let pf_r = try {
-                        let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
-                            cdsp_step_sync_addr(mut pair.sess, in_h[off..off + len], m, done, HEX2_STEP_PREFILL)?
-                        }
-                        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut tmp_ch, nf)
-                        let k: u64 = 0u64
-                        while k < len { out_h[off + k] = tmp_ch[k]; k += 1u64 }
+            let inner: Result<Vec<u32>, NpuError> = try {
+                provide {
+                    LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                    LiveCoStreamBackend(cs_sess_m, cs_sh, ctrl, pf_full),
+                    PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                    Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+                    OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+                    HiddenAuditLmWrap(std.sync.Shared.share(audit_s)),
+                    NoopTelemetry,
+                    TelemetryStatsWrap(stats_m),
+                } {
+                    let toks = try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
+                        NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                        NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                        NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                        NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                        NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                        NpuError.ServeFailed => fail NpuError.ServeFailed
+                        NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                        NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                        SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                        SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
                     }
-                    if pf_r is .Err(_) { diag_err = -1i32 }
-                    done += m
-                }
-            } else {
-                let pi: u32 = 0u32
-                while pi < n_pr && diag_err == 0i32 {
-                    let pu = pi.to_u64()
-                    let sr = try {
-                        let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
-                            costream_decode_step_wave_addr(mut pair.sess, cs_sh, mut pair.cm, ctrl, in_h[pu * dim..(pu + 1u64) * dim], pi)?
-                        }
-                        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
-                        let d: u64 = 0u64
-                        while d < dim { out_h[pu * dim + d] = step_out[d]; d += 1u64 }
-                    }
-                    if sr is .Err(_) { diag_err = -2i32 }
-                    pi += 1u32
+                    last_prof = ComputeBackend.last_profile()
+                    toks
                 }
             }
-
-            let last_off = (prompt_ids.len() - 1u64) * dim
-            let d: u64 = 0u64
-            while d < dim { step_out[d] = out_h[last_off + d]; d += 1u64 }
-
-            let g: u32 = 0u32
-            while g < n_steps && diag_err == 0i32 {
-                let ha = audit_hidden_outliers(step_out)
-                sum_nan += ha.nan_count
-                sum_inf += ha.inf_count
-                sum_spikes += ha.spike_count
-                if ha.amax > max_amax { max_amax = ha.amax }
-
-                let tlm0 = std.perf.now_ns()
-                let nc = sketch_lm_topk_zerocopy(mut sk, vocab.b8.view_of(), step_out)
-                let fast_tok = match try { sampler_sample_candidates(mut diag_samp, sk.top_pairs.view_of()[0u64..nc])? } {
-                    .Ok(p) => p.id
-                    .Err(_) => { diag_err = -5i32; 0u32 }
-                }
-                if diag_err != 0i32 { break }
-                let tlm1 = std.perf.now_ns()
-                if g > 0u32 { sum_lm_ns += (tlm1 - tlm0) }
-                let exact_tok = exact_lm_argmax_scratch(mut ex_scratch, vocab.b8.view_of(), vocab.s8.view_of(), step_out, dim, vocab_size, vocab_rows)
-                if fast_tok != exact_tok { mismatches += 1u64 }
-                gen_ids.push(fast_tok)
-
-                if g + 1u32 < n_steps {
-                    let er = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, fast_tok, mut step_in)? }
-                    if er is .Err(_) { diag_err = -3i32; break }
-                    let dr = try {
-                        let (_, wa, nf) = cs_sess_m.with_try { mut pair =>
-                            costream_decode_step_wave_addr(mut pair.sess, cs_sh, mut pair.cm, ctrl, step_in, n_pr + g)?
-                        }
-                        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
-                        last_prof = read_step_profile(wa)
-                    }
-                    if dr is .Err(_) { diag_err = -4i32 }
-                }
-                g += 1u32
-            }
-            diag_err_final = diag_err
-
             soc_wave_shutdown(ctrl)
             workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            inner
         }
-        std.tasks.CancelSource.close(move cancel_src)
         let CoStreamSession { sess: s_out, cm: _ } = std.sync.Mutex.into_inner(move cs_sess_m)
         soc_pool_shutdown_and_close(move pool, move ctrl)
-        s_out
+        (r, s_out)
     } else {
-        let diag_err2: i32 = 0i32
-        let use_pf = sess.pf_cap > 0u32 && max_buf_m > 0u32
-        let chunk_cap: u32 = if use_pf {
-            if sess.pf_cap < max_buf_m { sess.pf_cap } else { max_buf_m }
-        } else {
-            1u32
-        }
-        let pf_flags: u32 = if use_pf { HEX2_STEP_PREFILL } else { 0u32 }
-        let tmp_ch2: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-        let zi2: u64 = 0u64
-        while zi2 < chunk_cap.to_u64() * dim { tmp_ch2.push(0.0f32); zi2 += 1u64 }
-        let done2: u32 = 0u32
-        while done2 < n_pr && diag_err2 == 0i32 {
-            let rem = n_pr - done2
-            let m = if rem < chunk_cap { rem } else { chunk_cap }
-            let off = done2.to_u64() * dim
-            let len = m.to_u64() * dim
-            let pf_r2 = try {
-                let (_, wa, nf) = cdsp_step_sync_addr(mut sess, in_h[off..off + len], m, done2, pf_flags)?
-                FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut tmp_ch2, nf)
-                let k: u64 = 0u64
-                while k < len { out_h[off + k] = tmp_ch2[k]; k += 1u64 }
-            }
-            if pf_r2 is .Err(_) { diag_err2 = -1i32 }
-            done2 += m
-        }
-
-        let last_off = (prompt_ids.len() - 1u64) * dim
-        let d: u64 = 0u64
-        while d < dim { step_out[d] = out_h[last_off + d]; d += 1u64 }
-
-        let g: u32 = 0u32
-        while g < n_steps && diag_err2 == 0i32 {
-            let ha = audit_hidden_outliers(step_out)
-            sum_nan += ha.nan_count
-            sum_inf += ha.inf_count
-            sum_spikes += ha.spike_count
-            if ha.amax > max_amax { max_amax = ha.amax }
-
-            let tlm0 = std.perf.now_ns()
-            let nc = sketch_lm_topk_zerocopy(mut sk, vocab.b8.view_of(), step_out)
-            let fast_tok = match try { sampler_sample_candidates(mut diag_samp, sk.top_pairs.view_of()[0u64..nc])? } {
-                .Ok(p) => p.id
-                .Err(_) => { diag_err2 = -5i32; 0u32 }
-            }
-            if diag_err2 != 0i32 { break }
-            let tlm1 = std.perf.now_ns()
-            if g > 0u32 { sum_lm_ns += (tlm1 - tlm0) }
-            let exact_tok = exact_lm_argmax_scratch(mut ex_scratch, vocab.b8.view_of(), vocab.s8.view_of(), step_out, dim, vocab_size, vocab_rows)
-            if fast_tok != exact_tok { mismatches += 1u64 }
-            gen_ids.push(fast_tok)
-
-            if g + 1u32 < n_steps {
-                let er2 = try { hex2_read_emb_slice(vocab.emb.view_of(), dim, hdr.vocab_size, fast_tok, mut step_in)? }
-                if er2 is .Err(_) { diag_err2 = -3i32; break }
-                let dr2 = try {
-                    let (_, wa, nf) = cdsp_step_sync_addr(mut sess, step_in, 1u32, n_pr + g, 0u32)?
-                    FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut step_out, nf)
-                    last_prof = read_step_profile(wa)
+        let sess_m = std.sync.Mutex.new(move sess)
+        let r: Result<Vec<u32>, NpuError> = try {
+            provide {
+                LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                LivePureNpuBackend(sess_m),
+                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+                OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+                HiddenAuditLmWrap(std.sync.Shared.share(audit_s)),
+                NoopTelemetry,
+                TelemetryStatsWrap(stats_m),
+            } {
+                let toks = try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
                 }
-                if dr2 is .Err(_) { diag_err2 = -4i32 }
+                last_prof = ComputeBackend.last_profile()
+                toks
             }
-            g += 1u32
         }
-        diag_err_final = diag_err2
-        sess
+        let s_out = std.sync.Mutex.into_inner(move sess_m)
+        (r, s_out)
     }
 
     let peak_temp = read_peak_npu_temp_c()
+    let st = std.sync.Mutex.into_inner(move stats_m)
+    let ha_acc = std.sync.Shared.with_mutex(audit_s) { a => a }
+    let mismatches = std.sync.Shared.with(mm_s) { mm => mm.load(std.sync.Ordering.Acquire) }
+    std.tasks.CancelSource.close(move cs_src)
+    std.sync.Shared.release_mutex(move audit_s)
+    std.sync.Shared.release_atomic(move mm_s)
+    std.sync.Shared.release_mutex(move samp_s)
+    drop_lm_assets_shared(move assets_s)
     let _ = cdsp_session_close(move sess_done)
     cdsp_slot_release(slot, move slot_permit)
-    if diag_err_final != 0i32 { fail NpuError.StepFailed { code: diag_err_final } }
 
-    let dec_steps = if n_steps > 1u32 { (n_steps - 1u32).to_f64() } else { 1.0 }
-    let lm_ms = (sum_lm_ns.to_f64() / 1.0e6) / dec_steps
-    let rep = classify_bottleneck(last_prof, lm_ms, peak_temp)
-    let decoded = tokenizer_decode(tok, gen_ids, true)
-    let fit_str = match fit {
-        ModelFit.PureNpu { arenas, .. } => "PureNpu (${arenas} arenas)"
-        ModelFit.CoStream { cpu_r: cr, arenas, .. } => "CoStream (R=${cr}, ${arenas} arenas)"
-        ModelFit.HybridGpu { gpu_layers, .. } => "HybridGpu (${gpu_layers} GPU layers)"
-        ModelFit.Unsafe { .. } => "Unsafe"
+    let gen_ids = match run_res {
+        .Ok(ids) => ids
+        .Err(e) => fail e
     }
 
-    diag_write("=== HexEngine-Blood `diagnose` Report ===\n")
+    let dec_steps = if st.n_decode_steps > 0u32 { st.n_decode_steps.to_f64() } else { 1.0 }
+    let lm_ms = (st.sum_lm_ns.to_f64() / 1.0e6) / dec_steps
+    let rep = classify_bottleneck(last_prof, lm_ms, peak_temp)
+    let decoded = hexnpu_tok.tokenizer_decode(tok, gen_ids, true)
+    let fit_str = match fit {
+        hexnpu_ir.ModelFit.PureNpu { arenas, .. } => "PureNpu (${arenas} arenas)"
+        hexnpu_ir.ModelFit.CoStream { cpu_r: cr, arenas, .. } => "CoStream (R=${cr}, ${arenas} arenas)"
+        hexnpu_ir.ModelFit.HybridGpu { gpu_layers, .. } => "HybridGpu (${gpu_layers} GPU layers)"
+        hexnpu_ir.ModelFit.Unsafe { .. } => "Unsafe"
+    }
+
+    diag_write("=== HexEngine-Blood `diagnose` Report [Unified EngineRunner] ===\n")
     diag_write("  Model: ${gguf_path} (${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size}, R=${cpu_r}, compile=${compile_ms} ms)\n")
     diag_write("  Pre-flight & IR: ${fit_str} | ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, VTCM ${ir_proof.vtcm_peak / 1024u64} KiB\n")
     diag_write("  [A] OracleGateLayer & Hidden Audit (${n_steps} steps):\n")
-    diag_write("      Oracle parity: ${mismatches} mismatches / ${n_steps} steps | NaNs=${sum_nan} Infs=${sum_inf} Spikes(>60k)=${sum_spikes} | max |h|=${max_amax}\n")
+    diag_write("      Oracle parity: ${mismatches} mismatches / ${n_steps} steps | NaNs=${ha_acc.nan_count} Infs=${ha_acc.inf_count} Spikes(>60k)=${ha_acc.spike_count} | max |h|=${ha_acc.max_amax}\n")
     diag_write("      Prompt: \"${prompt_text}\" -> \"${decoded}\"\n")
     diag_write("  [B] 19.2 MHz QTimer Breakdown (last decode token):\n")
     diag_write("      DSP total=${rep.dsp_ms} ms | mat=${rep.mat_ms} ms [dma_wait=${rep.dma_wait_ms} ms, hvx=${rep.hvx_ms} ms, hmx=${rep.hmx_ms} ms]\n")

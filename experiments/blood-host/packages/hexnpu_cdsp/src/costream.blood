@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_cdsp
 
 // ============================================================================
 // 100% Pure Blood Multi-Quant NPU+CPU Megatron FFN Co-Streaming Engine!
@@ -94,13 +94,13 @@ pub struct BloodCostream {
 
 @inline
 pub fn wtype_uses_q8_k(wtype: u32) -> bool {
-    wtype == GGML_T_Q4_K || wtype == GGML_T_Q6_K
+    wtype == hexnpu_ir.GGML_T_Q4_K || wtype == hexnpu_ir.GGML_T_Q6_K
 }
 
 @inline
 pub fn wtype_act_kind(wtype: u32) -> u32 {
-    if wtype == GGML_T_Q4_K || wtype == GGML_T_Q6_K { return 2u32 } // Q8_K
-    if wtype == GGML_T_Q4_1 { return 1u32 }                        // Q8_1
+    if wtype == hexnpu_ir.GGML_T_Q4_K || wtype == hexnpu_ir.GGML_T_Q6_K { return 2u32 } // Q8_K
+    if wtype == hexnpu_ir.GGML_T_Q4_1 { return 1u32 }                        // Q8_1
     0u32                                                           // Q8_0
 }
 
@@ -513,7 +513,7 @@ pub fn costream_dot_row(
     x_bsums: [i16],
 ) -> f32 {
     let wt = mat.wtype
-    if wt == GGML_T_Q4_0 {
+    if wt == hexnpu_ir.GGML_T_Q4_0 {
         let nb = k_len / 32u64
         let rq = nb * 16u64
         let qv = mat.q.view_of()
@@ -523,7 +523,7 @@ pub fn costream_dot_row(
         }
         return 0.0f32
     }
-    if wt == GGML_T_Q4_1 {
+    if wt == hexnpu_ir.GGML_T_Q4_1 {
         let nb = k_len / 32u64
         let rq = nb * 16u64
         let qv = mat.q.view_of()
@@ -534,7 +534,7 @@ pub fn costream_dot_row(
         }
         return 0.0f32
     }
-    if wt == GGML_T_Q4_K {
+    if wt == hexnpu_ir.GGML_T_Q4_K {
         let nb = k_len / 256u64
         let rs = mat.row_stride
         let qv = mat.q.view_of()
@@ -543,7 +543,7 @@ pub fn costream_dot_row(
         }
         return 0.0f32
     }
-    if wt == GGML_T_Q6_K {
+    if wt == hexnpu_ir.GGML_T_Q6_K {
         let nb = k_len / 256u64
         let rs = mat.row_stride
         let qv = mat.q.view_of()
@@ -552,7 +552,7 @@ pub fn costream_dot_row(
         }
         return 0.0f32
     }
-    if wt == GGML_T_Q8_0 {
+    if wt == hexnpu_ir.GGML_T_Q8_0 {
         let nb = k_len / 32u64
         let rs = mat.row_stride
         let qv = mat.q.view_of()
@@ -570,11 +570,11 @@ pub fn silu_mul(g: f32, u: f32) -> f32 {
 }
 
 priv fn ggml_block_info(wtype: u32) -> (u64, u64) {
-    if wtype == GGML_T_Q4_0 { return (32u64, 18u64) }
-    if wtype == GGML_T_Q4_1 { return (32u64, 20u64) }
-    if wtype == GGML_T_Q8_0 { return (32u64, 34u64) }
-    if wtype == GGML_T_Q4_K { return (256u64, 144u64) }
-    if wtype == GGML_T_Q6_K { return (256u64, 210u64) }
+    if wtype == hexnpu_ir.GGML_T_Q4_0 { return (32u64, 18u64) }
+    if wtype == hexnpu_ir.GGML_T_Q4_1 { return (32u64, 20u64) }
+    if wtype == hexnpu_ir.GGML_T_Q8_0 { return (32u64, 34u64) }
+    if wtype == hexnpu_ir.GGML_T_Q4_K { return (256u64, 144u64) }
+    if wtype == hexnpu_ir.GGML_T_Q6_K { return (256u64, 210u64) }
     (0u64, 0u64)
 }
 
@@ -665,11 +665,11 @@ priv fn load_costream_rows(raw: [u8], base_off: u64, wtype: u32, row0: u64, nrow
     let nb = k_full / bk
     let row_b = nb * bb
     if base_off + (row0 + nrows) * row_b > raw.len() { fail NpuError.GgufFailed { code: -26i32 } }
-    if wtype == GGML_T_Q4_0 {
+    if wtype == hexnpu_ir.GGML_T_Q4_0 {
         let (q, s) = unpack_q4_0_slice(raw, base_off + row0 * row_b, nrows * nb)
         return CostreamMatrix { wtype: wtype, row_stride: 0u64, q: q, s: s, m: Vec.new() }
     }
-    if wtype == GGML_T_Q4_1 {
+    if wtype == hexnpu_ir.GGML_T_Q4_1 {
         let (q, s, m) = unpack_q4_1_strided(raw, base_off + row0 * row_b, nrows, row_b, 0u64, nb)
         return CostreamMatrix { wtype: wtype, row_stride: 0u64, q: q, s: s, m: m }
     }
@@ -687,11 +687,11 @@ priv fn load_costream_cols(raw: [u8], base_off: u64, wtype: u32, rows: u64, k_fu
     let col_off = (col0 / bk) * bb
     let nb_c = cols / bk
     let dst_stride = nb_c * bb
-    if wtype == GGML_T_Q4_0 {
+    if wtype == hexnpu_ir.GGML_T_Q4_0 {
         let (q, s) = unpack_q4_0_strided(raw, base_off, rows, src_stride, col_off, nb_c)
         return CostreamMatrix { wtype: wtype, row_stride: 0u64, q: q, s: s, m: Vec.new() }
     }
-    if wtype == GGML_T_Q4_1 {
+    if wtype == hexnpu_ir.GGML_T_Q4_1 {
         let (q, s, m) = unpack_q4_1_strided(raw, base_off, rows, src_stride, col_off, nb_c)
         return CostreamMatrix { wtype: wtype, row_stride: 0u64, q: q, s: s, m: m }
     }
@@ -756,7 +756,7 @@ pub fn costream_empty() -> BloodCostream {
 }
 
 priv fn is_supported_costream_wtype(t: u32) -> bool {
-    t == GGML_T_Q4_0 || t == GGML_T_Q4_1 || t == GGML_T_Q8_0 || t == GGML_T_Q4_K || t == GGML_T_Q6_K
+    t == hexnpu_ir.GGML_T_Q4_0 || t == hexnpu_ir.GGML_T_Q4_1 || t == hexnpu_ir.GGML_T_Q8_0 || t == hexnpu_ir.GGML_T_Q4_K || t == hexnpu_ir.GGML_T_Q6_K
 }
 
 // Load CPU FFN slices directly from zero-copy mmap'd GGUF via `std.os.mmap_ro` + `pkg/gguf`!

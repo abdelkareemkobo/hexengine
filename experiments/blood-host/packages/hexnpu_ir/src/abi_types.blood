@@ -1,4 +1,10 @@
-namespace hexnpu
+namespace hexnpu_ir
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LogitPair {
+    pub id: u32,
+    pub logit: f32,
+}
 
 // ============================================================================
 // Single-Source-of-Truth Shared Host / Hexagon DSP / Adreno GPU Binary ABIs!
@@ -51,6 +57,7 @@ pub const HEX2_ATT_NEOX: u16 = 1u16
 pub const HEX2_ATT_QK_NORM: u16 = 2u16
 
 pub const HEX2_STEP_PREFILL: u32 = 2u32
+pub const HEX2_STEP_TAP_HIDDEN: u32 = 8u32
 pub const HEX2_KV_Q8_0: u32 = 0u32
 
 // Workspace dma-buf byte offsets (must match dsp/hex2_dsp.c!)
@@ -58,6 +65,8 @@ pub const HEX2_WORK_STEP_OFF: u64 = 0u64
 pub const HEX2_WORK_MBOX_OFF: u64 = 4096u64
 pub const HEX2_WORK_ARENA_OFF: u64 = 8192u64
 pub const HEX2_WORK_KV_TABLE_OFF: u64 = 12288u64
+pub const HEX2_WORK_TAP_OFF: u64 = 65536u64        // 64 KiB: 3-layer EAGLE-3 hidden taps [3][M][dim] FP32
+pub const HEX2_WORK_TAP_BYTES: u64 = 983040u64     // 960 KiB (fits [64 KiB .. 1 MiB) before WORK_IN_OFF)
 pub const HEX2_WORK_IN_OFF: u64 = 1048576u64       // 1 MiB
 pub const HEX2_WORK_OUT_OFF: u64 = 3145728u64      // 3 MiB
 pub const HEX2_WORK_EXP_OFF: u64 = 5242880u64      // 5 MiB

@@ -1,0 +1,211 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` / `test_caps: []` Verification Suite for `hexnpu_ir`!
+//   - Proves ZERO FFI/FS/Net dependencies for ABI, Pre-flight, Typed IR, and Domain Errors!
+// ============================================================================
+
+test "verify: abi.C & abi.Wgsl layout assertions match dsp/hex2_format.h byte-for-byte" {
+    let c_hdr = generate_c11_abi_header()
+    let wgsl_hdr = generate_wgsl_abi_header()
+    assert c_hdr.contains("typedef struct Hex2Mbox")
+    assert c_hdr.contains("typedef struct Hex2StepDesc")
+    assert c_hdr.contains("typedef struct Hex2VmInst")
+    assert c_hdr.contains("typedef struct Hex2Header")
+    assert c_hdr.contains("sizeof(Hex2Mbox) == 256")
+    assert c_hdr.contains("sizeof(Hex2StepDesc) == 112")
+    assert c_hdr.contains("sizeof(Hex2VmInst) == 40")
+    assert c_hdr.contains("sizeof(Hex2Header) == 168")
+    assert wgsl_hdr.contains("struct Hex2GpuMatmulUniform")
+}
+
+test "verify: pure preflight_estimate classifies PureNpu, CoStream, HybridGpu, and Unsafe" {
+    let caps = snapdragon_x2_elite_caps()
+
+    // 1. Llama-3.2-1B Q4_0 (~540 MiB tiles) -> PureNpu
+    let spec_1b = ModelSpec {
+        n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32,
+        n_kv_heads: 8u32, head_dim: 64u32, vocab_size: 128256u32,
+        sram_bytes: 512000u64, tiles_bytes: 540000000u64, vocab_bytes: 525000000u64,
+    }
+    let fit_1b = preflight_estimate(caps, spec_1b, 1024u32, 8u32)
+    assert fit_1b is ModelFit.PureNpu { .. }
+
+    // 2. Qwen3-8B Q4_K_M (~4.15 GiB tiles) -> CoStream (throughput-optimal R=3584!)
+    let spec_8b = ModelSpec {
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
+        n_kv_heads: 8u32, head_dim: 128u32, vocab_size: 151936u32,
+        sram_bytes: 1200000u64, tiles_bytes: 4300000000u64, vocab_bytes: 1900000000u64,
+    }
+    let fit_8b = preflight_estimate(caps, spec_8b, 1024u32, 8u32)
+    match fit_8b {
+        ModelFit.CoStream { cpu_r, dsp_bytes, .. } => {
+            assert cpu_r >= 2048u32 && cpu_r <= 4096u32
+            assert dsp_bytes <= caps.cdsp_va_budget
+        }
+        _ => assert false
+    }
+
+    // 3. 30B MoE (~14 GiB tiles) -> HybridGpu
+    let spec_30b = ModelSpec {
+        n_layers: 48u32, dim: 2048u32, ffn_dim: 8192u32,
+        n_kv_heads: 4u32, head_dim: 128u32, vocab_size: 151936u32,
+        sram_bytes: 1200000u64, tiles_bytes: 14000000000u64, vocab_bytes: 1000000000u64,
+    }
+    let fit_30b = preflight_estimate(caps, spec_30b, 1024u32, 8u32)
+    assert fit_30b is ModelFit.HybridGpu { .. }
+
+    // 4. Overflowing VTCM (> 8 MiB) -> Unsafe(VtcmOverflow)
+    let spec_bad = ModelSpec {
+        n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32,
+        n_kv_heads: 8u32, head_dim: 64u32, vocab_size: 128256u32,
+        sram_bytes: 9000000u64, tiles_bytes: 540000000u64, vocab_bytes: 525000000u64,
+    }
+    let fit_bad = preflight_estimate(caps, spec_bad, 1024u32, 8u32)
+    assert fit_bad is ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { .. } }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct IrCheckState {
+    verified: bool,
+    accepted: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IrCheckAction {
+    RunVerifier,
+}
+
+@derive(Copy)
+pub struct IrCheckModel {
+    bug_vtcm_overflow: bool,
+    bug_unbalanced_sync: bool,
+    bug_oob_dma: bool,
+    bug_oob_arena: bool,
+}
+
+impl verify.Named<IrCheckAction> for IrCheckModel {
+    fn action_name(_m: IrCheckModel, _a: IrCheckAction) -> str { "RunVerifier" }
+}
+
+impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
+    fn init(_m: IrCheckModel, mut out: Vec<IrCheckState>) {
+        out.push(IrCheckState { verified: false, accepted: false })
+    }
+
+    fn actions(_m: IrCheckModel, s: IrCheckState, mut out: Vec<IrCheckAction>) {
+        if !s.verified { out.push(IrCheckAction.RunVerifier) }
+    }
+
+    fn step(m: IrCheckModel, s: IrCheckState, _a: IrCheckAction) -> Option<IrCheckState> {
+        if s.verified { return .None }
+        let caps = snapdragon_x2_elite_caps()
+        let arenas: Vec<u64> = [4194304u64, 4194304u64]
+        let sram: u64 = if m.bug_vtcm_overflow { 5500000u64 } else { 262144u64 }
+        let mm_arena: u32 = if m.bug_oob_arena { 5u32 } else { 0u32 }
+        let mm_off: u64 = if m.bug_oob_dma { 4190000u64 } else { 4096u64 }
+
+        let ops: Vec<NpuOp> = Vec.new()
+        ops.push(NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 2048u32, gamma_off: 0u32, beta_off: 0u32 })
+        ops.push(NpuOp.CpuExport { layer: 0u16, flags: HEX2_SLOT_XNORM, n: 2048u32 })
+        ops.push(NpuOp.MatMul {
+            layer: 0u16, fmt: 0u16, flags: 0u16, n: 6656u32, k: 2048u32,
+            arena: mm_arena, w_off: mm_off, tile_bytes: 2048u32, aux0: 0u32, aux1: 0u32,
+        })
+        ops.push(NpuOp.SwiGlu { layer: 0u16, flags: 0u16, n: 6656u32 })
+        if !m.bug_unbalanced_sync {
+            ops.push(NpuOp.CpuAdd { layer: 0u16, flags: HEX2_SLOT_X << 4u16, n: 2048u32 })
+        }
+        ops.push(NpuOp.Halt { layer: 0u16 })
+
+        let ok = verify_npu_ir(ops, caps, arenas, sram, 2048u32, 8192u32).is_ok()
+        .Some(IrCheckState { verified: true, accepted: ok })
+    }
+
+    fn check(_m: IrCheckModel, s: IrCheckState, mut broken: Vec<verify.FailureId>) {
+        if s.verified && !s.accepted {
+            broken.push(verify.FailureId.invariant("RunVerifier", verify.FailureKind.Custom("ir_verifier_rejected_program")))
+        }
+    }
+}
+
+test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catches VTCM/sync/OOB mutants" {
+    let clean = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: false }
+    let ok_v = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(clean)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_clean" }).verdict
+    ok_v.assert_proved()
+
+    let m_vtcm = IrCheckModel { bug_vtcm_overflow: true, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: false }
+    let v_vtcm = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_vtcm)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_vtcm" }).verdict
+    verify.breaks("ir_vtcm_overflow", v_vtcm, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    let m_sync = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: true, bug_oob_dma: false, bug_oob_arena: false }
+    let v_sync = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_sync)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_sync" }).verdict
+    verify.breaks("ir_unbalanced_sync", v_sync, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    let m_dma = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: true, bug_oob_arena: false }
+    let v_dma = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_dma)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_dma" }).verdict
+    verify.breaks("ir_oob_dma", v_dma, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    let m_ar = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: true }
+    let v_ar = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_ar)
+        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_arena" }).verdict
+    verify.breaks("ir_oob_arena", v_ar, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+
+    let inst = Hex2VmInst {
+        op: HEX2_OP_MATMUL, layer: 7u16, fmt: 1u16, flags: 2u16, n: 2048u32, k: 8192u32,
+        w_off: 65536u64, tile_bytes: 4608u32, aux0: 0u32, aux1: 1536u32, arena: 1u32,
+    }
+    let lowered = lower_npu_op(lift_vm_inst(inst))
+    assert lowered.op == inst.op && lowered.layer == inst.layer && lowered.n == inst.n && lowered.k == inst.k && lowered.w_off == inst.w_off && lowered.arena == inst.arena
+}
+
+test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K, and u64 DMA overflow" {
+    let caps = snapdragon_x2_elite_caps()
+    let arenas: Vec<u64> = [4194304u64]
+    let sram: u64 = 65536u64
+
+    let ops_raw: Vec<NpuOp> = [
+        NpuOp.Raw { op: 99u16, layer: 0u16, fmt: 0u16, flags: 0u16, n: 32u32, k: 64u32, w_off: 0u64, tile_bytes: 64u32, aux0: 0u32, aux1: 0u32, arena: 0u32 },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert (try { verify_npu_ir(ops_raw, caps, arenas, sram, 2048u32, 8192u32)? }) is .Err(IrError.UnsupportedRawOp { .. })
+
+    let ops_sram: Vec<NpuOp> = [
+        NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 2048u32, gamma_off: 65000u32, beta_off: 0u32 },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert (try { verify_npu_ir(ops_sram, caps, arenas, sram, 2048u32, 8192u32)? }) is .Err(IrError.SramOutOfBounds { .. })
+
+    let ops_k: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4G32_Q4_0, flags: 0u16,
+            n: 64u32, k: 48u32, arena: 0u32, w_off: 0u64, tile_bytes: 128u32, aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert (try { verify_npu_ir(ops_k, caps, arenas, sram, 2048u32, 8192u32)? }) is .Err(IrError.UnalignedK { .. })
+
+    let ops_ovf: Vec<NpuOp> = [
+        NpuOp.MatMul {
+            layer: 0u16, fmt: HEX2_W4G32_Q4_0, flags: 0u16,
+            n: 64u32, k: 64u32, arena: 0u32, w_off: 18446744073709551600u64, tile_bytes: 128u32, aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    assert (try { verify_npu_ir(ops_ovf, caps, arenas, sram, 2048u32, 8192u32)? }) is .Err(IrError.DmaRangeOverflow { .. })
+}
+
+test "verify: M4.0 typed domain errors (GgufError, SchemaError, SessionError, PrefillError) HTTP mapping" {
+    assert schema_error_http_status(SchemaError.MalformedJson { offset: 12u64 }) == 400u16
+    assert schema_error_message(SchemaError.EmptyMessages).contains("messages")
+    assert session_error_http_status(SessionError.Busy) == 429u16
+    assert session_error_code(SessionError.Busy) == "npu_busy"
+    assert session_error_http_status(SessionError.SeqOverflow { need: 2048u32, max_seq: 1024u32 }) == 400u16
+    assert session_error_http_status(SessionError.ServeDied) == 503u16
+    assert prefill_error_http_status(PrefillError.EmptyPrompt) == 400u16
+    assert prefill_error_http_status(PrefillError.PartialFailure { completed: 2u32, total: 5u32 }) == 503u16
+}

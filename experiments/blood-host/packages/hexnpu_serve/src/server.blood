@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_serve
 
 // ============================================================================
 // M3 Local HTTP/SSE Server (`pkg/http` + `pkg/trie` Prefix KV + `pkg/grammar`
@@ -43,22 +43,7 @@ pub enum ApiProtocol {
     Anthropic,
 }
 
-// Active resident CDSP + vocab + optional co-stream engine held inside `Vec.new_linear()` (0 = idle-released, 1 = live!)
-pub linear struct ActiveServerEngine {
-    pub permit: ActiveCdspSlot,
-    pub sess: CdspSession,
-    pub vocab: CompiledVocab,
-    pub sk: SketchLm,
-    pub cs: BloodCostream,
-    pub cpu_r: u32,
-    pub pf_full: bool,
-}
-
-priv fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs { FastrpcShim } {
-    let ActiveServerEngine { permit, sess, vocab: _, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
-    let _ = cdsp_session_close(move sess)
-    cdsp_slot_release(slot, move permit)
-}
+// Active resident CDSP engine is encapsulated inside `hexnpu_cdsp.ActiveServerEngine` (zero FFI in `hexnpu_serve`!)
 
 // Active live token-by-token SSE flight driven by `http.Exchange.pull`!
 pub linear struct SseGenFlight {
@@ -76,8 +61,8 @@ pub linear struct SseGenFlight {
     pub sent_header_ev: bool,
     pub pending_utf8: Vec<u8>,
     pub emitted_ids: Vec<u32>,
-    pub grammar_list: Vec<GrammarSession>, // 0 or 1 linear GrammarSession!
-    pub sampler: Sampler,
+    pub grammar_list: Vec<hexnpu_tok.GrammarSession>, // 0 or 1 linear GrammarSession!
+    pub sampler: hexnpu_cdsp.Sampler,
     pub step_in: Vec<f32>,
     pub step_out: Vec<f32>,
 }
@@ -88,7 +73,7 @@ priv fn sse_flight_close(move fl: SseGenFlight) {
         step_idx: _, next_tok: _, has_next_tok: _, done: _, sent_header_ev: _, pending_utf8: _, emitted_ids: _,
         grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
-    grammar_list.drain_with { move gs => grammar_session_close(move gs) }
+    grammar_list.drain_with { move gs => hexnpu_tok.grammar_session_close(move gs) }
 }
 
 pub linear struct ServerRuntime {
@@ -97,10 +82,10 @@ pub linear struct ServerRuntime {
     pub req_cpu_r: u32,
     pub ctx_len: u32,
     pub idle_timeout_ms: u64,
-    pub tok: BpeTokenizer,
-    pub gv: GrammarVocab,
-    pub slot: CdspSlot,
-    pub active_eng: Vec<ActiveServerEngine>,
+    pub tok: hexnpu_tok.BpeTokenizer,
+    pub gv: hexnpu_tok.GrammarVocab,
+    pub slot: hexnpu_cdsp.CdspSlot,
+    pub active_eng: Vec<hexnpu_cdsp.ActiveServerEngine>,
     pub active_flight: Vec<SseGenFlight>,
     pub last_activity_ms: u64,
     pub idle_releases: u64,
@@ -112,7 +97,7 @@ pub linear struct ServerRuntime {
     pub next_flight_id: u64,
 }
 
-pub fn server_runtime_close(move rt: ServerRuntime) needs { FastrpcShim } {
+pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
         gguf_path: _, model_name: _, req_cpu_r: _, ctx_len: _, idle_timeout_ms: _,
         tok: _, gv, slot, active_eng, active_flight,
@@ -120,8 +105,8 @@ pub fn server_runtime_close(move rt: ServerRuntime) needs { FastrpcShim } {
         prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
     } = rt
     active_flight.drain_with { move fl => sse_flight_close(move fl) }
-    active_eng.drain_with { move eng => active_engine_close(slot, move eng) }
-    grammar_vocab_close(move gv)
+    active_eng.drain_with { move eng => hexnpu_cdsp.active_engine_close(slot, move eng) }
+    hexnpu_tok.grammar_vocab_close(move gv)
 }
 
 // --- Prefix KV Helpers (`pkg/trie` RadixMap) ---
@@ -182,11 +167,11 @@ priv fn json_escape_str(s: str) -> str {
         else { out.push_byte(b) }
         i += 1u64
     }
-    bytes_to_str_lossy(out)
+    hexnpu_tok.bytes_to_str_lossy(out)
 }
 
 pub struct ParsedChatReq {
-    pub msgs: Vec<ChatMessage>,
+    pub msgs: Vec<hexnpu_tok.ChatMessage>,
     pub max_tokens: u32,
     pub temp: f32,
     pub stream: bool,
@@ -194,12 +179,97 @@ pub struct ParsedChatReq {
     pub has_tools: bool,
 }
 
-pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, str> {
-    if body.len() == 0u64 { return .Err("Empty request body") }
-    let (jv, jp) = validate_json_value_complete(body)
-    if !jv || jp != body.len() { return .Err("Malformed JSON request body") }
+@derive(std.Json)
+pub struct OpenAiMessage {
+    pub role: str,
+    pub content: str,
+}
 
-    let msgs: Vec<ChatMessage> = Vec.new()
+@derive(std.Json)
+pub struct OpenAiChoice {
+    pub index: u32,
+    pub message: OpenAiMessage,
+    pub finish_reason: str,
+}
+
+@derive(Copy, std.Json)
+pub struct OpenAiUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+@derive(std.Json)
+pub struct OpenAiChatReply {
+    pub id: str,
+    pub object: str,
+    pub model: str,
+    pub choices: Vec<OpenAiChoice>,
+    pub usage: OpenAiUsage,
+}
+
+@derive(std.Json)
+pub struct OpenAiToolFn {
+    pub name: str,
+    pub arguments: str,
+}
+
+@derive(std.Json)
+pub struct OpenAiToolCall {
+    pub id: str,
+    pub kind: str,
+    pub function: OpenAiToolFn,
+}
+
+@derive(std.Json)
+pub struct OpenAiToolMessage {
+    pub role: str,
+    pub tool_calls: Vec<OpenAiToolCall>,
+}
+
+@derive(std.Json)
+pub struct OpenAiToolChoice {
+    pub index: u32,
+    pub message: OpenAiToolMessage,
+    pub finish_reason: str,
+}
+
+@derive(std.Json)
+pub struct OpenAiToolReply {
+    pub id: str,
+    pub object: str,
+    pub model: str,
+    pub choices: Vec<OpenAiToolChoice>,
+    pub usage: OpenAiUsage,
+}
+
+@derive(std.Json)
+pub struct AnthropicBlock {
+    pub text: str,
+}
+
+@derive(Copy, std.Json)
+pub struct AnthropicUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+@derive(std.Json)
+pub struct AnthropicMsgReply {
+    pub id: str,
+    pub role: str,
+    pub model: str,
+    pub content: Vec<AnthropicBlock>,
+    pub stop_reason: str,
+    pub usage: AnthropicUsage,
+}
+
+pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, hexnpu_ir.SchemaError> {
+    if body.len() == 0u64 { return .Err(hexnpu_ir.SchemaError.EmptyBody) }
+    let (jv, jp) = hexnpu_tok.validate_json_value_complete(body)
+    if !jv || jp != body.len() { return .Err(hexnpu_ir.SchemaError.MalformedJson { offset: jp }) }
+
+    let msgs: Vec<hexnpu_tok.ChatMessage> = Vec.new()
     let max_tokens: u32 = 64u32
     let temp: f32 = 0.0f32
     let stream = false
@@ -215,7 +285,7 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
             .Err(_) => ""
         }
         if sys_s.len() > 0u64 {
-            msgs.push(ChatMessage { role: "system", content: sys_s })
+            msgs.push(hexnpu_tok.ChatMessage { role: "system", content: sys_s })
         }
     }
 
@@ -243,33 +313,33 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
                 .Err(_) => ""
             }
             if content.len() > 0u64 {
-                msgs.push(ChatMessage { role: role, content: content })
+                msgs.push(hexnpu_tok.ChatMessage { role: role, content: content })
             }
             idx += 1u64
         }
         true
     } catch { std.json.Bad { .. } => false }
     if !m_ok || msgs.len() == 0u64 {
-        return .Err("Missing or empty 'messages' array")
+        return .Err(hexnpu_ir.SchemaError.EmptyMessages)
     }
 
     // Check OpenAI `response_format.json_schema.schema` or `response_format.type == "json_object"`
     let rf_opt = try { root.opt_field("response_format")? } catch { std.json.Bad { .. } => .None }
     if rf_opt is .Some(rf) {
-        let rf_ty = try { rf.field("type")?.as_str()? } catch { std.json.Bad { .. } => return .Err("Invalid response_format.type") }
+        let rf_ty = try { rf.field("type")?.as_str()? } catch { std.json.Bad { .. } => return .Err(hexnpu_ir.SchemaError.UnsupportedResponseFormat) }
         if rf_ty == "json_schema" {
             let sc_raw = match try { rf.field("json_schema")?.field("schema")?.raw()? } {
                 .Ok(r) => r
-                .Err(_) => return .Err("Missing response_format.json_schema.schema")
+                .Err(_) => return .Err(hexnpu_ir.SchemaError.InvalidSchema)
             }
-            if try { parse_json_schema_spec(sc_raw)? } is .Err(_) {
-                return .Err("Malformed response_format.json_schema.schema")
+            if try { hexnpu_tok.parse_json_schema_spec(sc_raw)? } is .Err(_) {
+                return .Err(hexnpu_ir.SchemaError.InvalidSchema)
             }
-            json_schema = .Some(slice_to_str_lossy(sc_raw))
+            json_schema = .Some(hexnpu_tok.slice_to_str_lossy(sc_raw))
         } else if rf_ty == "json_object" {
             json_schema = .Some("{\"type\":\"object\"}")
         } else if rf_ty != "text" {
-            return .Err("Unsupported response_format.type")
+            return .Err(hexnpu_ir.SchemaError.UnsupportedResponseFormat)
         }
     }
 
@@ -298,7 +368,7 @@ pub fn extract_tool_call_fields(text: str) -> (str, str) {
     let cur = std.json.Cursor.new(raw)
     let name = try { cur.field("name")?.as_str()? } catch { std.json.Bad { .. } => "tool" }
     let args = match try { cur.field("arguments")?.raw()? } {
-        .Ok(r) => slice_to_str_lossy(r)
+        .Ok(r) => hexnpu_tok.slice_to_str_lossy(r)
         .Err(_) => text
     }
     (name, args)
@@ -306,32 +376,12 @@ pub fn extract_tool_call_fields(text: str) -> (str, str) {
 
 // --- Engine Ensure Active (Transparent 6s Idle Resume!) + Single-Step Runner ---
 
-priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa, std.sys.Stdio } fails { NpuError } {
+priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     if rt.active_eng.len() > 0u64 { return }
 
-    let permit = cdsp_slot_acquire(rt.slot)?
-    let profile = snapdragon_x2_elite_profile()
-    let compiled = try { compile_gguf_to_npu(rt.gguf_path, profile, rt.ctx_len, rt.req_cpu_r)? } catch { e => {
-        cdsp_slot_release(rt.slot, move permit)
-        fail e
-    }}
-    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full } = compiled
-    let dim = vocab.hdr.dim.to_u64()
-    let vocab_size = vocab.hdr.vocab_size.to_u64()
-    let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
-    let cs = if cpu_r > 0u32 {
-        try { costream_load_gguf_mmap(rt.gguf_path, vocab.hdr.n_layers.to_u64(), dim, vocab.hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
-            let _ = cdsp_session_close(move sess)
-            cdsp_slot_release(rt.slot, move permit)
-            fail e
-        }}
-    } else {
-        costream_empty()
-    }
-    rt.active_eng.push_linear(ActiveServerEngine {
-        permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
-    })
+    let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.ctx_len, rt.req_cpu_r)?
+    rt.active_eng.push_linear(move eng)
     rt.active_kv_tokens.clear()
     if rt.idle_releases > 0u64 {
         rt.idle_resumes += 1u64
@@ -339,96 +389,6 @@ priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.os.
     }
 }
 
-// Run ONE M=1 step on the active engine (handles BOTH PureNpu AND CoStream cleanly!)
-priv fn active_engine_step_m1(
-    mut eng: ActiveServerEngine,
-    in_h: [f32],
-    pos: u32,
-    mut out_h: [f32],
-) needs { std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    if eng.cpu_r == 0u32 {
-        let (_, wa, nf) = cdsp_step_sync_addr(mut eng.sess, in_h, 1u32, pos, 0u32)?
-        FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
-        return
-    }
-    let sh = eng.cs.shared
-    let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
-    let (pool, ctrl) = soc_pool_create(n_helpers)
-    let cancel_src = std.tasks.CancelSource.new()
-
-    let res: Result<(u64, u64), NpuError> = scope {
-        let workers = Vec.new_linear()
-        let wi: u64 = 0u64
-        while wi < n_helpers {
-            let w_id = wi
-            let t = fork {
-                soc_worker_loop(w_id, sh, ctrl, cancel_src)
-            }
-            workers.push_linear(move t)
-            wi += 1u64
-        }
-        let r = try {
-            let (_, wa, nf) = costream_decode_step_wave_addr(mut eng.sess, sh, mut eng.cs.main, ctrl, in_h, pos)?
-            (wa, nf)
-        }
-        soc_wave_shutdown(ctrl)
-        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
-        r
-    }
-    std.tasks.CancelSource.close(move cancel_src)
-    soc_pool_shutdown_and_close(move pool, move ctrl)
-
-    match res {
-        .Ok((wa, nf)) => FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
-        .Err(e) => fail e
-    }
-}
-
-// Returns `.None` if grammar mask leaves 0 valid tokens (NEVER silently emits token 0!).
-priv fn active_engine_pick_token(
-    mut eng: ActiveServerEngine,
-    hidden: [f32],
-    mut samp: Sampler,
-    mut gs_list: Vec<GrammarSession>,
-) -> Option<u32> needs { std.tasks.Tasks } {
-    let nc = sketch_lm_topk_zerocopy(mut eng.sk, eng.vocab.b8.view_of(), hidden)
-    let raw_cands = eng.sk.top_pairs.view_of()[0u64..nc]
-    let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
-        match try { gs_list.pop_linear()? } {
-            .Ok(gs) => {
-                let filtered = grammar_mask_candidates(gs, raw_cands)
-                let res_id: Option<u32> = if filtered.len() == 0u64 {
-                    .None
-                } else {
-                    match try { sampler_sample_candidates(mut samp, filtered)? } {
-                        .Ok(p) => {
-                            let _ = grammar_session_accept(mut gs, p.id)
-                            .Some(p.id)
-                        }
-                        .Err(_) => .None
-                    }
-                }
-                gs_list.push_linear(move gs)
-                res_id
-            }
-            .Err(_) => .None
-        }
-    } else {
-        match try { sampler_sample_candidates(mut samp, raw_cands)? } {
-            .Ok(p) => .Some(p.id)
-            .Err(_) => .None
-        }
-    }
-    if chosen_opt is .Some(cid) {
-        sampler_accept(mut samp, cid)
-    }
-    chosen_opt
-}
-
-// Start a prefill (reusing any matched `pkg/trie` KV prefix!) and return a live `SseGenFlight` ready for token-by-token stepping!
-// Note (M3 P1-4): Blood's structured `scope { fork }` binds helper threads to the enclosing lexical scope, so
-// per-pull SSE streaming currently scopes its co-stream wave per M=1 step; persistent cross-pull `WorkerLane`
-// waves are scheduled for M4.
 priv fn server_begin_flight(
     mut rt: ServerRuntime,
     req: ParsedChatReq,
@@ -436,11 +396,10 @@ priv fn server_begin_flight(
     request_id: u64,
     conn_id: http.ConnId,
     now_ms: u64,
-) -> SseGenFlight needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa, std.sys.Stdio } fails { NpuError } {
+) -> SseGenFlight needs { std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
     server_ensure_active(mut rt, now_ms)?
-    // Injection-safe chat encoding: template markers are explicit special IDs; user text uses allow_special=false!
-    let prompt_ids = tokenizer_encode_chat(rt.tok, req.msgs, true)
-    if prompt_ids.len() == 0u64 { fail NpuError.StepFailed { code: -70i32 } }
+    let prompt_ids = hexnpu_tok.tokenizer_encode_chat(rt.tok, req.msgs, true)
+    if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
 
     let reuse_n = compute_reusable_prefix(rt.prefix_trie, rt.active_kv_tokens, prompt_ids)
     if reuse_n > 0u64 {
@@ -450,86 +409,21 @@ priv fn server_begin_flight(
 
     let eng = match try { rt.active_eng.pop_linear()? } {
         .Ok(e) => e
-        .Err(_) => fail NpuError.StepFailed { code: -71i32 }
+        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0u32, total: prompt_ids.len().to_u32() }
     }
-    let dim = eng.vocab.hdr.dim.to_u64()
+    let dim = hexnpu_cdsp.active_engine_dim(eng)
     let step_in: Vec<f32> = Vec.with_capacity(dim)
     let step_out: Vec<f32> = Vec.with_capacity(dim)
     let di: u64 = 0u64
     while di < dim { step_in.push(0.0f32); step_out.push(0.0f32); di += 1u64 }
 
-    // Prefill only the non-reused suffix `prompt_ids[reuse_n..]` (chunked by `pf_cap` and 2 MiB buffer limit)!
-    let pf_ok = true
-    let pf_err = NpuError.StepFailed { code: 0i32 }
-    let n_new = prompt_ids.len() - reuse_n
-    let max_buf_m = ((HEX2_WORK_OUT_OFF - HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-    let can_pf_batch = (eng.cpu_r == 0u32 || eng.pf_full) && eng.sess.pf_cap > 0u32 && max_buf_m > 0u32
-    if can_pf_batch {
-        let chunk_cap = if eng.sess.pf_cap < max_buf_m { eng.sess.pf_cap } else { max_buf_m }
-        let chunk_u = chunk_cap.to_u64()
-        let in_h: Vec<f32> = Vec.with_capacity(chunk_u * dim)
-        let out_h: Vec<f32> = Vec.with_capacity(chunk_u * dim)
-        let z: u64 = 0u64
-        while z < chunk_u * dim { in_h.push(0.0f32); out_h.push(0.0f32); z += 1u64 }
-        let done: u64 = 0u64
-        while done < n_new && pf_ok {
-            let rem = n_new - done
-            let m_u = if rem < chunk_u { rem } else { chunk_u }
-            let k: u64 = 0u64
-            while k < m_u {
-                if try { hex2_read_emb_slice(eng.vocab.emb.view_of(), dim, eng.vocab.hdr.vocab_size, prompt_ids[reuse_n + done + k], mut step_in)? } is .Err(e) {
-                    pf_err = e; pf_ok = false; break
-                }
-                let d: u64 = 0u64
-                while d < dim { in_h[k * dim + d] = step_in[d]; d += 1u64 }
-                k += 1u64
-            }
-            if pf_ok {
-                let len = m_u * dim
-                let r = try {
-                    let (_, wa, nf) = cdsp_step_sync_addr(mut eng.sess, in_h[0u64..len], m_u.to_u32(), (reuse_n + done).to_u32(), HEX2_STEP_PREFILL)?
-                    FastrpcShim.rpcmem_read_f32(wa, HEX2_WORK_OUT_OFF, mut out_h, nf)
-                    true
-                } catch {
-                    e => { pf_err = e; false }
-                }
-                if r {
-                    if done + m_u == n_new {
-                        let lo = (m_u - 1u64) * dim
-                        let d: u64 = 0u64
-                        while d < dim { step_out[d] = out_h[lo + d]; d += 1u64 }
-                    }
-                } else {
-                    pf_ok = false
-                }
-            }
-            done += m_u
-        }
-    } else {
-        let k: u64 = 0u64
-        while k < n_new {
-            if try { hex2_read_emb_slice(eng.vocab.emb.view_of(), dim, eng.vocab.hdr.vocab_size, prompt_ids[reuse_n + k], mut step_in)? } is .Err(e) {
-                pf_err = e; pf_ok = false; break
-            }
-            let r = try {
-                active_engine_step_m1(mut eng, step_in, (reuse_n + k).to_u32(), mut step_out)?
-                true
-            } catch {
-                e => { pf_err = e; false }
-            }
-            if !r { pf_ok = false; break }
-            k += 1u64
-        }
-    }
-
-    if !pf_ok {
-        // P0-2: Partial prefill may have overwritten KV cache slots past `reuse_n`; clear active KV cursor!
+    let pf_res = try { hexnpu_cdsp.active_engine_prefill_suffix(mut eng, prompt_ids, reuse_n, mut step_in, mut step_out)? }
+    if pf_res is .Err(e) {
         rt.active_kv_tokens.clear()
         rt.active_eng.push_linear(move eng)
-        fail pf_err
+        fail e
     }
 
-    // Update bounded prefix trie & resident KV token cursor ONLY after prefill succeeds!
     if rt.prefix_trie.len() >= 256u64 {
         rt.prefix_trie = trie.RadixMap.new()
     }
@@ -540,22 +434,22 @@ priv fn server_begin_flight(
     let pi: u64 = 0u64
     while pi < prompt_ids.len() { rt.active_kv_tokens.push(prompt_ids[pi]); pi += 1u64 }
 
-    let gs_list: Vec<GrammarSession> = Vec.new_linear()
+    let gs_list: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
     if req.json_schema is .Some(schema_str) {
-        match try { grammar_session_json_schema(rt.gv, schema_str)? } {
+        match try { hexnpu_tok.grammar_session_json_schema(rt.gv, schema_str)? } {
             .Ok(gs) => gs_list.push_linear(move gs)
-            .Err(e) => {
-                gs_list.drain_with { move g => grammar_session_close(move g) }
+            .Err(se) => {
+                gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
                 rt.active_eng.push_linear(move eng)
-                fail e
+                fail se
             }
         }
     }
 
-    let sp = default_greedy_params()
+    let sp = hexnpu_cdsp.default_greedy_params()
     if req.temp > 0.0f32 { sp.temp = req.temp }
-    let samp = sampler_new(sp)
-    let (first_tok, has_first) = match active_engine_pick_token(mut eng, step_out, mut samp, mut gs_list) {
+    let samp = hexnpu_cdsp.sampler_new(sp)
+    let (first_tok, has_first) = match hexnpu_cdsp.active_engine_pick_token(mut eng, step_out, mut samp, mut gs_list) {
         .Some(tid) => (tid, true)
         .None => (0u32, false)
     }
@@ -585,92 +479,88 @@ priv fn server_begin_flight(
     }
 }
 
-// Advance ONE token on a live flight and return `(piece_str, is_finished)`!
-// Streams complete multi-byte UTF-8 characters via `fl.pending_utf8` so split Arabic/CJK/emoji bytes never drop!
 priv fn server_advance_flight(
     mut rt: ServerRuntime,
     mut fl: SseGenFlight,
     now_ms: u64,
-) -> (str, bool) needs { std.tasks.Tasks, FastrpcShim, ArmOryonIsa } {
+) -> (str, bool) needs { std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
     rt.last_activity_ms = now_ms
     if fl.done || !fl.has_next_tok || fl.step_idx >= fl.max_tokens || rt.active_eng.len() == 0u64 {
         fl.done = true
-        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
         return (tail, true)
     }
 
     let cur_tok = fl.next_tok
-    let stopped = tokenizer_is_stop(rt.tok, cur_tok)
+    let stopped = hexnpu_tok.tokenizer_is_stop(rt.tok, cur_tok)
     let gram_term = if fl.grammar_list.len() > 0u64 {
         let gv = fl.grammar_list.view_linear()
-        grammar_session_is_terminated(gv[0])
+        hexnpu_tok.grammar_session_is_terminated(gv[0])
     } else {
         false
     }
     if stopped {
         fl.done = true
-        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
         return (tail, true)
     }
 
     let raw_tok = std.bytes.Bytes.new()
-    tokenizer_token_raw_bytes(rt.tok, cur_tok, true, mut raw_tok)
+    hexnpu_tok.tokenizer_token_raw_bytes(rt.tok, cur_tok, true, mut raw_tok)
     let raw_vec = std.bytes.Bytes.into_vec(move raw_tok)
-    let piece = utf8_stream_push_bytes(mut fl.pending_utf8, raw_vec)
+    let piece = hexnpu_tok.utf8_stream_push_bytes(mut fl.pending_utf8, raw_vec)
     fl.emitted_ids.push(cur_tok)
     fl.step_idx += 1u32
 
     if gram_term || fl.step_idx >= fl.max_tokens {
         fl.done = true
-        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
         let full_piece = if tail.len() > 0u64 { "${piece}${tail}" } else { piece }
         return (full_piece, true)
     }
 
-    // Step Hexagon CDSP for the NEXT token
     let eng = match try { rt.active_eng.pop_linear()? } {
         .Ok(e) => e
         .Err(_) => {
             fl.done = true
-            let tail = utf8_stream_flush(mut fl.pending_utf8)
+            let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
             return (if tail.len() > 0u64 { "${piece}${tail}" } else { piece }, true)
         }
     }
-    let dim = eng.vocab.hdr.dim.to_u64()
     let emb_ok = try {
-        hex2_read_emb_slice(eng.vocab.emb.view_of(), dim, eng.vocab.hdr.vocab_size, cur_tok, mut fl.step_in)?
+        hexnpu_cdsp.active_engine_read_emb(eng, cur_tok, mut fl.step_in)?
         true
     } catch {
-        NpuError.StepFailed { .. } => false
-        NpuError.OpenFailed { .. } => false
-        NpuError.AllocFailed { .. } => false
-        NpuError.MapFailed { .. } => false
-        NpuError.InitFailed { .. } => false
-        NpuError.ServeFailed => false
-        NpuError.InvalidHex2 { .. } => false
-        NpuError.GgufFailed { .. } => false
+        hexnpu_cdsp.NpuError.StepFailed { .. } => false
+        hexnpu_cdsp.NpuError.OpenFailed { .. } => false
+        hexnpu_cdsp.NpuError.AllocFailed { .. } => false
+        hexnpu_cdsp.NpuError.MapFailed { .. } => false
+        hexnpu_cdsp.NpuError.InitFailed { .. } => false
+        hexnpu_cdsp.NpuError.ServeFailed => false
+        hexnpu_cdsp.NpuError.InvalidHex2 { .. } => false
+        hexnpu_cdsp.NpuError.GgufFailed { .. } => false
     }
     let pos = fl.prompt_len + fl.step_idx - 1u32
     let ok = if emb_ok {
         try {
-            active_engine_step_m1(mut eng, fl.step_in, pos, mut fl.step_out)?
+            hexnpu_cdsp.active_engine_step_m1(mut eng, fl.step_in, pos, mut fl.step_out)?
             true
         } catch {
-            NpuError.StepFailed { .. } => false
-            NpuError.OpenFailed { .. } => false
-            NpuError.AllocFailed { .. } => false
-            NpuError.MapFailed { .. } => false
-            NpuError.InitFailed { .. } => false
-            NpuError.ServeFailed => false
-            NpuError.InvalidHex2 { .. } => false
-            NpuError.GgufFailed { .. } => false
+            hexnpu_cdsp.NpuError.StepFailed { .. } => false
+            hexnpu_cdsp.NpuError.OpenFailed { .. } => false
+            hexnpu_cdsp.NpuError.AllocFailed { .. } => false
+            hexnpu_cdsp.NpuError.MapFailed { .. } => false
+            hexnpu_cdsp.NpuError.InitFailed { .. } => false
+            hexnpu_cdsp.NpuError.ServeFailed => false
+            hexnpu_cdsp.NpuError.InvalidHex2 { .. } => false
+            hexnpu_cdsp.NpuError.GgufFailed { .. } => false
         }
     } else {
         false
     }
     if ok {
         rt.active_kv_tokens.push(cur_tok)
-        match active_engine_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list) {
+        match hexnpu_cdsp.active_engine_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list) {
             .Some(nt) => { fl.next_tok = nt; fl.has_next_tok = true }
             .None => { fl.has_next_tok = false; fl.done = true }
         }
@@ -680,18 +570,17 @@ priv fn server_advance_flight(
     }
     rt.active_eng.push_linear(move eng)
     if fl.done {
-        let tail = utf8_stream_flush(mut fl.pending_utf8)
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
         return (if tail.len() > 0u64 { "${piece}${tail}" } else { piece }, true)
     }
     (piece, false)
 }
 
-// Pure flight-ownership helper (tested directly in `verify_tests.blood` for P0-1!)
 pub fn flight_matches_request(fl_req_id: u64, fl_conn_id: http.ConnId, meta_req_id: u64, meta_conn_id: http.ConnId) -> bool {
     fl_req_id == meta_req_id && fl_conn_id == meta_conn_id
 }
 
-priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { FastrpcShim } {
+priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.CdspHw } {
     std.sync.Shared.release_mutex_with(move s) { move rt => server_runtime_close(move rt) }
 }
 
@@ -699,7 +588,7 @@ priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<Server
 
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } {
+): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
     defer drop_server_runtime_shared(move rt_s)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", 1u32)?
@@ -739,76 +628,134 @@ pub layer HexEngineHttpExchange(
             let proto = if rid == 3u32 { ApiProtocol.OpenAi } else { ApiProtocol.Anthropic }
             let parsed = match parse_chat_request(req.body_bytes(), proto) {
                 .Ok(p) => p
-                .Err(msg) => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", msg))
+                .Err(serr) => {
+                    let st_c = hexnpu_ir.schema_error_http_status(serr)
+                    let err_msg = hexnpu_ir.schema_error_message(serr)
+                    return http.Outcome.Reply(http.Response.error_json(st_c, "invalid_request_error", err_msg))
+                }
             }
             let is_stream = parsed.stream
             let has_tools = parsed.has_tools
 
             if is_stream {
-                // P0-1: Reject concurrent requests cleanly with 429 instead of killing an active SSE client's flight!
-                let (status_code, fid) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                // P0-1: Reject concurrent requests cleanly with typed `SessionError.Busy` (429)!
+                let (status_code, err_code, err_msg, fid) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
                     if rt.active_flight.len() > 0u64 {
-                        return (429u16, 0u64)
+                        let se = hexnpu_ir.SessionError.Busy
+                        return (hexnpu_ir.session_error_http_status(se), hexnpu_ir.session_error_code(se), "Another streaming generation is currently active on Hexagon CDSP", 0u64)
                     }
-                    match try { server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)? } {
-                        .Ok(fl) => {
-                            let id = fl.flight_id
-                            rt.active_flight.push_linear(move fl)
-                            (200u16, id)
-                        }
-                        .Err(_) => (503u16, 0u64)
+                    try {
+                        let fl = server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)?
+                        let id = fl.flight_id
+                        rt.active_flight.push_linear(move fl)
+                        (200u16, "", "", id)
+                    } catch {
+                        hexnpu_ir.SchemaError.EmptyBody | hexnpu_ir.SchemaError.MalformedJson { .. } | hexnpu_ir.SchemaError.EmptyMessages | hexnpu_ir.SchemaError.InvalidSchema | hexnpu_ir.SchemaError.UnsupportedResponseFormat => (400u16, "invalid_request_error", "Invalid JSON schema in response_format", 0u64)
+                        hexnpu_ir.PrefillError.EmptyPrompt | hexnpu_ir.PrefillError.EmbedOutOfRange { .. } => (400u16, "invalid_request_error", "Empty or out-of-range prompt", 0u64)
+                        hexnpu_ir.PrefillError.ChunkCapZero | hexnpu_ir.PrefillError.PartialFailure { .. } => (503u16, "prefill_error", "Hexagon CDSP prefill failed", 0u64)
+                        hexnpu_cdsp.NpuError.OpenFailed { .. } => (503u16, "npu_error", "Failed to open Hexagon CDSP session", 0u64)
+                        hexnpu_cdsp.NpuError.AllocFailed { .. } => (503u16, "npu_error", "Hexagon rpcmem allocation failed", 0u64)
+                        hexnpu_cdsp.NpuError.MapFailed { .. } => (503u16, "npu_error", "Hexagon FastRPC mmap failed", 0u64)
+                        hexnpu_cdsp.NpuError.InitFailed { .. } => (503u16, "npu_error", "Hexagon CDSP init failed", 0u64)
+                        hexnpu_cdsp.NpuError.ServeFailed => (503u16, "npu_error", "Hexagon CDSP serve loop failed", 0u64)
+                        hexnpu_cdsp.NpuError.StepFailed { .. } => (503u16, "npu_error", "Hexagon CDSP step failed", 0u64)
+                        hexnpu_cdsp.NpuError.InvalidHex2 { .. } => (400u16, "invalid_request_error", "Invalid model or schema request", 0u64)
+                        hexnpu_cdsp.NpuError.GgufFailed { .. } => (503u16, "npu_error", "Failed to load GGUF model", 0u64)
                     }
-                }
-                if status_code == 429u16 {
-                    return http.Outcome.Reply(http.Response.error_json(429u16, "npu_busy", "Another streaming generation is currently active on Hexagon CDSP"))
                 }
                 if status_code != 200u16 {
-                    return http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to start Hexagon CDSP inference"))
+                    return http.Outcome.Reply(http.Response.error_json(status_code, err_code, err_msg))
                 }
                 return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(fid) }
             }
 
-            // Non-streaming completion: ALSO reject with 429 if an SSE flight is active (prevents KV corruption!)
-            let (status_code, reply_json) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            // Non-streaming completion: ALSO reject with typed `SessionError.Busy` (429) if an SSE flight is active!
+            let (status_code, err_code, err_msg, reply_json) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
                 if rt.active_flight.len() > 0u64 {
-                    return (429u16, "")
+                    let se = hexnpu_ir.SessionError.Busy
+                    return (hexnpu_ir.session_error_http_status(se), hexnpu_ir.session_error_code(se), "Another streaming generation is currently active on Hexagon CDSP", "")
                 }
-                match try { server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)? } {
-                    .Ok(fl) => {
-                        let full = std.bytes.Bytes.new()
-                        let n_toks: u32 = 0u32
-                        let prompt_toks = fl.prompt_len
-                        let mn = fl.model_name.clone()
-                        while !fl.done {
-                            let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
-                            if piece.len() > 0u64 { full.push_str(piece) }
-                            n_toks = fl.step_idx
-                        }
-                        sse_flight_close(move fl)
-                        let text = bytes_to_str_lossy(full)
-                        let esc = json_escape_str(text)
-                        let body_s = if proto == ApiProtocol.OpenAi {
-                            if has_tools {
-                                let (fn_name, fn_args) = extract_tool_call_fields(text)
-                                let esc_name = json_escape_str(fn_name)
-                                let esc_args = json_escape_str(fn_args)
-                                "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":\"${mn}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"${esc_name}\",\"arguments\":\"${esc_args}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${n_toks},\"total_tokens\":${prompt_toks + n_toks}}}"
-                            } else {
-                                "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":\"${mn}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"${esc}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${n_toks},\"total_tokens\":${prompt_toks + n_toks}}}"
-                            }
-                        } else {
-                            "{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"${mn}\",\"content\":[{\"type\":\"text\",\"text\":\"${esc}\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":${prompt_toks},\"output_tokens\":${n_toks}}}"
-                        }
-                        (200u16, body_s)
+                try {
+                    let fl = server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)?
+                    let full = std.bytes.Bytes.new()
+                    let n_toks: u32 = 0u32
+                    let prompt_toks = fl.prompt_len
+                    let mn = fl.model_name.clone()
+                    while !fl.done {
+                        let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
+                        if piece.len() > 0u64 { full.push_str(piece) }
+                        n_toks = fl.step_idx
                     }
-                    .Err(_) => (503u16, "")
+                    sse_flight_close(move fl)
+                    let text = hexnpu_tok.bytes_to_str_lossy(full)
+                    let body_s = if proto == ApiProtocol.OpenAi {
+                        let usage = OpenAiUsage {
+                            prompt_tokens: prompt_toks,
+                            completion_tokens: n_toks,
+                            total_tokens: prompt_toks + n_toks,
+                        }
+                        if has_tools {
+                            let (fn_name, fn_args) = extract_tool_call_fields(text)
+                            let tc = OpenAiToolCall {
+                                id: "call_1",
+                                kind: "function",
+                                function: OpenAiToolFn { name: fn_name, arguments: fn_args },
+                            }
+                            let tcs: Vec<OpenAiToolCall> = [tc]
+                            let chs: Vec<OpenAiToolChoice> = [OpenAiToolChoice {
+                                index: 0u32,
+                                message: OpenAiToolMessage { role: "assistant", tool_calls: tcs },
+                                finish_reason: "tool_calls",
+                            }]
+                            std.json.encode(OpenAiToolReply {
+                                id: "hex-1",
+                                object: "chat.completion",
+                                model: mn,
+                                choices: chs,
+                                usage: usage,
+                            })
+                        } else {
+                            let chs: Vec<OpenAiChoice> = [OpenAiChoice {
+                                index: 0u32,
+                                message: OpenAiMessage { role: "assistant", content: text },
+                                finish_reason: "stop",
+                            }]
+                            std.json.encode(OpenAiChatReply {
+                                id: "hex-1",
+                                object: "chat.completion",
+                                model: mn,
+                                choices: chs,
+                                usage: usage,
+                            })
+                        }
+                    } else {
+                        let blks: Vec<AnthropicBlock> = [AnthropicBlock { text: text }]
+                        std.json.encode(AnthropicMsgReply {
+                            id: "msg_hex_1",
+                            role: "assistant",
+                            model: mn,
+                            content: blks,
+                            stop_reason: "end_turn",
+                            usage: AnthropicUsage { input_tokens: prompt_toks, output_tokens: n_toks },
+                        })
+                    }
+                    (200u16, "", "", body_s)
+                } catch {
+                    hexnpu_ir.SchemaError.EmptyBody | hexnpu_ir.SchemaError.MalformedJson { .. } | hexnpu_ir.SchemaError.EmptyMessages | hexnpu_ir.SchemaError.InvalidSchema | hexnpu_ir.SchemaError.UnsupportedResponseFormat => (400u16, "invalid_request_error", "Invalid JSON schema in response_format", "")
+                    hexnpu_ir.PrefillError.EmptyPrompt | hexnpu_ir.PrefillError.EmbedOutOfRange { .. } => (400u16, "invalid_request_error", "Empty or out-of-range prompt", "")
+                    hexnpu_ir.PrefillError.ChunkCapZero | hexnpu_ir.PrefillError.PartialFailure { .. } => (503u16, "prefill_error", "Hexagon CDSP prefill failed", "")
+                    hexnpu_cdsp.NpuError.OpenFailed { .. } => (503u16, "npu_error", "Failed to open Hexagon CDSP session", "")
+                    hexnpu_cdsp.NpuError.AllocFailed { .. } => (503u16, "npu_error", "Hexagon rpcmem allocation failed", "")
+                    hexnpu_cdsp.NpuError.MapFailed { .. } => (503u16, "npu_error", "Hexagon FastRPC mmap failed", "")
+                    hexnpu_cdsp.NpuError.InitFailed { .. } => (503u16, "npu_error", "Hexagon CDSP init failed", "")
+                    hexnpu_cdsp.NpuError.ServeFailed => (503u16, "npu_error", "Hexagon CDSP serve loop failed", "")
+                    hexnpu_cdsp.NpuError.StepFailed { .. } => (503u16, "npu_error", "Hexagon CDSP step failed", "")
+                    hexnpu_cdsp.NpuError.InvalidHex2 { .. } => (400u16, "invalid_request_error", "Invalid model or schema request", "")
+                    hexnpu_cdsp.NpuError.GgufFailed { .. } => (503u16, "npu_error", "Failed to load GGUF model", "")
                 }
-            }
-            if status_code == 429u16 {
-                return http.Outcome.Reply(http.Response.error_json(429u16, "npu_busy", "Another streaming generation is currently active on Hexagon CDSP"))
             }
             if status_code != 200u16 {
-                return http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "CDSP step failed"))
+                return http.Outcome.Reply(http.Response.error_json(status_code, err_code, err_msg))
             }
             return http.Outcome.Reply(http.Response.text(200u16, reply_json).with_content_type("application/json"))
         }
@@ -856,7 +803,7 @@ pub layer HexEngineHttpExchange(
             } else {
                 rt.active_flight.push_linear(move fl)
             }
-            let s = bytes_to_str_lossy(buf)
+            let s = hexnpu_tok.bytes_to_str_lossy(buf)
             (s, fin)
         }
         if chunk_str.len() > 0u64 { out.push_str(chunk_str) }
@@ -877,22 +824,45 @@ pub layer HexEngineHttpExchange(
     }
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum CdspIdleState {
+    Inactive,
+    BusyInFlight,
+    IdleActive,
+}
+
+// Pure idle-release predicate (tested in virtual time with `SimClock` + `Tasks.Deterministic`!)
+// Uses a 3-state enum so invalid combinations (e.g. Inactive + InFlight) are unrepresentable!
+pub fn should_release_idle_cdsp(
+    state: CdspIdleState,
+    last_activity_ms: u64,
+    now_ms: u64,
+    idle_timeout_ms: u64,
+) -> bool {
+    state == CdspIdleState.IdleActive && now_ms >= last_activity_ms && (now_ms - last_activity_ms) >= idle_timeout_ms
+}
+
 // 6-Second Idle CDSP Release Ticker (`http.Ticker`)!
 pub layer IdleReleaseTicker(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-): http.Ticker needs { FastrpcShim, std.sys.Stdio } {
+): http.Ticker needs { std.sys.Stdio, hexnpu_cdsp.CdspHw } {
     defer drop_server_runtime_shared(move rt_s)
     fn on_tick(now_ms: u64) -> http.TickAction {
         let released = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            if rt.active_eng.len() > 0u64 && rt.active_flight.len() == 0u64 {
-                if now_ms >= rt.last_activity_ms && (now_ms - rt.last_activity_ms) >= rt.idle_timeout_ms {
-                    if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
-                        active_engine_close(rt.slot, move eng)
-                        rt.active_kv_tokens.clear()
-                        rt.prefix_trie = trie.RadixMap.new()
-                        rt.idle_releases += 1u64
-                        return true
-                    }
+            let st = if rt.active_eng.len() == 0u64 {
+                CdspIdleState.Inactive
+            } else if rt.active_flight.len() > 0u64 {
+                CdspIdleState.BusyInFlight
+            } else {
+                CdspIdleState.IdleActive
+            }
+            if should_release_idle_cdsp(st, rt.last_activity_ms, now_ms, rt.idle_timeout_ms) {
+                if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
+                    hexnpu_cdsp.active_engine_close(rt.slot, move eng)
+                    rt.active_kv_tokens.clear()
+                    rt.prefix_trie = trie.RadixMap.new()
+                    rt.idle_releases += 1u64
+                    return true
                 }
             }
             false
@@ -910,11 +880,13 @@ pub fn run_http_server(
     req_cpu_r: u32,
     idle_ms: u64,
 ) needs {
-    std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa,
-} fails { NpuError } {
-    let tok = tokenizer_load_gguf(gguf_path)?
-    let gv = grammar_vocab_from_tokenizer(tok)
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
+} fails { hexnpu_cdsp.NpuError } {
+    let tok = match try { hexnpu_cdsp.load_gguf_tokenizer(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
+    }
+    let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
     let model_name = if tok.vocab.len() > 140000u64 { "qwen3-8b-hexnpu" } else { "llama-3.2-1b-hexnpu" }
     let now_ms = std.sys.Clock.now() / 1000000u64
 
@@ -926,7 +898,7 @@ pub fn run_http_server(
         idle_timeout_ms: idle_ms,
         tok: tok,
         gv: gv,
-        slot: cdsp_slot_new(),
+        slot: hexnpu_cdsp.cdsp_slot_new(),
         active_eng: Vec.new_linear(),
         active_flight: Vec.new_linear(),
         last_activity_ms: now_ms,
@@ -982,7 +954,7 @@ pub fn run_http_server(
         }
         .Err(_) => {
             drop_server_runtime_shared(move rt_s)
-            fail NpuError.OpenFailed { code: -98i32 }
+            fail hexnpu_cdsp.NpuError.OpenFailed { code: -98i32 }
         }
     }
 

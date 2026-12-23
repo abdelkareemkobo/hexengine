@@ -13,9 +13,11 @@
 | **Llama-3.2-1B** Pure NPU (`M=1`, `cpu_frac=0`) | `143.0 tok/s` (`6.99 ms`) | **`219.5 tok/s`** (`4.56 ms`) | **`+53.5%`** (no cold-futex wake) |
 | **Llama-3.2-1B** Co-Stream (`.hex2`, paired `n=64`) | `246.8 tok/s` (`4.05 ms`, `2,321 MiB` RSS, `44 °C`) | **`235.0–239.2 tok/s`** (`4.18–4.26 ms`, **`679.5 MiB` RSS**, `46 °C`) | `-3.8%` tok/s, **`3.4×` lower RSS**, bit-exact |
 | **Llama-3.2-1B** Direct `.gguf → NPU` (paired `n=64`) | *Requires Python `.hex2` (`1.3 GiB`)* | **`237.3 tok/s`** (`468.7 ms` compile, `1,196.6 MiB` RSS, `47 °C`) | **`0/64` mismatches** vs `.hex2`, `1.94×` lower RSS |
-| **Qwen3-8B `Q4_K_M`** Direct `.gguf → NPU` (paired `n=32`, auto `R=3584`) | `28.1 tok/s` (`35.59 ms`, `2.10 ms` LM, `2.62 s` `.hex2` load, `8,980.5 MiB` RSS, `52 °C`) | **`34.5 tok/s`** (`28.99 ms`, **`1.43 ms` LM**, **`1.33–1.70 s` direct GGUF compile**, **`4,677 MiB` RSS**, **`143.1 GB/s` DRAM**, `60 °C`) | **`+22.8%` faster decode** (up from `32.0` after P0-1/P1-1 WFET+barrier fixes!), **`1.92×` lower RSS (`-4.3 GiB`)**, `0/16` mismatches |
+| **Qwen3-8B `Q4_K_M`** Direct `.gguf → NPU` (paired `n=32`, auto `R=3584`) | `28.1 tok/s` (`35.59 ms`, `2.10 ms` LM, `2.62 s` `.hex2` load, `8,980.5 MiB` RSS, `52 °C`) | **`34.1–34.6 tok/s`** (`28.90–29.32 ms`, **`1.46 ms` LM**, **`1.33 s` direct GGUF compile**, **`4,677 MiB` RSS**, `60 °C`) | **`+22.8%` faster decode** (`R=3072`: `34.60 tok/s`, auto `R=3584`: `34.11 tok/s`), **`1.92×` lower RSS (`-4.3 GiB`)**, `0/16` mismatches |
+| **Llama-3.2-1B** Direct `.gguf` M4.0 5-pkg firewall (`costream=1408`, `n=64`) | *Requires Python `.hex2`* | **`242.79 tok/s`** (`4.12 ms/tok`, `0.700 ms` LM, `54 °C`) | **`+5.5 tok/s`** over M3, `0` `@export` symbols in `hexnpu_blood`, `0/16` `diagnose` mismatches (`146.25 GB/s` DRAM) |
+| **Oryon Gen-3 (12P+6E) Scheduler** (`par_map_dynamic` vs `par_for_chunks_mut`) | — | **`0.1932 ms`** vs `0.2206 ms` (`40 × 256` chunks) | **`+14.1%` faster** work-stealing on heterogeneous 12P+6E cores (`hexnpu_blood bench-dyn`) |
 | **Host C code** | `13,303` LOC + `1,196` Py compiler | `187` LOC shim + `231` LOC ISA leaves (`hex2_format.h` deleted) | `0` lint, `hwkb audit --strict` clean |
-| **Verification proofs** | `3,085` LOC C unit tests | **`29 / 29` `pkg/verify` proofs** (`127 proved / 1 checked` hot sketch) + C11 `-Werror` smoke | Caught 6 real bugs automatically (incl. P0-1 cancel race) |
+| **Verification proofs** | `3,085` LOC C unit tests | **`31 / 31` `pkg/verify` proofs** across 5 workspace packages + C11 `-Werror` smoke | Pure `caps: []` `hexnpu_ir` & `hexnpu_tok`, `SimClock` virtual-time 6s idle + 429 busy + cancel |
 
 ---
 
@@ -44,9 +46,18 @@
 - [x] **M3 Final Audit Hardening (8 P0s + 4 P1s):** Flight ownership `(request_id, conn_id)` + `429` busy guard preventing cross-request KV corruption & mismatched `on_close` teardown; clear `active_kv_tokens` on partial prefill failure + fixed `compute_reusable_prefix` trie gate + bounded/idle-cleared `prefix_trie`; real RFC 3629 lossy UTF-8 (`U+FFFD`) + per-flight `pending_utf8` streaming for split multi-byte Arabic/CJK/emoji; process-wide atomic `ProcessCdspGuard` (`-EBUSY`) in C-ABI; strict GGUF validation in `hexengine_preflight_gguf`; `-34` (`-ERANGE`) small-buffer contract + UTF-8 char-boundary truncation + EOS/EOT stops; RFC 8259 `\uXXXX`/exponents/unpropertied `required`/Complete stop priority in JSON Schema + `400` on malformed requests/schemas; injection-safe `tokenizer_encode_chat` (`allow_special=false` on user text); full Anthropic SSE lifecycle + tool_call name/arguments extraction; `diagnose` error propagation & chunked pure-NPU prefill; **`29/29` proofs green, `0` lint**.
 - *(Optional zero-C follow-up parked for M4/M5: `pkg/fastrpc-blood` calling `/dev/fastrpc-cdsp` directly.)*
 
-### ⬜ M4 — High-Impact Speed & Memory Multipliers (One at a Time, Paired vs M3)
-- **M4a — Unified `StepBatch(M)` on HMX's Flat `M=4..64` Wall (`EAGLE-3` + `Suffix64` + forced-grammar skipping):**
-  - **Gate:** `>= 1.8×` real `Qwen3-8B` decode (`>= 58 tok/s`) with exact token parity vs `SafeOracle`.
+### ✅ Pre-M4 (M4.0) — 5-Package Capability Firewall, Typed Errors, Unified `EngineRunner` & `SimClock` (DONE)
+- [x] **5-Member Capability-Sandboxed Workspace (`workspace.blood`)**: Split into 5 isolated Blood packages — pure `packages/hexnpu_ir` (`caps: []`, `test_caps: []`, ZERO FFI), pure `packages/hexnpu_tok` (`caps: []`, `test_caps: []`, ZERO FFI), hardware-isolated `packages/hexnpu_cdsp` (sole owner of `c_src/`, `FastrpcShim`, `ArmOryonIsa`), `packages/hexnpu_serve` (HTTP/SSE/CLI with ZERO `@export("hexengine_*")` symbols, verified via `nm -D`), and separate optional `packages/hexnpu_cabi` (`libhexengine.so` + `generated/hexengine.h`, `capi_smoke` `-Werror` PASS).
+- [x] **Typed Per-Domain Error Enums (`packages/hexnpu_ir/src/errors.blood`)**: Replaced magic negative errno codes with `GgufError`, `SchemaError`, `SessionError`, `PrefillError`, and `SpecError` mapped cleanly to HTTP `400`/`429`/`503`.
+- [x] **One Effect-Driven Core Loop (`EngineRunner`) + `SimClock` + `par_map_dynamic` Bench**: Collapsed `diagnose` (`-83 LOC`), `capi` (`-138 LOC`), and `server` (`-197 LOC`) onto unified `hexnpu_cdsp` core (`diagnose` runs via `generate_stream_with_stops` + `OracleGateLayer` + `HiddenAuditLmWrap` + `TelemetryStatsWrap` + `ComputeBackend.last_profile()`); proved 6s idle CDSP release/resume, `429` busy rejection, and cancellation in `< 1 ms` virtual time via `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock`; verified `std.tasks.par_map_dynamic` beats `par_for_chunks_mut` by `+14.1%` (`0.1932 ms` vs `0.2206 ms`) on Oryon 12P+6E.
+- [x] **M4.0 Gate passed:** `Llama-3.2-1B` **`242.79 tok/s`** (`>= 234`), `Qwen3-8B` **`34.11 tok/s`** auto-R / **`34.60 tok/s`** `R=3072` (`>= 33.4`), `diagnose` **`0/16`** mismatches (`146.25 GB/s` DRAM), `31/31` proofs PASS, `0` lint, `hwkb audit --strict` clean, `capi_smoke` `-Werror` PASS, `power-saver` restored.
+
+### ⬜ M4a — Unified `StepBatch(M)` on HMX Flat `M=4..64` Wall (NEXT)
+- [ ] Unified `StepBatch(M)` dispatch + `@derive(std.SoA)` batch state + adaptive 12P/17C `SoCWorkerPool`
+- [ ] Pure `Suffix64`, forced-grammar multi-token `StepBatch(k)` skipping, and Pure-Blood `EAGLE-3` drafter wired into CLI, `diagnose`, and `--serve`
+- [ ] Formal `pkg/verify` proofs + paired live silicon runs on `Llama-3.2-1B` and `Qwen3-8B` (natural text + code + JSON Schema)
+
+### ⬜ M4b–M4c — Remaining High-Impact Speed & Memory Multipliers (One at a Time, Paired vs M4a)
 - **M4b — Adreno X2-90 Offload (`dp4acc` + `21 MiB` GMEM local-read + `UBWC v6` sparse) + `ThermalWrap`:**
   - **Gate:** `30B MoE` or `48K` context runs `>= 1.5×` faster than DDR-only baseline at `<75 °C` NPU / `<68 °C` GPU, with zero CDSP restart on thermal ramp.
 - **M4c — On-Device `HxmfV2` Mixed-Precision Packing + `PF03` Overlapped Rotation:**

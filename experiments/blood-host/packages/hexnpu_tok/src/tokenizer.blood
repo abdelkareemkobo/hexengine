@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_tok
 
 // ============================================================================
 // 100% Pure Blood Native GGUF GPT-2 BPE Tokenizer + Chat Templates +
@@ -270,9 +270,9 @@ priv fn push_unique_u32(mut dst: Vec<u32>, v: u32) {
     dst.push(v)
 }
 
-pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { NpuError } {
+pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir.GgufError } {
     let info = gguf.inspect(gbytes, gbytes.len())
-    if !info.is_ok() { fail NpuError.GgufFailed { code: -50i32 } }
+    if !info.is_ok() { fail hexnpu_ir.GgufError.InvalidHeader }
 
     let arch = gguf.get_str(gbytes, "general.architecture") ?? "llama"
     let bos_id = gguf.get_u32(gbytes, "tokenizer.ggml.bos_token_id") ?? 0u32
@@ -281,7 +281,7 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { NpuError 
     let add_bos = gguf.get_bool(gbytes, "tokenizer.ggml.add_bos_token") ?? default_bos
 
     let .Some(tok_arr) = gguf.get_array_info(gbytes, "tokenizer.ggml.tokens") else {
-        fail NpuError.GgufFailed { code: -51i32 }
+        fail hexnpu_ir.GgufError.TokenizerMissing { field: "tokenizer.ggml.tokens" }
     }
     let n_vocab = tok_arr.count
     let vocab: Vec<str> = Vec.with_capacity(n_vocab)
@@ -291,7 +291,7 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { NpuError 
     let i: u64 = 0u64
     while i < n_vocab {
         let .Some(sr) = gguf.read_str_span(gbytes, pos, gguf.MAX_STR_LEN) else {
-            fail NpuError.GgufFailed { code: -52i32 }
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "truncated token string" }
         }
         let s = sr.span.to_str(gbytes) ?? ""
         token_to_id.insert(s.clone(), i.to_u32())
@@ -385,21 +385,9 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { NpuError 
     }
 }
 
-pub fn tokenizer_load_gguf(gguf_path: str) -> BpeTokenizer needs { std.os.Libc, ArmOryonIsa } fails { NpuError } {
-    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
-    let gbytes = gmap.view_of()
-    let tok_res = try { tokenizer_from_gguf_bytes(gbytes)? }
-    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
-    let _ = close_readmap_checked(move gmap)
-    match tok_res {
-        .Ok(tok) => tok
-        .Err(e) => fail e
-    }
-}
-
 // --- Synthetic Tiny BPE Tokenizer Constructor (for fast `pkg/verify` unit/property tests) ---
 
-priv fn tokenizer_from_vocab_and_merges(
+pub fn tokenizer_from_vocab_and_merges(
     vocab_in: [str],
     merges_in: [str],
     stops_in: [u32],
@@ -785,13 +773,13 @@ priv fn parse_schema_kind(s: str) -> SchemaValKind {
     SchemaValKind.Any
 }
 
-pub fn parse_json_schema_spec(schema_bytes: [u8]) -> JsonSchemaSpec fails { NpuError } {
+pub fn parse_json_schema_spec(schema_bytes: [u8]) -> JsonSchemaSpec fails { hexnpu_ir.SchemaError } {
     let (sv, sp) = parse_any_val_prefix(schema_bytes, 0u64, 0u32)
     if sv != PrefixVerdict.Complete || skip_json_ws(schema_bytes, sp) != schema_bytes.len() {
-        fail NpuError.InvalidHex2 { code: -61i32 }
+        fail hexnpu_ir.SchemaError.InvalidSchema
     }
     let cur = std.json.Cursor.new(schema_bytes)
-    let ty_str = try { cur.str_or("type", "object")? } catch { std.json.Bad { .. } => fail NpuError.InvalidHex2 { code: -61i32 } }
+    let ty_str = try { cur.str_or("type", "object")? } catch { std.json.Bad { .. } => fail hexnpu_ir.SchemaError.InvalidSchema }
     let root_kind = parse_schema_kind(ty_str)
     let allow_add = try { cur.bool_or("additionalProperties", true)? } catch { std.json.Bad { .. } => true }
 
@@ -1208,7 +1196,7 @@ pub fn grammar_vocab_close(move gv: GrammarVocab) {
     let GrammarVocab { raw_offsets: _, raw_data: _, stop_ids: _, vocab_size: _ } = gv
 }
 
-pub fn grammar_session_json_schema(gv: GrammarVocab, schema_json: str) -> GrammarSession fails { NpuError } {
+pub fn grammar_session_json_schema(gv: GrammarVocab, schema_json: str) -> GrammarSession fails { hexnpu_ir.SchemaError } {
     let spec = parse_json_schema_spec(std.bytes.of_str(schema_json))?
     GrammarSession {
         spec: spec,
@@ -1276,9 +1264,9 @@ pub fn grammar_session_is_terminated(gs: GrammarSession) -> bool {
 // Mask candidate logits through JSON Schema validator.
 // When the JSON is ALREADY Complete, prioritize stop_ids BEFORE scanning tid=0..vocab_size
 // so constrained decoding terminates immediately instead of looping forever on trailing whitespace!
-pub fn grammar_mask_candidates(gs: GrammarSession, cands: [LogitPair]) -> Vec<LogitPair> {
+pub fn grammar_mask_candidates(gs: GrammarSession, cands: [hexnpu_ir.LogitPair]) -> Vec<hexnpu_ir.LogitPair> {
     let is_complete = validate_json_schema_prefix(gs.spec, gs.emitted) == PrefixVerdict.Complete
-    let out: Vec<LogitPair> = Vec.with_capacity(cands.len())
+    let out: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(cands.len())
     let i: u64 = 0u64
     while i < cands.len() {
         if grammar_session_probe_token(gs, cands[i].id) {
@@ -1292,7 +1280,7 @@ pub fn grammar_mask_candidates(gs: GrammarSession, cands: [LogitPair]) -> Vec<Lo
             while si < gs.stop_ids.len() {
                 let sid = gs.stop_ids[si]
                 if sid < gs.vocab_size {
-                    out.push(LogitPair { id: sid, logit: 0.0f32 })
+                    out.push(hexnpu_ir.LogitPair { id: sid, logit: 0.0f32 })
                     return out
                 }
                 si += 1u64
@@ -1301,43 +1289,11 @@ pub fn grammar_mask_candidates(gs: GrammarSession, cands: [LogitPair]) -> Vec<Lo
         let tid: u32 = 0u32
         while tid < gs.vocab_size {
             if grammar_session_probe_token(gs, tid) {
-                out.push(LogitPair { id: tid, logit: 0.0f32 })
+                out.push(hexnpu_ir.LogitPair { id: tid, logit: 0.0f32 })
                 return out
             }
             tid += 1u32
         }
     }
     out
-}
-
-priv fn drop_grammar_shared(move s: std.sync.Shared<std.sync.Mutex<GrammarSession>>) {
-    std.sync.Shared.release_mutex_with(move s) { move gs => grammar_session_close(move gs) }
-}
-
-// Composable WRAPPING LAYER: Constrains ANY `SamplerService` to a compiled JSON Schema!
-pub layer GrammarMaskSamplerLayer(
-    move gs_s: std.sync.Shared<std.sync.Mutex<GrammarSession>>,
-): SamplerService needs { SamplerService } {
-    defer drop_grammar_shared(move gs_s)
-    fn pick_and_accept(cands: [LogitPair]) -> u32 fails { SamplerError } {
-        let filtered = std.sync.Shared.with_mutex(gs_s) { gs =>
-            grammar_mask_candidates(gs, cands)
-        }
-        let chosen = SamplerService.pick_and_accept(filtered)?
-        std.sync.Shared.with_mutex(gs_s) { mut gs =>
-            let _ = grammar_session_accept(mut gs, chosen)
-        }
-        chosen
-    }
-
-    fn accept_only(tok: u32) {
-        SamplerService.accept_only(tok)
-        std.sync.Shared.with_mutex(gs_s) { mut gs =>
-            let _ = grammar_session_accept(mut gs, tok)
-        }
-    }
-
-    fn replace_last_accepted(tok: u32) {
-        SamplerService.replace_last_accepted(tok)
-    }
 }

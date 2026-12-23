@@ -1,0 +1,11 @@
+Package {
+    name: "hexnpu_ir",
+    caps: [],
+    test_caps: [],
+    deps: [
+        Dep { name: "abi", source: .Blood },
+    ],
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
+}

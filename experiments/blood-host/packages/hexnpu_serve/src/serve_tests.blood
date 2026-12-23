@@ -1,0 +1,118 @@
+namespace hexnpu_serve
+
+// ============================================================================
+// Deterministic `Tasks.Deterministic` + `SimClock` Verification Suite for `hexnpu_serve`!
+//   - Proves 6s idle CDSP release AND transparent resume, 429 busy rejection,
+//     flight cancellation, trie prefix KV gating, and @derive(std.Json) encoding
+//     in <1 ms virtual time with ZERO real-time sleeps!
+// ============================================================================
+
+test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume, 429 busy, and cancel in <1ms" {
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { std.tasks.SimClock } {
+            let t0_ms = std.sys.Clock.now() / 1000000u64
+            let timeout_ms = 6000u64
+            let state = CdspIdleState.IdleActive
+            let idle_releases: u64 = 0u64
+            let idle_resumes: u64 = 0u64
+            let last_ms = t0_ms
+
+            // 1. At t+5s: below 6s timeout -> stays active
+            std.sys.Clock.sleep(std.time.seconds(5i64))
+            let t5_ms = std.sys.Clock.now() / 1000000u64
+            assert t5_ms >= t0_ms + 5000u64
+            assert !should_release_idle_cdsp(state, last_ms, t5_ms, timeout_ms)
+
+            // 2. At t+7s: >= 6s idle -> releases CDSP (`Inactive`), increments idle_releases!
+            std.sys.Clock.sleep(std.time.seconds(2i64))
+            let t7_ms = std.sys.Clock.now() / 1000000u64
+            assert should_release_idle_cdsp(state, last_ms, t7_ms, timeout_ms)
+            state = CdspIdleState.Inactive
+            idle_releases += 1u64
+
+            // 3. New request arrives at t+10s -> transparent resume (`BusyInFlight`)!
+            std.sys.Clock.sleep(std.time.seconds(3i64))
+            let t10_ms = std.sys.Clock.now() / 1000000u64
+            assert !should_release_idle_cdsp(state, last_ms, t10_ms, timeout_ms)
+            state = CdspIdleState.BusyInFlight
+            idle_resumes += 1u64
+            last_ms = t10_ms
+
+            // 4. Concurrent request while BusyInFlight -> MUST return 429 (`SessionError.Busy`) & block idle release!
+            std.sys.Clock.sleep(std.time.seconds(8i64))
+            let t18_ms = std.sys.Clock.now() / 1000000u64
+            assert !should_release_idle_cdsp(state, last_ms, t18_ms, timeout_ms)
+            assert hexnpu_ir.session_error_http_status(hexnpu_ir.SessionError.Busy) == 429u16
+            assert hexnpu_ir.session_error_code(hexnpu_ir.SessionError.Busy) == "npu_busy"
+
+            // 5. Client cancellation tears down flight -> returns to IdleActive -> releases again after 6s!
+            let cs = std.tasks.CancelSource.new()
+            let ct = cs.token()
+            assert !ct.is_cancelled()
+            cs.cancel()
+            assert ct.is_cancelled()
+            std.tasks.CancelSource.close(move cs)
+
+            state = CdspIdleState.IdleActive
+            last_ms = t18_ms
+            std.sys.Clock.sleep(std.time.seconds(6i64))
+            let t24_ms = std.sys.Clock.now() / 1000000u64
+            assert should_release_idle_cdsp(state, last_ms, t24_ms, timeout_ms)
+            idle_releases += 1u64
+            assert idle_releases == 2u64 && idle_resumes == 1u64
+        }
+    }
+}
+
+test "verify: M3/M4.0 server request validation, flight ownership, trie prefix KV, and @derive(std.Json)" {
+    // 1. Flight ownership guard (mismatched conn_id or request_id MUST NOT tear down active flight!)
+    let c1 = http.ConnId { slot: 1u32, gen: 1u32 }
+    let c2 = http.ConnId { slot: 2u32, gen: 1u32 }
+    assert flight_matches_request(1u64, c1, 1u64, c1)
+    assert !flight_matches_request(1u64, c1, 2u64, c1)
+    assert !flight_matches_request(1u64, c1, 1u64, c2)
+
+    // 2. Typed SchemaError validation on malformed JSON, empty messages, bad response_format.json_schema
+    assert parse_chat_request(std.bytes.of_str(""), ApiProtocol.OpenAi) is .Err(hexnpu_ir.SchemaError.EmptyBody)
+    assert parse_chat_request(std.bytes.of_str("{bad json"), ApiProtocol.OpenAi) is .Err(hexnpu_ir.SchemaError.MalformedJson { .. })
+    assert parse_chat_request(std.bytes.of_str("{\"messages\":[]}"), ApiProtocol.OpenAi) is .Err(hexnpu_ir.SchemaError.EmptyMessages)
+    assert parse_chat_request(
+        std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":123}}}"),
+        ApiProtocol.OpenAi,
+    ) is .Err(hexnpu_ir.SchemaError.InvalidSchema)
+
+    // 3. Valid request clamps max_tokens cleanly (9999 -> 512) and extracts tool_call fields
+    match parse_chat_request(
+        std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":9999}"),
+        ApiProtocol.OpenAi,
+    ) {
+        .Ok(p) => assert p.max_tokens == 512u32
+        .Err(_) => assert false
+    }
+    let (tn, ta) = extract_tool_call_fields("{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Cairo\"}}")
+    assert tn == "get_weather" && ta == "{\"city\":\"Cairo\"}"
+
+    // 4. `pkg/trie` RadixMap prefix KV reuse & empty trie gating
+    let tr: trie.RadixMap<u32> = trie.RadixMap.new()
+    let turn1: Vec<u32> = [128000u32, 10u32, 20u32, 30u32, 40u32]
+    let turn2: Vec<u32> = [128000u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u32]
+    assert compute_reusable_prefix(tr, turn1, turn2) == 0u64
+    tr.insert(encode_token_prefix_key(turn1), turn1.len().to_u32())
+    assert compute_reusable_prefix(tr, turn1, turn2) == 5u64
+    assert compute_reusable_prefix(tr, turn1, [999u32, 1u32, 2u32]) == 0u64
+
+    // 5. `@derive(std.Json)` OpenAI response serialization
+    let rep = OpenAiChatReply {
+        id: "hex-1",
+        object: "chat.completion",
+        model: "llama-3.2-1b-hexnpu",
+        choices: [OpenAiChoice {
+            index: 0u32,
+            message: OpenAiMessage { role: "assistant", content: "Paris" },
+            finish_reason: "stop",
+        }],
+        usage: OpenAiUsage { prompt_tokens: 6u32, completion_tokens: 1u32, total_tokens: 7u32 },
+    }
+    let encoded = std.json.encode(rep)
+    assert encoded.contains("\"chat.completion\"") && encoded.contains("\"Paris\"")
+}

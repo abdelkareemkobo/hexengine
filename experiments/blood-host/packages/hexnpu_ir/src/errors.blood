@@ -1,0 +1,100 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// M4.0 Typed Per-Domain Error Enums (`caps: []` Pure Package!)
+//   - Replaces opaque negative errno integers (`code: -37i32 | -61i32 | -70i32`)
+//     with exhaustive, compiler-checked domain error variants and structured fields!
+//   - Maps cleanly to HTTP status codes (SchemaError -> 400, SessionError.Busy -> 429,
+//     SessionError.* / PrefillError.* -> 503/400) and C-ABI errno boundaries in `hexnpu_cabi`.
+// ============================================================================
+
+@derive(std.Eq, std.Show)
+pub enum GgufError {
+    OpenFailed { errno: i32 },
+    InvalidHeader,
+    UnsupportedArch { arch: str },
+    UnsupportedRopeScaling { scaling: str },
+    UnsupportedQuant { wtype: u32 },
+    UnalignedDims { dim: u32, ffn_dim: u32 },
+    MissingTensor { name: str },
+    TokenizerMissing { field: str },
+    InvalidTokenizer { reason: str },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SchemaError {
+    EmptyBody,
+    MalformedJson { offset: u64 },
+    EmptyMessages,
+    InvalidSchema,
+    UnsupportedResponseFormat,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionError {
+    Busy,
+    Timeout { elapsed_ms: u64 },
+    ServeDied,
+    InvalidBatch { m: u32, cap: u32 },
+    SeqOverflow { need: u32, max_seq: u32 },
+    BufferTooSmall { have: u64, need: u64 },
+    HybridGpuUnsupported { gpu_layers: u32 },
+    IrRejected,
+    StepFailed { status: i32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PrefillError {
+    EmptyPrompt,
+    EmbedOutOfRange { tok_id: u32, vocab_size: u32 },
+    ChunkCapZero,
+    PartialFailure { completed: u32, total: u32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SpecError {
+    EmptyDraft,
+    InvalidDraftProb,
+    InvalidRowCount { got: u64, want: u64 },
+}
+
+pub fn schema_error_http_status(_e: SchemaError) -> u16 {
+    400u16
+}
+
+pub fn schema_error_message(e: SchemaError) -> str {
+    match e {
+        SchemaError.EmptyBody => "Empty request body"
+        SchemaError.MalformedJson { .. } => "Malformed JSON request body"
+        SchemaError.EmptyMessages => "Missing or empty 'messages' array"
+        SchemaError.InvalidSchema => "Malformed response_format.json_schema.schema"
+        SchemaError.UnsupportedResponseFormat => "Unsupported response_format.type"
+    }
+}
+
+pub fn session_error_http_status(e: SessionError) -> u16 {
+    match e {
+        SessionError.Busy => 429u16
+        SessionError.InvalidBatch { .. } => 400u16
+        SessionError.SeqOverflow { .. } => 400u16
+        _ => 503u16
+    }
+}
+
+pub fn session_error_code(e: SessionError) -> str {
+    match e {
+        SessionError.Busy => "npu_busy"
+        SessionError.Timeout { .. } => "npu_timeout"
+        SessionError.SeqOverflow { .. } => "context_length_exceeded"
+        SessionError.InvalidBatch { .. } => "invalid_batch"
+        _ => "npu_error"
+    }
+}
+
+pub fn prefill_error_http_status(e: PrefillError) -> u16 {
+    match e {
+        PrefillError.EmptyPrompt => 400u16
+        PrefillError.EmbedOutOfRange { .. } => 400u16
+        _ => 503u16
+    }
+}

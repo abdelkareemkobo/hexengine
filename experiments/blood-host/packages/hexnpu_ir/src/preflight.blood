@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_ir
 
 // ============================================================================
 // Pure `needs {}` Pre-Flight Model Safety Estimator!

@@ -1,4 +1,4 @@
-namespace hexnpu
+namespace hexnpu_cdsp
 
 // ============================================================================
 // Narrow `extern service ArmOryonIsa` + Pure Blood `Reference` Kernels!
