@@ -212,60 +212,31 @@ pub struct OpenAiChatReply {
     pub usage: OpenAiUsage,
 }
 
-@derive(std.Json)
-pub struct OpenAiToolFn {
-    pub name: str,
-    pub arguments: str,
+// P0-1: Wire-exact OpenAI tool-call & Anthropic Messages JSON encoders!
+// Emits OpenAI's required `"type":"function"` and Anthropic's `"type":"message"` + `"content":[{"type":"text","text":...}]`!
+pub fn encode_openai_tool_reply(
+    model: str,
+    fn_name: str,
+    fn_args: str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+) -> str {
+    let total_tokens = prompt_tokens + completion_tokens
+    let m_q = std.json.encode(model)
+    let fn_q = std.json.encode(fn_name)
+    let args_q = std.json.encode(fn_args)
+    "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":${m_q},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":${fn_q},\"arguments\":${args_q}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"total_tokens\":${total_tokens}}}"
 }
 
-@derive(std.Json)
-pub struct OpenAiToolCall {
-    pub id: str,
-    pub kind: str,
-    pub function: OpenAiToolFn,
-}
-
-@derive(std.Json)
-pub struct OpenAiToolMessage {
-    pub role: str,
-    pub tool_calls: Vec<OpenAiToolCall>,
-}
-
-@derive(std.Json)
-pub struct OpenAiToolChoice {
-    pub index: u32,
-    pub message: OpenAiToolMessage,
-    pub finish_reason: str,
-}
-
-@derive(std.Json)
-pub struct OpenAiToolReply {
-    pub id: str,
-    pub object: str,
-    pub model: str,
-    pub choices: Vec<OpenAiToolChoice>,
-    pub usage: OpenAiUsage,
-}
-
-@derive(std.Json)
-pub struct AnthropicBlock {
-    pub text: str,
-}
-
-@derive(Copy, std.Json)
-pub struct AnthropicUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
-
-@derive(std.Json)
-pub struct AnthropicMsgReply {
-    pub id: str,
-    pub role: str,
-    pub model: str,
-    pub content: Vec<AnthropicBlock>,
-    pub stop_reason: str,
-    pub usage: AnthropicUsage,
+pub fn encode_anthropic_msg_reply(
+    model: str,
+    text: str,
+    input_tokens: u32,
+    output_tokens: u32,
+) -> str {
+    let m_q = std.json.encode(model)
+    let t_q = std.json.encode(text)
+    "{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${m_q},\"content\":[{\"type\":\"text\",\"text\":${t_q}}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":${input_tokens},\"output_tokens\":${output_tokens}}}"
 }
 
 pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, hexnpu_ir.SchemaError> {
@@ -843,34 +814,19 @@ pub layer HexEngineHttpExchange(
                         n_toks = fl.step_idx
                     }
                     sse_flight_close(move fl)
+                    // P1-2: Refresh activity timestamp after non-streaming generation completes!
+                    rt.last_activity_ms = std.sys.Clock.now() / 1000000u64
                     let text = hexnpu_tok.bytes_to_str_lossy(full)
                     let body_s = if proto == ApiProtocol.OpenAi {
-                        let usage = OpenAiUsage {
-                            prompt_tokens: prompt_toks,
-                            completion_tokens: n_toks,
-                            total_tokens: prompt_toks + n_toks,
-                        }
                         if has_tools {
                             let (fn_name, fn_args) = extract_tool_call_fields(text)
-                            let tc = OpenAiToolCall {
-                                id: "call_1",
-                                kind: "function",
-                                function: OpenAiToolFn { name: fn_name, arguments: fn_args },
-                            }
-                            let tcs: Vec<OpenAiToolCall> = [tc]
-                            let chs: Vec<OpenAiToolChoice> = [OpenAiToolChoice {
-                                index: 0u32,
-                                message: OpenAiToolMessage { role: "assistant", tool_calls: tcs },
-                                finish_reason: "tool_calls",
-                            }]
-                            std.json.encode(OpenAiToolReply {
-                                id: "hex-1",
-                                object: "chat.completion",
-                                model: mn,
-                                choices: chs,
-                                usage: usage,
-                            })
+                            encode_openai_tool_reply(mn, fn_name, fn_args, prompt_toks, n_toks)
                         } else {
+                            let usage = OpenAiUsage {
+                                prompt_tokens: prompt_toks,
+                                completion_tokens: n_toks,
+                                total_tokens: prompt_toks + n_toks,
+                            }
                             let chs: Vec<OpenAiChoice> = [OpenAiChoice {
                                 index: 0u32,
                                 message: OpenAiMessage { role: "assistant", content: text },
@@ -885,15 +841,7 @@ pub layer HexEngineHttpExchange(
                             })
                         }
                     } else {
-                        let blks: Vec<AnthropicBlock> = [AnthropicBlock { text: text }]
-                        std.json.encode(AnthropicMsgReply {
-                            id: "msg_hex_1",
-                            role: "assistant",
-                            model: mn,
-                            content: blks,
-                            stop_reason: "end_turn",
-                            usage: AnthropicUsage { input_tokens: prompt_toks, output_tokens: n_toks },
-                        })
+                        encode_anthropic_msg_reply(mn, text, prompt_toks, n_toks)
                     }
                     (200u16, "", "", body_s)
                 } catch {

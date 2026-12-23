@@ -182,12 +182,47 @@ test "verify: M4a spec_verify_greedy proves exact M=1 greedy equivalence, bonus 
     assert stats.verify_calls == 3u64 && stats.fallback_calls == 1u64
 }
 
-test "verify: M4a lossless Leviathan rejection sampling accepts when u*q < p and resamples residual otherwise" {
-    let p: Vec<f32> = [0.2f32, 0.7f32, 0.1f32]
-    let (acc1, tok1) = spec_verify_rejection_one(p, 0u64, 0.5f32, 0.3, 0.5)?
+test "verify: M4a P0-2 lossless Leviathan rejection sampling uses full residual max(0, p-q), rejects NaN, and bounds fallback" {
+    // Exact Leviathan marginal check:
+    // p = [0.2, 0.4, 0.4], q = [0.5, 0.4, 0.1]
+    // Residual max(0, p - q) = [0.0, 0.0, 0.3] -> rejecting draft 0 MUST ALWAYS resample idx 2!
+    let p: Vec<f32> = [0.2f32, 0.4f32, 0.4f32]
+    let q: Vec<f32> = [0.5f32, 0.4f32, 0.1f32]
+    let (acc1, tok1) = spec_verify_rejection_one(p, q, 0u64, 0.3, 0.5)?
     assert acc1 && tok1 == 0u64
-    let (acc2, tok2) = spec_verify_rejection_one(p, 0u64, 0.5f32, 0.9, 0.5)?
-    assert !acc2 && tok2 == 1u64
-    let (acc3, tok3) = spec_verify_rejection_one(p, 0u64, 0.5f32, 0.9, 0.95)?
+    let (acc2, tok2) = spec_verify_rejection_one(p, q, 0u64, 0.9, 0.0)?
+    assert !acc2 && tok2 == 2u64
+    let (acc3, tok3) = spec_verify_rejection_one(p, q, 0u64, 0.9, 0.5)?
     assert !acc3 && tok3 == 2u64
+    let (acc4, tok4) = spec_verify_rejection_one(p, q, 0u64, 0.9, 1.0)?
+    assert !acc4 && tok4 == 2u64
+
+    // Fallback with zero residual at last index (`p=[0.1, 0.9, 0.0], q=[0.6, 0.3, 0.1]`) MUST pick idx 1, NEVER idx 2!
+    let p2: Vec<f32> = [0.1f32, 0.9f32, 0.0f32]
+    let q2: Vec<f32> = [0.6f32, 0.3f32, 0.1f32]
+    let (acc5, tok5) = spec_verify_rejection_one(p2, q2, 0u64, 0.99, 1.0)?
+    assert !acc5 && tok5 == 1u64
+
+    // NaN draft prob MUST fail with InvalidDraftProb (never silently pass `<= 0` check!)
+    let nan_f = std.f32.from_bits(0x7FC00000u32)
+    let q_nan: Vec<f32> = [nan_f, 0.5f32, 0.5f32]
+    assert (try { spec_verify_rejection_one(p, q_nan, 0u64, 0.1, 0.5)? }) is .Err(SpecError.InvalidDraftProb)
+    // Mismatched q length MUST fail with InvalidRowCount
+    assert (try { spec_verify_rejection_one(p, [0.5f32, 0.5f32], 0u64, 0.1, 0.5)? }) is .Err(SpecError.InvalidRowCount { .. })
+}
+
+test "verify: M4a P0-3 suffix64_propose handles small/zero window without u64 underflow" {
+    let hist: Vec<u32> = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32,
+        11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 1u32, 2u32, 3u32, 4u32,
+    ]
+    // window == 0, window == 2 (<= min_n), window == 4 (< max_n=8): none may panic/underflow!
+    assert suffix64_propose(Suffix64Config { min_n: 2u64, max_n: 8u64, window: 0u64 }, hist, 4u64).len() == 0u64
+    assert suffix64_propose(Suffix64Config { min_n: 2u64, max_n: 8u64, window: 2u64 }, hist, 4u64).len() == 0u64
+    assert suffix64_propose(Suffix64Config { min_n: 2u64, max_n: 8u64, window: 4u64 }, hist, 4u64).len() == 0u64
+    assert suffix64_propose(Suffix64Config { min_n: 0u64, max_n: 8u64, window: 4u64 }, hist, 4u64).len() == 0u64
+    // Repeated pair inside window=6 succeeds cleanly (`[99, 10]` continuation for max_k=2)!
+    let h2: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 50u32, 10u32, 20u32, 99u32, 10u32, 20u32]
+    let d = suffix64_propose(Suffix64Config { min_n: 2u64, max_n: 8u64, window: 6u64 }, h2, 2u64)
+    assert d.len() == 2u64 && d[0] == 99u32 && d[1] == 10u32
 }

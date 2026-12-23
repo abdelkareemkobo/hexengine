@@ -1993,6 +1993,97 @@ test "verify: M4a EAGLE-3 tap_layers & d2t direct/delta decoding" {
 
     let raw_bad: Vec<i64> = [0i64, 2000i64]
     assert eagle3_decode_d2t_i64(raw_bad, 1000u64) is .Err(_)
+
+    // P0-5: EAGLE-3 compatibility validator rejects mismatched target_hidden, invalid GQA, unaligned q_dim, and OOB tap_layers!
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [2u32, 8u32, 13u32]) is .Ok(_)
+    // Mismatched target_hidden != target_dim
+    assert eagle3_validate_compat(4096u64, 36u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [2u32, 18u32, 33u32]) is .Err(_)
+    // Non-divisible GQA (`n_heads % n_kv_heads != 0`)
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 10u64, 3u64, 64u64, [2u32, 8u32, 13u32]) is .Err(_)
+    // OOB tap_layers (`t2 >= target_n_layers`)
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [2u32, 8u32, 16u32]) is .Err(_)
+    // Non-monotonic tap_layers
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [8u32, 8u32, 13u32]) is .Err(_)
+    // GQA model where q_dim != hidden_size (e.g. hidden=1024, q_dim=16*128=2048) is valid (P0-4)!
+    assert eagle3_validate_compat(1024u64, 28u32, 1024u64, 1024u64, 3072u64, 16u64, 8u64, 128u64, [2u32, 14u32, 25u32]) is .Ok(_)
+}
+
+test "verify: M4a P0-6 transient stage=99 wave abort keeps all SoCWorkerPool helpers alive for next wave" {
+    provide { std.tasks.PoolTasks } {
+        let n_helpers: u64 = 4u64
+        let layer = Q4LayerWeights {
+            gate: CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() },
+            up: CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() },
+            down: CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() },
+        }
+        let sh = CostreamShared {
+            n_layers: 1u64, dim: 32u64, ffn_dim: 64u64, cpu_r: 32u64, n_workers: n_helpers + 1u64,
+            layers: [layer],
+            xq_a: Vec.new(), xs_a: Vec.new(), xsum_a: Vec.new(), xbsum_a: Vec.new(),
+            uxq_a: Vec.new(), uxs_a: Vec.new(), uxsum_a: Vec.new(), uxbsum_a: Vec.new(),
+            h_a: Vec.new(), hq_a: Vec.new(), hs_a: Vec.new(), hsum_a: Vec.new(), hbsum_a: Vec.new(),
+            part_a: Vec.new(),
+            syncs: [LayerSync {
+                stage: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+                claim_gu: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+                done_gu: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+                claim_dn: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+                done_dn: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+            }],
+        }
+        let i: u64 = 0u64
+        while i < 32u64 {
+            sh.xq_a.push(std.sync.Atomic.new(0i8)); sh.uxq_a.push(std.sync.Atomic.new(0i8))
+            sh.h_a.push(std.sync.Atomic.new(0u32)); sh.hq_a.push(std.sync.Atomic.new(0i8))
+            sh.part_a.push(std.sync.Atomic.new(0u32))
+            i += 1u64
+        }
+        sh.xs_a.push(std.sync.Atomic.new(0u32)); sh.xsum_a.push(std.sync.Atomic.new(0u32))
+        sh.uxs_a.push(std.sync.Atomic.new(0u32)); sh.uxsum_a.push(std.sync.Atomic.new(0u32))
+        sh.hs_a.push(std.sync.Atomic.new(0u32)); sh.hsum_a.push(std.sync.Atomic.new(0u32))
+        sh.xbsum_a.push(std.sync.Atomic.new(0i32)); sh.xbsum_a.push(std.sync.Atomic.new(0i32))
+        sh.uxbsum_a.push(std.sync.Atomic.new(0i32)); sh.uxbsum_a.push(std.sync.Atomic.new(0i32))
+        sh.hbsum_a.push(std.sync.Atomic.new(0i32)); sh.hbsum_a.push(std.sync.Atomic.new(0i32))
+
+        let (pool, ctrl) = soc_pool_create(n_helpers)
+        let cancel_src = std.tasks.CancelSource.new()
+
+        scope {
+            let workers = Vec.new_linear()
+            let wi: u64 = 0u64
+            while wi < n_helpers {
+                let w_id = wi
+                let t = fork { soc_worker_loop(w_id, sh, ctrl, cancel_src) }
+                workers.push_linear(move t)
+                wi += 1u64
+            }
+
+            let syncs_v = sh.syncs.view_of()
+            // Wave 1: simulate a transient CDSP timeout / step error (`stage = 99u32`)!
+            costream_reset_barriers(sh)
+            let _ = soc_wave_wake_step(ctrl)
+            syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
+            soc_wave_wait_done(ctrl)
+            // ALL 4 helpers MUST finish the aborted wave AND remain ALIVE (`exited_workers == 0`)!
+            assert ctrl.workers_done.value.load(std.sync.Ordering.Acquire) == 4u32
+            assert ctrl.exited_workers.value.load(std.sync.Ordering.Acquire) == 0u32
+
+            // Wave 2: subsequent normal wave MUST still execute across all 4 live helpers!
+            costream_reset_barriers(sh)
+            syncs_v[0].claim_gu.value.store(32u32, std.sync.Ordering.Relaxed)
+            syncs_v[0].claim_dn.value.store(32u32, std.sync.Ordering.Relaxed)
+            let _ = soc_wave_wake_step(ctrl)
+            syncs_v[0].stage.value.store(2u32, std.sync.Ordering.Release)
+            soc_wave_wait_done(ctrl)
+            assert ctrl.workers_done.value.load(std.sync.Ordering.Acquire) == 4u32
+            assert ctrl.exited_workers.value.load(std.sync.Ordering.Acquire) == 0u32
+
+            soc_wave_shutdown(ctrl)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        std.tasks.CancelSource.close(move cancel_src)
+        soc_pool_shutdown_and_close(move pool, move ctrl)
+    }
 }
 
 

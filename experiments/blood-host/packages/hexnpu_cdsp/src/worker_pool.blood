@@ -241,15 +241,17 @@ pub fn soc_worker_loop(
             }
         }
 
+        let pool_exit = false
         let wave_abort = false
         let l: u64 = 0u64
         while l < n_layers {
             let st = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
             while st == 0u32 {
-                if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { wave_abort = true; break }
+                if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { pool_exit = true; break }
                 st = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
             }
-            if wave_abort || st == 99u32 { wave_abort = true; break }
+            if pool_exit { break }
+            if st == 99u32 { wave_abort = true; break }
 
             if syncs_v[l].claim_gu.value.load(std.sync.Ordering.Relaxed) < cpu_r.to_u32() {
                 let gk = wtype_act_kind(layers_v[l].gate.wtype)
@@ -307,10 +309,11 @@ pub fn soc_worker_loop(
 
             let st2 = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
             while st2 < 2u32 {
-                if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { wave_abort = true; break }
+                if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { pool_exit = true; break }
                 st2 = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
             }
-            if wave_abort || st2 == 99u32 { wave_abort = true; break }
+            if pool_exit { break }
+            if st2 == 99u32 { wave_abort = true; break }
 
             if syncs_v[l].claim_dn.value.load(std.sync.Ordering.Relaxed) < dim.to_u32() {
                 let dk = wtype_act_kind(layers_v[l].down.wtype)
@@ -351,11 +354,13 @@ pub fn soc_worker_loop(
             l += 1u64
         }
 
-        // Exact partition: alive helpers increment `workers_done`; exiting helpers increment `exited_workers`!
-        if wave_abort {
+        // P0-6: Only permanently exit (`exited_workers`) on `shutdown` / `cancel`!
+        // A transient `stage == 99u32` wave abort increments `workers_done` and parks cleanly for the next wave!
+        if pool_exit {
             let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
             return
         }
+        let _ = wave_abort
         let _ = ctrl.workers_done.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
     }
 }

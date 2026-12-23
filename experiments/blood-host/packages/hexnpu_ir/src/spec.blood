@@ -83,7 +83,9 @@ pub struct SpecVerifyResult {
 pub fn suffix64_propose(cfg: Suffix64Config, history: [u32], max_k: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(max_k)
     let hlen = history.len()
-    if max_k == 0u64 || hlen < cfg.min_n + 1u64 { return out }
+    if max_k == 0u64 || cfg.min_n == 0u64 || cfg.window <= cfg.min_n || hlen < cfg.min_n + 1u64 {
+        return out
+    }
 
     let cap_k = if max_k > SPEC_MAX_DRAFT { SPEC_MAX_DRAFT } else { max_k }
     let max_n = if cfg.max_n < hlen - 1u64 { cfg.max_n } else { hlen - 1u64 }
@@ -92,30 +94,32 @@ pub fn suffix64_propose(cfg: Suffix64Config, history: [u32], max_k: u64) -> Vec<
     let n = max_n
     while n >= cfg.min_n {
         let suf_start = hlen - n
-        let pos = suf_start - 1u64
-        while true {
-            let eq = true
-            let j: u64 = 0u64
-            while j < n {
-                if history[pos + j] != history[suf_start + j] {
-                    eq = false
-                    break
+        if suf_start > win_start {
+            let pos = suf_start - 1u64
+            while true {
+                let eq = true
+                let j: u64 = 0u64
+                while j < n {
+                    if history[pos + j] != history[suf_start + j] {
+                        eq = false
+                        break
+                    }
+                    j += 1u64
                 }
-                j += 1u64
-            }
-            if eq {
-                let cont_start = pos + n
-                let avail = hlen - cont_start
-                let take = if avail < cap_k { avail } else { cap_k }
-                let k: u64 = 0u64
-                while k < take {
-                    out.push(history[cont_start + k])
-                    k += 1u64
+                if eq {
+                    let cont_start = pos + n
+                    let avail = hlen - cont_start
+                    let take = if avail < cap_k { avail } else { cap_k }
+                    let k: u64 = 0u64
+                    while k < take {
+                        out.push(history[cont_start + k])
+                        k += 1u64
+                    }
+                    return out
                 }
-                return out
+                if pos <= win_start { break }
+                pos -= 1u64
             }
-            if pos == win_start { break }
-            pos -= 1u64
         }
         if n == cfg.min_n { break }
         n -= 1u64
@@ -242,50 +246,62 @@ pub fn spec_verify_greedy(
 }
 
 // Pure lossless Leviathan rejection-sampling verifier for one draft token (`temp > 0`):
-// Given target probabilities `p_target[0..n]` (normalized), `draft_tok_idx`, `draft_prob` in `(0, 1]`,
-// and uniform random `u01` in `[0, 1)`:
-//   - Accepts if `u01 * draft_prob < p_target[draft_tok_idx]`
-//   - Otherwise resamples from normalized residual `max(0, p_target[j] - q[j])` using `u_res`!
+// Given full normalized target distribution `p_target[0..n]` AND full draft distribution `q_draft[0..n]`,
+// `draft_idx`, and uniform random `u01`, `u_res` in `[0, 1)`:
+//   - Accepts if `u01 * q_draft[draft_idx] < p_target[draft_idx]`
+//   - Otherwise resamples from exact normalized residual `max(0, p_target[j] - q_draft[j])`!
+//   - Rejects NaN/non-positive `q_draft[draft_idx]` and guarantees fallback stays strictly in positive residual support.
 pub fn spec_verify_rejection_one(
     p_target: [f32],
+    q_draft: [f32],
     draft_idx: u64,
-    draft_prob: f32,
     u01: f64,
     u_res: f64,
 ) -> (bool, u64) fails { SpecError } {
     if p_target.len() == 0u64 || draft_idx >= p_target.len() {
         fail SpecError.EmptyDraft
     }
-    if draft_prob <= 0.0f32 {
+    if q_draft.len() != p_target.len() {
+        fail SpecError.InvalidRowCount { got: q_draft.len(), want: p_target.len() }
+    }
+    let q_f = q_draft[draft_idx]
+    let p_f = p_target[draft_idx]
+    // Negated comparisons catch BOTH `<= 0` AND `NaN`!
+    if !(q_f > 0.0f32) || !(p_f >= 0.0f32) || !(u01 >= 0.0) || !(u_res >= 0.0) {
         fail SpecError.InvalidDraftProb
     }
-    let p_d = p_target[draft_idx].to_f64()
-    let q_d = draft_prob.to_f64()
+    let p_d = p_f.to_f64()
+    let q_d = q_f.to_f64()
     if u01 * q_d < p_d {
         return (true, draft_idx)
     }
     let sum: f64 = 0.0
+    let last_pos_idx: u64 = draft_idx
+    let has_pos = false
     let j: u64 = 0u64
     while j < p_target.len() {
-        let qj = if j == draft_idx { q_d } else { 0.0 }
-        let diff = p_target[j].to_f64() - qj
-        if diff > 0.0 { sum += diff }
+        let diff = p_target[j].to_f64() - q_draft[j].to_f64()
+        if diff > 0.0 {
+            sum += diff
+            last_pos_idx = j
+            has_pos = true
+        }
         j += 1u64
     }
-    if sum <= 0.0 {
+    if !has_pos || !(sum > 0.0) {
         return (false, draft_idx)
     }
-    let target = u_res * sum
+    let u_clamped = if u_res > 1.0 { 1.0 } else { u_res }
+    let target = u_clamped * sum
     let acc: f64 = 0.0
     j = 0u64
     while j < p_target.len() {
-        let qj = if j == draft_idx { q_d } else { 0.0 }
-        let diff = p_target[j].to_f64() - qj
+        let diff = p_target[j].to_f64() - q_draft[j].to_f64()
         if diff > 0.0 {
             acc += diff
             if acc >= target { return (false, j) }
         }
         j += 1u64
     }
-    (false, p_target.len() - 1u64)
+    (false, last_pos_idx)
 }

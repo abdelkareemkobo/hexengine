@@ -115,4 +115,19 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     }
     let encoded = std.json.encode(rep)
     assert encoded.contains("\"chat.completion\"") && encoded.contains("\"Paris\"")
+
+    // 6. P0-1: Wire-exact OpenAI tool-call (`"type":"function"`) & Anthropic Messages (`"type":"message"`, `"type":"text"`)!
+    let tool_json = encode_openai_tool_reply("llama-3.2-1b-hexnpu", "get_weather", "{\"city\":\"Cairo\"}", 10u32, 8u32)
+    assert tool_json.contains("\"type\":\"function\"")
+    assert !tool_json.contains("\"kind\":")
+    assert tool_json.contains("\"get_weather\"")
+    let (tv, tp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(tool_json))
+    assert tv && tp == tool_json.len()
+
+    let anth_json = encode_anthropic_msg_reply("qwen3-8b-hexnpu", "Hello \"world\"", 12u32, 4u32)
+    assert anth_json.contains("\"type\":\"message\"")
+    assert anth_json.contains("\"type\":\"text\"")
+    assert anth_json.contains("\"content\":[{\"type\":\"text\",\"text\":")
+    let (av, ap) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(anth_json))
+    assert av && ap == anth_json.len()
 }

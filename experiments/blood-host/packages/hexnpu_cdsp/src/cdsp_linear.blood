@@ -316,21 +316,31 @@ pub fn cdsp_wait_export(sess: CdspSession, want_evt: u32, mut out_exp: [f32]) ne
     cdsp_wait_export_batch(sess, want_evt, 1u32, mut out_exp)?
 }
 
-// Publish Pure Blood's computed FFN partial sum `[m x dim]` to Hexagon CDSP with outer-shareable barrier!
-pub fn cdsp_publish_partial_batch(sess: CdspSession, part: [f32], m: u32, want_evt: u32) needs { FastrpcShim } {
+// P0-7: Bounds-checked output reader preventing any unchecked `@ptr` slice length into `rpcmem_read_f32`!
+pub fn cdsp_read_out_checked(work_addr: u64, mut out_h: [f32], n_f32: u64) needs { FastrpcShim } fails { NpuError } {
+    let max_out_bytes = hexnpu_ir.HEX2_WORK_EXP_OFF - hexnpu_ir.HEX2_WORK_OUT_OFF
+    if out_h.len() < n_f32 || n_f32 * 4u64 > max_out_bytes {
+        fail NpuError.StepFailed { code: -6i32 }
+    }
+    FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+}
+
+// Publish Pure Blood's computed FFN partial sum `[m x dim]` to Hexagon CDSP with bounds check, cache clean, and barrier!
+pub fn cdsp_publish_partial_batch(sess: CdspSession, part: [f32], m: u32, want_evt: u32) needs { FastrpcShim } fails { NpuError } {
+    let n_f32 = m.to_u64() * sess.dim
+    let max_part_bytes = hexnpu_ir.HEX2_WORK_KV_OFF - hexnpu_ir.HEX2_WORK_PART_OFF
+    if part.len() < n_f32 || n_f32 * 4u64 > max_part_bytes {
+        fail NpuError.StepFailed { code: -13i32 }
+    }
     let work_addr = sess.work.addr
     let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF
-    let n_f32 = m.to_u64() * sess.dim
     FastrpcShim.rpcmem_write_f32(work_addr, hexnpu_ir.HEX2_WORK_PART_OFF, part, n_f32)
     FastrpcShim.dc_clean(work_addr, hexnpu_ir.HEX2_WORK_PART_OFF, n_f32 * 4u64)
     FastrpcShim.dmb_publish_u32(mbox_addr, hexnpu_ir.MBOX_OFF_CPU_EVT, want_evt)
 }
 
-pub fn cdsp_publish_partial(sess: CdspSession, part: [f32], want_evt: u32) needs { FastrpcShim } {
-    let work_addr = sess.work.addr
-    let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF
-    FastrpcShim.rpcmem_write_f32(work_addr, hexnpu_ir.HEX2_WORK_PART_OFF, part, sess.dim)
-    FastrpcShim.dmb_publish_u32(mbox_addr, hexnpu_ir.MBOX_OFF_CPU_EVT, want_evt)
+pub fn cdsp_publish_partial(sess: CdspSession, part: [f32], want_evt: u32) needs { FastrpcShim } fails { NpuError } {
+    cdsp_publish_partial_batch(sess, part, 1u32, want_evt)?
 }
 
 // Wait for the posted CDSP step to finish using hardware `wfxt` (WFET) + 30s QTimer timeout, invalidate output cache, and return `(StepMetrics, work_addr, n_f32)`

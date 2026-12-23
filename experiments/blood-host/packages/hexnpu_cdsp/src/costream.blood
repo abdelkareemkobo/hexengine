@@ -1392,7 +1392,6 @@ pub fn costream_decode_step_wave_addr(
         fail e
     }
     let evt_base = cm.evt_next
-    cm.evt_next = evt_base + n_layers.to_u32()
 
     let err_code: i32 = 0i32
     let l: u64 = 0u64
@@ -1418,6 +1417,8 @@ pub fn costream_decode_step_wave_addr(
             syncs_v[l].stage.value.store(99u32, std.sync.Ordering.Release)
             break
         }
+        // P0-6: Advance `cm.evt_next` strictly per completed layer (never pre-add `n_layers`!)
+        cm.evt_next = want
 
         let gk = wtype_act_kind(layers_v[l].gate.wtype)
         let uk = wtype_act_kind(layers_v[l].up.wtype)
@@ -1481,7 +1482,23 @@ pub fn costream_decode_step_wave_addr(
         let d: u64 = 0u64
         while d < dim { cm.part_buf[d] = std.f32.from_bits(part_v[d].load(std.sync.Ordering.Relaxed)); d += 1u64 }
 
-        cdsp_publish_partial(sess, cm.part_buf, want)
+        let pub_ok = try {
+            cdsp_publish_partial(sess, cm.part_buf, want)?
+            true
+        } catch {
+            NpuError.StepFailed { code } => { err_code = code; false }
+            NpuError.OpenFailed { code } => { err_code = code; false }
+            NpuError.AllocFailed { .. } => { err_code = -12i32; false }
+            NpuError.MapFailed { code } => { err_code = code; false }
+            NpuError.InitFailed { code } => { err_code = code; false }
+            NpuError.ServeFailed => { err_code = -5i32; false }
+            NpuError.InvalidHex2 { code } => { err_code = code; false }
+            NpuError.GgufFailed { code } => { err_code = code; false }
+        }
+        if !pub_ok {
+            if l + 1u64 < n_layers { syncs_v[l + 1u64].stage.value.store(99u32, std.sync.Ordering.Release) }
+            break
+        }
         cm.sum_work_ns += (std.perf.now_ns() - tw1)
         l += 1u64
     }
@@ -1621,7 +1638,6 @@ pub fn costream_batch_step_wave_addr(
         fail e
     }
     let evt_base = cm.evt_next
-    cm.evt_next = evt_base + n_layers.to_u32()
 
     let g_m: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let u_m: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
@@ -1651,6 +1667,8 @@ pub fn costream_batch_step_wave_addr(
             syncs_v[l].stage.value.store(99u32, std.sync.Ordering.Release)
             break
         }
+        // P0-6: Advance `cm.evt_next` strictly per completed layer!
+        cm.evt_next = want
 
         let gk = wtype_act_kind(layers_v[l].gate.wtype)
         let uk = wtype_act_kind(layers_v[l].up.wtype)
@@ -1725,7 +1743,23 @@ pub fn costream_batch_step_wave_addr(
         let pi: u64 = 0u64
         while pi < tot_p { cm.part_buf[pi] = std.f32.from_bits(part_v[pi].load(std.sync.Ordering.Relaxed)); pi += 1u64 }
 
-        cdsp_publish_partial_batch(sess, cm.part_buf, m, want)
+        let pub_ok = try {
+            cdsp_publish_partial_batch(sess, cm.part_buf, m, want)?
+            true
+        } catch {
+            NpuError.StepFailed { code } => { err_code = code; false }
+            NpuError.OpenFailed { code } => { err_code = code; false }
+            NpuError.AllocFailed { .. } => { err_code = -12i32; false }
+            NpuError.MapFailed { code } => { err_code = code; false }
+            NpuError.InitFailed { code } => { err_code = code; false }
+            NpuError.ServeFailed => { err_code = -5i32; false }
+            NpuError.InvalidHex2 { code } => { err_code = code; false }
+            NpuError.GgufFailed { code } => { err_code = code; false }
+        }
+        if !pub_ok {
+            if l + 1u64 < n_layers { syncs_v[l + 1u64].stage.value.store(99u32, std.sync.Ordering.Release) }
+            break
+        }
         cm.sum_work_ns += (std.perf.now_ns() - tw1)
         l += 1u64
     }

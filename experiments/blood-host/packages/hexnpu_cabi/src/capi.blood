@@ -104,6 +104,16 @@ pub fn hexengine_grammar_check_json(
     hexnpu_tok.grammar_validate_json_complete(schema_utf8, candidate_utf8)
 }
 
+pub fn capi_neg_err(code: i32) -> i32 {
+    if code > 0i32 {
+        0i32 - code
+    } else if code < 0i32 {
+        code
+    } else {
+        -5i32
+    }
+}
+
 @export("hexengine_generate_gguf")
 pub fn hexengine_generate_gguf(
     path_utf8: [u8],
@@ -121,9 +131,12 @@ pub fn hexengine_generate_gguf(
         provide { hexnpu_cdsp.CdspHw } {
             match hexnpu_cdsp.run_one_shot_gguf_gen_safe(path, prompt_str, n_gen, req_cpu_r) {
                 .Ok(text) => capi_write_utf8_buf(text, mut out_utf8)
-                .Err(hexnpu_cdsp.NpuError.OpenFailed { code }) => code
-                .Err(hexnpu_cdsp.NpuError.InvalidHex2 { code }) => code
-                .Err(hexnpu_cdsp.NpuError.GgufFailed { .. }) => -5i32
+                .Err(hexnpu_cdsp.NpuError.OpenFailed { code }) => capi_neg_err(code)
+                .Err(hexnpu_cdsp.NpuError.MapFailed { code }) => capi_neg_err(code)
+                .Err(hexnpu_cdsp.NpuError.InitFailed { code }) => capi_neg_err(code)
+                .Err(hexnpu_cdsp.NpuError.StepFailed { code }) => capi_neg_err(code)
+                .Err(hexnpu_cdsp.NpuError.InvalidHex2 { code }) => capi_neg_err(code)
+                .Err(hexnpu_cdsp.NpuError.GgufFailed { code }) => capi_neg_err(code)
                 .Err(_) => -7i32
             }
         }

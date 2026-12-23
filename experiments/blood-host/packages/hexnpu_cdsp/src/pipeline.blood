@@ -299,7 +299,7 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
         let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
             cdsp_step_sync_addr(mut s, in_h, 1u32, pos, 0u32)?
         }
-        FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
         sm
     }
 
@@ -320,7 +320,7 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
             cdsp_step_post_with_taps(mut s, in_h, m, pos0, f_eff, tap_layers, n_taps)?
             cdsp_step_wait_addr(s, m)?
         }
-        FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
         if n_taps > 0u32 {
             cdsp_read_taps_from_work(work_addr, m, dim, n_taps, mut out_taps)?
         }
@@ -466,7 +466,7 @@ pub layer LiveCoStreamBackend(
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
         let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, in_h, pos)?
-        FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
         sm
     }
 
@@ -492,7 +492,7 @@ pub layer LiveCoStreamBackend(
         } else {
             costream_session_batch(cs_sess_m, sh, ctrl, in_h, m, pos0, f_eff, tap_layers, n_taps)?
         }
-        FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
         if n_taps > 0u32 {
             cdsp_read_taps_from_work(work_addr, m, dim, n_taps, mut out_taps)?
         }
@@ -910,18 +910,26 @@ pub fn generate_stream_spec(
 
     let t_pf0 = std.perf.now_ns()
     let pf_dsp_us: u64 = 0u64
+    // P1-3: Bound EAGLE-3 batch size by `HEX2_WORK_TAP_BYTES / (3 * dim * 4)`!
+    let max_tap_m: u64 = if dim > 0u64 {
+        let m_t = hexnpu_ir.HEX2_WORK_TAP_BYTES / (3u64 * dim * 4u64)
+        if m_t > 0u64 { m_t } else { 1u64 }
+    } else {
+        1u64
+    }
     if use_e3 {
-        let cap_m = ComputeBackend.max_verify_m()
-        let pf_taps: Vec<f32> = Vec.with_capacity(cap_m.to_u64() * 3u64 * dim)
+        let cap_m_raw = ComputeBackend.max_verify_m().to_u64()
+        let cap_m_u = if cap_m_raw < max_tap_m { cap_m_raw } else { max_tap_m }
+        let pf_taps: Vec<f32> = Vec.with_capacity(cap_m_u * 3u64 * dim)
         let ti: u64 = 0u64
-        while ti < cap_m.to_u64() * 3u64 * dim { pf_taps.push(0.0f32); ti += 1u64 }
-        let chunk_out: Vec<f32> = Vec.with_capacity(cap_m.to_u64() * dim)
+        while ti < cap_m_u * 3u64 * dim { pf_taps.push(0.0f32); ti += 1u64 }
+        let chunk_out: Vec<f32> = Vec.with_capacity(cap_m_u * dim)
         ti = 0u64
-        while ti < cap_m.to_u64() * dim { chunk_out.push(0.0f32); ti += 1u64 }
+        while ti < cap_m_u * dim { chunk_out.push(0.0f32); ti += 1u64 }
         let done_p: u64 = 0u64
         while done_p < n_prompt {
             let rem_p = n_prompt - done_p
-            let m_u = if rem_p < cap_m.to_u64() { rem_p } else { cap_m.to_u64() }
+            let m_u = if rem_p < cap_m_u { rem_p } else { cap_m_u }
             let sm = ComputeBackend.forward_batch(
                 in_h[done_p * dim..(done_p + m_u) * dim],
                 m_u.to_u32(),
@@ -974,7 +982,8 @@ pub fn generate_stream_spec(
     while p < n_prompt { history.push(prompt[p]); p += 1u64 }
     history.push(cur_tok)
 
-    let max_m = ComputeBackend.max_verify_m().to_u64()
+    let max_m_raw = ComputeBackend.max_verify_m().to_u64()
+    let max_m = if use_e3 && max_tap_m < max_m_raw { max_tap_m } else { max_m_raw }
     let max_buf_m = if max_m > 1u64 { max_m } else { 1u64 }
     let batch_in: Vec<f32> = Vec.with_capacity(max_buf_m * dim)
     let batch_out: Vec<f32> = Vec.with_capacity(max_buf_m * dim)
@@ -1224,7 +1233,7 @@ pub fn run_one_shot_gguf_gen(
             return .Err(e)
         }
     }
-    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full } = compiled
+    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _ } = compiled
     let n_layers = vocab.hdr.n_layers.to_u64()
     let dim = vocab.hdr.dim.to_u64()
     let ffn_dim = vocab.hdr.ffn_dim.to_u64()

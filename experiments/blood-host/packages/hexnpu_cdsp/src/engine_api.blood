@@ -104,6 +104,7 @@ pub fn run_one_shot_gguf_gen_safe(
 // --- 2. Encapsulated Linear `ActiveServerEngine` (Hides ALL CDSP/FFI from `hexnpu_serve`!) ---
 
 pub linear struct ActiveServerEngine {
+    pub proc_guard: ProcessCdspGuard,
     pub permit: ActiveCdspSlot,
     pub sess: CdspSession,
     pub vocab: CompiledVocab,
@@ -123,13 +124,18 @@ pub fn active_engine_open(
     ctx_len: u32,
     req_cpu_r: u32,
 ) -> ActiveServerEngine needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
-    let permit = cdsp_slot_acquire(slot)?
+    let proc_guard = process_cdsp_acquire()?
+    let permit = try { cdsp_slot_acquire(slot)? } catch { e => {
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
     let compiled = try { compile_gguf_to_npu(gguf_path, profile, ctx_len, req_cpu_r)? } catch { e => {
         cdsp_slot_release(slot, move permit)
+        process_cdsp_release(move proc_guard)
         fail e
     }}
-    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full } = compiled
+    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _ } = compiled
     let dim = vocab.hdr.dim.to_u64()
     let vocab_size = vocab.hdr.vocab_size.to_u64()
     let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
@@ -137,20 +143,22 @@ pub fn active_engine_open(
         try { costream_load_gguf_mmap(gguf_path, vocab.hdr.n_layers.to_u64(), dim, vocab.hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
             let _ = cdsp_session_close(move sess)
             cdsp_slot_release(slot, move permit)
+            process_cdsp_release(move proc_guard)
             fail e
         }}
     } else {
         costream_empty()
     }
     ActiveServerEngine {
-        permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
+        proc_guard: proc_guard, permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
     }
 }
 
 pub fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs { CdspHw } {
-    let ActiveServerEngine { permit, sess, vocab: _, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
+    let ActiveServerEngine { proc_guard, permit, sess, vocab: _, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
     let _ = cdsp_session_close(move sess)
     cdsp_slot_release(slot, move permit)
+    process_cdsp_release(move proc_guard)
 }
 
 pub fn active_engine_read_emb(eng: ActiveServerEngine, tok: u32, mut dst: [f32]) fails { NpuError } {
@@ -165,7 +173,7 @@ pub fn active_engine_step_m1(
 ) needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
     if eng.cpu_r == 0u32 {
         let (_, wa, nf) = cdsp_step_sync_addr(mut eng.sess, in_h, 1u32, pos, 0u32)?
-        FastrpcShim.rpcmem_read_f32(wa, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, nf)
+        cdsp_read_out_checked(wa, mut out_h, nf)?
         return
     }
     let sh = eng.cs.shared
@@ -194,7 +202,7 @@ pub fn active_engine_step_m1(
     soc_pool_shutdown_and_close(move pool, move ctrl)
 
     match res {
-        .Ok((wa, nf)) => FastrpcShim.rpcmem_read_f32(wa, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, nf)
+        .Ok((wa, nf)) => cdsp_read_out_checked(wa, mut out_h, nf)?
         .Err(e) => fail e
     }
 }
@@ -243,7 +251,7 @@ pub fn active_engine_step_batch(
     let flags = hexnpu_ir.HEX2_STEP_PREFILL
     if eng.cpu_r == 0u32 || eng.pf_full {
         let (_, wa, nf) = cdsp_step_sync_addr(mut eng.sess, in_h, m, pos0, flags)?
-        FastrpcShim.rpcmem_read_f32(wa, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, nf)
+        cdsp_read_out_checked(wa, mut out_h, nf)?
         return
     }
     let sh = eng.cs.shared
@@ -274,7 +282,7 @@ pub fn active_engine_step_batch(
     soc_pool_shutdown_and_close(move pool, move ctrl)
 
     match res {
-        .Ok((wa, nf)) => FastrpcShim.rpcmem_read_f32(wa, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, nf)
+        .Ok((wa, nf)) => cdsp_read_out_checked(wa, mut out_h, nf)?
         .Err(e) => fail e
     }
 }
@@ -339,6 +347,20 @@ pub fn active_engine_pick_token(
     mut samp: Sampler,
     mut gs_list: Vec<hexnpu_tok.GrammarSession>,
 ) -> Option<u32> needs { std.tasks.Tasks } {
+    // P1-1: If a JSON Schema token is uniquely forced right now, skip `sketch_lm_topk_zerocopy` completely!
+    if gs_list.len() > 0u64 {
+        if try { gs_list.pop_linear()? } is .Ok(gs) {
+            let forced = hexnpu_tok.grammar_propose_forced_tokens(gs, 1u64)
+            if forced.len() == 1u64 {
+                let fid = forced[0]
+                let _ = hexnpu_tok.grammar_session_accept(mut gs, fid)
+                gs_list.push_linear(move gs)
+                sampler_accept(mut samp, fid)
+                return .Some(fid)
+            }
+            gs_list.push_linear(move gs)
+        }
+    }
     let nc = sketch_lm_topk_zerocopy(mut eng.sk, eng.vocab.b8.view_of(), hidden)
     let raw_cands = eng.sk.top_pairs.view_of()[0u64..nc]
     let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
@@ -459,10 +481,12 @@ priv fn release_grammar_vec(move gs_vec: Vec<std.sync.Shared<std.sync.Mutex<hexn
 
 priv fn execute_live_session_hw(
     slot: CdspSlot,
+    move proc_guard: ProcessCdspGuard,
     move slot_permit: ActiveCdspSlot,
     move sess: CdspSession,
     move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
     hdr: hexnpu_ir.Hex2Header,
+    rope_neox: bool,
     gguf_path: str,
     prompt: [u32],
     use_sketch: bool,
@@ -477,10 +501,11 @@ priv fn execute_live_session_hw(
     let opt_eagle3: Vec<Eagle3Drafter> = Vec.new()
     if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
         let t_e30 = std.perf.now_ns()
-        let e3 = try { eagle3_load_gguf(spec_cfg.eagle3_path, hdr.vocab_size.to_u64(), hdr.n_layers, max_seq.to_u64())? } catch { e => {
+        let e3 = try { eagle3_load_gguf(spec_cfg.eagle3_path, dim, hdr.vocab_size.to_u64(), hdr.n_layers, rope_neox, max_seq.to_u64())? } catch { e => {
             let _ = cdsp_session_close(move sess)
             drop_lm_assets_shared(move assets_s)
             cdsp_slot_release(slot, move slot_permit)
+            process_cdsp_release(move proc_guard)
             fail e
         }}
         let e3_ms = (std.perf.now_ns() - t_e30).to_f64() / 1.0e6
@@ -499,6 +524,7 @@ priv fn execute_live_session_hw(
                 let _ = cdsp_session_close(move sess)
                 drop_lm_assets_shared(move assets_s)
                 cdsp_slot_release(slot, move slot_permit)
+                process_cdsp_release(move proc_guard)
                 fail NpuError.GgufFailed { code: -50i32 }
             }
         }
@@ -513,6 +539,7 @@ priv fn execute_live_session_hw(
                 let _ = cdsp_session_close(move sess)
                 drop_lm_assets_shared(move assets_s)
                 cdsp_slot_release(slot, move slot_permit)
+                process_cdsp_release(move proc_guard)
                 fail NpuError.InvalidHex2 { code: -61i32 }
             }
         }
@@ -528,6 +555,7 @@ priv fn execute_live_session_hw(
             let _ = cdsp_session_close(move sess)
             drop_lm_assets_shared(move assets_s)
             cdsp_slot_release(slot, move slot_permit)
+            process_cdsp_release(move proc_guard)
             fail e
         }}
         let cs_ms = (std.perf.now_ns() - t_cs0).to_f64() / 1.0e6
@@ -682,6 +710,7 @@ priv fn execute_live_session_hw(
     let _ = cdsp_session_close(move sess_done)
     drop_lm_assets_shared(move assets_s)
     cdsp_slot_release(slot, move slot_permit)
+    process_cdsp_release(move proc_guard)
 
     let summary = match gen_res {
         .Ok(s) => s
@@ -765,10 +794,15 @@ pub fn run_live_npu_hex2(
 ) needs { std.sys.Stdio, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_sketch = lm_mode != LmMode.Exact
     let verify_sketch = lm_mode == LmMode.SketchVerified
-    let slot_permit = cdsp_slot_acquire(slot)?
+    let proc_guard = process_cdsp_acquire()?
+    let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
     let t_open0 = std.perf.now_ns()
     let mf = try { mapped_hex2_open(model_path)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
         fail e
     }}
     let hdr = mf.hdr.clone()
@@ -780,12 +814,14 @@ pub fn run_live_npu_hex2(
     if fit is hexnpu_ir.ModelFit.Unsafe { .. } {
         let _ = mapped_hex2_close(move mf)
         cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
         fail NpuError.InvalidHex2 { code: -19i32 }
     }
 
     let sess = try { build_cdsp_session_from_hex2(mf, 1024u32, cpu_r)? } catch { e => {
         let _ = mapped_hex2_close(move mf)
         cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
         fail e
     }}
     let vtcm_mib = sess.vtcm_bytes / 1048576u32
@@ -812,8 +848,9 @@ pub fn run_live_npu_hex2(
     }
 
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_hex2(move mf, move sk, move ex_scratch))
+    let rope_neox = vocab_size > 140000u64
     execute_live_session_hw(
-        slot, move slot_permit, move sess, move assets_s, hdr, gguf_path,
+        slot, move proc_guard, move slot_permit, move sess, move assets_s, hdr, rope_neox, gguf_path,
         prompt, use_sketch, verify_sketch, spec_cfg, cpu_r, cpu_r > 0u32, n_gen,
     )?
 }
@@ -830,15 +867,20 @@ pub fn run_live_npu_gguf(
 ) needs { std.sys.Stdio, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_sketch = lm_mode != LmMode.Exact
     let verify_sketch = lm_mode == LmMode.SketchVerified
-    let slot_permit = cdsp_slot_acquire(slot)?
+    let proc_guard = process_cdsp_acquire()?
+    let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
     let t_c0 = std.perf.now_ns()
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
     let compiled = try { compile_gguf_to_npu(gguf_path, profile, 1024u32, req_cpu_r)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
         fail e
     }}
     let compile_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
-    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full } = compiled
+    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox } = compiled
     let hdr = vocab.hdr.clone()
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
@@ -885,7 +927,7 @@ pub fn run_live_npu_gguf(
 
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
     execute_live_session_hw(
-        slot, move slot_permit, move sess, move assets_s, hdr, gguf_path,
+        slot, move proc_guard, move slot_permit, move sess, move assets_s, hdr, rope_neox, gguf_path,
         prompt_buf, use_sketch, verify_sketch, spec_cfg, cpu_r, pf_full, n_gen,
     )?
 }

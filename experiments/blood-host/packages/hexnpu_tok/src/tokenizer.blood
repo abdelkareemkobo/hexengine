@@ -1163,6 +1163,8 @@ pub linear struct GrammarSession {
     pub raw_data: Vec<u8>,
     pub stop_ids: Vec<u32>,
     pub vocab_size: u32,
+    pub forced_cand_toks: Vec<u32>, // P1-1: precomputed once per schema session (zero 151K scans per token!)
+    pub has_non_ascii_prop: bool,   // P0-8: disables ASCII-only forcing when any property name is non-ASCII/escaped!
     pub emitted: Vec<u8>,
     pub terminated: bool,
 }
@@ -1196,21 +1198,120 @@ pub fn grammar_vocab_close(move gv: GrammarVocab) {
     let GrammarVocab { raw_offsets: _, raw_data: _, stop_ids: _, vocab_size: _ } = gv
 }
 
+priv fn str_has_non_printable_or_escape(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 33u8 || c > 126u8 || c == 34u8 || c == 92u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn spec_has_non_ascii_prop(spec: JsonSchemaSpec) -> bool {
+    let i: u64 = 0u64
+    while i < spec.props.len() {
+        if str_has_non_printable_or_escape(spec.props[i].name) { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < spec.required_names.len() {
+        if str_has_non_printable_or_escape(spec.required_names[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_exact_vocab_match_raw(
+    raw_offsets: [u32],
+    raw_data: [u8],
+    vocab_size: u32,
+    want: [u8],
+    mut cand_toks: Vec<u32>,
+) {
+    if want.len() == 0u64 { return }
+    let tid: u32 = 0u32
+    while tid < vocab_size {
+        let tu = tid.to_u64()
+        let s = raw_offsets[tu].to_u64()
+        let e = raw_offsets[tu + 1u64].to_u64()
+        if e - s == want.len() {
+            let eq = true
+            let j: u64 = 0u64
+            while j < want.len() {
+                if raw_data[s + j] != want[j] { eq = false; break }
+                j += 1u64
+            }
+            if eq {
+                let dup = false
+                let ci: u64 = 0u64
+                while ci < cand_toks.len() {
+                    if cand_toks[ci] == tid { dup = true; break }
+                    ci += 1u64
+                }
+                if !dup { cand_toks.push(tid) }
+                return
+            }
+        }
+        tid += 1u32
+    }
+}
+
+priv fn build_forced_cand_toks(
+    raw_offsets: [u32],
+    raw_data: [u8],
+    vocab_size: u32,
+    spec: JsonSchemaSpec,
+) -> Vec<u32> {
+    let cand_toks: Vec<u32> = Vec.new()
+    let structural_strs: Vec<str> = [
+        "{", "}", "[", "]", "\"", ":", ",", "true", "false", "null",
+        "{\"", "\":", "\":\"", "\",\"", "\"}", "\",",
+    ]
+    let si: u64 = 0u64
+    while si < structural_strs.len() {
+        push_exact_vocab_match_raw(raw_offsets, raw_data, vocab_size, std.bytes.of_str(structural_strs[si]), mut cand_toks)
+        si += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < spec.props.len() {
+        let pbytes = std.bytes.of_str(spec.props[pi].name)
+        push_exact_vocab_match_raw(raw_offsets, raw_data, vocab_size, pbytes, mut cand_toks)
+        let bi: u64 = 0u64
+        while bi < pbytes.len() {
+            let one: Vec<u8> = [pbytes[bi]]
+            push_exact_vocab_match_raw(raw_offsets, raw_data, vocab_size, one, mut cand_toks)
+            bi += 1u64
+        }
+        pi += 1u64
+    }
+    cand_toks
+}
+
 pub fn grammar_session_json_schema(gv: GrammarVocab, schema_json: str) -> GrammarSession fails { hexnpu_ir.SchemaError } {
     let spec = parse_json_schema_spec(std.bytes.of_str(schema_json))?
+    let has_non_ascii = spec_has_non_ascii_prop(spec)
+    let forced_cands = if has_non_ascii {
+        Vec.new()
+    } else {
+        build_forced_cand_toks(gv.raw_offsets.view_of(), gv.raw_data.view_of(), gv.vocab_size, spec)
+    }
     GrammarSession {
         spec: spec,
         raw_offsets: gv.raw_offsets.clone(),
         raw_data: gv.raw_data.clone(),
         stop_ids: gv.stop_ids.clone(),
         vocab_size: gv.vocab_size,
+        forced_cand_toks: forced_cands,
+        has_non_ascii_prop: has_non_ascii,
         emitted: Vec.new(),
         terminated: false,
     }
 }
 
 pub fn grammar_session_close(move gs: GrammarSession) {
-    let GrammarSession { spec: _, raw_offsets: _, raw_data: _, stop_ids: _, vocab_size: _, emitted: _, terminated: _ } = gs
+    let GrammarSession { spec: _, raw_offsets: _, raw_data: _, stop_ids: _, vocab_size: _, forced_cand_toks: _, has_non_ascii_prop: _, emitted: _, terminated: _ } = gs
 }
 
 priv fn gs_is_stop(gs: GrammarSession, tok_id: u32) -> bool {
@@ -1298,67 +1399,19 @@ pub fn grammar_mask_candidates(gs: GrammarSession, cands: [hexnpu_ir.LogitPair])
     out
 }
 
-priv fn push_exact_vocab_match(gs: GrammarSession, want: [u8], mut cand_toks: Vec<u32>) {
-    if want.len() == 0u64 { return }
-    let tid: u32 = 0u32
-    while tid < gs.vocab_size {
-        let tu = tid.to_u64()
-        let s = gs.raw_offsets[tu].to_u64()
-        let e = gs.raw_offsets[tu + 1u64].to_u64()
-        if e - s == want.len() {
-            let eq = true
-            let j: u64 = 0u64
-            while j < want.len() {
-                if gs.raw_data[s + j] != want[j] { eq = false; break }
-                j += 1u64
-            }
-            if eq {
-                let dup = false
-                let ci: u64 = 0u64
-                while ci < cand_toks.len() {
-                    if cand_toks[ci] == tid { dup = true; break }
-                    ci += 1u64
-                }
-                if !dup { cand_toks.push(tid) }
-                return
-            }
-        }
-        tid += 1u32
-    }
-}
-
 // M4a Forced-Grammar Multi-Token Skipping (`caps: []` pure!):
 // Inspects the active JSON Schema automaton and proposes up to `max_k` consecutive tokens
 // that are UNIQUELY forced (e.g. `{"city":"` -> single `StepBatch(k)` HMX verify step!).
+// P1-1: Uses precomputed `gs.forced_cand_toks` (zero 151K vocab scans per token!).
+// P0-8: Disables ASCII-only forcing when any schema property contains non-ASCII UTF-8 / quotes / escapes.
 pub fn grammar_propose_forced_tokens(gs: GrammarSession, max_k: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(max_k)
-    if gs.terminated || max_k == 0u64 { return out }
+    if gs.terminated || max_k == 0u64 || gs.has_non_ascii_prop { return out }
     if validate_json_schema_prefix(gs.spec, gs.emitted) == PrefixVerdict.Complete {
         return out
     }
-    let cand_toks: Vec<u32> = Vec.new()
-    let structural_strs: Vec<str> = [
-        "{", "}", "[", "]", "\"", ":", ",", "true", "false", "null",
-        "{\"", "\":", "\":\"", "\",\"", "\"}", "\",",
-    ]
-    let si: u64 = 0u64
-    while si < structural_strs.len() {
-        push_exact_vocab_match(gs, std.bytes.of_str(structural_strs[si]), mut cand_toks)
-        si += 1u64
-    }
-    let pi: u64 = 0u64
-    while pi < gs.spec.props.len() {
-        let pbytes = std.bytes.of_str(gs.spec.props[pi].name)
-        push_exact_vocab_match(gs, pbytes, mut cand_toks)
-        // Also add single-byte tokens for property name chars so BPE-split keys still skip cleanly!
-        let bi: u64 = 0u64
-        while bi < pbytes.len() {
-            let one: Vec<u8> = [pbytes[bi]]
-            push_exact_vocab_match(gs, one, mut cand_toks)
-            bi += 1u64
-        }
-        pi += 1u64
-    }
+    let cand_toks = gs.forced_cand_toks.view_of()
+    if cand_toks.len() == 0u64 { return out }
 
     let sim: Vec<u8> = Vec.with_capacity(gs.emitted.len() + 64u64)
     let ei: u64 = 0u64

@@ -31,6 +31,7 @@ pub linear struct CompiledGgufNpu {
     pub ir_proof: hexnpu_ir.IrProof,
     pub cpu_r: u32,
     pub pf_full: bool,
+    pub rope_neox: bool,
 }
 
 @inline @overflow(wrap)
@@ -1691,5 +1692,6 @@ pub fn compile_gguf_to_npu(
         ir_proof: ir_proof,
         cpu_r: r_cpu,
         pf_full: pf_full,
+        rope_neox: neox,
     }
 }
