@@ -1,0 +1,193 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` `pkg/verify` Proofs for M4a `StepBatch(M)` + `Suffix64` + `@derive(std.SoA)`
+// + Exhaustive BFS Model Check & `verify.breaks` KV Rollback Invariant!
+//   Runs in BOTH `--engine vm` AND `--engine native` with ZERO FFI and ZERO `libcdsprpc.so`!
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct StepBatchKvState {
+    pub kv_pos: u8,
+    pub total_emitted: u8,
+    pub spec_rounds: u8,
+    pub corrupted: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StepBatchAction {
+    VerifyAllAccept,
+    VerifyPartialAccept,
+    VerifyAllReject,
+    FallbackM1,
+}
+
+@derive(Copy)
+pub struct StepBatchKvModel {
+    pub max_rounds: u8,
+    pub bug_skip_rollback: bool,
+    pub bug_drop_bonus: bool,
+}
+
+impl verify.Named<StepBatchAction> for StepBatchKvModel {
+    fn action_name(_m: StepBatchKvModel, a: StepBatchAction) -> str {
+        match a {
+            StepBatchAction.VerifyAllAccept => "VerifyAllAccept"
+            StepBatchAction.VerifyPartialAccept => "VerifyPartialAccept"
+            StepBatchAction.VerifyAllReject => "VerifyAllReject"
+            StepBatchAction.FallbackM1 => "FallbackM1"
+        }
+    }
+}
+
+impl verify.Model<StepBatchKvState, StepBatchAction> for StepBatchKvModel {
+    fn init(_m: StepBatchKvModel, mut out: Vec<StepBatchKvState>) {
+        // Start right after 2-token prompt: `kv_pos = 1` (token 0 in KV, token 1 pending at pos=1)
+        out.push(StepBatchKvState { kv_pos: 1u8, total_emitted: 0u8, spec_rounds: 0u8, corrupted: false })
+    }
+
+    fn actions(m: StepBatchKvModel, s: StepBatchKvState, mut out: Vec<StepBatchAction>) {
+        if s.spec_rounds >= m.max_rounds || s.corrupted { return }
+        out.push(StepBatchAction.VerifyAllAccept)
+        out.push(StepBatchAction.VerifyPartialAccept)
+        out.push(StepBatchAction.VerifyAllReject)
+        out.push(StepBatchAction.FallbackM1)
+    }
+
+    fn step(m: StepBatchKvModel, s: StepBatchKvState, a: StepBatchAction) -> Option<StepBatchKvState> {
+        if s.spec_rounds >= m.max_rounds || s.corrupted { return .None }
+        let stops: Vec<u32> = []
+        let st = spec_stats_new()
+        let base = s.kv_pos.to_u32()
+
+        let vr = match a {
+            StepBatchAction.VerifyAllAccept =>
+                match try { spec_verify_greedy([10u32, 20u32, 30u32], [10u32, 20u32, 30u32, 40u32], stops, base, 64u32, 128u32, mut st)? } {
+                    .Ok(r) => r
+                    .Err(_) => return .Some(StepBatchKvState { kv_pos: s.kv_pos, total_emitted: s.total_emitted, spec_rounds: s.spec_rounds + 1u8, corrupted: true })
+                }
+            StepBatchAction.VerifyPartialAccept =>
+                match try { spec_verify_greedy([10u32, 20u32, 30u32], [10u32, 77u32, 88u32, 99u32], stops, base, 64u32, 128u32, mut st)? } {
+                    .Ok(r) => r
+                    .Err(_) => return .Some(StepBatchKvState { kv_pos: s.kv_pos, total_emitted: s.total_emitted, spec_rounds: s.spec_rounds + 1u8, corrupted: true })
+                }
+            StepBatchAction.VerifyAllReject =>
+                match try { spec_verify_greedy([10u32, 20u32], [55u32, 66u32, 77u32], stops, base, 64u32, 128u32, mut st)? } {
+                    .Ok(r) => r
+                    .Err(_) => return .Some(StepBatchKvState { kv_pos: s.kv_pos, total_emitted: s.total_emitted, spec_rounds: s.spec_rounds + 1u8, corrupted: true })
+                }
+            StepBatchAction.FallbackM1 =>
+                match try { spec_verify_greedy([], [88u32], stops, base, 64u32, 128u32, mut st)? } {
+                    .Ok(r) => r
+                    .Err(_) => return .Some(StepBatchKvState { kv_pos: s.kv_pos, total_emitted: s.total_emitted, spec_rounds: s.spec_rounds + 1u8, corrupted: true })
+                }
+        }
+
+        let new_kv = if m.bug_skip_rollback && vr.n_accepted < vr.n_drafted {
+            // Mutant bug: forgot to roll back rejected draft KV slots!
+            (base + vr.n_drafted.to_u32() + 1u32).to_u8()
+        } else {
+            vr.new_kv_len.to_u8()
+        }
+        let em = if m.bug_drop_bonus && vr.n_accepted == vr.n_drafted && vr.n_drafted > 0u64 {
+            // Mutant bug: forgot to emit bonus token on full accept!
+            (vr.emitted.len() - 1u64).to_u8()
+        } else {
+            vr.emitted.len().to_u8()
+        }
+        let next_em = s.total_emitted + em
+        // Fundamental invariant: after EVERY StepBatch(M) round, `kv_pos == 1 + total_emitted`
+        // (i.e. KV cache holds prompt[0..kv_pos-1] + all committed emitted tokens except the single pending tail token!)
+        let bad = new_kv != 1u8 + next_em
+        .Some(StepBatchKvState {
+            kv_pos: new_kv,
+            total_emitted: next_em,
+            spec_rounds: s.spec_rounds + 1u8,
+            corrupted: bad,
+        })
+    }
+
+    fn check(_m: StepBatchKvModel, s: StepBatchKvState, mut broken: Vec<verify.FailureId>) {
+        if s.corrupted || s.kv_pos != 1u8 + s.total_emitted {
+            broken.push(verify.FailureId.invariant("StepBatchKv", verify.FailureKind.Custom("kv_cursor_desync_after_rollback")))
+        }
+    }
+}
+
+test "verify: M4a exhaustive BFS model check + verify.breaks prove StepBatch(M) exact KV commit/rollback" {
+    let clean = StepBatchKvModel { max_rounds: 3u8, bug_skip_rollback: false, bug_drop_bonus: false }
+    let ok_v = verify.spec<StepBatchKvModel, StepBatchKvState, StepBatchAction>(clean)
+        .try_explore(verify.ExploreOptions { name: "step_batch_kv_clean" }).verdict
+    ok_v.assert_proved()
+
+    // Mutant 1: Forgetting KV rollback on partial acceptance MUST be caught!
+    let m_rb = StepBatchKvModel { max_rounds: 2u8, bug_skip_rollback: true, bug_drop_bonus: false }
+    let v_rb = verify.spec<StepBatchKvModel, StepBatchKvState, StepBatchAction>(m_rb)
+        .try_explore(verify.ExploreOptions { name: "step_batch_kv_no_rollback" }).verdict
+    verify.breaks("skip_kv_rollback", v_rb, verify.BreakOptions { op: .Some("StepBatchKv") }).assert_caught()
+
+    // Mutant 2: Dropping bonus token on all-accept MUST be caught!
+    let m_bn = StepBatchKvModel { max_rounds: 2u8, bug_skip_rollback: false, bug_drop_bonus: true }
+    let v_bn = verify.spec<StepBatchKvModel, StepBatchKvState, StepBatchAction>(m_bn)
+        .try_explore(verify.ExploreOptions { name: "step_batch_kv_drop_bonus" }).verdict
+    verify.breaks("drop_bonus_token", v_bn, verify.BreakOptions { op: .Some("StepBatchKv") }).assert_caught()
+}
+
+test "verify: M4a Suffix64 longest-suffix drafter + @derive(std.SoA) SpecSlot" {
+    let cfg = default_suffix64_config()
+    let hist: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 50u32, 60u32, 99u32, 10u32, 20u32, 30u32]
+    let draft = suffix64_propose(cfg, hist, 4u64)
+    assert draft.len() == 4u64
+    assert draft[0] == 40u32 && draft[1] == 50u32 && draft[2] == 60u32 && draft[3] == 99u32
+
+    let uniq: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32]
+    let d0 = suffix64_propose(cfg, uniq, 4u64)
+    assert d0.len() == 0u64
+
+    // Verify `spec_verify_greedy` actively populates `@derive(std.SoA) SpecSlot.SoA`!
+    let stats = spec_stats_new()
+    let vr = spec_verify_greedy([40u32, 50u32], [40u32, 51u32, 60u32], [], 10u32, 16u32, 1024u32, mut stats)?
+    assert vr.slots.len() == 2u64
+    assert vr.slots.draft_tok[0] == 40u32 && vr.slots.accepted[0]
+    assert vr.slots.target_tok[1] == 51u32 && !vr.slots.accepted[1]
+}
+
+test "verify: M4a spec_verify_greedy proves exact M=1 greedy equivalence, bonus token, mismatch rollback, and stop tokens" {
+    let stops: Vec<u32> = [999u32]
+    let stats = spec_stats_new()
+
+    // Case 1: All 3 drafts match -> 3 accepted + 1 bonus = 4 emitted, KV advances by 3 + 1 = 4!
+    let r1 = spec_verify_greedy([10u32, 20u32, 30u32], [10u32, 20u32, 30u32, 40u32], stops, 5u32, 16u32, 1024u32, mut stats)?
+    assert r1.n_drafted == 3u64 && r1.n_accepted == 3u64
+    assert r1.emitted.len() == 4u64 && r1.slots.len() == 4u64
+    assert r1.emitted[0] == 10u32 && r1.emitted[1] == 20u32 && r1.emitted[2] == 30u32 && r1.emitted[3] == 40u32
+    assert r1.new_kv_len == 9u32
+    assert r1.stop == SpecStopKind.None
+
+    // Case 2: Mismatch at draft[1] (draft=20, target=77) -> emits [10, 77], n_accepted=1, KV advances by 1 + 1 = 2!
+    let r2 = spec_verify_greedy([10u32, 20u32, 30u32], [10u32, 77u32, 88u32, 99u32], stops, 9u32, 16u32, 1024u32, mut stats)?
+    assert r2.n_drafted == 3u64 && r2.n_accepted == 1u64
+    assert r2.emitted.len() == 2u64
+    assert r2.emitted[0] == 10u32 && r2.emitted[1] == 77u32
+    assert r2.new_kv_len == 11u32
+
+    // Case 3: Stop token at target[1] terminates cleanly without emitting EOS!
+    let r3 = spec_verify_greedy([10u32, 20u32], [10u32, 999u32, 30u32], stops, 11u32, 16u32, 1024u32, mut stats)?
+    assert r3.emitted.len() == 1u64 && r3.emitted[0] == 10u32
+    assert r3.stop == SpecStopKind.StopToken
+
+    // Case 4: K=0 fallback emits 1 token and increments fallback_calls
+    let r4 = spec_verify_greedy([], [55u32], stops, 12u32, 16u32, 1024u32, mut stats)?
+    assert r4.emitted.len() == 1u64 && r4.emitted[0] == 55u32 && r4.new_kv_len == 13u32
+    assert stats.verify_calls == 3u64 && stats.fallback_calls == 1u64
+}
+
+test "verify: M4a lossless Leviathan rejection sampling accepts when u*q < p and resamples residual otherwise" {
+    let p: Vec<f32> = [0.2f32, 0.7f32, 0.1f32]
+    let (acc1, tok1) = spec_verify_rejection_one(p, 0u64, 0.5f32, 0.3, 0.5)?
+    assert acc1 && tok1 == 0u64
+    let (acc2, tok2) = spec_verify_rejection_one(p, 0u64, 0.5f32, 0.9, 0.5)?
+    assert !acc2 && tok2 == 1u64
+    let (acc3, tok3) = spec_verify_rejection_one(p, 0u64, 0.5f32, 0.9, 0.95)?
+    assert !acc3 && tok3 == 2u64
+}

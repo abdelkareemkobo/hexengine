@@ -128,6 +128,17 @@ pub service EmbedService {
 pub service ComputeBackend {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        flags: u32,
+        tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut out_taps: [f32],
+    ) -> StepMetrics fails { NpuError }
+    fn max_verify_m() -> u32
     fn last_profile() -> StepProfile
 }
 
@@ -292,6 +303,39 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
         sm
     }
 
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        flags: u32,
+        tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut out_taps: [f32],
+    ) -> StepMetrics fails { NpuError } {
+        let (dim, pf_cap) = sess_m.with { s => (s.dim, s.pf_cap) }
+        let use_pf = m >= 2u32 && pf_cap >= m
+        let f_eff = if use_pf { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
+        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
+            cdsp_step_post_with_taps(mut s, in_h, m, pos0, f_eff, tap_layers, n_taps)?
+            cdsp_step_wait_addr(s, m)?
+        }
+        FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        if n_taps > 0u32 {
+            cdsp_read_taps_from_work(work_addr, m, dim, n_taps, mut out_taps)?
+        }
+        sm
+    }
+
+    fn max_verify_m() -> u32 {
+        sess_m.with { s =>
+            let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (s.dim * 4u64)).to_u32()
+            let cap = if s.pf_cap > 0u32 { s.pf_cap } else { s.m_cap }
+            let lim = if cap < max_buf_m { cap } else { max_buf_m }
+            if lim > 8u32 { 8u32 } else if lim > 0u32 { lim } else { 1u32 }
+        }
+    }
+
     fn last_profile() -> StepProfile {
         let work_addr = sess_m.with { s => s.work.addr }
         read_step_profile(work_addr)
@@ -321,6 +365,22 @@ priv fn costream_session_decode(
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     cs_sess_m.with_try { mut pair =>
         costream_decode_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, in_h, pos)?
+    }
+}
+
+priv fn costream_session_batch(
+    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
+    sh: CostreamShared,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    m: u32,
+    pos0: u32,
+    flags: u32,
+    tap_layers: [u32; 3],
+    n_taps: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    cs_sess_m.with_try { mut pair =>
+        costream_batch_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, in_h, m, pos0, flags, tap_layers, n_taps)?
     }
 }
 
@@ -359,8 +419,33 @@ pub layer LiveCoStreamBackend(
             }
             return StepMetrics { dsp_us: tot_us }
         }
-        // When full FFN weights exceed CDSP 3.71 GiB VA (e.g. Qwen3-8B) or pf_cap == 0, prefill sequentially
-        // through the live NPU+CPU co-streamed decode pipeline so CDSP VA stays safely bounded!
+        // M4a Batched HMX + Single-Weight-Read Oryon Co-Stream prefill when `!pf_full` (e.g. Qwen3-8B)!
+        if pf_cap >= 2u32 && max_buf_m >= 2u32 {
+            let cs_cap = CS_MAX_BATCH.to_u32()
+            let lim0 = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
+            let chunk_cap = if lim0 < cs_cap { lim0 } else { cs_cap }
+            let tot_us: u64 = 0u64
+            let done: u32 = 0u32
+            let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
+            let zi: u64 = 0u64
+            while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
+            while done < n_prompt {
+                let rem = n_prompt - done
+                let m = if rem < chunk_cap { rem } else { chunk_cap }
+                let off = done.to_u64() * dim
+                let len = m.to_u64() * dim
+                let flags = if m >= 2u32 { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }
+                let (sm, work_addr, n_f32) = costream_session_batch(
+                    cs_sess_m, sh, ctrl, in_h[off..off + len], m, done, flags, [0u32, 0u32, 0u32], 0u32,
+                )?
+                FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
+                let k: u64 = 0u64
+                while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
+                tot_us += sm.dsp_us
+                done += m
+            }
+            return StepMetrics { dsp_us: tot_us }
+        }
         let tot_us: u64 = 0u64
         let tmp_out: Vec<f32> = Vec.with_capacity(dim)
         let di: u64 = 0u64
@@ -383,6 +468,49 @@ pub layer LiveCoStreamBackend(
         let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, in_h, pos)?
         FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
         sm
+    }
+
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        flags: u32,
+        tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut out_taps: [f32],
+    ) -> StepMetrics fails { NpuError } {
+        let dim = sh.dim
+        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
+        let use_pf = m >= 2u32 && pf_cap >= m
+        let f_eff = if use_pf { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
+        let (sm, work_addr, n_f32) = if pf_full && use_pf {
+            cs_sess_m.with_try { mut pair =>
+                cdsp_step_post_with_taps(mut pair.sess, in_h, m, pos0, f_eff, tap_layers, n_taps)?
+                cdsp_step_wait_addr(pair.sess, m)?
+            }
+        } else {
+            costream_session_batch(cs_sess_m, sh, ctrl, in_h, m, pos0, f_eff, tap_layers, n_taps)?
+        }
+        FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+        if n_taps > 0u32 {
+            cdsp_read_taps_from_work(work_addr, m, dim, n_taps, mut out_taps)?
+        }
+        sm
+    }
+
+    fn max_verify_m() -> u32 {
+        let dim = sh.dim
+        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
+        let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+        let cs_cap = CS_MAX_BATCH.to_u32()
+        if pf_cap < 2u32 { return 1u32 }
+        let lim0 = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
+        if pf_full {
+            if lim0 > 8u32 { 8u32 } else { lim0 }
+        } else {
+            if lim0 < cs_cap { lim0 } else { cs_cap }
+        }
     }
 
     fn last_profile() -> StepProfile {
@@ -412,6 +540,46 @@ pub layer MockComputeBackend(dim: u64): ComputeBackend {
             i += 1u64
         }
         StepMetrics { dsp_us: 250u64 }
+    }
+
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        _flags: u32,
+        _tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut out_taps: [f32],
+    ) -> StepMetrics fails { NpuError } {
+        let total = m.to_u64() * dim
+        if in_h.len() < total || out_h.len() < total { fail NpuError.StepFailed { code: -33i32 } }
+        let r: u32 = 0u32
+        while r < m {
+            let ru = r.to_u64()
+            let shift = ((pos0 + r) % 16u32).to_f32() * 0.01f32
+            let d: u64 = 0u64
+            while d < dim {
+                out_h[ru * dim + d] = in_h[ru * dim + d] + shift
+                d += 1u64
+            }
+            if n_taps == 3u32 && out_taps.len() >= (ru + 1u64) * 3u64 * dim {
+                let d2: u64 = 0u64
+                while d2 < dim {
+                    let v = out_h[ru * dim + d2]
+                    out_taps[ru * 3u64 * dim + d2] = v * 0.5f32
+                    out_taps[ru * 3u64 * dim + dim + d2] = v * 0.75f32
+                    out_taps[ru * 3u64 * dim + 2u64 * dim + d2] = v
+                    d2 += 1u64
+                }
+            }
+            r += 1u32
+        }
+        StepMetrics { dsp_us: 260u64 }
+    }
+
+    fn max_verify_m() -> u32 {
+        8u32
     }
 
     fn last_profile() -> StepProfile {
@@ -681,6 +849,302 @@ pub fn generate_stream(
 ) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
     let no_stops: Vec<u32> = Vec.new()
     generate_stream_with_stops(prompt, dim, n_gen, no_stops, cancel)?
+}
+
+// --- 7. Unified `StepBatch(M = 1 + K)` Speculative & Forced-Grammar EngineRunner! ---
+pub struct SpecRunSummary {
+    pub tokens: Vec<u32>,
+    pub stats: hexnpu_ir.SpecStats,
+    pub pf_ns: u64,
+    pub pf_dsp_us: u64,
+    pub draft_ns: u64,
+    pub verify_ns: u64,
+    pub verify_dsp_us: u64,
+    pub lm_ns: u64,
+}
+
+// Unified `StepBatch(M)` EngineRunner for:
+//   - `SpecMode.Suffix64` (zero extra weights; works on every model incl. Qwen3-8B!)
+//   - `SpecMode.Eagle3` (neural 1-layer EAGLE-3 with Hexagon `HEX2_STEP_TAP_HIDDEN` taps!)
+//   - Forced-Grammar Multi-Token `StepBatch(k)` Skipping (when `opt_grammar` has a JSON Schema!)
+pub fn generate_stream_spec(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    max_seq: u32,
+    stop_ids: [u32],
+    mode: hexnpu_ir.SpecMode,
+    spec_k: u64,
+    mut opt_eagle3: Vec<Eagle3Drafter>,
+    opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>>,
+    cancel: std.tasks.CancelToken,
+) -> SpecRunSummary needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
+    let stats = hexnpu_ir.spec_stats_new()
+    let n_prompt = prompt.len()
+    let gen_toks: Vec<u32> = Vec.with_capacity(n_gen.to_u64())
+    if n_prompt == 0u64 || n_gen == 0u32 {
+        TelemetrySink.emit(TokenEvent.Finished { total_tokens: 0u32 })
+        return SpecRunSummary {
+            tokens: gen_toks, stats: stats, pf_ns: 0u64, pf_dsp_us: 0u64,
+            draft_ns: 0u64, verify_ns: 0u64, verify_dsp_us: 0u64, lm_ns: 0u64,
+        }
+    }
+
+    let use_e3 = mode == hexnpu_ir.SpecMode.Eagle3 && opt_eagle3.len() > 0u64
+    let tap_layers: [u32; 3] = if use_e3 { opt_eagle3[0].info.tap_layers } else { [0u32, 0u32, 0u32] }
+
+    let in_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
+    let out_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
+    let i: u64 = 0u64
+    while i < n_prompt * dim { in_h.push(0.0f32); out_h.push(0.0f32); i += 1u64 }
+    let tmp_emb: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { tmp_emb.push(0.0f32); i += 1u64 }
+    let p: u64 = 0u64
+    while p < n_prompt {
+        EmbedService.read_embed(prompt[p], mut tmp_emb)?
+        let d: u64 = 0u64
+        while d < dim { in_h[p * dim + d] = tmp_emb[d]; d += 1u64 }
+        p += 1u64
+    }
+
+    let t_pf0 = std.perf.now_ns()
+    let pf_dsp_us: u64 = 0u64
+    if use_e3 {
+        let cap_m = ComputeBackend.max_verify_m()
+        let pf_taps: Vec<f32> = Vec.with_capacity(cap_m.to_u64() * 3u64 * dim)
+        let ti: u64 = 0u64
+        while ti < cap_m.to_u64() * 3u64 * dim { pf_taps.push(0.0f32); ti += 1u64 }
+        let chunk_out: Vec<f32> = Vec.with_capacity(cap_m.to_u64() * dim)
+        ti = 0u64
+        while ti < cap_m.to_u64() * dim { chunk_out.push(0.0f32); ti += 1u64 }
+        let done_p: u64 = 0u64
+        while done_p < n_prompt {
+            let rem_p = n_prompt - done_p
+            let m_u = if rem_p < cap_m.to_u64() { rem_p } else { cap_m.to_u64() }
+            let sm = ComputeBackend.forward_batch(
+                in_h[done_p * dim..(done_p + m_u) * dim],
+                m_u.to_u32(),
+                done_p.to_u32(),
+                hexnpu_ir.HEX2_STEP_TAP_HIDDEN,
+                tap_layers,
+                3u32,
+                mut chunk_out,
+                mut pf_taps,
+            )?
+            pf_dsp_us += sm.dsp_us
+            let k: u64 = 0u64
+            while k < m_u * dim { out_h[done_p * dim + k] = chunk_out[k]; k += 1u64 }
+
+            let n_pair = if done_p + m_u < n_prompt { m_u } else { m_u - 1u64 }
+            if n_pair > 0u64 {
+                eagle3_prefill(mut opt_eagle3[0], prompt[done_p + 1u64..done_p + 1u64 + n_pair], pf_taps, n_pair, done_p)?
+            }
+            if done_p + m_u == n_prompt {
+                let last_tap = pf_taps[(m_u - 1u64) * 3u64 * dim..m_u * 3u64 * dim]
+                eagle3_stage_last_tap(mut opt_eagle3[0], last_tap, n_prompt - 1u64)
+            }
+            done_p += m_u
+        }
+    } else {
+        let pf_m = ComputeBackend.prefill(in_h, n_prompt.to_u32(), mut out_h)?
+        pf_dsp_us = pf_m.dsp_us
+    }
+    let pf_ns = std.perf.now_ns() - t_pf0
+    TelemetrySink.emit(TokenEvent.PrefillDone { n_prompt: n_prompt.to_u32(), pf_ns: pf_ns, dsp_us: pf_dsp_us })
+
+    let h_cur: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { h_cur.push(out_h[(n_prompt - 1u64) * dim + i]); i += 1u64 }
+    let t_lm0 = std.perf.now_ns()
+    let cur_tok = LmHeadService.select_next(h_cur)?
+    let lm_ns = std.perf.now_ns() - t_lm0
+    if id_in_stops(stop_ids, cur_tok) {
+        TelemetrySink.emit(TokenEvent.Finished { total_tokens: 0u32 })
+        return SpecRunSummary {
+            tokens: gen_toks, stats: stats, pf_ns: pf_ns, pf_dsp_us: pf_dsp_us,
+            draft_ns: 0u64, verify_ns: 0u64, verify_dsp_us: 0u64, lm_ns: lm_ns,
+        }
+    }
+    gen_toks.push(cur_tok)
+    TelemetrySink.emit(TokenEvent.Token { step: 0u32, id: cur_tok, dsp_us: 0u64, wall_ns: 0u64, lm_ns: lm_ns })
+
+    let history: Vec<u32> = Vec.with_capacity(n_prompt + n_gen.to_u64() + 16u64)
+    p = 0u64
+    while p < n_prompt { history.push(prompt[p]); p += 1u64 }
+    history.push(cur_tok)
+
+    let max_m = ComputeBackend.max_verify_m().to_u64()
+    let max_buf_m = if max_m > 1u64 { max_m } else { 1u64 }
+    let batch_in: Vec<f32> = Vec.with_capacity(max_buf_m * dim)
+    let batch_out: Vec<f32> = Vec.with_capacity(max_buf_m * dim)
+    let batch_taps: Vec<f32> = Vec.with_capacity(if use_e3 { max_buf_m * 3u64 * dim } else { 1u64 })
+    i = 0u64
+    while i < max_buf_m * dim { batch_in.push(0.0f32); batch_out.push(0.0f32); i += 1u64 }
+    let n_tap_f = if use_e3 { max_buf_m * 3u64 * dim } else { 1u64 }
+    i = 0u64
+    while i < n_tap_f { batch_taps.push(0.0f32); i += 1u64 }
+
+    let sfx_cfg = hexnpu_ir.default_suffix64_config()
+    let cur_pos = n_prompt.to_u32()
+    let draft_ns: u64 = 0u64
+    let verify_ns: u64 = 0u64
+    let verify_dsp_us: u64 = 0u64
+
+    while gen_toks.len() < n_gen.to_u64() && cur_pos < max_seq {
+        if cancel.is_cancelled() {
+            TelemetrySink.emit(TokenEvent.Cancelled { emitted_tokens: gen_toks.len().to_u32() })
+            break
+        }
+        if opt_grammar.len() > 0u64 {
+            let gv = opt_grammar.view_linear()
+            let done_g = std.sync.Shared.with_mutex(gv[0]) { gs => hexnpu_tok.grammar_session_is_terminated(gs) }
+            if done_g { break }
+        }
+        let rem_gen = n_gen.to_u64() - gen_toks.len()
+        let rem_seq = (max_seq - cur_pos).to_u64()
+        let max_k_raw = if max_buf_m > 1u64 { max_buf_m - 1u64 } else { 0u64 }
+        let eff_k = if spec_k > 0u64 { spec_k } else { hexnpu_ir.SPEC_DEFAULT_K }
+        let max_k = if eff_k < max_k_raw { eff_k } else { max_k_raw }
+        if rem_gen > 1u64 {
+            if rem_gen - 1u64 < max_k { max_k = rem_gen - 1u64 }
+        } else {
+            max_k = 0u64
+        }
+        if rem_seq > 1u64 {
+            if rem_seq - 1u64 < max_k { max_k = rem_seq - 1u64 }
+        } else {
+            max_k = 0u64
+        }
+
+        // Priority 1: Forced-Grammar Multi-Token `StepBatch(k)` Skipping (deterministic JSON Schema keys/punctuation!)
+        let td0 = std.perf.now_ns()
+        let forced_used = false
+        let draft: Vec<u32> = Vec.new()
+        if max_k > 0u64 && opt_grammar.len() > 0u64 {
+            let gv = opt_grammar.view_linear()
+            let fg = std.sync.Shared.with_mutex(gv[0]) { gs =>
+                hexnpu_tok.grammar_propose_forced_tokens(gs, max_k)
+            }
+            if fg.len() > 0u64 {
+                forced_used = true
+                draft = fg
+            }
+        }
+        // Priority 2: Speculative drafter (Suffix64 or EAGLE-3)
+        if !forced_used && max_k > 0u64 {
+            if mode == hexnpu_ir.SpecMode.Suffix64 {
+                draft = hexnpu_ir.suffix64_propose(sfx_cfg, history, max_k)
+            } else if use_e3 {
+                draft = eagle3_propose(mut opt_eagle3[0], cur_tok, max_k)?
+            }
+        }
+        draft_ns += (std.perf.now_ns() - td0)
+
+        let k = draft.len()
+        let m = 1u64 + k
+
+        EmbedService.read_embed(cur_tok, mut tmp_emb)?
+        let d: u64 = 0u64
+        while d < dim { batch_in[d] = tmp_emb[d]; d += 1u64 }
+        let j: u64 = 0u64
+        while j < k {
+            EmbedService.read_embed(draft[j], mut tmp_emb)?
+            d = 0u64
+            while d < dim { batch_in[(j + 1u64) * dim + d] = tmp_emb[d]; d += 1u64 }
+            j += 1u64
+        }
+
+        let tv0 = std.perf.now_ns()
+        let do_tap = use_e3 && k > 0u64
+        let step_flags = if do_tap { hexnpu_ir.HEX2_STEP_TAP_HIDDEN } else { 0u32 }
+        let sm = if m == 1u64 && !do_tap {
+            ComputeBackend.decode_step(batch_in[0u64..dim], cur_pos, mut batch_out[0u64..dim])?
+        } else {
+            ComputeBackend.forward_batch(
+                batch_in[0u64..m * dim],
+                m.to_u32(),
+                cur_pos,
+                step_flags,
+                tap_layers,
+                if do_tap { 3u32 } else { 0u32 },
+                mut batch_out[0u64..m * dim],
+                mut batch_taps,
+            )?
+        }
+        let tv1 = std.perf.now_ns()
+        verify_ns += (tv1 - tv0)
+        verify_dsp_us += sm.dsp_us
+
+        let target_toks: Vec<u32> = Vec.with_capacity(m)
+        let tl0 = std.perf.now_ns()
+        let r: u64 = 0u64
+        while r < m {
+            let t_r = LmHeadService.select_next(batch_out[r * dim..(r + 1u64) * dim])?
+            target_toks.push(t_r)
+            if r < k && t_r != draft[r] {
+                let fill = r + 1u64
+                while fill < m { target_toks.push(0u32); fill += 1u64 }
+                break
+            }
+            if id_in_stops(stop_ids, t_r) {
+                let fill = r + 1u64
+                while fill < m { target_toks.push(0u32); fill += 1u64 }
+                break
+            }
+            r += 1u64
+        }
+        let tl1 = std.perf.now_ns()
+        lm_ns += (tl1 - tl0)
+
+        let vres = try {
+            hexnpu_ir.spec_verify_greedy(
+                draft, target_toks, stop_ids, cur_pos, rem_gen.to_u32(), max_seq, mut stats,
+            )?
+        } catch {
+            hexnpu_ir.SpecError.EmptyDraft | hexnpu_ir.SpecError.InvalidDraftProb | hexnpu_ir.SpecError.InvalidRowCount { .. } => fail NpuError.StepFailed { code: -45i32 }
+        }
+        if forced_used {
+            stats.forced_grammar_tokens += vres.n_accepted
+        }
+
+        let n_emit = vres.emitted.len()
+        let ei: u64 = 0u64
+        while ei < n_emit {
+            let tok_e = vres.emitted[ei]
+            let step_idx = gen_toks.len().to_u32()
+            gen_toks.push(tok_e)
+            history.push(tok_e)
+            cur_tok = tok_e
+            TelemetrySink.emit(TokenEvent.Token {
+                step: step_idx,
+                id: tok_e,
+                dsp_us: if ei == 0u64 { sm.dsp_us } else { 0u64 },
+                wall_ns: if ei == 0u64 { tv1 - tv0 } else { 0u64 },
+                lm_ns: if ei == 0u64 { tl1 - tl0 } else { 0u64 },
+            })
+            ei += 1u64
+        }
+        cur_pos = vres.new_kv_len
+
+        if vres.stop != hexnpu_ir.SpecStopKind.None { break }
+
+        if do_tap && gen_toks.len() < n_gen.to_u64() && cur_pos < max_seq {
+            eagle3_accept_hidden(mut opt_eagle3[0], vres.emitted, batch_taps, vres.n_accepted)?
+        }
+    }
+
+    TelemetrySink.emit(TokenEvent.Finished { total_tokens: gen_toks.len().to_u32() })
+    SpecRunSummary {
+        tokens: gen_toks,
+        stats: stats,
+        pf_ns: pf_ns,
+        pf_dsp_us: pf_dsp_us,
+        draft_ns: draft_ns,
+        verify_ns: verify_ns,
+        verify_dsp_us: verify_dsp_us,
+        lm_ns: lm_ns,
+    }
 }
 
 // Thin file-mmap loader in `hexnpu_cdsp` calling pure `caps: []` `hexnpu_tok.tokenizer_from_gguf_bytes`!

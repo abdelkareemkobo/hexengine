@@ -152,3 +152,40 @@ test "verify: M3 P1-1 chat template prevents special-token injection from untrus
     }
     assert n_eot == 1u64 && n_sh == 2u64
 }
+
+test "verify: M4a forced-grammar multi-token skipping proposes full deterministic JSON key chain in one batch" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false}"
+    let (b2c, c2b) = build_gpt2_byte_tables()
+    let vocab: Vec<str> = ["{", "\"", "city", ":", "}", "Paris", "<|eos|>"]
+    let ttype: Vec<i32> = [1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 3i32]
+    let t2id: Map<str, u32> = Map.new()
+    let i: u64 = 0u64
+    while i < vocab.len() { t2id.insert(vocab[i].clone(), i.to_u32()); i += 1u64 }
+    let tok = BpeTokenizer {
+        arch: "llama",
+        vocab: vocab, token_type: ttype, token_to_id: t2id, merge_rank: Map.new(),
+        special_tokens: ["<|eos|>"], special_ids: [6u32],
+        bos_id: 0u32, eos_id: 6u32, stop_ids: [6u32], add_bos: false,
+        template: ChatTemplate.Raw, byte_to_cp: b2c, cp_to_byte: c2b,
+    }
+    let gv = grammar_vocab_from_tokenizer(tok)
+    let gs = match try { grammar_session_json_schema(gv, schema)? } {
+        .Ok(g) => g
+        .Err(_) => { grammar_vocab_close(move gv); assert false; return }
+    }
+    // From empty prefix, `{"city":"` is 6 uniquely forced tokens: `{` `"` `city` `"` `:` `"`!
+    let forced = grammar_propose_forced_tokens(gs, 8u64)
+    assert forced.len() == 6u64
+    assert forced[0] == 0u32 && forced[1] == 1u32 && forced[2] == 2u32
+    assert forced[3] == 1u32 && forced[4] == 3u32 && forced[5] == 1u32
+    // Accepting all 6 puts the automaton right inside the string value where free chars start!
+    let fi: u64 = 0u64
+    while fi < forced.len() {
+        assert grammar_session_accept(mut gs, forced[fi])
+        fi += 1u64
+    }
+    let after = grammar_propose_forced_tokens(gs, 8u64)
+    assert after.len() == 0u64
+    grammar_session_close(move gs)
+    grammar_vocab_close(move gv)
+}

@@ -57,6 +57,8 @@ pub linear struct SseGenFlight {
     pub step_idx: u32,
     pub next_tok: u32,
     pub has_next_tok: bool,
+    pub queued_toks: Vec<u32>,
+    pub queued_pos: u64,
     pub done: bool,
     pub sent_header_ev: bool,
     pub pending_utf8: Vec<u8>,
@@ -70,8 +72,8 @@ pub linear struct SseGenFlight {
 priv fn sse_flight_close(move fl: SseGenFlight) {
     let SseGenFlight {
         flight_id: _, request_id: _, conn_id: _, protocol: _, model_name: _, prompt_len: _, max_tokens: _,
-        step_idx: _, next_tok: _, has_next_tok: _, done: _, sent_header_ev: _, pending_utf8: _, emitted_ids: _,
-        grammar_list, sampler: _, step_in: _, step_out: _,
+        step_idx: _, next_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, done: _, sent_header_ev: _,
+        pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
     grammar_list.drain_with { move gs => hexnpu_tok.grammar_session_close(move gs) }
 }
@@ -82,6 +84,8 @@ pub linear struct ServerRuntime {
     pub req_cpu_r: u32,
     pub ctx_len: u32,
     pub idle_timeout_ms: u64,
+    pub spec_mode: hexnpu_ir.SpecMode,
+    pub spec_k: u64,
     pub tok: hexnpu_tok.BpeTokenizer,
     pub gv: hexnpu_tok.GrammarVocab,
     pub slot: hexnpu_cdsp.CdspSlot,
@@ -99,7 +103,7 @@ pub linear struct ServerRuntime {
 
 pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
-        gguf_path: _, model_name: _, req_cpu_r: _, ctx_len: _, idle_timeout_ms: _,
+        gguf_path: _, model_name: _, req_cpu_r: _, ctx_len: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
         tok: _, gv, slot, active_eng, active_flight,
         last_activity_ms: _, idle_releases: _, idle_resumes: _,
         prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
@@ -468,6 +472,8 @@ priv fn server_begin_flight(
         step_idx: 0u32,
         next_tok: first_tok,
         has_next_tok: has_first,
+        queued_toks: Vec.new(),
+        queued_pos: 0u64,
         done: !has_first,
         sent_header_ev: false,
         pending_utf8: Vec.with_capacity(8u64),
@@ -519,6 +525,14 @@ priv fn server_advance_flight(
         return (full_piece, true)
     }
 
+    // Fast path: if a previous StepBatch(M) already verified continuation tokens, emit immediately!
+    if fl.queued_pos < fl.queued_toks.len() {
+        fl.next_tok = fl.queued_toks[fl.queued_pos]
+        fl.queued_pos += 1u64
+        fl.has_next_tok = true
+        return (piece, false)
+    }
+
     let eng = match try { rt.active_eng.pop_linear()? } {
         .Ok(e) => e
         .Err(_) => {
@@ -527,6 +541,149 @@ priv fn server_advance_flight(
             return (if tail.len() > 0u64 { "${piece}${tail}" } else { piece }, true)
         }
     }
+
+    // Try M4a StepBatch(1 + K): Priority 1 = Forced-Grammar Multi-Token Skip, Priority 2 = Suffix64!
+    let dim = hexnpu_cdsp.active_engine_dim(eng)
+    let pos = rt.active_kv_tokens.len().to_u32()
+    let max_vm = hexnpu_cdsp.active_engine_max_verify_m(eng).to_u64()
+    let rem_toks = (fl.max_tokens - fl.step_idx).to_u64()
+    let rem_ctx = if rt.ctx_len > pos { (rt.ctx_len - pos).to_u64() } else { 0u64 }
+    let max_k: u64 = if max_vm > 1u64 { max_vm - 1u64 } else { 0u64 }
+    let cfg_k = if rt.spec_k > 0u64 { rt.spec_k } else { hexnpu_ir.SPEC_DEFAULT_K }
+    if cfg_k < max_k { max_k = cfg_k }
+    if rem_toks > 1u64 {
+        if rem_toks - 1u64 < max_k { max_k = rem_toks - 1u64 }
+    } else {
+        max_k = 0u64
+    }
+    if rem_ctx > 1u64 {
+        if rem_ctx - 1u64 < max_k { max_k = rem_ctx - 1u64 }
+    } else {
+        max_k = 0u64
+    }
+
+    let draft: Vec<u32> = Vec.new()
+    if max_k > 0u64 && fl.grammar_list.len() > 0u64 {
+        let gv = fl.grammar_list.view_linear()
+        draft = hexnpu_tok.grammar_propose_forced_tokens(gv[0], max_k)
+    }
+    if draft.len() == 0u64 && max_k > 0u64 && rt.spec_mode == hexnpu_ir.SpecMode.Suffix64 && fl.sampler.p.temp <= 0.0f32 {
+        let hist: Vec<u32> = Vec.with_capacity(rt.active_kv_tokens.len() + 1u64)
+        let hi: u64 = 0u64
+        while hi < rt.active_kv_tokens.len() { hist.push(rt.active_kv_tokens[hi]); hi += 1u64 }
+        hist.push(cur_tok)
+        draft = hexnpu_ir.suffix64_propose(hexnpu_ir.default_suffix64_config(), hist, max_k)
+    }
+
+    if draft.len() > 0u64 {
+        let k = draft.len()
+        let m = 1u64 + k
+        let batch_in: Vec<f32> = Vec.with_capacity(m * dim)
+        let batch_out: Vec<f32> = Vec.with_capacity(m * dim)
+        let zi: u64 = 0u64
+        while zi < m * dim { batch_in.push(0.0f32); batch_out.push(0.0f32); zi += 1u64 }
+
+        let emb_ok = try {
+            hexnpu_cdsp.active_engine_read_emb(eng, cur_tok, mut fl.step_in)?
+            let d: u64 = 0u64
+            while d < dim { batch_in[d] = fl.step_in[d]; d += 1u64 }
+            let j: u64 = 0u64
+            while j < k {
+                hexnpu_cdsp.active_engine_read_emb(eng, draft[j], mut fl.step_in)?
+                d = 0u64
+                while d < dim { batch_in[(j + 1u64) * dim + d] = fl.step_in[d]; d += 1u64 }
+                j += 1u64
+            }
+            true
+        } catch {
+            hexnpu_cdsp.NpuError.StepFailed { .. } | hexnpu_cdsp.NpuError.OpenFailed { .. } | hexnpu_cdsp.NpuError.AllocFailed { .. } | hexnpu_cdsp.NpuError.MapFailed { .. } | hexnpu_cdsp.NpuError.InitFailed { .. } | hexnpu_cdsp.NpuError.ServeFailed | hexnpu_cdsp.NpuError.InvalidHex2 { .. } | hexnpu_cdsp.NpuError.GgufFailed { .. } => false
+        }
+        let step_ok = if emb_ok {
+            try {
+                hexnpu_cdsp.active_engine_step_batch(mut eng, batch_in, m.to_u32(), pos, mut batch_out)?
+                true
+            } catch {
+                hexnpu_cdsp.NpuError.StepFailed { .. } | hexnpu_cdsp.NpuError.OpenFailed { .. } | hexnpu_cdsp.NpuError.AllocFailed { .. } | hexnpu_cdsp.NpuError.MapFailed { .. } | hexnpu_cdsp.NpuError.InitFailed { .. } | hexnpu_cdsp.NpuError.ServeFailed | hexnpu_cdsp.NpuError.InvalidHex2 { .. } | hexnpu_cdsp.NpuError.GgufFailed { .. } => false
+            }
+        } else {
+            false
+        }
+        if step_ok {
+            let target_toks: Vec<u32> = Vec.with_capacity(m)
+            let r: u64 = 0u64
+            let empty_pick = false
+            while r < m {
+                match hexnpu_cdsp.active_engine_pick_token(mut eng, batch_out[r * dim..(r + 1u64) * dim], mut fl.sampler, mut fl.grammar_list) {
+                    .Some(tr) => {
+                        target_toks.push(tr)
+                        if (r < k && tr != draft[r]) || hexnpu_tok.tokenizer_is_stop(rt.tok, tr) {
+                            let fill = r + 1u64
+                            while fill < m { target_toks.push(0u32); fill += 1u64 }
+                            break
+                        }
+                    }
+                    .None => {
+                        empty_pick = true
+                        let fill = r
+                        while fill < m { target_toks.push(0u32); fill += 1u64 }
+                        break
+                    }
+                }
+                r += 1u64
+            }
+            if !empty_pick {
+                let st_tmp = hexnpu_ir.spec_stats_new()
+                let vres_opt = try {
+                    hexnpu_ir.spec_verify_greedy(
+                        draft, target_toks, rt.tok.stop_ids.view_of(), pos, rem_toks.to_u32(), rt.ctx_len, mut st_tmp,
+                    )?
+                }
+                match vres_opt {
+                    .Ok(vr) => {
+                        // Exact KV commit: `cur_tok` + `vr.n_accepted` accepted drafts are committed in KV!
+                        rt.active_kv_tokens.push(cur_tok)
+                        let ai: u64 = 0u64
+                        while ai < vr.n_accepted {
+                            rt.active_kv_tokens.push(draft[ai])
+                            ai += 1u64
+                        }
+                        fl.queued_toks.clear()
+                        fl.queued_pos = 0u64
+                        if vr.emitted.len() > 0u64 {
+                            fl.next_tok = vr.emitted[0]
+                            fl.has_next_tok = true
+                            let qi: u64 = 1u64
+                            while qi < vr.emitted.len() {
+                                fl.queued_toks.push(vr.emitted[qi])
+                                qi += 1u64
+                            }
+                        } else {
+                            fl.has_next_tok = false
+                            fl.done = true
+                        }
+                    }
+                    .Err(_) => {
+                        rt.active_kv_tokens.clear()
+                        fl.done = true
+                    }
+                }
+            } else {
+                rt.active_kv_tokens.push(cur_tok)
+                fl.has_next_tok = false
+                fl.done = true
+            }
+        } else {
+            rt.active_kv_tokens.clear()
+            fl.done = true
+        }
+        rt.active_eng.push_linear(move eng)
+        if fl.done {
+            let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
+            return (if tail.len() > 0u64 { "${piece}${tail}" } else { piece }, true)
+        }
+        return (piece, false)
+    }
+
     let emb_ok = try {
         hexnpu_cdsp.active_engine_read_emb(eng, cur_tok, mut fl.step_in)?
         true
@@ -540,7 +697,6 @@ priv fn server_advance_flight(
         hexnpu_cdsp.NpuError.InvalidHex2 { .. } => false
         hexnpu_cdsp.NpuError.GgufFailed { .. } => false
     }
-    let pos = fl.prompt_len + fl.step_idx - 1u32
     let ok = if emb_ok {
         try {
             hexnpu_cdsp.active_engine_step_m1(mut eng, fl.step_in, pos, mut fl.step_out)?
@@ -879,6 +1035,8 @@ pub fn run_http_server(
     port: u16,
     req_cpu_r: u32,
     idle_ms: u64,
+    spec_mode: hexnpu_ir.SpecMode,
+    spec_k: u64,
 ) needs {
     std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
 } fails { hexnpu_cdsp.NpuError } {
@@ -896,6 +1054,8 @@ pub fn run_http_server(
         req_cpu_r: req_cpu_r,
         ctx_len: 1024u32,
         idle_timeout_ms: idle_ms,
+        spec_mode: spec_mode,
+        spec_k: spec_k,
         tok: tok,
         gv: gv,
         slot: hexnpu_cdsp.cdsp_slot_new(),

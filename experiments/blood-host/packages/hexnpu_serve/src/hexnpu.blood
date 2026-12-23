@@ -1,9 +1,10 @@
 namespace hexnpu_serve
 
 // ============================================================================
-// HexEngine-Blood Main CLI Entrypoint (`packages/hexnpu_serve`, ZERO FFI!)
+// HexEngine-Blood Main CLI Entrypoint (`packages/hexnpu_serve`, ZERO C-ABI!)
 //   - Calls ONLY encapsulated `hexnpu_cdsp`, `hexnpu_tok`, and `hexnpu_ir` APIs!
-//   - Zero `@export("hexengine_*")` symbols; zero `std.os.Libc`/`FastrpcShim` leakage!
+//   - Supports unified `--spec none|suffix|eagle3`, `--spec-k K`, `--eagle3 PATH`,
+//     `--json-schema SCHEMA`, `prompt=code`, `prompt=json` across CLI, `diagnose`, AND `--serve`!
 // ============================================================================
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -19,6 +20,13 @@ priv fn emit_abi_headers() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     write_line("Generated hex2_blood_abi.h (${c_hdr.len()} B) and hex2_blood_abi.wgsl (${wgsl_hdr.len()} B)\n")
 }
 
+priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -32,8 +40,18 @@ pub fn main() -> u8 {
         let verify_sketch = false
         let direct_gguf = false
         let gguf_target = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
+        let spec_mode = hexnpu_ir.SpecMode.None
+        let spec_k: u64 = 0u64
+        let eagle3_path = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf"
+        let json_schema = ""
+        let prompt_text = ""
         let cpu_r: u32 = 0u32
         let n_gen: u32 = 64u32
+
+        let code_prompt = "Complete the following Python module cleanly following the exact same pattern:\n\ndef parse_hex_u8(buf: bytes, off: int) -> int:\n    return buf[off] & 0xFF\n\ndef parse_hex_u16(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8)\n\ndef parse_hex_u32(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8) | ((buf[off + 2] & 0xFF) << 16) | ((buf[off + 3] & 0xFF) << 24)\n\ndef parse_hex_u64(buf: bytes, off: int) -> int:\n    return "
+        let json_prompt = "Return ONLY a valid JSON object matching the schema with fields country, capital, population for France:\n"
+        let default_json_schema = "{\"type\":\"object\",\"properties\":{\"country\":{\"type\":\"string\"},\"capital\":{\"type\":\"string\"},\"population\":{\"type\":\"integer\"}},\"required\":[\"country\",\"capital\",\"population\"],\"additionalProperties\":false}"
+
         let i: u64 = 0u64
         while i < args.len() {
             let a = args[i]
@@ -49,19 +67,48 @@ pub fn main() -> u8 {
             }
             if a == "--port" && i + 1u64 < args.len() {
                 i += 1u64
-                let p = try { std.num.parse_u64(args[i])? } catch {
-                    std.Malformed { .. } => 8089u64
-                    std.Overflow { .. } => 8089u64
-                }
+                let p = parse_u64_default(args[i], 8089u64)
                 if p > 0u64 && p <= 65535u64 { serve_port = p.to_u16() }
             }
             if a == "--idle-ms" && i + 1u64 < args.len() {
                 i += 1u64
-                let ms = try { std.num.parse_u64(args[i])? } catch {
-                    std.Malformed { .. } => 6000u64
-                    std.Overflow { .. } => 6000u64
-                }
+                let ms = parse_u64_default(args[i], 6000u64)
                 if ms >= 500u64 { serve_idle_ms = ms }
+            }
+            if a == "--spec" && i + 1u64 < args.len() {
+                i += 1u64
+                let m = args[i]
+                if m == "suffix" || m == "suffix64" { spec_mode = hexnpu_ir.SpecMode.Suffix64 }
+                if m == "eagle3" { spec_mode = hexnpu_ir.SpecMode.Eagle3 }
+                if m == "none" { spec_mode = hexnpu_ir.SpecMode.None }
+            }
+            if a == "spec=suffix" || a == "spec=suffix64" { spec_mode = hexnpu_ir.SpecMode.Suffix64 }
+            if a == "spec=eagle3" { spec_mode = hexnpu_ir.SpecMode.Eagle3 }
+            if a == "spec=none" { spec_mode = hexnpu_ir.SpecMode.None }
+            if a == "--spec-k" && i + 1u64 < args.len() {
+                i += 1u64
+                spec_k = parse_u64_default(args[i], 0u64)
+            }
+            if a.starts_with("spec-k=") {
+                spec_k = parse_u64_default(a[7u64..a.len()], 0u64)
+            }
+            if a == "--eagle3" && i + 1u64 < args.len() {
+                i += 1u64
+                eagle3_path = args[i]
+                spec_mode = hexnpu_ir.SpecMode.Eagle3
+            }
+            if a == "--json-schema" && i + 1u64 < args.len() {
+                i += 1u64
+                json_schema = args[i]
+            }
+            if a == "prompt=code" { prompt_text = code_prompt }
+            if a == "prompt=json" {
+                prompt_text = json_prompt
+                if json_schema.len() == 0u64 { json_schema = default_json_schema }
+            }
+            if a == "--prompt" && i + 1u64 < args.len() {
+                i += 1u64
+                prompt_text = args[i]
             }
             if a == "exact-lm" { use_sketch = false }
             if a == "verify-sketch" { verify_sketch = true }
@@ -81,6 +128,7 @@ pub fn main() -> u8 {
             if a == "n=16" { n_gen = 16u32 }
             if a == "n=32" { n_gen = 32u32 }
             if a == "n=64" { n_gen = 64u32 }
+            if a == "n=128" { n_gen = 128u32 }
             if a == "costream=1024" { cpu_r = 1024u32 }
             if a == "costream=1280" { cpu_r = 1280u32 }
             if a == "costream=1408" { cpu_r = 1408u32 }
@@ -119,15 +167,21 @@ pub fn main() -> u8 {
                 } else {
                     hexnpu_cdsp.LmMode.Sketch
                 }
+                let spec_cfg = hexnpu_cdsp.SpecRunConfig {
+                    mode: spec_mode,
+                    spec_k: spec_k,
+                    eagle3_path: eagle3_path.clone(),
+                    json_schema: json_schema.clone(),
+                }
                 try {
                     if do_serve {
-                        run_http_server(gguf_target, serve_port, cpu_r, serve_idle_ms)?
+                        run_http_server(gguf_target, serve_port, cpu_r, serve_idle_ms, spec_mode, spec_k)?
                     } else if do_diagnose {
-                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, cpu_r, if n_gen > 32u32 { 16u32 } else { n_gen })?
+                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, cpu_r, if n_gen > 32u32 { 16u32 } else { n_gen })?
                     } else if direct_gguf {
-                        hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, lm_mode, cpu_r, n_gen)?
+                        hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, cpu_r, n_gen)?
                     } else {
-                        hexnpu_cdsp.run_live_npu_hex2(slot, model, gguf_target, llama_prompt, lm_mode, cpu_r, n_gen)?
+                        hexnpu_cdsp.run_live_npu_hex2(slot, model, gguf_target, llama_prompt, lm_mode, spec_cfg, cpu_r, n_gen)?
                     }
                     0u8
                 } catch {

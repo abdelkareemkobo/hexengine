@@ -248,19 +248,21 @@ priv fn diag_write(s: str) needs { std.sys.Stdio } {
 }
 
 // Run one-command `hexnpu diagnose <path.gguf>` through the SINGLE unified `EngineRunner`!
-// Wraps `generate_stream_with_stops` with `OracleGateLayer` + `HiddenAuditLmWrap` + `TelemetryStatsWrap`!
+// Wraps `generate_stream_spec` / `generate_stream_with_stops` with `OracleGateLayer` + `HiddenAuditLmWrap` + `TelemetryStatsWrap`!
 pub fn run_diagnose_gguf(
     slot: CdspSlot,
     gguf_path: str,
+    spec_cfg: SpecRunConfig,
     req_cpu_r: u32,
     n_steps: u32,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
-    run_diagnose_gguf_hw(slot, gguf_path, req_cpu_r, n_steps)?
+    run_diagnose_gguf_hw(slot, gguf_path, spec_cfg, req_cpu_r, n_steps)?
 }
 
 priv fn run_diagnose_gguf_hw(
     slot: CdspSlot,
     gguf_path: str,
+    spec_cfg: SpecRunConfig,
     req_cpu_r: u32,
     n_steps: u32,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
@@ -305,6 +307,30 @@ priv fn run_diagnose_gguf_hw(
     let cs_src = std.tasks.CancelSource.new()
     let ctok = cs_src.token()
     let no_stops: Vec<u32> = Vec.new()
+    let max_seq = sess.max_seq
+    let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None
+    let opt_e3: Vec<Eagle3Drafter> = Vec.new()
+    if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
+        let e3 = try { eagle3_load_gguf(spec_cfg.eagle3_path, vocab_size, hdr.n_layers, max_seq.to_u64())? } catch { e => {
+            let _ = std.sync.Mutex.into_inner(move stats_m)
+            std.sync.Shared.release_mutex(move audit_s)
+            std.tasks.CancelSource.close(move cs_src)
+            std.sync.Shared.release_atomic(move mm_s)
+            std.sync.Shared.release_mutex(move samp_s)
+            drop_lm_assets_shared(move assets_s)
+            let _ = cdsp_session_close(move sess)
+            cdsp_slot_release(slot, move slot_permit)
+            fail e
+        }}
+        opt_e3.push(e3)
+    }
+    let eff_k = if spec_cfg.spec_k > 0u64 {
+        spec_cfg.spec_k
+    } else if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
+        5u64
+    } else {
+        hexnpu_ir.SPEC_DEFAULT_K
+    }
 
     let cs = if cpu_r > 0u32 {
         try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
@@ -323,6 +349,7 @@ priv fn run_diagnose_gguf_hw(
     }
 
     let last_prof = empty_step_profile()
+    let spec_st = hexnpu_ir.spec_stats_new()
     let (run_res, sess_done): (Result<Vec<u32>, NpuError>, CdspSession) = if cpu_r > 0u32 {
         let BloodCostream { shared: cs_sh, main: cs_main } = cs
         let n_helpers: u64 = if cs_sh.n_workers > 1u64 { cs_sh.n_workers - 1u64 } else { 1u64 }
@@ -349,17 +376,36 @@ priv fn run_diagnose_gguf_hw(
                     NoopTelemetry,
                     TelemetryStatsWrap(stats_m),
                 } {
-                    let toks = try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
-                        NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
-                        NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
-                        NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
-                        NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
-                        NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
-                        NpuError.ServeFailed => fail NpuError.ServeFailed
-                        NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
-                        NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
-                        SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
-                        SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                    let toks = if use_spec {
+                        let empty_g: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+                        let sr = try { generate_stream_spec(prompt_ids, dim, n_steps, max_seq, no_stops, spec_cfg.mode, eff_k, mut opt_e3, empty_g, ctok)? } catch {
+                            NpuError.StepFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: code } }
+                            NpuError.OpenFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.OpenFailed { code: code } }
+                            NpuError.AllocFailed { bytes } => { release_grammar_vec(move empty_g); fail NpuError.AllocFailed { bytes: bytes } }
+                            NpuError.MapFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.MapFailed { code: code } }
+                            NpuError.InitFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.InitFailed { code: code } }
+                            NpuError.ServeFailed => { release_grammar_vec(move empty_g); fail NpuError.ServeFailed }
+                            NpuError.InvalidHex2 { code } => { release_grammar_vec(move empty_g); fail NpuError.InvalidHex2 { code: code } }
+                            NpuError.GgufFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.GgufFailed { code: code } }
+                            SamplerError.EmptyInput => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: -40i32 } }
+                            SamplerError.NanLogit { .. } => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: -41i32 } }
+                        }
+                        release_grammar_vec(move empty_g)
+                        spec_st = sr.stats
+                        sr.tokens
+                    } else {
+                        try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
+                            NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                            NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                            NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                            NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                            NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                            NpuError.ServeFailed => fail NpuError.ServeFailed
+                            NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                            NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                            SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                            SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                        }
                     }
                     last_prof = ComputeBackend.last_profile()
                     toks
@@ -385,17 +431,36 @@ priv fn run_diagnose_gguf_hw(
                 NoopTelemetry,
                 TelemetryStatsWrap(stats_m),
             } {
-                let toks = try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
-                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
-                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
-                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
-                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
-                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
-                    NpuError.ServeFailed => fail NpuError.ServeFailed
-                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
-                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
-                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
-                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                let toks = if use_spec {
+                    let empty_g: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+                    let sr = try { generate_stream_spec(prompt_ids, dim, n_steps, max_seq, no_stops, spec_cfg.mode, eff_k, mut opt_e3, empty_g, ctok)? } catch {
+                        NpuError.StepFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: code } }
+                        NpuError.OpenFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.OpenFailed { code: code } }
+                        NpuError.AllocFailed { bytes } => { release_grammar_vec(move empty_g); fail NpuError.AllocFailed { bytes: bytes } }
+                        NpuError.MapFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.MapFailed { code: code } }
+                        NpuError.InitFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.InitFailed { code: code } }
+                        NpuError.ServeFailed => { release_grammar_vec(move empty_g); fail NpuError.ServeFailed }
+                        NpuError.InvalidHex2 { code } => { release_grammar_vec(move empty_g); fail NpuError.InvalidHex2 { code: code } }
+                        NpuError.GgufFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.GgufFailed { code: code } }
+                        SamplerError.EmptyInput => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: -40i32 } }
+                        SamplerError.NanLogit { .. } => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: -41i32 } }
+                    }
+                    release_grammar_vec(move empty_g)
+                    spec_st = sr.stats
+                    sr.tokens
+                } else {
+                    try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
+                        NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                        NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                        NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                        NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                        NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                        NpuError.ServeFailed => fail NpuError.ServeFailed
+                        NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                        NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                        SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                        SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                    }
                 }
                 last_prof = ComputeBackend.last_profile()
                 toks
@@ -438,6 +503,12 @@ priv fn run_diagnose_gguf_hw(
     diag_write("  Pre-flight & IR: ${fit_str} | ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, VTCM ${ir_proof.vtcm_peak / 1024u64} KiB\n")
     diag_write("  [A] OracleGateLayer & Hidden Audit (${n_steps} steps):\n")
     diag_write("      Oracle parity: ${mismatches} mismatches / ${n_steps} steps | NaNs=${ha_acc.nan_count} Infs=${ha_acc.inf_count} Spikes(>60k)=${ha_acc.spike_count} | max |h|=${ha_acc.max_amax}\n")
+    if use_spec {
+        let rds = spec_st.verify_calls + spec_st.fallback_calls
+        let acc_p = if spec_st.drafted_tokens > 0u64 { 100.0 * spec_st.accepted_tokens.to_f64() / spec_st.drafted_tokens.to_f64() } else { 0.0 }
+        let tpr = if rds > 0u64 { spec_st.emitted_tokens.to_f64() / rds.to_f64() } else { 1.0 }
+        diag_write("      StepBatch(M) Spec: ${rds} rounds | ${tpr} tok/round | accept=${spec_st.accepted_tokens}/${spec_st.drafted_tokens} (${acc_p}%)\n")
+    }
     diag_write("      Prompt: \"${prompt_text}\" -> \"${decoded}\"\n")
     diag_write("  [B] 19.2 MHz QTimer Breakdown (last decode token):\n")
     diag_write("      DSP total=${rep.dsp_ms} ms | mat=${rep.mat_ms} ms [dma_wait=${rep.dma_wait_ms} ms, hvx=${rep.hvx_ms} ms, hmx=${rep.hmx_ms} ms]\n")

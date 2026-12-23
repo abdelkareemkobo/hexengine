@@ -180,8 +180,16 @@ priv fn put_u32_le(mut b: [u8], at: u64, v: u32) {
 pub const CDSP_STEP_TIMEOUT_TICKS: u64 = 576000000u64 // 30.0 s at 19.2 MHz QTimer
 pub const CDSP_WFET_TICKS: u32 = 64u32               // 3.33 us hardware WFET sleep window
 
-// Helper to post a step to the live CdspSession mailbox (non-blocking for co-streaming!)
-pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32) needs { FastrpcShim } fails { NpuError } {
+// Post a step to the live CdspSession mailbox with optional EAGLE-3 hidden-state tap layers!
+pub fn cdsp_step_post_with_taps(
+    mut sess: CdspSession,
+    in_h: [f32],
+    m: u32,
+    pos0: u32,
+    flags: u32,
+    tap_layers: [u32; 3],
+    n_taps: u32,
+) needs { FastrpcShim } fails { NpuError } {
     if m == 0u32 { fail NpuError.StepFailed { code: -1i32 } }
     let is_pf = (flags & hexnpu_ir.HEX2_STEP_PREFILL) != 0u32
     if is_pf {
@@ -196,6 +204,10 @@ pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, fla
     let max_in_bytes = hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF
     if n_f32 * 4u64 > max_in_bytes { fail NpuError.StepFailed { code: -4i32 } }
     if in_h.len() < n_f32 { fail NpuError.StepFailed { code: -5i32 } }
+    if n_taps > 3u32 { fail NpuError.StepFailed { code: -8i32 } }
+    if n_taps > 0u32 && n_taps.to_u64() * n_f32 * 4u64 > hexnpu_ir.HEX2_WORK_TAP_BYTES {
+        fail NpuError.StepFailed { code: -8i32 }
+    }
 
     let work_addr = sess.work.addr
     let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF
@@ -210,13 +222,24 @@ pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, fla
         sess.serve_ctx = ns
     }
 
-    // Write step descriptor (112 bytes, zeroed then m, kv_len, flags)
+    // Write step descriptor (112 bytes, zeroed then m, kv_len, flags, and optional tap_layers[3] + n_taps at offset 96..112)
     FastrpcShim.rpcmem_zero(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
     let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     put_u32_le(mut hdr_b, 0u64, m)
     put_u32_le(mut hdr_b, 4u64, pos0 + m)
     put_u32_le(mut hdr_b, 8u64, flags)
     FastrpcShim.rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, hdr_b, 12u64)
+    if n_taps > 0u32 {
+        let tap_b: Vec<u8> = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        put_u32_le(mut tap_b, 0u64, tap_layers[0])
+        put_u32_le(mut tap_b, 4u64, tap_layers[1])
+        put_u32_le(mut tap_b, 8u64, tap_layers[2])
+        put_u32_le(mut tap_b, 12u64, n_taps)
+        FastrpcShim.rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF + 96u64, tap_b, 16u64)
+    }
 
     FastrpcShim.rpcmem_write_f32(work_addr, hexnpu_ir.HEX2_WORK_IN_OFF, in_h, n_f32)
     FastrpcShim.dc_clean(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
@@ -226,10 +249,49 @@ pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, fla
     FastrpcShim.rpcmem_store_u32(mbox_addr, hexnpu_ir.MBOX_OFF_GO_SEQ, sess.go_seq)
 }
 
-// Wait for DSP CPU_EXPORT event `want_evt` using hardware `wfxt` (WFET) cache-line wait + 30s QTimer timeout!
+// Helper to post a step to the live CdspSession mailbox (non-blocking for co-streaming!)
+pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32) needs { FastrpcShim } fails { NpuError } {
+    cdsp_step_post_with_taps(mut sess, in_h, m, pos0, flags, [0u32, 0u32, 0u32], 0u32)?
+}
+
+// Invalidate & read 3-layer hidden-state taps `[n_taps][m][dim]` FP32 from `hexnpu_ir.HEX2_WORK_TAP_OFF` (for EAGLE-3)!
+pub fn cdsp_read_taps_from_work(work_addr: u64, m: u32, dim: u64, n_taps: u32, mut out_h3x: [f32]) needs { FastrpcShim } fails { NpuError } {
+    let plane_f32 = m.to_u64() * dim
+    let total_f32 = n_taps.to_u64() * plane_f32
+    if n_taps != 3u32 || total_f32 * 4u64 > hexnpu_ir.HEX2_WORK_TAP_BYTES || out_h3x.len() < total_f32 {
+        fail NpuError.StepFailed { code: -9i32 }
+    }
+    FastrpcShim.dc_inval(work_addr, hexnpu_ir.HEX2_WORK_TAP_OFF, total_f32 * 4u64)
+    // DSP writes plane-major `[3][m][dim]`; read each plane and interleave into row-major `[m][3 * dim]` for EAGLE-3 `fc`!
+    let tmp: Vec<f32> = Vec.with_capacity(total_f32)
+    let z: u64 = 0u64
+    while z < total_f32 { tmp.push(0.0f32); z += 1u64 }
+    FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_TAP_OFF, mut tmp, total_f32)
+    let r: u64 = 0u64
+    while r < m.to_u64() {
+        let dst_row = r * (3u64 * dim)
+        let tp: u64 = 0u64
+        while tp < 3u64 {
+            let src_off = tp * plane_f32 + r * dim
+            let dst_off = dst_row + tp * dim
+            let d: u64 = 0u64
+            while d < dim {
+                out_h3x[dst_off + d] = tmp[src_off + d]
+                d += 1u64
+            }
+            tp += 1u64
+        }
+        r += 1u64
+    }
+}
+
+// Wait for DSP CPU_EXPORT event `want_evt` for `m` tokens (`m * dim` FP32) using hardware `wfxt` (WFET) + 30s QTimer timeout!
 @overflow(wrap)
-pub fn cdsp_wait_export(sess: CdspSession, want_evt: u32, mut out_exp: [f32]) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    if out_exp.len() < sess.dim { fail NpuError.StepFailed { code: -7i32 } }
+pub fn cdsp_wait_export_batch(sess: CdspSession, want_evt: u32, m: u32, mut out_exp: [f32]) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let n_f32 = m.to_u64() * sess.dim
+    if out_exp.len() < n_f32 || n_f32 * 4u64 > (hexnpu_ir.HEX2_WORK_PART_OFF - hexnpu_ir.HEX2_WORK_EXP_OFF) {
+        fail NpuError.StepFailed { code: -7i32 }
+    }
     let work_addr = sess.work.addr
     let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF
     let go = sess.go_seq
@@ -246,10 +308,24 @@ pub fn cdsp_wait_export(sess: CdspSession, want_evt: u32, mut out_exp: [f32]) ne
         if FastrpcShim.serve_alive(sess.serve_ctx) == 0i32 { fail NpuError.StepFailed { code: -11i32 } }
         if ArmOryonIsa.qtimer_now() - t0 >= CDSP_STEP_TIMEOUT_TICKS { fail NpuError.StepFailed { code: -110i32 } }
     }
-    FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_EXP_OFF, mut out_exp, sess.dim)
+    FastrpcShim.dc_inval(work_addr, hexnpu_ir.HEX2_WORK_EXP_OFF, n_f32 * 4u64)
+    FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_EXP_OFF, mut out_exp, n_f32)
 }
 
-// Publish Pure Blood's computed FFN partial sum to Hexagon CDSP with outer-shareable barrier!
+pub fn cdsp_wait_export(sess: CdspSession, want_evt: u32, mut out_exp: [f32]) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    cdsp_wait_export_batch(sess, want_evt, 1u32, mut out_exp)?
+}
+
+// Publish Pure Blood's computed FFN partial sum `[m x dim]` to Hexagon CDSP with outer-shareable barrier!
+pub fn cdsp_publish_partial_batch(sess: CdspSession, part: [f32], m: u32, want_evt: u32) needs { FastrpcShim } {
+    let work_addr = sess.work.addr
+    let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF
+    let n_f32 = m.to_u64() * sess.dim
+    FastrpcShim.rpcmem_write_f32(work_addr, hexnpu_ir.HEX2_WORK_PART_OFF, part, n_f32)
+    FastrpcShim.dc_clean(work_addr, hexnpu_ir.HEX2_WORK_PART_OFF, n_f32 * 4u64)
+    FastrpcShim.dmb_publish_u32(mbox_addr, hexnpu_ir.MBOX_OFF_CPU_EVT, want_evt)
+}
+
 pub fn cdsp_publish_partial(sess: CdspSession, part: [f32], want_evt: u32) needs { FastrpcShim } {
     let work_addr = sess.work.addr
     let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF

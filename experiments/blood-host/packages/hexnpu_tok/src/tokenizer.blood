@@ -1297,3 +1297,152 @@ pub fn grammar_mask_candidates(gs: GrammarSession, cands: [hexnpu_ir.LogitPair])
     }
     out
 }
+
+priv fn push_exact_vocab_match(gs: GrammarSession, want: [u8], mut cand_toks: Vec<u32>) {
+    if want.len() == 0u64 { return }
+    let tid: u32 = 0u32
+    while tid < gs.vocab_size {
+        let tu = tid.to_u64()
+        let s = gs.raw_offsets[tu].to_u64()
+        let e = gs.raw_offsets[tu + 1u64].to_u64()
+        if e - s == want.len() {
+            let eq = true
+            let j: u64 = 0u64
+            while j < want.len() {
+                if gs.raw_data[s + j] != want[j] { eq = false; break }
+                j += 1u64
+            }
+            if eq {
+                let dup = false
+                let ci: u64 = 0u64
+                while ci < cand_toks.len() {
+                    if cand_toks[ci] == tid { dup = true; break }
+                    ci += 1u64
+                }
+                if !dup { cand_toks.push(tid) }
+                return
+            }
+        }
+        tid += 1u32
+    }
+}
+
+// M4a Forced-Grammar Multi-Token Skipping (`caps: []` pure!):
+// Inspects the active JSON Schema automaton and proposes up to `max_k` consecutive tokens
+// that are UNIQUELY forced (e.g. `{"city":"` -> single `StepBatch(k)` HMX verify step!).
+pub fn grammar_propose_forced_tokens(gs: GrammarSession, max_k: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(max_k)
+    if gs.terminated || max_k == 0u64 { return out }
+    if validate_json_schema_prefix(gs.spec, gs.emitted) == PrefixVerdict.Complete {
+        return out
+    }
+    let cand_toks: Vec<u32> = Vec.new()
+    let structural_strs: Vec<str> = [
+        "{", "}", "[", "]", "\"", ":", ",", "true", "false", "null",
+        "{\"", "\":", "\":\"", "\",\"", "\"}", "\",",
+    ]
+    let si: u64 = 0u64
+    while si < structural_strs.len() {
+        push_exact_vocab_match(gs, std.bytes.of_str(structural_strs[si]), mut cand_toks)
+        si += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < gs.spec.props.len() {
+        let pbytes = std.bytes.of_str(gs.spec.props[pi].name)
+        push_exact_vocab_match(gs, pbytes, mut cand_toks)
+        // Also add single-byte tokens for property name chars so BPE-split keys still skip cleanly!
+        let bi: u64 = 0u64
+        while bi < pbytes.len() {
+            let one: Vec<u8> = [pbytes[bi]]
+            push_exact_vocab_match(gs, one, mut cand_toks)
+            bi += 1u64
+        }
+        pi += 1u64
+    }
+
+    let sim: Vec<u8> = Vec.with_capacity(gs.emitted.len() + 64u64)
+    let ei: u64 = 0u64
+    while ei < gs.emitted.len() { sim.push(gs.emitted[ei]); ei += 1u64 }
+
+    let step: u64 = 0u64
+    while step < max_k {
+        if validate_json_schema_prefix(gs.spec, sim) == PrefixVerdict.Complete { break }
+        // Check which non-whitespace ASCII bytes in 33..126 are valid continuations
+        // (skipping `\` escape prefix inside JSON keys so deterministic required property names advance cleanly!)
+        let valid_first_bytes: u32 = 0u32
+        let forced_byte: u8 = 0u8
+        let ch: u32 = 33u32
+        while ch <= 126u32 {
+            if ch != 92u32 {
+                sim.push(ch.to_u8())
+                let ok = validate_json_schema_prefix(gs.spec, sim) != PrefixVerdict.Invalid
+                sim.truncate(sim.len() - 1u64)
+                if ok {
+                    valid_first_bytes += 1u32
+                    forced_byte = ch.to_u8()
+                    if valid_first_bytes > 1u32 { break }
+                }
+            }
+            ch += 1u32
+        }
+        if valid_first_bytes != 1u32 { break }
+        // Find the longest structural/property candidate starting with `forced_byte` that stays forced!
+        let best_tid: u32 = 0u32
+        let best_len: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < cand_toks.len() {
+            let tid = cand_toks[ci]
+            let tu = tid.to_u64()
+            let s = gs.raw_offsets[tu].to_u64()
+            let e = gs.raw_offsets[tu + 1u64].to_u64()
+            let tlen = e - s
+            if tlen > best_len && gs.raw_data[s] == forced_byte {
+                let all_forced = true
+                let k: u64 = 0u64
+                while k < tlen {
+                    let b_k = gs.raw_data[s + k]
+                    if k > 0u64 {
+                        let cnt: u32 = 0u32
+                        let cc: u32 = 33u32
+                        while cc <= 126u32 {
+                            if cc != 92u32 {
+                                sim.push(cc.to_u8())
+                                let ok2 = validate_json_schema_prefix(gs.spec, sim) != PrefixVerdict.Invalid
+                                sim.truncate(sim.len() - 1u64)
+                                if ok2 {
+                                    cnt += 1u32
+                                    if cnt > 1u32 { break }
+                                }
+                            }
+                            cc += 1u32
+                        }
+                        if cnt != 1u32 { all_forced = false; break }
+                    }
+                    sim.push(b_k)
+                    if validate_json_schema_prefix(gs.spec, sim) == PrefixVerdict.Invalid {
+                        all_forced = false
+                        sim.truncate(sim.len() - 1u64)
+                        break
+                    }
+                    k += 1u64
+                }
+                let pushed = if all_forced { tlen } else { k }
+                if sim.len() >= pushed { sim.truncate(sim.len() - pushed) }
+                if all_forced {
+                    best_tid = tid
+                    best_len = tlen
+                }
+            }
+            ci += 1u64
+        }
+        if best_len == 0u64 { break }
+        out.push(best_tid)
+        let tu = best_tid.to_u64()
+        let s = gs.raw_offsets[tu].to_u64()
+        let e = gs.raw_offsets[tu + 1u64].to_u64()
+        let j = s
+        while j < e { sim.push(gs.raw_data[j]); j += 1u64 }
+        step += 1u64
+    }
+    out
+}
