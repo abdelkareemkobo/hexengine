@@ -397,7 +397,7 @@ priv fn execute_live_session_hw(
     cpu_r: u32,
     pf_full: bool,
     n_gen: u32,
-) needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let dim = hdr.dim.to_u64()
     let max_seq = sess.max_seq
     let opt_eagle3: Vec<Eagle3Drafter> = Vec.new()
@@ -470,6 +470,7 @@ priv fn execute_live_session_hw(
     let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
     let stats_m = std.sync.Mutex.new(stream_stats_new())
     let mm_s = std.sync.Shared.new_atomic(0u64)
+    let therm_s = std.sync.Shared.new_mutex(thermal_monitor_init(4u32))
     let ev_ch = std.sync.Channel.new<TokenEvent>(512u64)
     let ev_sink_m = std.sync.Mutex.new(ev_ch.sink())
     let cancel_src = std.tasks.CancelSource.new()
@@ -502,6 +503,7 @@ priv fn execute_live_session_hw(
                     ChannelTelemetry(ev_sink_m),
                     TelemetryStatsWrap(stats_m),
                 } {
+                    provide { ThermalWrap(std.sync.Shared.share(therm_s), true) } {
                     if has_grammar {
                         let gv = opt_grammar.view_linear()
                         provide { GrammarMaskSamplerLayer(std.sync.Shared.share(gv[0])) } {
@@ -536,6 +538,7 @@ priv fn execute_live_session_hw(
                             SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
                         }
                     }
+                    }
                 }
             }
             soc_wave_shutdown(ctrl)
@@ -557,6 +560,7 @@ priv fn execute_live_session_hw(
                 ChannelTelemetry(ev_sink_m),
                 TelemetryStatsWrap(stats_m),
             } {
+                provide { ThermalWrap(std.sync.Shared.share(therm_s), true) } {
                 if has_grammar {
                     let gv = opt_grammar.view_linear()
                     provide { GrammarMaskSamplerLayer(std.sync.Shared.share(gv[0])) } {
@@ -591,6 +595,7 @@ priv fn execute_live_session_hw(
                         SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
                     }
                 }
+                }
             }
         }
         let s_out = std.sync.Mutex.into_inner(move sess_m)
@@ -608,6 +613,11 @@ priv fn execute_live_session_hw(
     let mm_total = std.sync.Shared.with(mm_s) { mm => mm.load(std.sync.Ordering.Acquire) }
     std.sync.Shared.release_atomic(move mm_s)
     std.sync.Shared.release_mutex(move samp_s)
+
+    let (t_npu, t_cpu, t_gpu, t_surf, t_guard, t_ms) = std.sync.Shared.with_mutex(therm_s) { m =>
+        (m.peak_npu_c, m.peak_cpu_c, m.peak_gpu_c, m.surf_events, m.guard_events, m.total_backoff_ms)
+    }
+    std.sync.Shared.release_mutex(move therm_s)
 
     let _ = cdsp_session_close(move sess_done)
     drop_lm_assets_shared(move assets_s)
@@ -672,6 +682,9 @@ priv fn execute_live_session_hw(
             cdsp_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${st.n_decode_steps + 1u32} steps\n")
         }
     }
+    if t_npu >= 0i32 || t_cpu >= 0i32 || t_gpu >= 0i32 {
+        cdsp_write("  ThermalWrap: peak NPU=${t_npu} C / CPU=${t_cpu} C / GPU=${t_gpu} C | surf=${t_surf} guard=${t_guard} backoff=${t_ms} ms (0 CDSP restarts)\n")
+    }
     if gen_toks.len() >= 16u64 {
         cdsp_write("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
     }
@@ -693,7 +706,7 @@ pub fn run_live_npu_gguf(
     spec_cfg: SpecRunConfig,
     opts_in: CompileOptions,
     n_gen: u32,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_sketch = lm_mode != LmMode.Exact
     let verify_sketch = lm_mode == LmMode.SketchVerified
     let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..opts_in }

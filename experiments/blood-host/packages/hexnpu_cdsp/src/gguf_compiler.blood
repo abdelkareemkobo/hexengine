@@ -27,19 +27,111 @@ pub linear struct GgufVocabSource {
     pub out_row_bytes: u64,
 }
 
+pub linear struct Hex2VocabSource {
+    pub map: std.ReadMap,
+    pub b8_off: u64,
+    pub b8_len: u64,
+    pub s8_off: u64,
+    pub s8_len: u64,
+    pub emb_off: u64,
+    pub emb_len: u64,
+}
+
 pub linear struct CompiledVocab {
     pub hdr: hexnpu_ir.Hex2Header,
     pub b8: Vec<u8>,
     pub s8: Vec<u8>,
     pub emb: Vec<u8>,
     pub gguf_src: Vec<GgufVocabSource>,
+    pub hex2_src: Vec<Hex2VocabSource>,
 }
 
 pub fn compiled_vocab_close(move v: CompiledVocab) needs { std.os.Libc } {
-    let CompiledVocab { hdr: _, b8: _, s8: _, emb: _, gguf_src } = v
+    let CompiledVocab { hdr: _, b8: _, s8: _, emb: _, gguf_src, hex2_src } = v
     gguf_src.drain_with { move s =>
         let GgufVocabSource { map, emb_off: _, emb_wtype: _, emb_row_bytes: _, out_off: _, out_wtype: _, out_row_bytes: _ } = s
         let _ = close_readmap_checked(move map)
+    }
+    hex2_src.drain_with { move s =>
+        let Hex2VocabSource { map, b8_off: _, b8_len: _, s8_off: _, s8_len: _, emb_off: _, emb_len: _ } = s
+        let _ = close_readmap_checked(move map)
+    }
+}
+
+pub fn compiled_vocab_from_gguf_map(
+    hdr: hexnpu_ir.Hex2Header,
+    move b8: Vec<u8>,
+    move s8: Vec<u8>,
+    move gmap: std.ReadMap,
+    emb_off: u64,
+    emb_wtype: u32,
+    emb_row_bytes: u64,
+    out_off: u64,
+    out_wtype: u32,
+    out_row_bytes: u64,
+) -> CompiledVocab {
+    let gguf_src: Vec<GgufVocabSource> = Vec.new_linear()
+    gguf_src.push_linear(GgufVocabSource {
+        map: gmap,
+        emb_off: emb_off,
+        emb_wtype: emb_wtype,
+        emb_row_bytes: emb_row_bytes,
+        out_off: out_off,
+        out_wtype: out_wtype,
+        out_row_bytes: out_row_bytes,
+    })
+    CompiledVocab { hdr: hdr.clone(), b8: b8, s8: s8, emb: Vec.new(), gguf_src: gguf_src, hex2_src: Vec.new_linear() }
+}
+
+pub fn compiled_vocab_from_hex2_map(
+    hdr: hexnpu_ir.Hex2Header,
+    move hmap: std.ReadMap,
+    map_base_off: u64,
+) -> CompiledVocab needs { std.os.Libc, ArmOryonIsa } fails { NpuError } {
+    let hbytes = hmap.view_of()
+    let mlen = hbytes.len()
+    if hdr.vocab_off < map_base_off {
+        let _ = close_readmap_checked(move hmap)
+        fail NpuError.InvalidHex2 { code: -12i32 }
+    }
+    let rel_v = hdr.vocab_off - map_base_off
+    let dim = hdr.dim.to_u64()
+    let vrows = hdr.vocab_rows.to_u64()
+    let vsize = hdr.vocab_size.to_u64()
+    if dim == 0u64 || dim > 65536u64 || vsize == 0u64 || vsize > 2097152u64 || vrows > 2097152u64 || rel_v > mlen {
+        let _ = close_readmap_checked(move hmap)
+        fail NpuError.InvalidHex2 { code: -13i32 }
+    }
+    let s8_rel = hdr.vocab_scales_off.to_u64()
+    if s8_rel > mlen - rel_v || hdr.vocab_emb_off > mlen - rel_v {
+        let _ = close_readmap_checked(move hmap)
+        fail NpuError.InvalidHex2 { code: -13i32 }
+    }
+    let b8_off = rel_v
+    let b8_len = vrows * dim
+    let s8_off = rel_v + s8_rel
+    let s8_len = vrows * 4u64
+    let emb_off = rel_v + hdr.vocab_emb_off
+    let emb_len = vsize * dim * 2u64
+
+    if b8_len > mlen - b8_off ||
+       s8_len > mlen - s8_off ||
+       emb_len > mlen - emb_off {
+        let _ = close_readmap_checked(move hmap)
+        fail NpuError.InvalidHex2 { code: -13i32 }
+    }
+    safe_madv_dontneed(hbytes, 0u64, mlen)
+    let hs: Vec<Hex2VocabSource> = Vec.new_linear()
+    hs.push_linear(Hex2VocabSource {
+        map: hmap,
+        b8_off: b8_off, b8_len: b8_len,
+        s8_off: s8_off, s8_len: s8_len,
+        emb_off: emb_off, emb_len: emb_len,
+    })
+    CompiledVocab {
+        hdr: hdr.clone(),
+        b8: Vec.new(), s8: Vec.new(), emb: Vec.new(),
+        gguf_src: Vec.new_linear(), hex2_src: hs,
     }
 }
 
@@ -54,6 +146,13 @@ pub fn compiled_vocab_read_emb(v: CompiledVocab, tok: u32, mut dst: [f32]) fails
             fail NpuError.InvalidHex2 { code: -4i32 }
         }
         dequant_ggml_row_f32(gbytes, off, gv[0].emb_wtype, dim, mut dst)
+        return
+    }
+    let hv = v.hex2_src.view_linear()
+    if hv.len() > 0u64 {
+        let hbytes = hv[0].map.view_of()
+        let emb_sl = hbytes[hv[0].emb_off..hv[0].emb_off + hv[0].emb_len]
+        hex2_read_emb_slice(emb_sl, dim, v.hdr.vocab_size, tok, mut dst)?
         return
     }
     hex2_read_emb_slice(v.emb.view_of(), dim, v.hdr.vocab_size, tok, mut dst)?
@@ -71,6 +170,15 @@ pub fn compiled_vocab_build_sketch(v: CompiledVocab, k_global: u64) -> SketchLm 
         safe_madv_dontneed(gbytes, gv[0].out_off, vocab_size * gv[0].out_row_bytes)
         return sk
     }
+    let hv = v.hex2_src.view_linear()
+    if hv.len() > 0u64 {
+        let hbytes = hv[0].map.view_of()
+        let b8_sl = hbytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
+        let s8_sl = hbytes[hv[0].s8_off..hv[0].s8_off + hv[0].s8_len]
+        let sk = sketch_lm_build_zerocopy_streaming(b8_sl, s8_sl, dim, vocab_size, k_global)
+        safe_madv_dontneed(hbytes, hv[0].b8_off, hv[0].b8_len)
+        return sk
+    }
     sketch_lm_build_zerocopy(v.b8.view_of(), v.s8.view_of(), dim, vocab_size, k_global)
 }
 
@@ -82,7 +190,27 @@ pub fn compiled_vocab_sketch_topk(v: CompiledVocab, mut sk: SketchLm, h: [f32]) 
             mut sk, gbytes, gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, h,
         )
     }
+    let hv = v.hex2_src.view_linear()
+    if hv.len() > 0u64 {
+        let hbytes = hv[0].map.view_of()
+        let b8_sl = hbytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
+        return sketch_lm_topk_zerocopy(mut sk, b8_sl, h)
+    }
     sketch_lm_topk_zerocopy(mut sk, v.b8.view_of(), h)
+}
+
+pub fn compiled_vocab_exact_argmax(v: CompiledVocab, mut ex: ExactLmScratch, h_cur: [f32]) -> u32 needs { std.tasks.Tasks } {
+    let dim = v.hdr.dim.to_u64()
+    let vocab_size = v.hdr.vocab_size.to_u64()
+    let vocab_rows = v.hdr.vocab_rows.to_u64()
+    let hv = v.hex2_src.view_linear()
+    if hv.len() > 0u64 {
+        let hbytes = hv[0].map.view_of()
+        let b8_sl = hbytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
+        let s8_sl = hbytes[hv[0].s8_off..hv[0].s8_off + hv[0].s8_len]
+        return exact_lm_argmax_scratch(mut ex, b8_sl, s8_sl, h_cur, dim, vocab_size, vocab_rows)
+    }
+    exact_lm_argmax_scratch(mut ex, v.b8.view_of(), v.s8.view_of(), h_cur, dim, vocab_size, vocab_rows)
 }
 
 pub fn safe_madv_dontneed(buf: [u8], off: u64, len: u64) needs { ArmOryonIsa } {
@@ -933,7 +1061,7 @@ priv fn pack_one_tile(
 // --- Parallel 18C Host Exact INT8 Vocab Builder (`B8` + `S8` ONLY; `emb` stays zero-copy in `.gguf`!) ---
 
 @overflow(wrap)
-priv fn build_exact_b8_s8_from_gguf(
+pub fn build_exact_b8_s8_from_gguf(
     gbytes: [u8],
     out_off: u64,
     out_wtype: u32,
@@ -1953,7 +2081,7 @@ pub fn compile_gguf_to_npu_opts(
 
     CompiledGgufNpu {
         sess: sess,
-        vocab: CompiledVocab { hdr: hdr, b8: b8, s8: s8, emb: emb, gguf_src: gguf_src },
+        vocab: CompiledVocab { hdr: hdr, b8: b8, s8: s8, emb: emb, gguf_src: gguf_src, hex2_src: Vec.new_linear() },
         fit: fit,
         ir_proof: ir_proof,
         cpu_r: r_cpu,

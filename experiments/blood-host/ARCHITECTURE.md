@@ -98,9 +98,36 @@ Exploits HMX's flat `M=4..64` compute wall with exact KV position commit/rollbac
    - Test `HybridGpu` deterministically on `pkg/gpu`'s CPU simulator first, then run `Muse-Glimmer-1.5-30B` (`34.9 GiB` UMA) and `48K` context live alongside Hexagon DSP Sparse MoE opcodes (`OP_ROUTER_TOPK`, `OP_EXPERT_FFN`) and thermal throttling without CDSP restart.
 2. **M4d — Multi-Request Continuous Batching (`--serve` `StepBatch(M)`) + Qwen3-8B `EAGLE-3`:**
    - Batch `4–8` concurrent SSE clients on HMX's flat `M=4..64` wall (`>= 3.2×` aggregate `tok/s`) and wire a Qwen3-8B neural drafter for `>= 1.8×` natural-prose speedup.
-3. **M5a — Blood-on-DSP (`vm_core.blood` -> `hexagon-clang -mv81`) + Native HMX Formats (`weight.n:2x` / `weight.f8` / `weight.c`) + `PF03`:**
+3. **M5a — Blood-on-DSP (`vm_core.blood` -> `hexagon-clang -mv81`/`-mv79`) + Native HMX Formats (`weight.n:2x` / `weight.f8` / `weight.c`) + `PF03`:**
    - Blood already verified compiling cleanly to `elf32-hexagon` VLIW hardware loops (`--target wasm32-unknown-unknown --emit ir` -> `hexagon-clang -mv81 -mhvx -O3`). Sharing `vm_core.blood` across Host+DSP deletes `host/hex2_ref_vm.c`, enforces linear `VtcmLease`/`DmaInFlight` (`DMA64_BYPASS_CACHES=1`), and unlocks native HMX `weight.n:2x` (`row-sc + FWHT + <0.1%` outliers) + `weight.f8` + `weight.c` to break the `~35 tok/s` HVX ceiling (`>= 42–50 tok/s` `M=1` on 8B).
+   - Guided by Unsloth Dynamic 2.0/3.0's KLD sensitivity findings (see Section 7), **invert** `--hxmf-mixed` in M5a: pack robust `ffn_gate`/`ffn_up` (2/3 of FFN bytes) into `weight.n:2x`/`weight.c`, protect sensitive `o_proj`/`ffn_down`/`attn_v` in `weight.f8`, map Unsloth `UD-*` GGUF tensor tiers directly, and upgrade `SafeOracle` to KLD + top-1 flip evaluation on chat/code calibration.
 4. **M5b — Zero-C `/dev/fastrpc-cdsp` (`pkg/fastrpc-blood`), Native Multimodal & SoC Studio:**
-   - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s; add `pkg/audio` (`Cohere Transcribe 2.0` ASR), `pkg/image` VLMs, and a `pkg/ui` live `19.2 MHz` QTimer SoC Studio.
+   - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s; add `pkg/audio` + `pkg/flac` (`Cohere Transcribe 2.0` Arabic/English ASR on live DSP opcodes `OP_CONV_DW`/`OP_REL_POS_ATTN`/`OP_CROSS_ATTN` + `POST /v1/audio/transcriptions`), `pkg/image` VLMs, and upgrade `experiments/blood-studio` into a live `19.2 MHz` QTimer Tri-Unit SoC Studio.
 5. **M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`:**
-   - Tag `v0.3-c` in git history and promote the 4-package pure-Blood workspace to repo root.
+   - Tag `v0.3-c` in git history and promote the pure-Blood workspace to repo root.
+
+---
+
+## 6. Unlocked Blood + SoC Opportunities (Queued After M4b)
+
+Hardware-grounded multipliers on Snapdragon X2 Elite (`qcom,glymur`) and OnePlus Pad 3 (Snapdragon 8 Elite: `Hexagon v79` + `Adreno 830`) that remain untapped:
+
+1. **Concurrent Tri-Unit SoC Serving (1 Process, 3 Units, Zero Contention):** Separate thermal islands over shared `48 GiB` UMA + Blood `linear` permits (`ActiveCdspSlot` + `AdrenoSession` + `SoCWorkerPool`) allow simultaneous **Hexagon NPU** (Cohere Arabic/English ASR or 1B–8B chat) + **Adreno GPU** (Muse-30B or `48K` Qwen3-8B) + **Oryon 18C SME** (local `Qwen3-Embedding-0.6B` RAG + `EAGLE-3` drafters + FWHT LM-head) inside one `hexnpu_blood --serve` process with compile-time race safety.
+2. **Zero-Copy `dma-buf` NPU ↔ GPU Handoff:** Combine verified `VK_EXT_external_memory_dma_buf` + `VK_KHR_external_semaphore_fd` with FastRPC `rpcmem` under a Blood linear typestate (`SharedDmaBuf<OwnedByNpu>` -> `handoff_to_gpu(fence)` -> `SharedDmaBuf<OwnedByGpu>`) for zero-`memcpy` encoder→decoder pipelines (e.g., Hexagon vision/audio encoder feeding Adreno 30B decoder).
+3. **Untapped Adreno X2-90 Accelerators (`hwkb card adreno`):** Wire **`21 MiB` on-chip GMEM** (`873–1,281 GB/s` via `VK_KHR_dynamic_rendering_local_read`) into SWA-2048 KV attention, test **`TP-256` Texture VLUT** (`206.4 GB/s`, `0` ALU mul) vs raw SSBO (`142 GB/s`), and use **`UBWC v6`** (`365–710 GB/s`) strictly for `>= 75%` zero block-sparse KV or MoE deltas.
+4. **First-Party Blood Packages (`0` Python):**
+   - `pkg/audio` + `pkg/flac`: Native `.wav`/`.flac` + SIMD log-mel for `Cohere Transcribe 2.0`.
+   - `pkg/image`: Native image preprocessing for `Muse-Glimmer-1.5-30B`'s 50-layer vision tower.
+   - `pkg/grammar`: Regex + EBNF + JSON Schema wired into forced-grammar `StepBatch(k)` skipping.
+   - `pkg/kv` / `pkg/bsqlite` + `pkg/arrow`: Persistent on-disk Prefix KV snapshots (surviving restarts) + local vector RAG with `Qwen3-Embedding-0.6B`.
+   - `pkg/metrics` + `pkg/otel`: Prometheus & OpenTelemetry spans synchronized to the `19.2 MHz` QTimer.
+5. **Cross-Device Snapdragon Fleet (X2 Elite + OnePlus Pad 3):** Keep primary focus on Snapdragon (`-mv81` + Adreno X2-90 on X2 Elite, `-mv79` + Adreno 830 on OnePlus Pad 3). Keep desktop NVIDIA Blackwell (`sm_120` RTX 5090) parked as a future optional `ComputeBackend` leaf / offline KLD & EAGLE-3 calibration forge once the Snapdragon core is mature.
+
+---
+
+## 7. Prior Art & Explicit Attribution
+
+HexEngine v0.4 builds on and explicitly credits published engineering research from the open-source ecosystem:
+- **Unsloth Dynamic 2.0 / 3.0 (`unsloth.ai`):** Credited for empirically mapping per-tensor KLD Pareto sensitivity (showing `o_proj`, `ffn_down`, and `attn_v` are highly sensitive while `ffn_gate` and `ffn_up` tolerate aggressive compression), demonstrating KLD + top-1 flip evaluation on 300K–1.5M-token chat/code/tool calibration over WikiText PPL, and documenting dense-layer KLD regressions under uniform `MXFP4`. These findings directly motivate inverting `--hxmf-mixed` in M5a (`ffn_gate`/`ffn_up` -> `weight.n:2x`/`weight.c`, `o_proj`/`ffn_down`/`attn_v` -> `weight.f8`) and natively mapping Unsloth `UD-*` GGUF tensor tiers.
+- **llama.cpp / GGML (`ggml-org/llama.cpp`):** Credited for the standard `.gguf` model container format, K-quant block layouts (`Q4_0`/`Q4_1`/`Q4_K`/`Q6_K`/`Q8_0`), and perplexity verification conventions.
+- **Basalt (`jesdga95/basalt`):** Credited as an inspiring parallel single-architecture inference engine targeting NVIDIA Blackwell (`sm_120` NVFP4 + VRAM↔RAM MoE streaming).

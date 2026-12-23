@@ -28,12 +28,16 @@ pub const HEX2_OP_ATTENTION: u16 = 3u16
 pub const HEX2_OP_SWIGLU: u16 = 4u16
 pub const HEX2_OP_CPU_EXPORT: u16 = 5u16
 pub const HEX2_OP_CPU_ADD: u16 = 6u16
+pub const HEX2_OP_ROUTER_TOPK: u16 = 7u16
+pub const HEX2_OP_EXPERT_FFN: u16 = 8u16
 
 pub const HEX2_W4G32_Q4_0: u16 = 1u16
 pub const HEX2_W4G32_Q4_1: u16 = 2u16
 pub const HEX2_W4G32_Q4_K: u16 = 3u16
 pub const HEX2_W6G16_Q6_K: u16 = 4u16
 pub const HEX2_W8G32_Q8_0: u16 = 5u16
+pub const HEX2_W_FP32: u16 = 6u16
+pub const HEX2_W_FP16: u16 = 7u16
 
 pub const GGML_T_F32: u32 = 0u32
 pub const GGML_T_F16: u32 = 1u32
@@ -51,15 +55,35 @@ pub const HEX2_SLOT_K: u16 = 3u16
 pub const HEX2_SLOT_V: u16 = 4u16
 pub const HEX2_SLOT_OUT: u16 = 5u16
 pub const HEX2_NORM_INPLACE: u16 = 1u16
+pub const HEX2_NORM_POST_EPS: u16 = 4u16
+pub const HEX2_NORM_ADD_TO_X: u16 = 8u16
 pub const HEX2_MM_ADD_TO_DST: u16 = 256u16 // 1 << 8
 pub const HEX2_MM_BIAS: u16 = 512u16       // 1 << 9
+pub const HEX2_SWIGLU_SIGMOID_MUL: u16 = 4u16
 pub const HEX2_ATT_NEOX: u16 = 1u16
 pub const HEX2_ATT_QK_NORM: u16 = 2u16
+pub const HEX2_ATT_NO_ROPE: u16 = 4u16
+pub const HEX2_ATT_SWA: u16 = 8u16
+
+// Sparse MoE flags & extended header constants (exact match to dsp/out/libhex2_skel.so)
+pub const HEX2_RTR_SIGMOID: u16 = 16u16       // 1 << 4
+pub const HEX2_RTR_RENORM: u16 = 32u16        // 1 << 5
+pub const HEX2_ACT_SWIGLU: u16 = 0u16
 
 pub const HEX2_STEP_PREFILL: u32 = 2u32
 pub const HEX2_STEP_TAP_HIDDEN: u32 = 8u32
 pub const HEX2_KV_Q8_0: u32 = 0u32
 pub const HEX2_KV_Q4_0: u32 = 1u32
+pub const HEX2_HDR_MOE: u32 = 16u32           // 1 << 4
+pub const HEX2_HDR_SRAM_STREAM: u32 = 32u32   // 1 << 5
+pub const HEX2_EXT_MAGIC: u32 = 0x33584548u32 // "HEX3"
+pub const HEX2_EXT_OFF_STD: u32 = 192u32      // 64-B aligned right after 168-B Hex2Header
+pub const HEX2_MOE_MAX_TOPK: u64 = 16u64
+
+pub fn hex2_exp_route_off(m: u32, n: u32) -> u32 {
+    let raw = m * n * 4u32
+    ((raw + 127u32) / 128u32) * 128u32
+}
 
 @derive(Copy, std.Eq, std.Show)
 pub enum KvFmt {
@@ -176,6 +200,74 @@ pub struct Hex2Header {
     pub ext_off: u32,
 }
 
+// 1b. Hex2ExtHdr (exact 128-byte "HEX3" extended header at offset 192 in arena 0)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2ExtHdr {
+    pub magic: u32,
+    pub size: u32,
+    pub n_experts: u32,
+    pub n_experts_used: u32,
+    pub expert_ffn_dim: u32,
+    pub moe_table_off: u32,
+    pub n_moe_layers: u32,
+    pub moe_flags: u32,
+    pub enc_layers: u32,
+    pub enc_dim: u32,
+    pub enc_ffn_dim: u32,
+    pub enc_heads: u32,
+    pub enc_head_dim: u32,
+    pub enc_max_seq: u32,
+    pub enc_n_inst: u32,
+    pub enc_conv_kernel: u32,
+    pub enc_ln_eps: f32,
+    pub vocab_bias_off: u32,
+    pub vocab_pos_off: u32,
+    pub vocab_emb_norm_w_off: u32,
+    pub vocab_emb_norm_b_off: u32,
+    pub sliding_window: u32,
+    pub post_norm_eps: f32,
+    pub output_multiplier: f32,
+    pub final_logit_softcap: f32,
+    pub pad: [u32; 7],
+}
+
+pub fn hex2_ext_hdr_empty() -> Hex2ExtHdr {
+    Hex2ExtHdr {
+        magic: HEX2_EXT_MAGIC, size: 128u32,
+        n_experts: 0u32, n_experts_used: 0u32, expert_ffn_dim: 0u32,
+        moe_table_off: 0u32, n_moe_layers: 0u32, moe_flags: 0u32,
+        enc_layers: 0u32, enc_dim: 0u32, enc_ffn_dim: 0u32, enc_heads: 0u32,
+        enc_head_dim: 0u32, enc_max_seq: 0u32, enc_n_inst: 0u32, enc_conv_kernel: 0u32,
+        enc_ln_eps: 0.0f32, vocab_bias_off: 0u32, vocab_pos_off: 0u32,
+        vocab_emb_norm_w_off: 0u32, vocab_emb_norm_b_off: 0u32,
+        sliding_window: 0u32, post_norm_eps: 0.0f32, output_multiplier: 0.0f32,
+        final_logit_softcap: 0.0f32, pad: [0u32; 7],
+    }
+}
+
+// 1c. Per-(moe_layer, expert) tile location (exact 24-byte struct in arena 0 at moe_table_off)
+@repr(C)
+@derive(Copy, std.Eq, abi.C)
+pub struct Hex2ExpertLoc {
+    pub gate_arena: u32,
+    pub gate_off: u32,
+    pub up_arena: u32,
+    pub up_off: u32,
+    pub down_arena: u32,
+    pub down_off: u32,
+}
+
+// 1d. Compact per-token MoE routing result (exact 128-byte struct matching hex2_moe_route_t)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2MoeRoute {
+    pub exp_id: [u16; 16],
+    pub weight: [f32; 16],
+    pub n_used: u32,
+    pub pad: [u32; 7],
+}
+
 // 2. Hex2VmInst (exact 40-byte DSP layer-VM instruction)
 @repr(C)
 @derive(Copy, std.Eq, abi.C)
@@ -289,6 +381,9 @@ pub struct SketchCacheMeta {
 pub fn generate_c11_abi_header() -> str {
     let decls: Vec<str> = [
         abi.C.c_decl(Option<Hex2Header>.None),
+        abi.C.c_decl(Option<Hex2ExtHdr>.None),
+        abi.C.c_decl(Option<Hex2ExpertLoc>.None),
+        abi.C.c_decl(Option<Hex2MoeRoute>.None),
         abi.C.c_decl(Option<Hex2VmInst>.None),
         abi.C.c_decl(Option<Hex2Mbox>.None),
         abi.C.c_decl(Option<Hex2StepDesc>.None),

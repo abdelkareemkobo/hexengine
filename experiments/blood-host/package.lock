@@ -19,6 +19,15 @@ Lock {
       path: "pkg/gguf"
     }
     LockedDep {
+      name: "gpu"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:1ded1cc5f37fea5265a23665c9538a2d9ec4decebf31556e39e0bb87810508c7"
+      path: "pkg/gpu"
+    }
+    LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

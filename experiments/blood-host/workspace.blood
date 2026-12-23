@@ -3,6 +3,7 @@ Workspace {
         "packages/hexnpu_ir",
         "packages/hexnpu_tok",
         "packages/hexnpu_cdsp",
+        "packages/hexnpu_gpu",
         "packages/hexnpu_serve",
     ],
     grants: [

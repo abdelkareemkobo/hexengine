@@ -129,3 +129,81 @@ pub fn encode_hex2_header(h: hexnpu_ir.Hex2Header) -> Vec<u8> {
     w.push_u32_le(h.ext_off)
     w.into_vec()
 }
+
+// Decode 128-byte "HEX3" extended header at `ext_off`
+pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<hexnpu_ir.Hex2ExtHdr> {
+    if src.len() < 128u64 { return .None }
+    let r = std.bytes.Reader.new(src)
+    let magic = r.u32_le() ?? 0u32
+    let size = r.u32_le() ?? 0u32
+    if magic != hexnpu_ir.HEX2_EXT_MAGIC || size < 128u32 { return .None }
+    let n_experts = r.u32_le() ?? 0u32
+    let n_experts_used = r.u32_le() ?? 0u32
+    let expert_ffn_dim = r.u32_le() ?? 0u32
+    let moe_table_off = r.u32_le() ?? 0u32
+    let n_moe_layers = r.u32_le() ?? 0u32
+    let moe_flags = r.u32_le() ?? 0u32
+    let enc_layers = r.u32_le() ?? 0u32
+    let enc_dim = r.u32_le() ?? 0u32
+    let enc_ffn_dim = r.u32_le() ?? 0u32
+    let enc_heads = r.u32_le() ?? 0u32
+    let enc_head_dim = r.u32_le() ?? 0u32
+    let enc_max_seq = r.u32_le() ?? 0u32
+    let enc_n_inst = r.u32_le() ?? 0u32
+    let enc_conv_kernel = r.u32_le() ?? 0u32
+    let enc_ln_eps = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let vocab_bias_off = r.u32_le() ?? 0u32
+    let vocab_pos_off = r.u32_le() ?? 0u32
+    let vocab_emb_norm_w_off = r.u32_le() ?? 0u32
+    let vocab_emb_norm_b_off = r.u32_le() ?? 0u32
+    let sliding_window = r.u32_le() ?? 0u32
+    let post_norm_eps = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let output_multiplier = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let final_logit_softcap = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let pad: [u32; 7] = [
+        r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32,
+        r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32,
+    ]
+    .Some(hexnpu_ir.Hex2ExtHdr {
+        magic: magic, size: size, n_experts: n_experts, n_experts_used: n_experts_used,
+        expert_ffn_dim: expert_ffn_dim, moe_table_off: moe_table_off,
+        n_moe_layers: n_moe_layers, moe_flags: moe_flags,
+        enc_layers: enc_layers, enc_dim: enc_dim, enc_ffn_dim: enc_ffn_dim,
+        enc_heads: enc_heads, enc_head_dim: enc_head_dim, enc_max_seq: enc_max_seq,
+        enc_n_inst: enc_n_inst, enc_conv_kernel: enc_conv_kernel, enc_ln_eps: enc_ln_eps,
+        vocab_bias_off: vocab_bias_off, vocab_pos_off: vocab_pos_off,
+        vocab_emb_norm_w_off: vocab_emb_norm_w_off, vocab_emb_norm_b_off: vocab_emb_norm_b_off,
+        sliding_window: sliding_window, post_norm_eps: post_norm_eps,
+        output_multiplier: output_multiplier, final_logit_softcap: final_logit_softcap,
+        pad: pad,
+    })
+}
+
+// Decode `n_insts` x 40-byte `Hex2VmInst` entries from `SEG_MANIFEST`
+pub fn parse_hex2_vm_insts(src: [u8], n_insts: u32) -> Option<Vec<hexnpu_ir.Hex2VmInst>> {
+    let n = n_insts.to_u64()
+    if src.len() < n * 40u64 { return .None }
+    let r = std.bytes.Reader.new(src)
+    let out: Vec<hexnpu_ir.Hex2VmInst> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let op = r.u16_le() ?? 0u16
+        let layer = r.u16_le() ?? 0u16
+        let fmt = r.u16_le() ?? 0u16
+        let flags = r.u16_le() ?? 0u16
+        let ni = r.u32_le() ?? 0u32
+        let ki = r.u32_le() ?? 0u32
+        let w_off = r.u64_le() ?? 0u64
+        let tile_bytes = r.u32_le() ?? 0u32
+        let aux0 = r.u32_le() ?? 0u32
+        let aux1 = r.u32_le() ?? 0u32
+        let arena = r.u32_le() ?? 0u32
+        out.push(hexnpu_ir.Hex2VmInst {
+            op: op, layer: layer, fmt: fmt, flags: flags,
+            n: ni, k: ki, w_off: w_off, tile_bytes: tile_bytes,
+            aux0: aux0, aux1: aux1, arena: arena,
+        })
+        i += 1u64
+    }
+    .Some(out)
+}

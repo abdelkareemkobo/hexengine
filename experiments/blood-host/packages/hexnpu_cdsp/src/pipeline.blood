@@ -574,12 +574,7 @@ pub layer ExactInt8LmHead(
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = a.vocab.b8.view_of()
-            let s8 = a.vocab.s8.view_of()
-            let dim = a.vocab.hdr.dim.to_u64()
-            let vocab_size = a.vocab.hdr.vocab_size.to_u64()
-            let vocab_rows = a.vocab.hdr.vocab_rows.to_u64()
-            exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
+            compiled_vocab_exact_argmax(a.vocab, mut a.ex, hidden)
         }
         SamplerService.accept_only(tok)
         tok
@@ -597,12 +592,7 @@ pub layer OracleGateLayer(
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let fast_tok = LmHeadService.select_next(hidden)?
         let exact_tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = a.vocab.b8.view_of()
-            let s8 = a.vocab.s8.view_of()
-            let dim = a.vocab.hdr.dim.to_u64()
-            let vocab_size = a.vocab.hdr.vocab_size.to_u64()
-            let vocab_rows = a.vocab.hdr.vocab_rows.to_u64()
-            exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
+            compiled_vocab_exact_argmax(a.vocab, mut a.ex, hidden)
         }
         let chosen = if exact_tok != fast_tok {
             std.sync.Shared.with(mm_s) { mm => let _ = mm.fetch_add(1u64, std.sync.Ordering.AcqRel) }

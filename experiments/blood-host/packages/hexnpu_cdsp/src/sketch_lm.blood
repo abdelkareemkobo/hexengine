@@ -554,6 +554,161 @@ pub fn sketch_lm_build_zerocopy(
     }
 }
 
+// Low-RSS streaming single-pass 2-bit FWHT Sketch builder for huge mmap'd `.hex2` `SEG_VOCAB`
+// (e.g. 202,048 x 6656 Muse-30B): processes 128 blocks (~6.8 MiB transient) per batch across
+// all 18 Oryon cores and evicts `b8_bytes` pages with `MADV_DONTNEED` after every batch!
+@overflow(wrap)
+pub fn sketch_lm_build_zerocopy_streaming(
+    b8_bytes: [u8],
+    s8_bytes: [u8],
+    dim: u64,
+    vocab_size: u64,
+    k_global: u64,
+) -> SketchLm needs { std.tasks.Tasks, ArmOryonIsa } {
+    let g_nib = dim / 2u64
+    let k4 = dim / 4u64
+    let nblk = (vocab_size + 31u64) / 32u64
+    let npad = nblk * 32u64
+    let blk_code_bytes = g_nib * 16u64
+    let b8_blk32_bytes = 2u64 * k4 * 64u64
+
+    let codes = Vec.filled<u8>(nblk * blk_code_bytes, 0u8)
+    let alpha = Vec.filled<f32>(npad, 0.0f32)
+    let s8p = Vec.filled<f32>(npad, 0.0f32)
+
+    let fs: [f32; 7] = [0.40f32, 0.44f32, 0.48f32, 0.50f32, 0.52f32, 0.56f32, 0.60f32]
+    let batch_blks: u64 = 128u64 // 4096 rows (~26 MiB b8, ~6.8 MiB transient codes) per batch
+    let task_blks: u64 = 8u64    // 16 parallel tasks per batch across 18 Oryon cores
+
+    let b0_outer: u64 = 0u64
+    while b0_outer < nblk {
+        let nb = if nblk - b0_outer < batch_blks { nblk - b0_outer } else { batch_blks }
+        let n_tasks = (nb + task_blks - 1u64) / task_blks
+        let parts: Vec<BuildPart> = Vec.with_capacity(n_tasks)
+        let ti: u64 = 0u64
+        while ti < n_tasks {
+            let b0 = b0_outer + ti * task_blks
+            let b1 = if b0 + task_blks < b0_outer + nb { b0 + task_blks } else { b0_outer + nb }
+            parts.push(BuildPart {
+                b0: b0, b1: b1,
+                codes: Vec.new(), alpha: Vec.new(), s8p: Vec.new(),
+            })
+            ti += 1u64
+        }
+
+        std.tasks.par_for_chunks_mut(mut parts, 1u64) { _idx, mut sl =>
+            let b0 = sl[0].b0
+            let b1 = sl[0].b1
+            let nb_t = b1 - b0
+            let pc: Vec<u8> = Vec.with_capacity(nb_t * blk_code_bytes)
+            let pa: Vec<f32> = Vec.with_capacity(nb_t * 32u64)
+            let ps: Vec<f32> = Vec.with_capacity(nb_t * 32u64)
+            let row = Vec.filled<f32>(dim, 0.0f32)
+            let nib = Vec.filled<u8>(32u64 * g_nib, 0u8)
+
+            let b = b0
+            while b < b1 {
+                let r: u64 = 0u64
+                while r < 32u64 {
+                    let v = b * 32u64 + r
+                    let nr_off = r * g_nib
+                    if v >= vocab_size {
+                        let g: u64 = 0u64
+                        while g < g_nib { nib[nr_off + g] = 0u8; g += 1u64 }
+                        pa.push(0.0f32)
+                        ps.push(0.0f32)
+                    } else {
+                        let base = (v >> 4u64) * k4 * 64u64 + (v & 15u64) * 4u64
+                        let ki: u64 = 0u64
+                        while ki < k4 {
+                            let bo = base + ki * 64u64
+                            row[ki * 4u64] = b8_bytes[bo].to_i8().to_f32()
+                            row[ki * 4u64 + 1u64] = b8_bytes[bo + 1u64].to_i8().to_f32()
+                            row[ki * 4u64 + 2u64] = b8_bytes[bo + 2u64].to_i8().to_f32()
+                            row[ki * 4u64 + 3u64] = b8_bytes[bo + 3u64].to_i8().to_f32()
+                            ki += 1u64
+                        }
+                        let sv = read_f32_le(s8_bytes, v * 4u64)
+                        ps.push(sv)
+                        fwht128_blocks(mut row, dim)
+                        let ss: f64 = 0.0
+                        let kk: u64 = 0u64
+                        while kk < dim {
+                            let rv = row[kk].to_f64()
+                            ss += rv * rv
+                            kk += 1u64
+                        }
+                        let sig = std.f64.sqrt(ss / dim.to_f64()).to_f32()
+                        let best_d: f32 = 1.0f32
+                        let best_e: f64 = 1.0e300
+                        let fi: u64 = 0u64
+                        while fi < 7u64 {
+                            let d_cand = sig * fs[fi]
+                            let d = if d_cand > 1.0e-6f32 { d_cand } else { 1.0e-6f32 }
+                            let e: f64 = 0.0
+                            kk = 0u64
+                            while kk < dim {
+                                let t = (row[kk] - code2(row[kk], d) * d).to_f64()
+                                e += t * t
+                                kk += 1u64
+                            }
+                            if e < best_e { best_e = e; best_d = d }
+                            fi += 1u64
+                        }
+                        pa.push(best_d * sv)
+                        let g: u64 = 0u64
+                        while g < g_nib {
+                            let c0 = ((code2(row[2u64 * g], best_d).to_i32() + 3i32) >> 1i32).to_u8()
+                            let c1 = ((code2(row[2u64 * g + 1u64], best_d).to_i32() + 3i32) >> 1i32).to_u8()
+                            nib[nr_off + g] = c0 | (c1 << 2u8)
+                            g += 1u64
+                        }
+                    }
+                    r += 1u64
+                }
+                let g: u64 = 0u64
+                while g < g_nib {
+                    let jj: u64 = 0u64
+                    while jj < 16u64 {
+                        let lo = nib[jj * g_nib + g]
+                        let hi = nib[(jj + 16u64) * g_nib + g]
+                        pc.push(lo | (hi << 4u8))
+                        jj += 1u64
+                    }
+                    g += 1u64
+                }
+                b += 1u64
+            }
+            sl[0].codes = pc
+            sl[0].alpha = pa
+            sl[0].s8p = ps
+        }
+
+        ti = 0u64
+        while ti < n_tasks {
+            let c_pos = parts[ti].b0 * blk_code_bytes
+            let pc_len = parts[ti].codes.len()
+            let j: u64 = 0u64
+            while j < pc_len { codes[c_pos + j] = parts[ti].codes[j]; j += 1u64 }
+            let a_pos = parts[ti].b0 * 32u64
+            let pa_len = parts[ti].alpha.len()
+            j = 0u64
+            while j < pa_len {
+                alpha[a_pos + j] = parts[ti].alpha[j]
+                s8p[a_pos + j] = parts[ti].s8p[j]
+                j += 1u64
+            }
+            ti += 1u64
+        }
+        safe_madv_dontneed(b8_bytes, b0_outer * b8_blk32_bytes, nb * b8_blk32_bytes)
+        b0_outer += nb
+    }
+
+    let sk = sketch_lm_init_scratch(dim, vocab_size, k_global, move codes, move alpha, move s8p)
+    sk.meta.magic = 0x534B4331u32
+    sk
+}
+
 @overflow(wrap)
 priv fn sketch_prepare(
     h: [f32],

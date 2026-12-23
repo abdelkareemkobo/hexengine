@@ -1,0 +1,505 @@
+namespace hexnpu_gpu
+
+// ============================================================================
+// Pure-Blood & `provide { gpu.Gpu.Sim }` Proof Suite (`BLOOD_TEST_VM=1 blood test`)
+//   - Proves <= 1 GiB SSBO weight sharding (Qwen3-8B & Muse-30B scales)
+//   - Proves Q8_0 / Q4_0 KV sharding for 48K context & hybrid SWA-2048 + NoPE
+//   - Proves hazard-tracked dispatch schedules & QuantQ8 reuse across Q/K/V and gate/up
+//   - Proves `gpu.CacheHeader` integrity & `gpu.LruIndex` eviction
+//   - Proves full `gpu.Gpu.Sim` Encoder/ComputePass/BindGroup/Fence/LeaseTracker lifecycle
+//   - Proves deferred out-of-order fence completion & device-loss recovery with 0 leaked handles
+//   - Proves `verify.Model` + `verify.breaks` mutation resistance!
+// ============================================================================
+
+priv fn make_sample_layer_ops(n_layers: u32, dim: u32, ffn_dim: u32, kv_dim: u32, tile_bytes_dim: u32, tile_bytes_ffn: u32) -> (Vec<hexnpu_ir.NpuOp>, u64) {
+    let ops: Vec<hexnpu_ir.NpuOp> = Vec.new()
+    let w_off: u64 = 0u64
+    let l: u32 = 0u32
+    while l < n_layers {
+        let lu16 = l.to_u16()
+        // 1. Pre-attention RMSNorm: X -> XNORM
+        ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: lu16, flags: 0u16, n: dim, gamma_off: l * 1024u32, beta_off: 0u32 })
+
+        // 2. Q, K, V projections from XNORM (all 3 should reuse ONE QuantQ8!)
+        let q_bytes = (dim / 32u32).to_u64() * tile_bytes_dim.to_u64()
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_K,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+            n: dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += q_bytes
+
+        let kv_bytes = (kv_dim / 32u32).to_u64() * tile_bytes_dim.to_u64()
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_K,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4u16),
+            n: kv_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += kv_bytes
+
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W6G16_Q6_K,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_V << 4u16),
+            n: kv_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += kv_bytes
+
+        // 3. Attention (AttnPrep + Flash Attention -> OUT)
+        ops.push(hexnpu_ir.NpuOp.Attention {
+            layer: lu16, flags: hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_QK_NORM,
+            n: dim, k: kv_dim, q_norm_off: 0u32, k_norm_off: 0u32,
+        })
+
+        // 4. O projection: OUT -> X (residual add)
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_K,
+            flags: hexnpu_ir.HEX2_SLOT_OUT | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST,
+            n: dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += q_bytes
+
+        // 5. Post-attention RMSNorm: X -> XNORM
+        ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: lu16, flags: 0u16, n: dim, gamma_off: l * 1024u32, beta_off: 0u32 })
+
+        // 6. Gate & Up projections from XNORM (should reuse ONE QuantQ8!)
+        let gu_bytes = (ffn_dim / 32u32).to_u64() * tile_bytes_dim.to_u64()
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+            n: ffn_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += gu_bytes
+
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4u16),
+            n: ffn_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += gu_bytes
+
+        // 7. SwiGlu(Q, K) -> XNORM
+        ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: lu16, flags: 0u16, n: ffn_dim })
+
+        // 8. Down projection: XNORM -> X (residual add)
+        let dn_bytes = (dim / 32u32).to_u64() * tile_bytes_ffn.to_u64()
+        ops.push(hexnpu_ir.NpuOp.MatMul {
+            layer: lu16, fmt: hexnpu_ir.HEX2_W6G16_Q6_K,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST,
+            n: dim, k: ffn_dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_ffn, aux0: 0u32, aux1: 0u32,
+        })
+        w_off += dn_bytes
+
+        l += 1u32
+    }
+    ops.push(hexnpu_ir.NpuOp.Halt { layer: 0u16 })
+    (ops, w_off)
+}
+
+test "gpu_plan: shards Qwen3-8B and Muse-30B scale weights into <= 1 GiB SSBO chunks strictly at matrix boundaries" {
+    // 1. Qwen3-8B scale: 36 layers, dim=4096, ffn=12288, kv_dim=1024 -> ~3.91 GB tiles -> 4 chunks <= 1 GiB
+    let (ops_8b, tiles_8b) = make_sample_layer_ops(36u32, 4096u32, 12288u32, 1024u32, 73728u32, 221184u32)
+    assert tiles_8b > 3800000000u64
+
+    let plan_res = plan_weight_chunks(ops_8b.view_of(), tiles_8b, 0u32, ADRENO_MAX_SSBO_RANGE)
+    let .Ok(plan) = plan_res else { assert false; return }
+    assert plan.chunks.len() >= 4u64 && plan.chunks.len() <= ADRENO_MAX_W_CHUNKS.to_u64()
+    assert plan.bindings.len() == 36u64 * 7u64
+
+    // Every chunk strictly <= 1 GiB and < 2 GiB - 1 B Adreno SSBO limit
+    let ci: u64 = 0u64
+    while ci < plan.chunks.len() {
+        assert plan.chunks[ci].seg_bytes <= ADRENO_DEFAULT_CHUNK_BYTES
+        assert plan.chunks[ci].seg_bytes <= ADRENO_MAX_SSBO_RANGE
+        ci += 1u64
+    }
+
+    // Every MatMul binding fits inside its owning chunk
+    let bi: u64 = 0u64
+    while bi < plan.bindings.len() {
+        let b = plan.bindings[bi]
+        let ch = plan.chunks[b.chunk_idx.to_u64()]
+        assert b.w_off_u32.to_u64() * 4u64 + b.bytes <= ch.seg_bytes
+        bi += 1u64
+    }
+
+    // 2. Muse-Glimmer-1.5-30B scale: 48 layers -> ~15.6 GB tiles -> >= 15 chunks <= 1 GiB, fits 34.91 GiB UMA
+    let (ops_30b, tiles_30b) = make_sample_layer_ops(48u32, 4096u32, 24576u32, 1024u32, 147456u32, 442368u32)
+    assert tiles_30b > 14000000000u64
+    let .Ok(plan_30b) = plan_weight_chunks(ops_30b.view_of(), tiles_30b, 0u32, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    assert plan_30b.chunks.len() >= 14u64 && plan_30b.chunks.len() <= ADRENO_MAX_W_CHUNKS.to_u64()
+    for j in 0..plan_30b.chunks.len() {
+        assert plan_30b.chunks[j].seg_bytes <= ADRENO_DEFAULT_CHUNK_BYTES
+    }
+    let ext_30b = gpu_ext_cfg_hybrid_swa(48u32, 2048u32, 4u32, 0.00001f32, true)
+    let .Ok(kv_30b) = plan_kv_chunks(48u32, 4u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_30b, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    let uma_ok = verify_uma_budget(plan_30b, kv_30b, 2097152u64, 67108864u64, ADRENO_UMA_HEAP_BYTES)
+    assert uma_ok is .Ok(_)
+
+    // Oversized single MatMul must be rejected cleanly
+    let bad_res = plan_weight_chunks(ops_8b.view_of(), tiles_8b, 1u32, ADRENO_MAX_SSBO_RANGE)
+    assert bad_res is .Err(GpuPlanError.MatmulExceedsChunk { .. })
+}
+
+test "gpu_plan: plans 48K Qwen3-8B KV (Q8_0 vs Q4_0) and hybrid SWA-2048 + full NoPE Muse-30B KV" {
+    // 1. Qwen3-8B 48K context (49152 tokens), 36 layers, 8 KV heads, head_dim=128
+    let ext_8b = gpu_ext_cfg_default(36u32)
+    let .Ok(kv_q8) = plan_kv_chunks(36u32, 8u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_8b, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    let .Ok(kv_q4) = plan_kv_chunks(36u32, 8u32, 128u32, 49152u32, GPU_KV_Q4_0, ext_8b, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    assert kv_q8.layers.len() == 36u64
+    assert kv_q4.total_kv_bytes < kv_q8.total_kv_bytes
+    assert kv_q4.total_kv_bytes * 9u64 == kv_q8.total_kv_bytes * 5u64
+    // All chunks <= 1 GiB
+    for i in 0..kv_q8.chunk_bytes.len() {
+        assert kv_q8.chunk_bytes[i] <= ADRENO_DEFAULT_CHUNK_BYTES
+    }
+
+    // 2. Muse-Glimmer-1.5-30B hybrid SWA-2048 + periodic full NoPE (48 layers, 1-in-4 full NoPE @ 48K, 3-in-4 SWA-2048 ring)
+    let ext_muse = gpu_ext_cfg_hybrid_swa(48u32, 2048u32, 4u32, 0.00001f32, true)
+    let .Ok(kv_muse) = plan_kv_chunks(48u32, 4u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_muse, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    let ext_full = gpu_ext_cfg_default(48u32)
+    let .Ok(kv_all_full) = plan_kv_chunks(48u32, 4u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_full, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+
+    // Layer 0 is SWA ring (2048 + 63 = 2111 rows), Layer 3 is full NoPE (49152 rows)
+    assert kv_muse.layers[0u64].use_ring == true
+    assert kv_muse.layers[0u64].rows == 2111u32
+    assert kv_muse.layers[0u64].no_rope == false
+    assert kv_muse.layers[3u64].use_ring == false
+    assert kv_muse.layers[3u64].rows == 49152u32
+    assert kv_muse.layers[3u64].no_rope == true
+    // Hybrid SWA cuts 48K KV memory by > 3x compared to all-full!
+    assert kv_muse.total_kv_bytes * 3u64 < kv_all_full.total_kv_bytes
+}
+
+test "gpu_plan: hazard-tracked step schedule reuses QuantQ8 across Q/K/V and gate/up and selects BM=1/8/32" {
+    let (ops, tiles_b) = make_sample_layer_ops(2u32, 256u32, 512u32, 128u32, 256u32, 512u32)
+    let ext = gpu_ext_cfg_default(2u32)
+    let .Ok(w_plan) = plan_weight_chunks(ops.view_of(), tiles_b, 0u32, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    let .Ok(kv_plan) = plan_kv_chunks(2u32, 2u32, 64u32, 256u32, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+
+    // M=1 decode: 2 layers x (Q,K,V reuse 2 + gate,up reuse 1) = 6 QuantQ8 reuses!
+    let .Ok(s1) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 0u32, 1u32) else { assert false; return }
+    assert s1.n_matmuls == 14u32
+    assert s1.n_attentions == 2u32
+    assert s1.n_quant_reuses == 6u32
+    assert s1.n_barriers > 0u32 && s1.n_barriers < s1.dispatches.len().to_u32()
+
+    // M=8 batch -> BM=8; M=32 prefill -> BM=32
+    let .Ok(s8) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 1u32, 8u32) else { assert false; return }
+    let .Ok(s32) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 9u32, 32u32) else { assert false; return }
+    let saw_bm8 = false
+    let saw_bm32 = false
+    for i in 0..s8.dispatches.len() {
+        if s8.dispatches[i].pipe is GpuPipeKind.MatMul { bm: 8u32, .. } { saw_bm8 = true }
+    }
+    for i in 0..s32.dispatches.len() {
+        if s32.dispatches[i].pipe is GpuPipeKind.MatMul { bm: 32u32, .. } { saw_bm32 = true }
+    }
+    assert saw_bm8 && saw_bm32
+
+    // Exceeding max_seq on non-ring layer fails closed with SeqOverflow (including u32::MAX pos wrap!)
+    let ovf = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 250u32, 8u32)
+    assert ovf is .Err(GpuPlanError.SeqOverflow { .. })
+    let ovf_wrap = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 0xFFFFFFFFu32, 1u32)
+    assert ovf_wrap is .Err(GpuPlanError.SeqOverflow { .. })
+}
+
+test "gpu_plan: CacheHeader integrity check and LruIndex bounded eviction" {
+    let spv_blob: [u8; 12] = [0x03u8, 0x02u8, 0x23u8, 0x07u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let dev_h: u64 = 0xAD2E_0000_0000_0290u64
+    let src_h: u64 = 0x1122_3344_5566_7788u64
+    let hdr = build_pipeline_cache_header(dev_h, src_h, spv_blob)
+    let raw = encode_pipeline_cache_header(hdr)
+    assert raw.len() == gpu.CACHE_HEADER_BYTES
+    assert verify_pipeline_cache_blob(raw.view_of(), dev_h, src_h, spv_blob)
+    // Wrong device hash rejected
+    assert !verify_pipeline_cache_blob(raw.view_of(), dev_h + 1u64, src_h, spv_blob)
+    // Tampered payload rejected
+    let bad_blob: [u8; 12] = [0x03u8, 0x02u8, 0x23u8, 0x07u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8]
+    assert !verify_pipeline_cache_blob(raw.view_of(), dev_h, src_h, bad_blob)
+
+    // Bounded LruIndex evicts oldest entry cleanly
+    let lru = gpu.LruIndex.new(2u32, 4096u64)
+    let k1 = gpu.CacheKey.hash_bytes([1u8, 2u8, 3u8])
+    let k2 = gpu.CacheKey.hash_bytes([4u8, 5u8, 6u8])
+    let k3 = gpu.CacheKey.hash_bytes([7u8, 8u8, 9u8])
+    assert lru.insert(k1, 2048u64) is .Some(_)
+    assert lru.insert(k2, 2048u64) is .Some(_)
+    assert lru.touch(k1) is .Some(_) // k2 is now LRU
+    let .Some(ev_slot) = lru.next_evict(2048u64) else { assert false; return }
+    assert lru.remove(ev_slot) == .Some(k2)
+    assert lru.insert(k3, 2048u64) is .Some(_)
+}
+
+priv fn run_full_sim_lifecycle() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
+    // 2-layer transformer scaled to fit comfortably inside VM memory while exercising multi-chunk weights & KV!
+    let (ops, tiles_b) = make_sample_layer_ops(2u32, 128u32, 256u32, 64u32, 256u32, 512u32)
+    let ext = gpu_ext_cfg_hybrid_swa(2u32, 32u32, 2u32, 0.00001f32, true)
+    let .Ok(w_plan) = plan_weight_chunks(ops.view_of(), tiles_b, 0u32, ADRENO_MAX_SSBO_RANGE) else { return 1u32 }
+    let .Ok(kv_plan) = plan_kv_chunks(2u32, 1u32, 64u32, 128u32, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) else { return 2u32 }
+    let layout = plan_slot_layout(128u32, 256u32, 2u32, 1u32, 64u32, ops.view_of())
+
+    let .Ok(sched_m1) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 128u32, 256u32, 2u32, 1u32, 0u32, 1u32) else { return 3u32 }
+    let .Ok(sched_m8) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 128u32, 256u32, 2u32, 1u32, 1u32, 8u32) else { return 4u32 }
+
+    let sess = gpu_sim_open(1u64, 4096u64, layout, w_plan, kv_plan)?
+    defer { let _ = gpu_sim_close(move sess) }
+    // Verify expected live buffers: 6 common + weight chunks + kv chunks
+    let want_bufs = 6u64 + w_plan.chunks.len() + kv_plan.chunk_bytes.len()
+    if gpu.SimGpuTape.live_buffers() != want_bufs { return 5u32 }
+    if gpu.SimGpuTape.live_pipelines() != 6u64 { return 6u32 }
+
+    // 1. Test deferred out-of-order fence completion!
+    gpu.SimGpuTape.set_auto_complete(false)
+    let in_bytes: [u8; 16] = [0u8; 16]
+    let (gf1, lf1) = gpu_sim_submit_step(mut sess, sched_m1, in_bytes)?
+    let (gf2, lf2) = gpu_sim_submit_step(mut sess, sched_m8, in_bytes)?
+    if gpu.SimGpuTape.in_flight_fences() != 2u64 { return 7u32 }
+    // Complete fence 2 BEFORE fence 1 (out-of-order!)
+    if !gpu.SimGpuTape.complete_fence(gf2) { return 8u32 }
+    let _ = gpu_sim_complete_step(mut sess, gf2, lf2)?
+    if !gpu.SimGpuTape.complete_fence(gf1) { return 9u32 }
+    let _ = gpu_sim_complete_step(mut sess, gf1, lf1)?
+    if gpu.SimGpuTape.in_flight_fences() != 0u64 { return 10u32 }
+
+    // Count recorded Dispatch ops in SimGpuTape
+    let trace = gpu.SimGpuTape.ops()
+    let dispatch_cnt: u64 = 0u64
+    let submit_cnt: u64 = 0u64
+    for i in 0..trace.len() {
+        match trace[i] {
+            gpu.SimOp.Dispatch { .. } => dispatch_cnt += 1u64
+            gpu.SimOp.Submit { .. } => submit_cnt += 1u64
+            _ => ()
+        }
+    }
+    if dispatch_cnt != sched_m1.dispatches.len() + sched_m8.dispatches.len() || submit_cnt != 2u64 {
+        return 11u32
+    }
+    0u32
+}
+
+test "Gpu.Sim: proves full transformer dispatch schedule, SSBO bindings, out-of-order fences, and 0-leak teardown" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_full_sim_lifecycle()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.live_encoders() == 0u64
+        assert gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+priv fn run_device_loss_recovery() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
+    let (ops, tiles_b) = make_sample_layer_ops(1u32, 128u32, 256u32, 64u32, 256u32, 512u32)
+    let ext = gpu_ext_cfg_default(1u32)
+    let .Ok(w_plan) = plan_weight_chunks(ops.view_of(), tiles_b, 0u32, ADRENO_MAX_SSBO_RANGE) else { return 1u32 }
+    let .Ok(kv_plan) = plan_kv_chunks(1u32, 1u32, 64u32, 64u32, GPU_KV_Q4_0, ext, ADRENO_MAX_SSBO_RANGE) else { return 2u32 }
+    let layout = plan_slot_layout(128u32, 256u32, 2u32, 1u32, 64u32, ops.view_of())
+    let .Ok(sched) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 128u32, 256u32, 2u32, 1u32, 0u32, 1u32) else { return 3u32 }
+
+    let sess = gpu_sim_open(1u64, 2048u64, layout, w_plan, kv_plan)?
+    let gen0 = sess.device_gen
+
+    // Trigger sudden GPU hang / device loss!
+    gpu.SimGpuTape.trigger_device_loss()
+    let in_bytes: [u8; 8] = [0u8; 8]
+    let got_lost = try {
+        let _ = gpu_sim_submit_step(mut sess, sched, in_bytes)?
+        false
+    } catch { e => e is gpu.Error.DeviceLost }
+    if !got_lost {
+        let _ = gpu_sim_close(move sess)
+        return 4u32
+    }
+
+    // Recover Vulkan device (bumps device_gen) and rebuild session cleanly
+    if !gpu.SimGpuTape.recover_device() {
+        let _ = gpu_sim_close(move sess)
+        return 5u32
+    }
+    let sess2 = gpu_sim_recover(move sess, 2u64)?
+    defer { let _ = gpu_sim_close(move sess2) }
+    if sess2.device_gen != gen0 + 1u64 { return 6u32 }
+
+    // Submit and complete a fresh step on recovered device_gen
+    let (gf, lf) = gpu_sim_submit_step(mut sess2, sched, in_bytes)?
+    let _ = gpu_sim_complete_step(mut sess2, gf, lf)?
+    0u32
+}
+
+test "Gpu.Sim: proves deterministic device-loss recovery with generation bump and 0 leaked resources" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_device_loss_recovery()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+test "Gpu.Sim: proves fault-injected allocation failure rolls back cleanly with 0 leaked buffers" {
+    provide { gpu.Gpu.Sim } {
+        let (ops, tiles_b) = make_sample_layer_ops(1u32, 128u32, 256u32, 64u32, 256u32, 512u32)
+        let ext = gpu_ext_cfg_default(1u32)
+        let .Ok(w_plan) = plan_weight_chunks(ops.view_of(), tiles_b, 0u32, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+        let .Ok(kv_plan) = plan_kv_chunks(1u32, 1u32, 64u32, 64u32, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+        let layout = plan_slot_layout(128u32, 256u32, 2u32, 1u32, 64u32, ops.view_of())
+
+        // Inject OOM on the 5th buffer allocation (mid-open!)
+        gpu.SimGpuTape.inject_fault(gpu.SimFaultKind.CreateBuffer, 4u32, 1u32)
+        let failed_oom = try {
+            let s = gpu_sim_open(1u64, 2048u64, layout, w_plan, kv_plan)?
+            let _ = gpu_sim_close(move s)
+            false
+        } catch { e => e is gpu.Error.OutOfMemory }
+        assert failed_oom
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+    }
+}
+
+test "adreno_vk: ABI encoders, WGSL uniforms, and GGUF format mapping are exact" {
+    let wgsl = generate_adreno_wgsl_abi()
+    assert wgsl.contains("struct AdrenoMatmulPush")
+    assert wgsl.contains("struct AdrenoAttnPush")
+
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_0) == .Some(hexnpu_ir.HEX2_W4G32_Q4_0)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_1) == .Some(hexnpu_ir.HEX2_W4G32_Q4_1)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_K) == .Some(hexnpu_ir.HEX2_W4G32_Q4_K)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q6_K) == .Some(hexnpu_ir.HEX2_W6G16_Q6_K)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q8_0) == .Some(hexnpu_ir.HEX2_W8G32_Q8_0)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_F32) is .None
+
+    let hdr = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION,
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
+        n_heads: 32u32, n_kv_heads: 8u32, head_dim: 128u32,
+        vocab_size: 151936u32, max_seq: 49152u32,
+        rms_eps: 0.000001f32, rope_theta: 1000000.0f32,
+        manifest_off: 0u64, manifest_bytes: 0u64,
+        sram_off: 0u64, sram_bytes: 0u64,
+        tiles_off: 0u64, tiles_bytes: 0u64,
+        vocab_off: 0u64, vocab_bytes: 0u64,
+        n_instructions: 1u32, rope_dim: 128u32,
+        sram_rope_freq_off: 0u32, vocab_scales_off: 0u32,
+        vocab_emb_off: 0u64, vocab_rows: 151936u32,
+        bos_id: 151643i32, eos_id: 151645i32, eot_id: -1i32,
+        max_k: 12288u32, pf_n_instructions: 0u32,
+        runtime_flags: hexnpu_ir.HEX2_KV_Q8_0, ext_off: 0u32,
+    }
+    let hb = encode_hex2_header_le(hdr)
+    assert hb.len() == 168u64
+    assert std.bytes.load_u32_le(hb.view_of(), 0u64) == hexnpu_ir.HEX2_MAGIC
+    assert std.bytes.load_u32_le(hb.view_of(), 36u64) == 49152u32
+
+    let ins = hexnpu_ir.lower_npu_op(hexnpu_ir.NpuOp.Halt { layer: 7u16 })
+    let ib = encode_vm_insts_le([ins])
+    assert ib.len() == 40u64
+    assert ib[2u64] == 7u8
+}
+
+// ----------------------------------------------------------------------------
+// `pkg/verify` Mutation Proof (`verify.Model` + `verify.breaks`)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct GpuPlanState {
+    checked: bool,
+    accepted: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GpuPlanAction {
+    RunCheck,
+}
+
+@derive(Copy)
+pub struct GpuPlanModel {
+    bug_unaligned: bool,
+    bug_oob_weight: bool,
+    bug_bad_head_dim: bool,
+    bug_seq_overflow: bool,
+}
+
+impl verify.Named<GpuPlanAction> for GpuPlanModel {
+    fn action_name(_m: GpuPlanModel, _a: GpuPlanAction) -> str { "RunCheck" }
+}
+
+impl verify.Model<GpuPlanState, GpuPlanAction> for GpuPlanModel {
+    fn init(_m: GpuPlanModel, mut out: Vec<GpuPlanState>) {
+        out.push(GpuPlanState { checked: false, accepted: false })
+    }
+
+    fn actions(_m: GpuPlanModel, s: GpuPlanState, mut out: Vec<GpuPlanAction>) {
+        if !s.checked { out.push(GpuPlanAction.RunCheck) }
+    }
+
+    fn step(m: GpuPlanModel, s: GpuPlanState, _a: GpuPlanAction) -> Option<GpuPlanState> {
+        if s.checked { return .None }
+        let w_off: u64 = if m.bug_unaligned { 4u64 } else if m.bug_oob_weight { 65536u64 } else { 0u64 }
+        let ops: Vec<hexnpu_ir.NpuOp> = [
+            hexnpu_ir.NpuOp.MatMul {
+                layer: 0u16, fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
+                flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+                n: 64u32, k: 64u32, arena: 0u32, w_off: w_off, tile_bytes: 256u32, aux0: 0u32, aux1: 0u32,
+            },
+            hexnpu_ir.NpuOp.Attention {
+                layer: 0u16, flags: 0u16, n: 64u32, k: 64u32, q_norm_off: 0u32, k_norm_off: 0u32,
+            },
+            hexnpu_ir.NpuOp.Halt { layer: 0u16 },
+        ]
+        let head_dim: u32 = if m.bug_bad_head_dim { 96u32 } else { 64u32 }
+        let pos: u32 = if m.bug_seq_overflow { 128u32 } else { 0u32 }
+        let ext = gpu_ext_cfg_default(1u32)
+
+        let ok = match plan_weight_chunks(ops.view_of(), 4096u64, 0u32, ADRENO_MAX_SSBO_RANGE) {
+            .Err(_) => false
+            .Ok(wp) => match plan_kv_chunks(1u32, 1u32, head_dim, 128u32, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) {
+                .Err(_) => false
+                .Ok(kp) => match plan_step_schedule(ops.view_of(), wp, kp, 64u32, 128u32, 1u32, 1u32, pos, 1u32) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+            }
+        }
+        .Some(GpuPlanState { checked: true, accepted: ok })
+    }
+
+    fn check(_m: GpuPlanModel, s: GpuPlanState, mut broken: Vec<verify.FailureId>) {
+        if s.checked && !s.accepted {
+            broken.push(verify.FailureId.invariant("RunCheck", verify.FailureKind.Custom("gpu_planner_rejected_program")))
+        }
+    }
+}
+
+test "verify: GpuPlanModel accepts valid plans and verify.breaks catches every injected bug" {
+    let good = GpuPlanModel { bug_unaligned: false, bug_oob_weight: false, bug_bad_head_dim: false, bug_seq_overflow: false }
+    let ok_v = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(good)
+        .try_explore(verify.ExploreOptions { name: "gpu_plan_clean" }).verdict
+    ok_v.assert_proved()
+
+    let m1 = GpuPlanModel { bug_unaligned: true, bug_oob_weight: false, bug_bad_head_dim: false, bug_seq_overflow: false }
+    let v1 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m1)
+        .try_explore(verify.ExploreOptions { name: "gpu_plan_unaligned" }).verdict
+    verify.breaks("gpu_unaligned_matmul", v1, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
+
+    let m2 = GpuPlanModel { bug_unaligned: false, bug_oob_weight: true, bug_bad_head_dim: false, bug_seq_overflow: false }
+    let v2 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m2)
+        .try_explore(verify.ExploreOptions { name: "gpu_plan_oob_weight" }).verdict
+    verify.breaks("gpu_oob_weight", v2, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
+
+    let m3 = GpuPlanModel { bug_unaligned: false, bug_oob_weight: false, bug_bad_head_dim: true, bug_seq_overflow: false }
+    let v3 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m3)
+        .try_explore(verify.ExploreOptions { name: "gpu_plan_bad_hd" }).verdict
+    verify.breaks("gpu_bad_head_dim", v3, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
+
+    let m4 = GpuPlanModel { bug_unaligned: false, bug_oob_weight: false, bug_bad_head_dim: false, bug_seq_overflow: true }
+    let v4 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m4)
+        .try_explore(verify.ExploreOptions { name: "gpu_plan_seq_ovf" }).verdict
+    verify.breaks("gpu_seq_overflow", v4, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
+}

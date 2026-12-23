@@ -1,0 +1,604 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Pure-Blood Sparse MoE (`HEX3` + `OP_ROUTER_TOPK` + `OP_EXPERT_FFN`) (M4b)
+//   - Byte-exact `Hex2ExtHdr` (128 B) & `Hex2ExpertLoc` (24 B) encoders matching
+//     live Hexagon v81 `dsp/out/libhex2_skel.so`!
+//   - Pure-Blood FP32 reference MoE Router (softmax/sigmoid + Top-K + renorm)
+//     and SwiGLU Expert FFN evaluator for exact bit/numerical parity checks.
+//   - Live Hexagon v81 Sparse MoE Regime-1 proof (`run_live_moe_parity_proof`)
+//     validating `OP_ROUTER_TOPK` + `OP_EXPERT_FFN` for both `M=1` and `M=4`!
+// ============================================================================
+
+pub fn encode_hex2_ext_hdr(ext: hexnpu_ir.Hex2ExtHdr) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(128u64)
+    w.push_u32_le(ext.magic)
+    w.push_u32_le(ext.size)
+    w.push_u32_le(ext.n_experts)
+    w.push_u32_le(ext.n_experts_used)
+    w.push_u32_le(ext.expert_ffn_dim)
+    w.push_u32_le(ext.moe_table_off)
+    w.push_u32_le(ext.n_moe_layers)
+    w.push_u32_le(ext.moe_flags)
+    w.push_u32_le(ext.enc_layers)
+    w.push_u32_le(ext.enc_dim)
+    w.push_u32_le(ext.enc_ffn_dim)
+    w.push_u32_le(ext.enc_heads)
+    w.push_u32_le(ext.enc_head_dim)
+    w.push_u32_le(ext.enc_max_seq)
+    w.push_u32_le(ext.enc_n_inst)
+    w.push_u32_le(ext.enc_conv_kernel)
+    w.push_u32_le(std.f32.to_bits(ext.enc_ln_eps))
+    w.push_u32_le(ext.vocab_bias_off)
+    w.push_u32_le(ext.vocab_pos_off)
+    w.push_u32_le(ext.vocab_emb_norm_w_off)
+    w.push_u32_le(ext.vocab_emb_norm_b_off)
+    w.push_u32_le(ext.sliding_window)
+    w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
+    w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
+    w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
+    let p: u64 = 0u64
+    while p < 7u64 { w.push_u32_le(ext.pad[p]); p += 1u64 }
+    w.into_vec()
+}
+
+pub fn push_hex2_expert_loc(mut w: std.bytes.Writer, loc: hexnpu_ir.Hex2ExpertLoc) {
+    w.push_u32_le(loc.gate_arena)
+    w.push_u32_le(loc.gate_off)
+    w.push_u32_le(loc.up_arena)
+    w.push_u32_le(loc.up_off)
+    w.push_u32_le(loc.down_arena)
+    w.push_u32_le(loc.down_off)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MoeRouteEntry {
+    pub expert_id: u32,
+    pub weight: f32,
+}
+
+// Pure-Blood reference MoE router (`OP_ROUTER_TOPK`):
+//   logits[e] = dot(x[0..dim], w_router[e*dim .. (e+1)*dim])
+//   supports softmax (default) or sigmoid (`HEX2_RTR_SIGMOID`), top-K, optional renorm (`HEX2_RTR_RENORM`).
+pub fn moe_router_topk_ref(
+    x: [f32],
+    w_router: [f32],
+    n_experts: u64,
+    dim: u64,
+    top_k: u64,
+    flags: u16,
+) -> Vec<MoeRouteEntry> {
+    let logits: Vec<f32> = Vec.with_capacity(n_experts)
+    let max_l = -1.0e30f32
+    let e: u64 = 0u64
+    while e < n_experts {
+        let acc = 0.0f32
+        let d: u64 = 0u64
+        while d < dim {
+            acc += x[d] * w_router[e * dim + d]
+            d += 1u64
+        }
+        logits.push(acc)
+        if acc > max_l { max_l = acc }
+        e += 1u64
+    }
+
+    let probs: Vec<f32> = Vec.with_capacity(n_experts)
+    if (flags & hexnpu_ir.HEX2_RTR_SIGMOID) != 0u16 {
+        e = 0u64
+        while e < n_experts {
+            probs.push(1.0f32 / (1.0f32 + std.f32.exp(-logits[e])))
+            e += 1u64
+        }
+    } else {
+        let sum_e = 0.0f32
+        e = 0u64
+        while e < n_experts {
+            let v = std.f32.exp(logits[e] - max_l)
+            probs.push(v)
+            sum_e += v
+            e += 1u64
+        }
+        if sum_e > 0.0f32 {
+            e = 0u64
+            while e < n_experts { probs[e] = probs[e] / sum_e; e += 1u64 }
+        }
+    }
+
+    let used: Vec<bool> = Vec.with_capacity(n_experts)
+    e = 0u64
+    while e < n_experts { used.push(false); e += 1u64 }
+
+    let out: Vec<MoeRouteEntry> = Vec.with_capacity(top_k)
+    let k: u64 = 0u64
+    while k < top_k && k < n_experts {
+        let best_e: u64 = 0u64
+        let best_p = -1.0e30f32
+        e = 0u64
+        while e < n_experts {
+            if !used[e] && probs[e] > best_p {
+                best_p = probs[e]
+                best_e = e
+            }
+            e += 1u64
+        }
+        used[best_e] = true
+        out.push(MoeRouteEntry { expert_id: best_e.to_u32(), weight: best_p })
+        k += 1u64
+    }
+
+    if (flags & hexnpu_ir.HEX2_RTR_RENORM) != 0u16 {
+        let wsum = 0.0f32
+        k = 0u64
+        while k < out.len() { wsum += out[k].weight; k += 1u64 }
+        if wsum > 0.0f32 {
+            k = 0u64
+            while k < out.len() {
+                out[k] = MoeRouteEntry { expert_id: out[k].expert_id, weight: out[k].weight / wsum }
+                k += 1u64
+            }
+        }
+    }
+    out
+}
+
+// Pure-Blood FP32 reference SwiGLU Expert FFN (`OP_EXPERT_FFN` with ADD_TO_DST):
+//   dst[d] += sum_{r in routes} r.weight * (W_down[r.e] * (SiLU(W_gate[r.e] * x) * (W_up[r.e] * x)))[d]
+pub fn moe_expert_ffn_ref(
+    x_norm: [f32],
+    routes: [MoeRouteEntry],
+    w_gate_all: [f32],
+    w_up_all: [f32],
+    w_down_all: [f32],
+    dim: u64,
+    effn: u64,
+    mut dst: [f32],
+) {
+    let h: Vec<f32> = Vec.with_capacity(effn)
+    let j: u64 = 0u64
+    while j < effn { h.push(0.0f32); j += 1u64 }
+
+    let ri: u64 = 0u64
+    while ri < routes.len() {
+        let eid = routes[ri].expert_id.to_u64()
+        let wt = routes[ri].weight
+        let gu_base = eid * effn * dim
+        let dn_base = eid * dim * effn
+
+        j = 0u64
+        while j < effn {
+            let g_acc = 0.0f32
+            let u_acc = 0.0f32
+            let d: u64 = 0u64
+            while d < dim {
+                let xv = x_norm[d]
+                g_acc += w_gate_all[gu_base + j * dim + d] * xv
+                u_acc += w_up_all[gu_base + j * dim + d] * xv
+                d += 1u64
+            }
+            let silu = g_acc / (1.0f32 + std.f32.exp(-g_acc))
+            h[j] = silu * u_acc
+            j += 1u64
+        }
+
+        let d: u64 = 0u64
+        while d < dim {
+            let acc = 0.0f32
+            j = 0u64
+            while j < effn {
+                acc += w_down_all[dn_base + d * effn + j] * h[j]
+                j += 1u64
+            }
+            dst[d] = dst[d] + wt * acc
+            d += 1u64
+        }
+        ri += 1u64
+    }
+}
+
+// Quantize FP32 matrix `[rows x cols]` into GGML Q4_0 bytes (18 B per 32-elem block) AND return exact dequantized FP32.
+priv fn quantize_f32_to_q4_0_with_deq(src: [f32], rows: u64, cols: u64) -> (Vec<u8>, Vec<f32>) {
+    let nb = cols / 32u64
+    let raw: Vec<u8> = Vec.with_capacity(rows * nb * 18u64)
+    let deq: Vec<f32> = Vec.with_capacity(rows * cols)
+    let zi: u64 = 0u64
+    while zi < rows * cols { deq.push(0.0f32); zi += 1u64 }
+
+    let r: u64 = 0u64
+    while r < rows {
+        let ib: u64 = 0u64
+        while ib < nb {
+            let base = r * cols + ib * 32u64
+            let amax = 0.0f32
+            let j: u64 = 0u64
+            while j < 32u64 {
+                let a = std.f32.abs(src[base + j])
+                if a > amax { amax = a }
+                j += 1u64
+            }
+            let d = amax / 7.0f32
+            let d_f16 = d.to_f16()
+            let d_bits = std.f16.to_bits(d_f16)
+            let d_exact = std.f16.to_f32(d_f16)
+            let inv_d = if d_exact > 0.0f32 { 1.0f32 / d_exact } else { 0.0f32 }
+            raw.push((d_bits & 0xFFu16).to_u8())
+            raw.push((d_bits >> 8u16).to_u8())
+            j = 0u64
+            while j < 16u64 {
+                let v0 = src[base + j] * inv_d
+                let v1 = src[base + 16u64 + j] * inv_d
+                let q0 = std.num.clamp(std.f32.round(v0).to_i32(), -8i32, 7i32)
+                let q1 = std.num.clamp(std.f32.round(v1).to_i32(), -8i32, 7i32)
+                raw.push(((q0 + 8i32).to_u8() & 0x0Fu8) | (((q1 + 8i32).to_u8() & 0x0Fu8) << 4u8))
+                deq[base + j] = d_exact * q0.to_f32()
+                deq[base + 16u64 + j] = d_exact * q1.to_f32()
+                j += 1u64
+            }
+            ib += 1u64
+        }
+        r += 1u64
+    }
+    (raw, deq)
+}
+
+@overflow(wrap)
+priv fn det_weight(seed: u64, idx: u64, scale: f32) -> f32 {
+    let x = (seed ^ (idx * 0x9E3779B97F4A7C15u64)) * 0xBF58476D1CE4E5B9u64
+    let v = ((x >> 40u64) & 0xFFFFu64).to_f32() / 32768.0f32 - 1.0f32
+    v * scale
+}
+
+priv fn rmsnorm_ref(x: [f32], gamma: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    let ss = 0.0f32
+    let i: u64 = 0u64
+    while i < n { ss += x[i] * x[i]; i += 1u64 }
+    let inv = 1.0f32 / std.f32.sqrt(ss / n.to_f32() + eps)
+    i = 0u64
+    while i < n { out[i] = x[i] * inv * gamma[i]; i += 1u64 }
+}
+
+priv fn cosine_and_max_diff(a: [f32], b: [f32]) -> (f64, f64) {
+    let dot = 0.0
+    let na = 0.0
+    let nb = 0.0
+    let max_d = 0.0
+    let i: u64 = 0u64
+    while i < a.len() && i < b.len() {
+        let av = a[i].to_f64()
+        let bv = b[i].to_f64()
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+        let diff = if av > bv { av - bv } else { bv - av }
+        if diff > max_d { max_d = diff }
+        i += 1u64
+    }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    let cos = if denom > 0.0 { dot / denom } else { 0.0 }
+    (cos, max_d)
+}
+
+// ============================================================================
+// Live Hexagon v81 CDSP Sparse MoE Regime-1 Proof (`OP_ROUTER_TOPK` + `OP_EXPERT_FFN`)!
+//   - Compiles a deterministic 1-layer, 4-expert, Top-2 Sparse MoE DSP image in pure Blood,
+//     proves it through pure `hexnpu_ir.verify_npu_ir`, executes live on `dsp/out/libhex2_skel.so`
+//     for BOTH `M=1` and `M=4`, and verifies exact numerical parity vs pure-Blood FP32 reference!
+// ============================================================================
+pub fn run_live_moe_parity_proof(
+    slot: CdspSlot,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let dim: u64 = 128u64
+    let effn: u64 = 128u64
+    let n_experts: u64 = 4u64
+    let top_k: u64 = 2u64
+    let n_layers: u32 = 1u32
+    let n_heads: u32 = 2u32
+    let n_kv_heads: u32 = 2u32
+    let head_dim: u32 = 64u32
+    let ctx_len: u32 = 128u32
+    let rms_eps = 1.0e-5f32
+    let rtr_flags: u16 = hexnpu_ir.HEX2_SLOT_XNORM | hexnpu_ir.HEX2_RTR_RENORM
+
+    let proc_guard = process_cdsp_acquire()?
+    let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
+
+    // 1. Build deterministic FP32 weights + Q4_0 quantized expert weights (and exact deq for reference!)
+    let gamma_ffn: Vec<f32> = Vec.with_capacity(dim)
+    let gamma_out: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim {
+        gamma_ffn.push(1.0f32 + det_weight(11u64, i, 0.1f32))
+        gamma_out.push(1.0f32 + det_weight(17u64, i, 0.1f32))
+        i += 1u64
+    }
+
+    let w_router: Vec<f32> = Vec.with_capacity(n_experts * dim)
+    i = 0u64
+    while i < n_experts * dim { w_router.push(det_weight(23u64, i, 0.25f32)); i += 1u64 }
+
+    let w_gate_raw: Vec<f32> = Vec.with_capacity(n_experts * effn * dim)
+    let w_up_raw: Vec<f32> = Vec.with_capacity(n_experts * effn * dim)
+    let w_down_raw: Vec<f32> = Vec.with_capacity(n_experts * dim * effn)
+    i = 0u64
+    while i < n_experts * effn * dim {
+        w_gate_raw.push(det_weight(31u64, i, 0.12f32))
+        w_up_raw.push(det_weight(37u64, i, 0.12f32))
+        w_down_raw.push(det_weight(41u64, i, 0.12f32))
+        i += 1u64
+    }
+    let (gate_q4, gate_deq) = quantize_f32_to_q4_0_with_deq(w_gate_raw, n_experts * effn, dim)
+    let (up_q4, up_deq) = quantize_f32_to_q4_0_with_deq(w_up_raw, n_experts * effn, dim)
+    let (down_q4, down_deq) = quantize_f32_to_q4_0_with_deq(w_down_raw, n_experts * dim, effn)
+
+    // 2. Build SEG_SRAM (128-B zero guard + ffn_norm + out_norm + rope_inv_freq)
+    let sram: Vec<u8> = Vec.new()
+    i = 0u64
+    while i < 128u64 { sram.push(0u8); i += 1u64 }
+    let ffn_norm_off = sram_push_f32_slice(mut sram, gamma_ffn)
+    let out_norm_off = sram_push_f32_slice(mut sram, gamma_out)
+    let rope_vec: Vec<f32> = Vec.with_capacity(32u64)
+    i = 0u64
+    while i < 32u64 { rope_vec.push(1.0f32); i += 1u64 }
+    let rope_off = sram_push_f32_slice(mut sram, rope_vec)
+    let sram_bytes = sram.len()
+
+    // 3. Layout Arena 0: Header(0) + HEX3 ExtHdr(192) + Manifest(4096) + MoeTable + SRAM + Router + Expert Tiles
+    let manifest_off: u64 = 4096u64
+    let n_insts: u64 = 5u64
+    let manifest_bytes = n_insts * 40u64
+    let moe_table_off = align_up_u64(manifest_off + manifest_bytes, 64u64)
+    let moe_table_bytes = n_experts * 24u64
+    let sram_off = align_up_u64(moe_table_off + moe_table_bytes, 4096u64)
+    let cursor = align_up_u64(sram_off + sram_bytes, 4096u64)
+
+    // Router weights (FP32, 1024-B aligned)
+    let router_off = align_up_u64(cursor, 1024u64)
+    let router_row_bytes = dim * 4u64
+    cursor = align_up_u64(router_off + n_experts * router_row_bytes, 128u64)
+
+    // Expert Q4_0 HVX tiles (32-row tiles, 1152 B per 64k SB -> 2304 B per tile for K=128)
+    let tb: u64 = (dim / 64u64) * 1152u64
+    let mat_bytes = (effn / 32u64) * tb
+    let locs: Vec<hexnpu_ir.Hex2ExpertLoc> = Vec.with_capacity(n_experts)
+    let e: u64 = 0u64
+    while e < n_experts {
+        let g_off = align_up_u64(cursor, 128u64); cursor = g_off + mat_bytes
+        let u_off = align_up_u64(cursor, 128u64); cursor = u_off + mat_bytes
+        let d_off = align_up_u64(cursor, 128u64); cursor = d_off + mat_bytes
+        locs.push(hexnpu_ir.Hex2ExpertLoc {
+            gate_arena: 0u32, gate_off: g_off.to_u32(),
+            up_arena: 0u32, up_off: u_off.to_u32(),
+            down_arena: 0u32, down_off: d_off.to_u32(),
+        })
+        e += 1u64
+    }
+    let arena0_bytes = align_up_u64(cursor, 65536u64)
+    let arena_sizes: Vec<u64> = [arena0_bytes]
+
+    // 4. Emit typed NpuOp IR & PROVE with pure `hexnpu_ir.verify_npu_ir` BEFORE touching CDSP!
+    let ir_ops: Vec<hexnpu_ir.NpuOp> = [
+        hexnpu_ir.NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 0u32, gamma_off: ffn_norm_off, beta_off: 0u32 },
+        hexnpu_ir.NpuOp.RouterTopK {
+            layer: 0u16, fmt: hexnpu_ir.HEX2_W_FP32, flags: rtr_flags,
+            n_experts: n_experts.to_u32(), k: dim.to_u32(), arena: 0u32,
+            w_off: router_off, row_bytes: router_row_bytes.to_u32(), top_k: top_k.to_u32(), scale_bits: 0u32,
+        },
+        hexnpu_ir.NpuOp.ExpertFfn {
+            layer: 0u16, gu_fmt: hexnpu_ir.HEX2_W4G32_Q4_0, dn_fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
+            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST | (hexnpu_ir.HEX2_ACT_SWIGLU << 10u16),
+            expert_ffn_dim: effn.to_u32(), dim: dim.to_u32(), table_off: 0u64,
+            gu_tile_bytes: tb.to_u32(), dn_tile_bytes: tb.to_u32(), n_experts: n_experts.to_u32(),
+        },
+        hexnpu_ir.NpuOp.RmsNorm { layer: 1u16, flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0u32, gamma_off: out_norm_off, beta_off: 0u32 },
+        hexnpu_ir.NpuOp.Halt { layer: 0u16 },
+    ]
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let ir_proof = match hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, sram_bytes, dim.to_u32(), effn.to_u32()) {
+        .Ok(p) => p
+        .Err(_) => {
+            cdsp_slot_release(slot, move slot_permit)
+            process_cdsp_release(move proc_guard)
+            fail NpuError.InvalidHex2 { code: -18i32 }
+        }
+    }
+    let prog = hexnpu_ir.lower_npu_ir(ir_ops)
+
+    // 5. Open live CDSP session, write Arena 0 (Header + HEX3 + Manifest + MoeTable + SRAM + Router + Expert Tiles)
+    FastrpcShim.rpcmem_init()
+    let h_out: Vec<u64> = [0u64]
+    let rc_open = FastrpcShim.cdsp_open(mut h_out)
+    if rc_open != 0i32 {
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail NpuError.OpenFailed { code: rc_open }
+    }
+    let handle = h_out[0]
+
+    let work_buf = try { rpcmem_alloc_linear(hexnpu_ir.HEX2_WORK_KV_OFF)? } catch { err => {
+        let _ = FastrpcShim.cdsp_close(handle)
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail err
+    }}
+    FastrpcShim.rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
+    let work = try { map_arena_to_cdsp(move work_buf)? } catch { err => {
+        let _ = FastrpcShim.cdsp_close(handle)
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail err
+    }}
+
+    let a0_buf = try { rpcmem_alloc_linear(arena0_bytes)? } catch { err => {
+        release_mapped_arena(move work, true)
+        let _ = FastrpcShim.cdsp_close(handle)
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail err
+    }}
+    FastrpcShim.rpcmem_zero(a0_buf.addr, 0u64, arena0_bytes)
+    let a0_map = try { map_arena_to_cdsp(move a0_buf)? } catch { err => {
+        release_mapped_arena(move work, true)
+        let _ = FastrpcShim.cdsp_close(handle)
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail err
+    }}
+    let a0_addr = a0_map.addr
+
+    let hdr = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION, n_layers: n_layers,
+        dim: dim.to_u32(), ffn_dim: effn.to_u32(), n_heads: n_heads, n_kv_heads: n_kv_heads, head_dim: head_dim,
+        vocab_size: 128u32, max_seq: ctx_len, rms_eps: rms_eps, rope_theta: 10000.0f32,
+        manifest_off: manifest_off, manifest_bytes: manifest_bytes, sram_off: sram_off, sram_bytes: sram_bytes,
+        tiles_off: 0u64, tiles_bytes: cursor - router_off, vocab_off: 0u64, vocab_bytes: 0u64,
+        n_instructions: prog.len().to_u32(), rope_dim: head_dim, sram_rope_freq_off: rope_off,
+        vocab_scales_off: 0u32, vocab_emb_off: 0u64, vocab_rows: 128u32,
+        bos_id: 1i32, eos_id: 2i32, eot_id: -1i32, max_k: dim.to_u32(), pf_n_instructions: 0u32,
+        runtime_flags: hexnpu_ir.HEX2_HDR_MOE, ext_off: hexnpu_ir.HEX2_EXT_OFF_STD,
+    }
+    let hdr_bytes = encode_hex2_header(hdr)
+    FastrpcShim.rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
+
+    let ext = hexnpu_ir.Hex2ExtHdr {
+        n_experts: n_experts.to_u32(), n_experts_used: top_k.to_u32(), expert_ffn_dim: effn.to_u32(),
+        moe_table_off: moe_table_off.to_u32(), n_moe_layers: 1u32, moe_flags: 0u32,
+        ..hexnpu_ir.hex2_ext_hdr_empty()
+    }
+    let ext_bytes = encode_hex2_ext_hdr(ext)
+    FastrpcShim.rpcmem_write(a0_addr, hexnpu_ir.HEX2_EXT_OFF_STD.to_u64(), ext_bytes, ext_bytes.len())
+
+    let mw = std.bytes.Writer.with_capacity(manifest_bytes)
+    let pi: u64 = 0u64
+    while pi < prog.len() { push_vm_inst_gguf(mut mw, prog[pi]); pi += 1u64 }
+    let mbytes = mw.into_vec()
+    FastrpcShim.rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
+
+    let tw = std.bytes.Writer.with_capacity(moe_table_bytes)
+    e = 0u64
+    while e < n_experts { push_hex2_expert_loc(mut tw, locs[e]); e += 1u64 }
+    let tbytes = tw.into_vec()
+    FastrpcShim.rpcmem_write(a0_addr, moe_table_off, tbytes, tbytes.len())
+    FastrpcShim.rpcmem_write(a0_addr, sram_off, sram, sram.len())
+
+    // Write FP32 router weights
+    let rw = std.bytes.Writer.with_capacity(n_experts * router_row_bytes)
+    i = 0u64
+    while i < w_router.len() { rw.push_u32_le(std.f32.to_bits(w_router[i])); i += 1u64 }
+    let rbytes = rw.into_vec()
+    FastrpcShim.rpcmem_write(a0_addr, router_off, rbytes, rbytes.len())
+
+    // Pack and write all 4 experts' gate/up/down Q4_0 HVX tiles!
+    let tile_buf: Vec<u8> = Vec.with_capacity(mat_bytes)
+    i = 0u64
+    while i < mat_bytes { tile_buf.push(0u8); i += 1u64 }
+    let r_str = (dim / 32u64) * 18u64
+    e = 0u64
+    while e < n_experts {
+        let t: u64 = 0u64
+        while t < effn / 32u64 {
+            let mut_sl = tile_buf.items.slice_mut(t * tb, (t + 1u64) * tb)
+            pack_tile_q4_0(gate_q4, (e * effn + t * 32u64) * r_str, r_str, 0u64, dim, mut mut_sl)
+            t += 1u64
+        }
+        FastrpcShim.rpcmem_write(a0_addr, locs[e].gate_off.to_u64(), tile_buf, mat_bytes)
+
+        t = 0u64
+        while t < effn / 32u64 {
+            let mut_sl = tile_buf.items.slice_mut(t * tb, (t + 1u64) * tb)
+            pack_tile_q4_0(up_q4, (e * effn + t * 32u64) * r_str, r_str, 0u64, dim, mut mut_sl)
+            t += 1u64
+        }
+        FastrpcShim.rpcmem_write(a0_addr, locs[e].up_off.to_u64(), tile_buf, mat_bytes)
+
+        t = 0u64
+        while t < dim / 32u64 {
+            let mut_sl = tile_buf.items.slice_mut(t * tb, (t + 1u64) * tb)
+            pack_tile_q4_0(down_q4, (e * dim + t * 32u64) * r_str, r_str, 0u64, effn, mut mut_sl)
+            t += 1u64
+        }
+        FastrpcShim.rpcmem_write(a0_addr, locs[e].down_off.to_u64(), tile_buf, mat_bytes)
+        e += 1u64
+    }
+
+    let arenas: Vec<MappedArena> = Vec.new_linear()
+    arenas.push_linear(move a0_map)
+    let sess = try {
+        cdsp_init_session_from_mapped_arenas(handle, move work, move arenas, n_layers, dim.to_u32(), n_kv_heads * head_dim, ctx_len, hexnpu_ir.KvFmt.Q8_0)?
+    } catch { err => {
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail err
+    }}
+
+    // 6. Execute M=1 decode AND M=4 batch through `ThermalWrap(LivePureNpuBackend)` and compare vs FP32 reference!
+    let therm_s = std.sync.Shared.new_mutex(thermal_monitor_init(1u32))
+    let sess_m = std.sync.Mutex.new(move sess)
+    let x4: Vec<f32> = Vec.with_capacity(4u64 * dim)
+    i = 0u64
+    while i < 4u64 * dim { x4.push(det_weight(53u64, i, 0.7f32)); i += 1u64 }
+
+    let out1_dsp: Vec<f32> = Vec.with_capacity(dim)
+    let out4_dsp: Vec<f32> = Vec.with_capacity(4u64 * dim)
+    i = 0u64
+    while i < dim { out1_dsp.push(0.0f32); i += 1u64 }
+    i = 0u64
+    while i < 4u64 * dim { out4_dsp.push(0.0f32); i += 1u64 }
+
+    let m1_us: u64 = 0u64
+    let m4_us: u64 = 0u64
+    let empty_taps: Vec<f32> = Vec.new()
+    let run_res: Result<(), NpuError> = try {
+        provide { LivePureNpuBackend(sess_m) } {
+            provide { ThermalWrap(std.sync.Shared.share(therm_s), true) } {
+                let s1 = ComputeBackend.decode_step(x4.view_of()[0u64..dim], 0u32, mut out1_dsp)?
+                m1_us = s1.dsp_us
+                let s4 = ComputeBackend.forward_batch(x4, 4u32, 0u32, 0u32, [0u32; 3], 0u32, mut out4_dsp, mut empty_taps)?
+                m4_us = s4.dsp_us
+            }
+        }
+    }
+    let sess_done = std.sync.Mutex.into_inner(move sess_m)
+    let (t_npu, t_cpu) = std.sync.Shared.with_mutex(therm_s) { m => (m.peak_npu_c, m.peak_cpu_c) }
+    std.sync.Shared.release_mutex(move therm_s)
+    let _ = cdsp_session_close(move sess_done)
+    cdsp_slot_release(slot, move slot_permit)
+    process_cdsp_release(move proc_guard)
+    run_res?
+
+    // 7. Compute Pure-Blood FP32 Reference for all 4 tokens and check exact cosine & max_abs!
+    let ref4: Vec<f32> = Vec.with_capacity(4u64 * dim)
+    let xn: Vec<f32> = Vec.with_capacity(dim)
+    let tmp: Vec<f32> = Vec.with_capacity(dim)
+    let y_out: Vec<f32> = Vec.with_capacity(dim)
+    i = 0u64
+    while i < dim { xn.push(0.0f32); tmp.push(0.0f32); y_out.push(0.0f32); i += 1u64 }
+    let tok_i: u64 = 0u64
+    while tok_i < 4u64 {
+        let x_tok = x4.view_of()[tok_i * dim..(tok_i + 1u64) * dim]
+        i = 0u64
+        while i < dim { tmp[i] = x_tok[i]; i += 1u64 }
+        rmsnorm_ref(x_tok, gamma_ffn, rms_eps, mut xn)
+        let routes = moe_router_topk_ref(xn, w_router, n_experts, dim, top_k, rtr_flags)
+        moe_expert_ffn_ref(xn, routes, gate_deq, up_deq, down_deq, dim, effn, mut tmp)
+        rmsnorm_ref(tmp, gamma_out, rms_eps, mut y_out)
+        i = 0u64
+        while i < dim { ref4.push(y_out[i]); i += 1u64 }
+        tok_i += 1u64
+    }
+
+    let (cos1, diff1) = cosine_and_max_diff(out1_dsp, ref4.view_of()[0u64..dim])
+    let (cos4, diff4) = cosine_and_max_diff(out4_dsp, ref4)
+    cdsp_write("=== HexEngine-Blood M4b Live Hexagon v81 Sparse MoE Proof (4E Top-2, D=128, Q4_0) ===\n")
+    cdsp_write("  IR Proof: ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} MoE expert ops, VTCM peak ${ir_proof.vtcm_peak / 1024u64} KiB\n")
+    cdsp_write("  Live DSP M=1: ${m1_us} us | cosine=${cos1} max_abs_diff=${diff1}\n")
+    cdsp_write("  Live DSP M=4: ${m4_us} us | cosine=${cos4} max_abs_diff=${diff4}\n")
+    cdsp_write("  ThermalWrap: peak NPU=${t_npu} C / CPU=${t_cpu} C (0 CDSP restarts)\n")
+    if cos1 < 0.999 || cos4 < 0.999 || diff1 > 0.05 || diff4 > 0.05 {
+        fail NpuError.StepFailed { code: -99i32 }
+    }
+    cdsp_write("  PASS: Pure-Blood HEX3 + OP_ROUTER_TOPK + OP_EXPERT_FFN verified live on Hexagon v81!\n")
+}

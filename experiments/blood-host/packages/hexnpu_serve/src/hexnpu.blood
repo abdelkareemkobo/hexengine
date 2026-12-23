@@ -27,6 +27,12 @@ priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
     }
 }
 
+priv fn parse_f32_default(s: str, fallback: f32) -> f32 {
+    try { std.num.parse_f64(s)?.to_f32() } catch {
+        std.Malformed { .. } => fallback
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -47,9 +53,17 @@ pub fn main() -> u8 {
         let cpu_r: u32 = 0u32
         let n_gen: u32 = 64u32
         let ctx_len: u32 = 1024u32
+        let ctx_explicit = false
         let kv_fmt = hexnpu_ir.KvFmt.Q8_0
         let use_cache = true
         let mixed_prec = false
+        let do_test_moe = false
+        let use_gpu_backend = false
+        let safetensors_dir = ""
+        let hex2_cache_path = ""
+        let hex2_out_path = ""
+        let layers_limit: u32 = 0u32
+        let temp: f32 = 0.0f32
 
         let code_prompt = "Complete the following Python module cleanly following the exact same pattern:\n\ndef parse_hex_u8(buf: bytes, off: int) -> int:\n    return buf[off] & 0xFF\n\ndef parse_hex_u16(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8)\n\ndef parse_hex_u32(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8) | ((buf[off + 2] & 0xFF) << 16) | ((buf[off + 3] & 0xFF) << 24)\n\ndef parse_hex_u64(buf: bytes, off: int) -> int:\n    return "
         let json_prompt = "Return ONLY a valid JSON object matching the schema with fields country, capital, population for France:\n"
@@ -60,6 +74,7 @@ pub fn main() -> u8 {
             let a = args[i]
             if a == "emit-abi" { do_emit_abi = true }
             if a == "bench-dyn" { do_bench_dyn = true }
+            if a == "test-moe" { do_test_moe = true }
             if a == "diagnose" {
                 do_diagnose = true
             }
@@ -69,7 +84,10 @@ pub fn main() -> u8 {
             if a == "--ctx" && i + 1u64 < args.len() {
                 i += 1u64
                 let cv = parse_u64_default(args[i], 1024u64)
-                if cv >= 256u64 && cv <= 49152u64 { ctx_len = cv.to_u32() }
+                if cv >= 256u64 && cv <= 49152u64 {
+                    ctx_len = cv.to_u32()
+                    ctx_explicit = true
+                }
             }
             if a == "--port" && i + 1u64 < args.len() {
                 i += 1u64
@@ -140,6 +158,28 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
+            if a == "--backend" && i + 1u64 < args.len() {
+                i += 1u64
+                if args[i] == "gpu" || args[i] == "adreno" {
+                    use_gpu_backend = true
+                } else if args[i] == "npu" || args[i] == "cdsp" {
+                    use_gpu_backend = false
+                } else {
+                    write_line("Error: unsupported --backend '${args[i]}' (expected gpu or npu)\n")
+                    return 1u8
+                }
+            }
+            if a.starts_with("backend=") {
+                let bv = a[8u64..a.len()]
+                if bv == "gpu" || bv == "adreno" {
+                    use_gpu_backend = true
+                } else if bv == "npu" || bv == "cdsp" {
+                    use_gpu_backend = false
+                } else {
+                    write_line("Error: unsupported backend '${bv}' (expected gpu or npu)\n")
+                    return 1u8
+                }
+            }
             if a == "--no-cache" { use_cache = false }
             if a == "--hxmf-mixed" { mixed_prec = true }
             if a == "gguf-1b" {
@@ -152,10 +192,42 @@ pub fn main() -> u8 {
                 i += 1u64
                 gguf_target = args[i]
             }
-            if a == "n=16" { n_gen = 16u32 }
-            if a == "n=32" { n_gen = 32u32 }
-            if a == "n=64" { n_gen = 64u32 }
-            if a == "n=128" { n_gen = 128u32 }
+            if a == "muse-30b" {
+                safetensors_dir = "/home/kobo/hexagon/models/Muse-Glimmer-1.5-30B"
+                if hex2_cache_path.len() == 0u64 {
+                    hex2_cache_path = "/home/kobo/.cache/hexengine/v2_models/muse_glimmer_30b_q4_0.hex2"
+                }
+                use_gpu_backend = true
+            }
+            if a == "--safetensors" && i + 1u64 < args.len() {
+                i += 1u64
+                safetensors_dir = args[i]
+                use_gpu_backend = true
+            }
+            if a == "--layers" && i + 1u64 < args.len() {
+                i += 1u64
+                layers_limit = parse_u64_default(args[i], 0u64).to_u32()
+            }
+            if a.starts_with("layers=") {
+                layers_limit = parse_u64_default(a[7u64..a.len()], 0u64).to_u32()
+            }
+            if a == "--hex2-out" && i + 1u64 < args.len() {
+                i += 1u64
+                hex2_out_path = args[i]
+            }
+            if a == "--hex2-cache" && i + 1u64 < args.len() {
+                i += 1u64
+                hex2_cache_path = args[i]
+                use_gpu_backend = true
+            }
+            if a == "--temp" && i + 1u64 < args.len() {
+                i += 1u64
+                temp = parse_f32_default(args[i], 0.0f32)
+            }
+            if a.starts_with("n=") {
+                let nv = parse_u64_default(a[2u64..a.len()], 64u64)
+                if nv >= 1u64 && nv <= 4096u64 { n_gen = nv.to_u32() }
+            }
             if a == "costream=1024" { cpu_r = 1024u32 }
             if a == "costream=1280" { cpu_r = 1280u32 }
             if a == "costream=1408" { cpu_r = 1408u32 }
@@ -182,32 +254,59 @@ pub fn main() -> u8 {
                 hexnpu_cdsp.bench_oryon_par_map_dynamic(40u32)
                 return 0u8
             }
+            let empty_prompt: Vec<u32> = []
+            let lm_mode = if !use_sketch {
+                hexnpu_cdsp.LmMode.Exact
+            } else if verify_sketch {
+                hexnpu_cdsp.LmMode.SketchVerified
+            } else {
+                hexnpu_cdsp.LmMode.Sketch
+            }
+            let spec_cfg = hexnpu_cdsp.SpecRunConfig {
+                mode: spec_mode,
+                spec_k: spec_k,
+                eagle3_path: eagle3_path.clone(),
+                json_schema: json_schema.clone(),
+            }
+            let compile_opts = hexnpu_cdsp.CompileOptions {
+                ctx_len: ctx_len,
+                req_cpu_r: cpu_r,
+                kv_fmt: kv_fmt,
+                need_exact_vocab: !do_serve && (!use_sketch || verify_sketch),
+                use_cache: use_cache,
+                mixed_prec: mixed_prec,
+            }
+            if use_gpu_backend {
+                return provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa, hexnpu_gpu.AdrenoVkShim } {
+                    try {
+                        if safetensors_dir.len() > 0u64 || hex2_cache_path.len() > 0u64 {
+                            run_live_gpu_safetensors(
+                                safetensors_dir, hex2_cache_path, hex2_out_path, layers_limit,
+                                empty_prompt, prompt_text, lm_mode, spec_cfg, compile_opts,
+                                ctx_explicit, temp, n_gen,
+                            )?
+                        } else {
+                            run_live_gpu_gguf(gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, compile_opts, n_gen)?
+                        }
+                        0u8
+                    } catch {
+                        hexnpu_cdsp.NpuError.OpenFailed { code } => { write_line("GPU open failed: ${code}\n"); 1u8 }
+                        hexnpu_cdsp.NpuError.AllocFailed { bytes } => { write_line("GPU alloc failed: ${bytes} B\n"); 2u8 }
+                        hexnpu_cdsp.NpuError.MapFailed { code } => { write_line("GPU map failed: ${code}\n"); 3u8 }
+                        hexnpu_cdsp.NpuError.InitFailed { code } => { write_line("GPU init failed: ${code}\n"); 4u8 }
+                        hexnpu_cdsp.NpuError.ServeFailed => { write_line("GPU serve start failed\n"); 5u8 }
+                        hexnpu_cdsp.NpuError.StepFailed { code } => { write_line("GPU step failed: ${code}\n"); 6u8 }
+                        hexnpu_cdsp.NpuError.InvalidHex2 { code } => { write_line("invalid GPU plan/model: ${code}\n"); 7u8 }
+                        hexnpu_cdsp.NpuError.GgufFailed { code } => { write_line("gguf load failed: ${code}\n"); 8u8 }
+                    }
+                }
+            }
             provide { hexnpu_cdsp.CdspHw } {
                 let slot = hexnpu_cdsp.cdsp_slot_new()
-                let empty_prompt: Vec<u32> = []
-                let lm_mode = if !use_sketch {
-                    hexnpu_cdsp.LmMode.Exact
-                } else if verify_sketch {
-                    hexnpu_cdsp.LmMode.SketchVerified
-                } else {
-                    hexnpu_cdsp.LmMode.Sketch
-                }
-                let spec_cfg = hexnpu_cdsp.SpecRunConfig {
-                    mode: spec_mode,
-                    spec_k: spec_k,
-                    eagle3_path: eagle3_path.clone(),
-                    json_schema: json_schema.clone(),
-                }
-                let compile_opts = hexnpu_cdsp.CompileOptions {
-                    ctx_len: ctx_len,
-                    req_cpu_r: cpu_r,
-                    kv_fmt: kv_fmt,
-                    need_exact_vocab: !do_serve && (!use_sketch || verify_sketch),
-                    use_cache: use_cache,
-                    mixed_prec: mixed_prec,
-                }
                 try {
-                    if do_serve {
+                    if do_test_moe {
+                        hexnpu_cdsp.run_live_moe_parity_proof(slot)?
+                    } else if do_serve {
                         run_http_server(gguf_target, serve_port, compile_opts, serve_idle_ms, spec_mode, spec_k)?
                     } else if do_diagnose {
                         hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, compile_opts, if n_gen > 32u32 { 16u32 } else { n_gen })?

@@ -12,10 +12,16 @@ test "verify: abi.C & abi.Wgsl layout assertions match dsp/hex2_format.h byte-fo
     assert c_hdr.contains("typedef struct Hex2StepDesc")
     assert c_hdr.contains("typedef struct Hex2VmInst")
     assert c_hdr.contains("typedef struct Hex2Header")
+    assert c_hdr.contains("typedef struct Hex2ExtHdr")
+    assert c_hdr.contains("typedef struct Hex2ExpertLoc")
+    assert c_hdr.contains("typedef struct Hex2MoeRoute")
     assert c_hdr.contains("sizeof(Hex2Mbox) == 256")
     assert c_hdr.contains("sizeof(Hex2StepDesc) == 112")
     assert c_hdr.contains("sizeof(Hex2VmInst) == 40")
     assert c_hdr.contains("sizeof(Hex2Header) == 168")
+    assert c_hdr.contains("sizeof(Hex2ExtHdr) == 128")
+    assert c_hdr.contains("sizeof(Hex2ExpertLoc) == 24")
+    assert c_hdr.contains("sizeof(Hex2MoeRoute) == 128")
     assert wgsl_hdr.contains("struct Hex2GpuMatmulUniform")
 }
 

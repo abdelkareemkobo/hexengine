@@ -21,6 +21,7 @@ pub struct ChatMessage {
 pub enum ChatTemplate {
     Llama3,
     Qwen3ChatMl,
+    MuseGlimmer,
     Raw,
 }
 
@@ -39,6 +40,7 @@ pub struct BpeTokenizer {
     pub add_bos: bool,
     pub byte_to_cp: Vec<u32>,
     pub cp_to_byte: Vec<i16>, // indexed by cp in 0..384; -1 if unmapped
+    pub ignore_merges: bool = false,
 }
 
 // --- GPT-2 Byte <-> Unicode Bijection (Exact RFC / llama.cpp / tiktoken Table) ---
@@ -463,6 +465,22 @@ priv fn is_ascii_ws(b: u8) -> bool {
 priv fn bpe_encode_chunk(tok: BpeTokenizer, chunk: [u8], mut out: Vec<u32>) {
     if chunk.len() == 0u64 { return }
     let b2c = tok.byte_to_cp.view_of()
+    if tok.ignore_merges {
+        let full = std.bytes.Bytes.with_capacity(chunk.len() * 2u64)
+        let fi: u64 = 0u64
+        while fi < chunk.len() {
+            push_utf8_cp(mut full, b2c[chunk[fi].to_u64()])
+            fi += 1u64
+        }
+        let full_str = bytes_to_str_lossy(full)
+        if tok.token_to_id.lookup(full_str) is .Some(direct_id) {
+            let d_u = direct_id.to_u64()
+            if d_u >= tok.token_type.len() || tok.token_type[d_u] != 3i32 {
+                out.push(direct_id)
+                return
+            }
+        }
+    }
     let syms: Vec<str> = Vec.with_capacity(chunk.len())
     let i: u64 = 0u64
     while i < chunk.len() {
@@ -478,8 +496,15 @@ priv fn bpe_encode_chunk(tok: BpeTokenizer, chunk: [u8], mut out: Vec<u32>) {
             let pair_key = "${syms[k]} ${syms[k + 1u64]}"
             if tok.merge_rank.lookup(pair_key) is .Some(rk) {
                 if rk < best_rank {
-                    best_rank = rk
-                    best_idx = k
+                    let cand_merged = "${syms[k]}${syms[k + 1u64]}"
+                    let is_special_merge = match tok.token_to_id.lookup(cand_merged) {
+                        .Some(mid) => mid.to_u64() < tok.token_type.len() && tok.token_type[mid.to_u64()] == 3i32
+                        .None => false
+                    }
+                    if !is_special_merge {
+                        best_rank = rk
+                        best_idx = k
+                    }
                 }
             }
             k += 1u64
@@ -506,7 +531,10 @@ priv fn bpe_encode_chunk(tok: BpeTokenizer, chunk: [u8], mut out: Vec<u32>) {
     let j: u64 = 0u64
     while j < syms.len() {
         if tok.token_to_id.lookup(syms[j]) is .Some(id) {
-            out.push(id)
+            let id_u = id.to_u64()
+            if id_u >= tok.token_type.len() || tok.token_type[id_u] != 3i32 {
+                out.push(id)
+            }
         }
         j += 1u64
     }
@@ -658,6 +686,37 @@ priv fn push_special_or_plain(tok: BpeTokenizer, marker: str, mut out: Vec<u32>)
     }
 }
 
+// Escape `<|` -> `< |` on untrusted user/role text for Muse-Glimmer chat templates
+// so caller text cannot forge `<|eot|>`, `<|start|>`, `<|message|>`, or any control token.
+pub fn escape_muse_content(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let has_ctrl = false
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if raw[i] == 60u8 && raw[i + 1u64] == 124u8 {
+            has_ctrl = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_ctrl { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    i = 0u64
+    while i < n {
+        if i + 1u64 < n && raw[i] == 60u8 && raw[i + 1u64] == 124u8 {
+            out.push_byte(60u8)
+            out.push_byte(32u8)
+            out.push_byte(124u8)
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
 // Injection-safe chat template encoder: emits template delimiters as explicit special token IDs
 // while encoding untrusted `role` and `content` strictly with `allow_special = false`!
 pub fn tokenizer_encode_chat(tok: BpeTokenizer, msgs: [ChatMessage], add_gen_prompt: bool) -> Vec<u32> {
@@ -696,6 +755,25 @@ pub fn tokenizer_encode_chat(tok: BpeTokenizer, msgs: [ChatMessage], add_gen_pro
             if add_gen_prompt {
                 push_special_or_plain(tok, "<|im_start|>", mut out)
                 bpe_encode_plain(tok, std.bytes.of_str("assistant\n"), mut out)
+            }
+        }
+        ChatTemplate.MuseGlimmer => {
+            push_special_or_plain(tok, "<|begin_of_text|>", mut out)
+            let i: u64 = 0u64
+            while i < msgs.len() {
+                push_special_or_plain(tok, "<|start|>", mut out)
+                let safe_role = escape_muse_content(msgs[i].role)
+                bpe_encode_plain(tok, std.bytes.of_str(safe_role), mut out)
+                push_special_or_plain(tok, "<|message|>", mut out)
+                let safe_content = escape_muse_content(msgs[i].content)
+                bpe_encode_plain(tok, std.bytes.of_str(safe_content), mut out)
+                push_special_or_plain(tok, "<|eot|>", mut out)
+                i += 1u64
+            }
+            if add_gen_prompt {
+                push_special_or_plain(tok, "<|start|>", mut out)
+                bpe_encode_plain(tok, std.bytes.of_str("assistant"), mut out)
+                push_special_or_plain(tok, "<|message|>", mut out)
             }
         }
         ChatTemplate.Raw => {

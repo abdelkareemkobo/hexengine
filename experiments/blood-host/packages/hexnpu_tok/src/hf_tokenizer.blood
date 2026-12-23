@@ -1,0 +1,721 @@
+namespace hexnpu_tok
+
+// ============================================================================
+// Pure-Blood Zero-DOM Streaming HuggingFace `tokenizer.json` Loader (`caps: []`)!
+//   - Scans `added_tokens`, `post_processor`, `model.ignore_merges`,
+//     `model.vocab`, and `model.merges` directly via a single-pass byte cursor
+//     over raw `tokenizer.json` bytes (NEVER builds a DOM over 28 MiB / 1.98M lines).
+//   - Supports HF `tokenizers` v0.20+ nested 2-element merge arrays `[["Ġ","Ġ"], ...]`
+//     AND legacy `"a b"` string merges.
+//   - Supports `ignore_merges: true`, permuted ByteLevel vocab IDs, full RFC 8259
+//     `\uXXXX` + UTF-16 surrogate-pair decoding, and `ChatTemplate.MuseGlimmer`
+//     (`<|begin_of_text|>` = 200000, `<|start|>role<|message|>content<|eot|>`,
+//     stop IDs `[200001, 200008]` excluding `<|eom|>` 200007).
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HfTokenizerStats {
+    pub vocab_size: u64,
+    pub added_tokens: u64,
+    pub merge_count: u64,
+    pub ignore_merges: bool,
+    pub template: ChatTemplate,
+    pub bos_id: u32,
+    pub eos_id: u32,
+    pub add_bos: bool,
+}
+
+priv struct HfAddedEntry {
+    id: u32,
+    content: str,
+    special: bool,
+}
+
+priv struct HfVocabEntry {
+    id: u32,
+    piece: str,
+}
+
+@inline
+priv fn hf_skip_ws(raw: [u8], pos_in: u64) -> u64 {
+    let p = pos_in
+    let n = raw.len()
+    while p < n {
+        let b = raw[p]
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+@inline
+priv fn hf_hex_digit(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i32() }
+    -1i32
+}
+
+@overflow(wrap)
+priv fn hf_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn hf_parse_u16_hex4(raw: [u8], at: u64) -> u32 fails { hexnpu_ir.GgufError } {
+    if at > raw.len() || raw.len() - at < 4u64 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "truncated \\uXXXX escape" }
+    }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let d = hf_hex_digit(raw[at + i])
+        if d < 0i32 {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "invalid hex digit in \\uXXXX" }
+        }
+        v = (v << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    v
+}
+
+// Fast-path JSON string decoder: zero-copy UTF-8 slice when unescaped; full RFC 8259
+// escape + UTF-16 surrogate-pair support when a backslash is present.
+priv fn hf_parse_string(raw: [u8], pos_in: u64) -> (str, u64) fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    let n = raw.len()
+    if p >= n || raw[p] != 34u8 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "expected JSON string" }
+    }
+    p += 1u64
+    let start = p
+    // Fast scan: check if string contains any backslash before closing quote
+    while p < n {
+        let b = raw[p]
+        if b == 34u8 {
+            let s = slice_to_str_lossy(raw[start..p])
+            return (s, p + 1u64)
+        }
+        if b == 92u8 { break }
+        p += 1u64
+    }
+    if p >= n {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unterminated JSON string" }
+    }
+
+    // Slow path: decode escapes starting from first backslash
+    let out = std.bytes.Bytes.with_capacity((p - start) + 16u64)
+    let ci = start
+    while ci < p {
+        out.push_byte(raw[ci])
+        ci += 1u64
+    }
+    while p < n {
+        let b = raw[p]
+        if b == 34u8 {
+            return (bytes_to_str_lossy(out), p + 1u64)
+        }
+        if b == 92u8 {
+            p += 1u64
+            if p >= n {
+                fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "truncated JSON escape" }
+            }
+            let e = raw[p]
+            if e == 34u8 { out.push_byte(34u8); p += 1u64 }
+            else if e == 92u8 { out.push_byte(92u8); p += 1u64 }
+            else if e == 47u8 { out.push_byte(47u8); p += 1u64 }
+            else if e == 98u8 { out.push_byte(8u8); p += 1u64 }
+            else if e == 102u8 { out.push_byte(12u8); p += 1u64 }
+            else if e == 110u8 { out.push_byte(10u8); p += 1u64 }
+            else if e == 114u8 { out.push_byte(13u8); p += 1u64 }
+            else if e == 116u8 { out.push_byte(9u8); p += 1u64 }
+            else if e == 117u8 {
+                let cp1 = hf_parse_u16_hex4(raw, p + 1u64)?
+                p += 5u64
+                if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 {
+                    // Check for UTF-16 low surrogate pair \uDC00..\uDFFF
+                    if p <= n && n - p >= 6u64 && raw[p] == 92u8 && raw[p + 1u64] == 117u8 {
+                        let cp2 = hf_parse_u16_hex4(raw, p + 2u64)?
+                        if cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32 {
+                            let combined = 0x10000u32 + ((cp1 - 0xD800u32) << 10u32) + (cp2 - 0xDC00u32)
+                            hf_push_utf8(mut out, combined)
+                            p += 6u64
+                        } else {
+                            hf_push_utf8(mut out, 0xFFFDu32)
+                        }
+                    } else {
+                        hf_push_utf8(mut out, 0xFFFDu32)
+                    }
+                } else if cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32 {
+                    hf_push_utf8(mut out, 0xFFFDu32)
+                } else {
+                    hf_push_utf8(mut out, cp1)
+                }
+            } else {
+                fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unknown JSON escape" }
+            }
+        } else {
+            out.push_byte(b)
+            p += 1u64
+        }
+    }
+    fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unterminated JSON string" }
+}
+
+priv fn hf_skip_string(raw: [u8], pos_in: u64) -> u64 fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    let n = raw.len()
+    if p >= n || raw[p] != 34u8 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "expected string while skipping" }
+    }
+    p += 1u64
+    while p < n {
+        let b = raw[p]
+        if b == 34u8 { return p + 1u64 }
+        if b == 92u8 {
+            p += 2u64
+        } else {
+            p += 1u64
+        }
+    }
+    fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unterminated string while skipping" }
+}
+
+priv fn hf_parse_u32(raw: [u8], pos_in: u64) -> (u32, u64) fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    let n = raw.len()
+    if p >= n || raw[p] < 48u8 || raw[p] > 57u8 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "expected unsigned integer" }
+    }
+    let val: u64 = 0u64
+    while p < n && raw[p] >= 48u8 && raw[p] <= 57u8 {
+        val = val * 10u64 + (raw[p] - 48u8).to_u64()
+        if val > 0xFFFFFFFFu64 {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "token id exceeds u32" }
+        }
+        p += 1u64
+    }
+    (val.to_u32(), p)
+}
+
+priv fn hf_parse_bool(raw: [u8], pos_in: u64) -> (bool, u64) fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    let n = raw.len()
+    if p <= n && n - p >= 4u64 && raw[p] == 116u8 && raw[p + 1u64] == 114u8 &&
+       raw[p + 2u64] == 117u8 && raw[p + 3u64] == 101u8 {
+        return (true, p + 4u64)
+    }
+    if p <= n && n - p >= 5u64 && raw[p] == 102u8 && raw[p + 1u64] == 97u8 &&
+       raw[p + 2u64] == 108u8 && raw[p + 3u64] == 115u8 && raw[p + 4u64] == 101u8 {
+        return (false, p + 5u64)
+    }
+    fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "expected boolean" }
+}
+
+priv fn hf_expect_byte(raw: [u8], pos_in: u64, ch: u8) -> u64 fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    if p >= raw.len() || raw[p] != ch {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unexpected JSON delimiter" }
+    }
+    p + 1u64
+}
+
+// Iterative zero-allocation JSON value skipper (handles arbitrarily large nested objects/arrays)
+priv fn hf_skip_value(raw: [u8], pos_in: u64) -> u64 fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    let n = raw.len()
+    if p >= n {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unexpected EOF skipping JSON value" }
+    }
+    let b = raw[p]
+    if b == 34u8 {
+        return hf_skip_string(raw, p)?
+    }
+    if b == 123u8 || b == 91u8 {
+        let depth: u64 = 1u64
+        p += 1u64
+        while p < n && depth > 0u64 {
+            let c = raw[p]
+            if c == 34u8 {
+                p = hf_skip_string(raw, p)?
+            } else if c == 123u8 || c == 91u8 {
+                depth += 1u64
+                p += 1u64
+            } else if c == 125u8 || c == 93u8 {
+                depth -= 1u64
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        if depth != 0u64 {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unbalanced JSON container" }
+        }
+        return p
+    }
+    // Primitive: number, true, false, null
+    while p < n {
+        let c = raw[p]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 {
+            break
+        }
+        p += 1u64
+    }
+    p
+}
+
+// Scan `added_tokens: [ { "id": ..., "content": ..., "special": ... }, ... ]`
+priv fn hf_parse_added_tokens(
+    raw: [u8],
+    pos_in: u64,
+    mut out: Vec<HfAddedEntry>,
+) -> u64 fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    if p >= raw.len() {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "EOF in added_tokens" }
+    }
+    if raw[p] == 110u8 {
+        // null
+        return hf_skip_value(raw, p)?
+    }
+    p = hf_expect_byte(raw, p, 91u8)? // '['
+    p = hf_skip_ws(raw, p)
+    if p < raw.len() && raw[p] == 93u8 {
+        return p + 1u64
+    }
+    while true {
+        p = hf_expect_byte(raw, p, 123u8)? // '{'
+        let has_id = false
+        let has_content = false
+        let eid: u32 = 0u32
+        let econtent = ""
+        let especial = false
+        p = hf_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 125u8 {
+            p += 1u64
+        } else {
+            while true {
+                let (k, kp) = hf_parse_string(raw, p)?
+                p = hf_expect_byte(raw, kp, 58u8)? // ':'
+                if k == "id" {
+                    let (v, vp) = hf_parse_u32(raw, p)?
+                    eid = v
+                    has_id = true
+                    p = vp
+                } else if k == "content" {
+                    let (v, vp) = hf_parse_string(raw, p)?
+                    econtent = v
+                    has_content = true
+                    p = vp
+                } else if k == "special" {
+                    let (v, vp) = hf_parse_bool(raw, p)?
+                    especial = v
+                    p = vp
+                } else {
+                    p = hf_skip_value(raw, p)?
+                }
+                p = hf_skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 44u8 {
+                    p += 1u64
+                } else if p < raw.len() && raw[p] == 125u8 {
+                    p += 1u64
+                    break
+                } else {
+                    fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "malformed added_token object" }
+                }
+            }
+        }
+        if has_id && has_content {
+            out.push(HfAddedEntry { id: eid, content: econtent, special: especial })
+        }
+        p = hf_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 44u8 {
+            p += 1u64
+        } else if p < raw.len() && raw[p] == 93u8 {
+            return p + 1u64
+        } else {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "malformed added_tokens array" }
+        }
+    }
+    p
+}
+
+// Inspect `post_processor` to detect TemplateProcessing BOS prepend (e.g. `<|begin_of_text|>`)
+priv fn hf_scan_post_processor(raw: [u8], pos_in: u64) -> (bool, str, u64) fails { hexnpu_ir.GgufError } {
+    let p = hf_skip_ws(raw, pos_in)
+    if p >= raw.len() || raw[p] != 123u8 {
+        let ep = hf_skip_value(raw, p)?
+        return (false, "", ep)
+    }
+    let end_p = hf_skip_value(raw, p)?
+    // Lightweight byte-window check within post_processor slice [p..end_p)
+    let sub = raw[p..end_p]
+    let sub_str = slice_to_str_lossy(sub)
+    if sub_str.contains("TemplateProcessing") || sub_str.contains("Sequence") {
+        if sub_str.contains("<|begin_of_text|>") {
+            return (true, "<|begin_of_text|>", end_p)
+        }
+        if sub_str.contains("<s>") {
+            return (true, "<s>", end_p)
+        }
+        if sub_str.contains("<bos>") {
+            return (true, "<bos>", end_p)
+        }
+    }
+    (false, "", end_p)
+}
+
+// Stream `model.vocab: { "piece": id, ... }` directly into flat `Vec<HfVocabEntry>`
+priv fn hf_parse_vocab_obj(
+    raw: [u8],
+    pos_in: u64,
+    mut entries: Vec<HfVocabEntry>,
+) -> u64 fails { hexnpu_ir.GgufError } {
+    let p = hf_expect_byte(raw, pos_in, 123u8)? // '{'
+    p = hf_skip_ws(raw, p)
+    if p < raw.len() && raw[p] == 125u8 {
+        return p + 1u64
+    }
+    while true {
+        let (piece, kp) = hf_parse_string(raw, p)?
+        p = hf_expect_byte(raw, kp, 58u8)? // ':'
+        let (tid, vp) = hf_parse_u32(raw, p)?
+        entries.push(HfVocabEntry { id: tid, piece: piece })
+        p = hf_skip_ws(raw, vp)
+        if p < raw.len() && raw[p] == 44u8 {
+            p += 1u64
+        } else if p < raw.len() && raw[p] == 125u8 {
+            return p + 1u64
+        } else {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "malformed model.vocab object" }
+        }
+    }
+    p
+}
+
+// Stream `model.merges`: supports BOTH v0.20+ `[["a", "b"], ...]` AND legacy `["a b", ...]`!
+priv fn hf_parse_merges_arr(
+    raw: [u8],
+    pos_in: u64,
+    mut merge_rank: Map<str, u32>,
+) -> u64 fails { hexnpu_ir.GgufError } {
+    let p = hf_expect_byte(raw, pos_in, 91u8)? // '['
+    p = hf_skip_ws(raw, p)
+    if p < raw.len() && raw[p] == 93u8 {
+        return p + 1u64
+    }
+    let rank: u32 = 0u32
+    while true {
+        p = hf_skip_ws(raw, p)
+        if p >= raw.len() {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "EOF inside model.merges" }
+        }
+        if raw[p] == 91u8 {
+            // HF tokenizers v0.20+ nested 2-element array: ["a", "b"]
+            p += 1u64
+            let (left, lp) = hf_parse_string(raw, p)?
+            p = hf_expect_byte(raw, lp, 44u8)? // ','
+            let (right, rp) = hf_parse_string(raw, p)?
+            p = hf_expect_byte(raw, rp, 93u8)? // ']'
+            let key = "${left} ${right}"
+            merge_rank.insert(key, rank)
+            rank += 1u32
+        } else if raw[p] == 34u8 {
+            // Legacy string merge: "a b"
+            let (pair_s, sp) = hf_parse_string(raw, p)?
+            merge_rank.insert(pair_s, rank)
+            rank += 1u32
+            p = sp
+        } else {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unsupported merge entry type" }
+        }
+        p = hf_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 44u8 {
+            p += 1u64
+        } else if p < raw.len() && raw[p] == 93u8 {
+            return p + 1u64
+        } else {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "malformed model.merges array" }
+        }
+    }
+    p
+}
+
+// Parse `model` object: extracts `ignore_merges`, `vocab`, and `merges`
+priv fn hf_parse_model_obj(
+    raw: [u8],
+    pos_in: u64,
+    mut vocab_entries: Vec<HfVocabEntry>,
+    mut merge_rank: Map<str, u32>,
+) -> (bool, bool, u64) fails { hexnpu_ir.GgufError } {
+    let p = hf_expect_byte(raw, pos_in, 123u8)? // '{'
+    p = hf_skip_ws(raw, p)
+    let ignore_merges = false
+    let saw_vocab = false
+    if p < raw.len() && raw[p] == 125u8 {
+        return (ignore_merges, saw_vocab, p + 1u64)
+    }
+    while true {
+        let (k, kp) = hf_parse_string(raw, p)?
+        p = hf_expect_byte(raw, kp, 58u8)? // ':'
+        if k == "ignore_merges" {
+            let vp = hf_skip_ws(raw, p)
+            if vp < raw.len() && raw[vp] == 110u8 {
+                p = hf_skip_value(raw, vp)?
+            } else {
+                let (b, bp) = hf_parse_bool(raw, vp)?
+                ignore_merges = b
+                p = bp
+            }
+        } else if k == "vocab" {
+            p = hf_parse_vocab_obj(raw, p, mut vocab_entries)?
+            saw_vocab = true
+        } else if k == "merges" {
+            let vp = hf_skip_ws(raw, p)
+            if vp < raw.len() && raw[vp] == 110u8 {
+                p = hf_skip_value(raw, vp)?
+            } else {
+                p = hf_parse_merges_arr(raw, vp, mut merge_rank)?
+            }
+        } else {
+            p = hf_skip_value(raw, p)?
+        }
+        p = hf_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 44u8 {
+            p += 1u64
+        } else if p < raw.len() && raw[p] == 125u8 {
+            return (ignore_merges, saw_vocab, p + 1u64)
+        } else {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "malformed model object" }
+        }
+    }
+    (ignore_merges, saw_vocab, p)
+}
+
+priv fn hf_push_unique_stop(mut dst: Vec<u32>, v: u32) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        if dst[i] == v { return }
+        i += 1u64
+    }
+    dst.push(v)
+}
+
+// Primary zero-DOM streaming loader for HuggingFace `tokenizer.json` bytes (`caps: []`!)
+pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir.GgufError } {
+    if raw.len() == 0u64 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "empty tokenizer.json" }
+    }
+    let p = hf_expect_byte(raw, 0u64, 123u8)? // '{'
+    p = hf_skip_ws(raw, p)
+    if p >= raw.len() || raw[p] == 125u8 {
+        fail hexnpu_ir.GgufError.TokenizerMissing { field: "model.vocab" }
+    }
+
+    let added_entries: Vec<HfAddedEntry> = Vec.new()
+    let vocab_entries: Vec<HfVocabEntry> = Vec.new()
+    let merge_rank: Map<str, u32> = Map.new()
+    let ignore_merges = false
+    let saw_vocab = false
+    let pp_add_bos = false
+    let pp_bos_tok = ""
+
+    while true {
+        let (k, kp) = hf_parse_string(raw, p)?
+        p = hf_expect_byte(raw, kp, 58u8)? // ':'
+        if k == "added_tokens" {
+            p = hf_parse_added_tokens(raw, p, mut added_entries)?
+        } else if k == "post_processor" {
+            let (ab, bt, ep) = hf_scan_post_processor(raw, p)?
+            pp_add_bos = ab
+            pp_bos_tok = bt
+            p = ep
+        } else if k == "model" {
+            let (im, sv, ep) = hf_parse_model_obj(raw, p, mut vocab_entries, mut merge_rank)?
+            ignore_merges = im
+            saw_vocab = sv
+            p = ep
+        } else {
+            p = hf_skip_value(raw, p)?
+        }
+        p = hf_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 44u8 {
+            p += 1u64
+        } else if p < raw.len() && raw[p] == 125u8 {
+            break
+        } else {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "malformed top-level tokenizer.json" }
+        }
+    }
+
+    if !saw_vocab {
+        fail hexnpu_ir.GgufError.TokenizerMissing { field: "model.vocab" }
+    }
+
+    // Determine exact dense vocab size (`max_id + 1`) across both `model.vocab` and `added_tokens`
+    let max_id: u64 = 0u64
+    let has_any = false
+    let vi: u64 = 0u64
+    while vi < vocab_entries.len() {
+        let id64 = vocab_entries[vi].id.to_u64()
+        if !has_any || id64 > max_id { max_id = id64; has_any = true }
+        vi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < added_entries.len() {
+        let id64 = added_entries[ai].id.to_u64()
+        if !has_any || id64 > max_id { max_id = id64; has_any = true }
+        ai += 1u64
+    }
+    if has_any && max_id > 2097152u64 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "token id exceeds max vocab cap (2097152)" }
+    }
+    let n_vocab = if has_any { max_id + 1u64 } else { 0u64 }
+    if n_vocab == 0u64 {
+        fail hexnpu_ir.GgufError.TokenizerMissing { field: "model.vocab" }
+    }
+
+    let vocab: Vec<str> = Vec.with_capacity(n_vocab)
+    let token_type: Vec<i32> = Vec.with_capacity(n_vocab)
+    let z: u64 = 0u64
+    while z < n_vocab {
+        vocab.push("")
+        token_type.push(1i32)
+        z += 1u64
+    }
+
+    let token_to_id: Map<str, u32> = Map.new()
+    vi = 0u64
+    while vi < vocab_entries.len() {
+        let tid = vocab_entries[vi].id
+        let piece = vocab_entries[vi].piece.clone()
+        vocab[tid.to_u64()] = piece.clone()
+        token_to_id.insert(move piece, tid)
+        vi += 1u64
+    }
+
+    let special_tokens: Vec<str> = Vec.new()
+    let special_ids: Vec<u32> = Vec.new()
+    ai = 0u64
+    while ai < added_entries.len() {
+        let tid = added_entries[ai].id
+        let content = added_entries[ai].content.clone()
+        let is_sp = added_entries[ai].special
+        vocab[tid.to_u64()] = content.clone()
+        token_to_id.insert(content.clone(), tid)
+        if is_sp {
+            token_type[tid.to_u64()] = 3i32
+            if content.len() > 0u64 {
+                special_tokens.push(move content)
+                special_ids.push(tid)
+            }
+        }
+        ai += 1u64
+    }
+
+    // Detect chat template from vocabulary special tokens
+    let template = if token_to_id.contains("<|start|>") &&
+                      token_to_id.contains("<|message|>") &&
+                      token_to_id.contains("<|eot|>") {
+        ChatTemplate.MuseGlimmer
+    } else if token_to_id.contains("<|start_header_id|>") {
+        ChatTemplate.Llama3
+    } else if token_to_id.contains("<|im_start|>") {
+        ChatTemplate.Qwen3ChatMl
+    } else {
+        ChatTemplate.Raw
+    }
+
+    // Resolve BOS token ID & add_bos
+    let bos_id: u32 = 0u32
+    if pp_bos_tok.len() > 0u64 {
+        if token_to_id.lookup(pp_bos_tok) is .Some(bid) { bos_id = bid }
+    }
+    if bos_id == 0u32 {
+        if token_to_id.lookup("<|begin_of_text|>") is .Some(bid) { bos_id = bid }
+        else if token_to_id.lookup("<s>") is .Some(bid) { bos_id = bid }
+        else if token_to_id.lookup("<bos>") is .Some(bid) { bos_id = bid }
+    }
+    let add_bos = pp_add_bos || template == ChatTemplate.MuseGlimmer || template == ChatTemplate.Llama3
+
+    // Resolve EOS & stop IDs (Muse-Glimmer: [200001 (<|end_of_text|>), 200008 (<|eot|>)], NEVER <|eom|>!)
+    let eos_id: u32 = 0u32
+    let stop_ids: Vec<u32> = Vec.new()
+    if template == ChatTemplate.MuseGlimmer {
+        if token_to_id.lookup("<|end_of_text|>") is .Some(id) {
+            eos_id = id
+            hf_push_unique_stop(mut stop_ids, id)
+        }
+        if token_to_id.lookup("<|eot|>") is .Some(id) {
+            if eos_id == 0u32 { eos_id = id }
+            hf_push_unique_stop(mut stop_ids, id)
+        }
+    } else {
+        let stops: [str; 6] = [
+            "<|end_of_text|>", "<|eot_id|>", "<|im_end|>", "<|eot|>", "<|endoftext|>", "</s>",
+        ]
+        let si: u64 = 0u64
+        while si < 6u64 {
+            if token_to_id.lookup(stops[si]) is .Some(id) {
+                if eos_id == 0u32 { eos_id = id }
+                hf_push_unique_stop(mut stop_ids, id)
+            }
+            si += 1u64
+        }
+    }
+
+    let arch = match template {
+        ChatTemplate.MuseGlimmer => "muse_glimmer"
+        ChatTemplate.Llama3 => "llama"
+        ChatTemplate.Qwen3ChatMl => "qwen3"
+        ChatTemplate.Raw => "hf_bpe"
+    }
+
+    let (b2c, c2b) = build_gpt2_byte_tables()
+    BpeTokenizer {
+        arch: arch,
+        template: template,
+        vocab: vocab,
+        token_type: token_type,
+        token_to_id: token_to_id,
+        merge_rank: merge_rank,
+        special_tokens: special_tokens,
+        special_ids: special_ids,
+        stop_ids: stop_ids,
+        bos_id: bos_id,
+        eos_id: eos_id,
+        add_bos: add_bos,
+        byte_to_cp: b2c,
+        cp_to_byte: c2b,
+        ignore_merges: ignore_merges,
+    }
+}
+
+pub fn hf_tokenizer_stats(tok: BpeTokenizer) -> HfTokenizerStats {
+    HfTokenizerStats {
+        vocab_size: tok.vocab.len(),
+        added_tokens: tok.special_ids.len(),
+        merge_count: tok.merge_rank.len(),
+        ignore_merges: tok.ignore_merges,
+        template: tok.template,
+        bos_id: tok.bos_id,
+        eos_id: tok.eos_id,
+        add_bos: tok.add_bos,
+    }
+}

@@ -558,6 +558,7 @@ priv fn hxmf_try_load_cached(
         s8: Vec.new(),
         emb: Vec.new(),
         gguf_src: v_src_list,
+        hex2_src: Vec.new_linear(),
     }
 
     .Some(LoadedGgufBundle {

@@ -1,0 +1,115 @@
+namespace hexnpu_ir
+
+// Pure `caps: []` verification proofs for ThermalWrap policy & Sparse MoE IR/ABI!
+
+test "verify: ThermalWrap policy thresholds, backoff monotonicity, and Guard hysteresis" {
+    let th = default_thermal_thresholds()
+    assert thermal_classify_zone_type("nsphvx-1-thermal\n") == ThermalZoneKind.Npu
+    assert thermal_classify_zone_type("nsphmx-0-thermal") == ThermalZoneKind.Npu
+    assert thermal_classify_zone_type("cpu-1-2-0-thermal") == ThermalZoneKind.Cpu
+    assert thermal_classify_zone_type("gpuss-0-thermal") == ThermalZoneKind.Gpu
+    assert thermal_classify_zone_type("battery") == ThermalZoneKind.Other
+
+    assert thermal_parse_millicelsius("68500\n") == .Some(68i32)
+    assert thermal_parse_millicelsius("-273000") == .None
+    assert thermal_parse_millicelsius("bad") == .None
+
+    // Cool -> 0 sleep, 0 cap
+    let cool = thermal_eval(ThermalReading { cpu_c: 55i32, npu_c: 60i32, gpu_c: 50i32 }, th)
+    assert cool.state == ThermalState.Cool && cool.sleep_ms == 0u32 && cool.worker_cap == 0u32
+
+    // Soft Surf on NPU (70 -> 50ms/6w, 72 -> 150ms/4w)
+    let s0 = thermal_eval(ThermalReading { cpu_c: 55i32, npu_c: 70i32, gpu_c: 50i32 }, th)
+    let s2 = thermal_eval(ThermalReading { cpu_c: 55i32, npu_c: 72i32, gpu_c: 50i32 }, th)
+    assert s0.state == ThermalState.Surf && s0.sleep_ms == 50u32 && s0.worker_cap == 6u32
+    assert s2.state == ThermalState.Surf && s2.sleep_ms == 150u32 && s2.worker_cap == 4u32
+
+    // Soft Surf & Guard on GPU (64 -> Surf, 67 -> Guard)
+    let gs = thermal_eval(ThermalReading { cpu_c: 50i32, npu_c: 40i32, gpu_c: 64i32 }, th)
+    let gg = thermal_eval(ThermalReading { cpu_c: 50i32, npu_c: 40i32, gpu_c: 67i32 }, th)
+    assert gs.state == ThermalState.Surf && gs.sleep_ms == 50u32
+    assert gg.state == ThermalState.Guard && gg.sleep_ms == 250u32
+
+    // Guard Hysteresis: once Guarded at 73 C NPU, 69 C stays Guarded (175ms); <= 68 C resumes Cool!
+    let g_hit = thermal_eval_hysteresis(ThermalState.Cool, ThermalReading { cpu_c: 55i32, npu_c: 73i32, gpu_c: 50i32 }, th)
+    assert g_hit.state == ThermalState.Guard && g_hit.sleep_ms == 250u32
+    let g_hold = thermal_eval_hysteresis(ThermalState.Guard, ThermalReading { cpu_c: 55i32, npu_c: 69i32, gpu_c: 50i32 }, th)
+    assert g_hold.state == ThermalState.Guard && g_hold.sleep_ms == 175u32
+    let g_rel = thermal_eval_hysteresis(ThermalState.Guard, ThermalReading { cpu_c: 55i32, npu_c: 68i32, gpu_c: 50i32 }, th)
+    assert g_rel.state == ThermalState.Cool && g_rel.sleep_ms == 0u32
+
+    // Strict monotonicity across full CPU sweep (including high Surf excess clamped to 150ms < 175ms hyst < 250ms guard)
+    let c_cool = thermal_eval(ThermalReading { cpu_c: 77i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    let c_s0 = thermal_eval(ThermalReading { cpu_c: 78i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    let c_s1 = thermal_eval(ThermalReading { cpu_c: 79i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    let c_s2 = thermal_eval(ThermalReading { cpu_c: 80i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    let c_s4 = thermal_eval(ThermalReading { cpu_c: 82i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    let c_hyst = thermal_eval_hysteresis(ThermalState.Guard, ThermalReading { cpu_c: 80i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    let c_guard = thermal_eval(ThermalReading { cpu_c: 83i32, npu_c: 50i32, gpu_c: 50i32 }, th)
+    assert c_cool.sleep_ms == 0u32
+    assert c_s0.sleep_ms == 50u32 && c_s1.sleep_ms == 100u32 && c_s2.sleep_ms == 150u32 && c_s4.sleep_ms == 150u32
+    assert c_cool.sleep_ms < c_s0.sleep_ms
+    assert c_s0.sleep_ms < c_s1.sleep_ms
+    assert c_s1.sleep_ms < c_s2.sleep_ms
+    assert c_s2.sleep_ms <= c_s4.sleep_ms
+    assert c_s4.sleep_ms < c_hyst.sleep_ms
+    assert c_hyst.sleep_ms < c_guard.sleep_ms
+}
+
+test "verify: Sparse MoE IR (RouterTopK + ExpertFfn) round-trip and pure verifier bounds" {
+    assert hex2_exp_route_off(1u32, 128u32) == 512u32
+    assert hex2_exp_route_off(1u32, 33u32) == 256u32
+
+    let caps = snapdragon_x2_elite_caps()
+    let arenas: Vec<u64> = [65536u64]
+    let ops: Vec<NpuOp> = [
+        NpuOp.RouterTopK {
+            layer: 0u16, fmt: HEX2_W_FP32, flags: HEX2_SLOT_XNORM | HEX2_RTR_RENORM,
+            n_experts: 4u32, k: 128u32, arena: 0u32, w_off: 4096u64, row_bytes: 512u32, top_k: 2u32, scale_bits: 0u32,
+        },
+        NpuOp.ExpertFfn {
+            layer: 0u16, gu_fmt: HEX2_W4G32_Q4_0, dn_fmt: HEX2_W4G32_Q4_0,
+            flags: HEX2_SLOT_XNORM | (HEX2_SLOT_X << 4u16) | HEX2_MM_ADD_TO_DST,
+            expert_ffn_dim: 256u32, dim: 128u32, table_off: 0u64,
+            gu_tile_bytes: 2304u32, dn_tile_bytes: 4608u32, n_experts: 4u32,
+        },
+        NpuOp.Halt { layer: 0u16 },
+    ]
+    let proof = verify_npu_ir(ops, caps, arenas, 4096u64, 128u32, 256u32)
+    assert proof is .Ok(_)
+
+    // Lift/lower round-trip exactness
+    let insts = lower_npu_ir(ops)
+    assert insts.len() == 3u64
+    assert lift_vm_inst(insts[0]) == ops[0]
+    assert lift_vm_inst(insts[1]) == ops[1]
+
+    // Invalid top_k > n_experts MUST be refused by pure verifier
+    let bad_rtr: Vec<NpuOp> = [
+        NpuOp.RouterTopK {
+            layer: 0u16, fmt: HEX2_W_FP32, flags: HEX2_SLOT_XNORM,
+            n_experts: 4u32, k: 128u32, arena: 0u32, w_off: 4096u64, row_bytes: 512u32, top_k: 5u32, scale_bits: 0u32,
+        },
+    ]
+    assert verify_npu_ir(bad_rtr, caps, arenas, 4096u64, 128u32, 256u32) is .Err(IrError.InvalidMoeRouter { .. })
+
+    // Unaligned expert_ffn_dim MUST be refused by pure verifier
+    let bad_ef: Vec<NpuOp> = [
+        NpuOp.ExpertFfn {
+            layer: 0u16, gu_fmt: HEX2_W4G32_Q4_0, dn_fmt: HEX2_W4G32_Q4_0, flags: 0u16,
+            expert_ffn_dim: 100u32, dim: 128u32, table_off: 0u64,
+            gu_tile_bytes: 2304u32, dn_tile_bytes: 4608u32, n_experts: 4u32,
+        },
+    ]
+    assert verify_npu_ir(bad_ef, caps, arenas, 4096u64, 128u32, 256u32) is .Err(IrError.InvalidMoeExpertFfn { .. })
+
+    // Out-of-bounds ExpertFfn.table_off MUST be refused by pure verifier
+    let oob_ef: Vec<NpuOp> = [
+        NpuOp.ExpertFfn {
+            layer: 0u16, gu_fmt: HEX2_W4G32_Q4_0, dn_fmt: HEX2_W4G32_Q4_0, flags: 0u16,
+            expert_ffn_dim: 256u32, dim: 128u32, table_off: 65500u64,
+            gu_tile_bytes: 2304u32, dn_tile_bytes: 4608u32, n_experts: 4u32,
+        },
+    ]
+    assert verify_npu_ir(oob_ef, caps, arenas, 4096u64, 128u32, 256u32) is .Err(IrError.DmaRangeOutOfBounds { .. })
+}

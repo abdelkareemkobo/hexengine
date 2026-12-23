@@ -1,0 +1,1848 @@
+namespace hexnpu_gpu
+
+// ============================================================================
+// Pure-Blood Streaming BF16/FP16/FP32 `.safetensors` -> Adreno Q4_0 `.hex2` v3 Compiler!
+//   - Byte-exact match to `tools/hex2_compile_safetensors.py` & `include/hex2_format.h`!
+//   - Streams 12-shard 59.55 GB checkpoints (e.g. Muse-Glimmer-1.5-30B) chunk-by-chunk
+//     with ZERO giant `[N x K]` FP32 allocation (peak compile working set < 100 MiB!).
+//   - Direct BF16 -> Q4_0 32-element stack quantization:
+//       signed `d_raw = signed_max * -0.125`, clamped to `[5.9604645e-8, 65504.0]`,
+//       f16 round-trip, `q = clamp(round_ties_even(w / d_eff) + 8, 0, 15)` packed
+//       directly into 1152-B HVX/Adreno 32x64 `PACK4` tiles!
+//   - Exact `SEG_SRAM` (`5,565,824 B` for Muse-30B: 128-B zero guard, `q_norm=3.87`,
+//     `k_norm=1.0`, `rope_inv_freq`, 4 Gemma `1+w` norms/layer, plain final norm).
+//   - Exact `782`-instruction `.hex2` v3 bytecode (15 ops/layer: 4-norm sandwich
+//     `HEX2_NORM_POST_EPS | HEX2_NORM_ADD_TO_X`, gated attention `HEX2_SWIGLU_SIGMOID_MUL`,
+//     `39x SWA-2048` vs `13x full NoPE`), `Hex2Header` (`HEX2_HDR_SRAM_STREAM`,
+//     `ext_off=192`), `Hex2ExtHdr` (`HEX3`), and streaming `SEG_VOCAB` (`NormedEmbedding`
+//     f64 unit-RMS FP16 + SME INT8 LM head with `output_multiplier` pre-folded into scales).
+// ============================================================================
+
+pub const ST_SEG_ALIGN: u64 = 2097152u64     // 2 MiB segment alignment
+pub const ST_MANIFEST_OFF: u64 = 4096u64
+pub const ST_Q4_0_SBK: u64 = 64u64
+pub const ST_Q4_0_SBB: u64 = 1152u64         // 1024 B PACK4 codes + 128 B f16 scales
+pub const ST_SRAM_STREAM_THRESH: u64 = 1572864u64 // 1536 KiB
+pub const ST_F16_MIN_SUB: f32 = 5.9604645e-8f32   // 2^-24 (smallest FP16 subnormal)
+pub const ST_F16_MAX: f32 = 65504.0f32
+pub const ST_SYNC_INTERVAL_BYTES: u64 = 536870912u64 // 512 MiB periodic flush
+
+@derive(std.Eq, std.Show)
+pub enum SafetensorsError {
+    IoFailed { msg: str },
+    InvalidConfig { reason: str },
+    InvalidIndex { reason: str },
+    InvalidHeader { reason: str },
+    UnsupportedDtype { dtype: str },
+    MissingTensor { name: str },
+    ShapeMismatch { name: str, got_n: u64, got_k: u64, exp_n: u64, exp_k: u64 },
+    UnalignedDims { dim: u32, ffn_dim: u32 },
+    ShortRead { name: str, want: u64, got: u64 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StDtype {
+    Bf16,
+    F16,
+    F32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StTensorMeta {
+    pub name: str,
+    pub shard_path: str,
+    pub dtype: StDtype,
+    pub shape: Vec<u64>,
+    pub abs_data_off: u64,
+    pub byte_len: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StModelConfig {
+    pub model_type: str,
+    pub n_layers: u32,
+    pub dim: u32,
+    pub ffn_dim: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub bos_id: i32,
+    pub eos_id: i32,
+    pub eot_id: i32,
+    pub rms_norm_eps: f32,
+    pub post_norm_eps: f32,
+    pub rope_theta: f32,
+    pub sliding_window: u32,
+    pub qk_scale_factor: f32,
+    pub output_multiplier: f64,
+    pub final_logit_softcapping: f32,
+    pub layer_types: Vec<str>,
+    pub layer_rope_theta: Vec<f32>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StIndexInfo {
+    pub total_size: u64,
+    pub shard_names: Vec<str>,
+    pub tensor_to_shard: Map<str, str>,
+    pub skipped_vision_tensors: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StTilePlanEntry {
+    pub layer: u32,
+    pub suffix: str,
+    pub n: u32,
+    pub k: u32,
+    pub seg_tiles_off: u64,
+    pub byte_len: u64,
+}
+
+@derive(std.Eq)
+pub struct StCompilePlan {
+    pub hdr: hexnpu_ir.Hex2Header,
+    pub ext_hdr: hexnpu_ir.Hex2ExtHdr,
+    pub insts: Vec<hexnpu_ir.Hex2VmInst>,
+    pub tiles_plan: Vec<StTilePlanEntry>,
+    pub q_norm_off: u32,
+    pub k_norm_off: u32,
+    pub rope_freq_off: u32,
+    pub layer_norm_offs: Vec<u32>, // 4 offsets per layer: in, post_attn, pre_ffn, post_ffn
+    pub final_norm_off: u32,
+    pub sram_bytes: u64,
+    pub tiles_bytes: u64,
+    pub vocab_bytes: u64,
+    pub total_file_bytes: u64,
+    pub swa_layers: u32,
+    pub full_layers: u32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StCompileReport {
+    pub out_path: str,
+    pub total_bytes: u64,
+    pub n_layers: u32,
+    pub n_instructions: u32,
+    pub sram_bytes: u64,
+    pub tiles_bytes: u64,
+    pub vocab_bytes: u64,
+    pub swa_layers: u32,
+    pub full_layers: u32,
+    pub cache_hit: bool,
+}
+
+// ----------------------------------------------------------------------------
+// Pure Low-Level Math & Binary Helpers
+// ----------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn st_align_up_u64(v: u64, a: u64) -> u64 {
+    ((v + a - 1u64) / a) * a
+}
+
+@inline
+priv fn st_align_up_u32(v: u32, a: u32) -> u32 {
+    ((v + a - 1u32) / a) * a
+}
+
+@inline
+pub fn st_dtype_itemsize(dt: StDtype) -> u64 {
+    match dt {
+        StDtype.Bf16 => 2u64
+        StDtype.F16 => 2u64
+        StDtype.F32 => 4u64
+    }
+}
+
+@inline
+priv fn st_read_u16_le(buf: [u8], at: u64) -> u16 {
+    buf[at].to_u16() | (buf[at + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn st_read_u32_le(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32() |
+    (buf[at + 1u64].to_u32() << 8u32) |
+    (buf[at + 2u64].to_u32() << 16u32) |
+    (buf[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn st_read_u64_le(buf: [u8], at: u64) -> u64 {
+    st_read_u32_le(buf, at).to_u64() | (st_read_u32_le(buf, at + 4u64).to_u64() << 32u64)
+}
+
+@inline
+priv fn st_put_u16_le(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v & 0xFFu16).to_u8()
+    dst[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@inline
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+// IEEE-754 round-to-nearest-even FP32 -> BF16 encoder (for tests & utilities)
+@overflow(wrap)
+pub fn f32_to_bf16_bits(v: f32) -> u16 {
+    let u = std.f32.to_bits(v)
+    if (u & 0x7F800000u32) == 0x7F800000u32 && (u & 0x007FFFFFu32) != 0u32 {
+        return ((u >> 16u32) | 0x0040u32).to_u16()
+    }
+    let lsb = (u >> 16u32) & 1u32
+    let rounded = u + 0x7FFFu32 + lsb
+    (rounded >> 16u32).to_u16()
+}
+
+@inline
+priv fn st_decode_elem(raw: [u8], byte_off: u64, dt: StDtype) -> f32 {
+    match dt {
+        StDtype.Bf16 => bf16_bits_to_f32(st_read_u16_le(raw, byte_off))
+        StDtype.F16 => std.f16.to_f32(std.f16.from_bits(st_read_u16_le(raw, byte_off)))
+        StDtype.F32 => std.f32.from_bits(st_read_u32_le(raw, byte_off))
+    }
+}
+
+// Exact pre-sampling logit softcap: `z <- cap * tanh(z / cap)` (no-op when softcap <= 0).
+pub fn apply_logit_softcap(mut logits: [f32], softcap: f32) {
+    if softcap <= 0.0f32 { return }
+    let inv = 1.0f32 / softcap
+    let i: u64 = 0u64
+    while i < logits.len() {
+        logits[i] = softcap * std.f32.tanh(logits[i] * inv)
+        i += 1u64
+    }
+}
+
+// Exact 128-byte "HEX3" extended header encoder (placed at file offset 192 = HEX2_EXT_OFF_STD)
+pub fn encode_hex2_ext_hdr_le(ext: hexnpu_ir.Hex2ExtHdr) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(128u64)
+    w.push_u32_le(ext.magic)
+    w.push_u32_le(ext.size)
+    w.push_u32_le(ext.n_experts)
+    w.push_u32_le(ext.n_experts_used)
+    w.push_u32_le(ext.expert_ffn_dim)
+    w.push_u32_le(ext.moe_table_off)
+    w.push_u32_le(ext.n_moe_layers)
+    w.push_u32_le(ext.moe_flags)
+    w.push_u32_le(ext.enc_layers)
+    w.push_u32_le(ext.enc_dim)
+    w.push_u32_le(ext.enc_ffn_dim)
+    w.push_u32_le(ext.enc_heads)
+    w.push_u32_le(ext.enc_head_dim)
+    w.push_u32_le(ext.enc_max_seq)
+    w.push_u32_le(ext.enc_n_inst)
+    w.push_u32_le(ext.enc_conv_kernel)
+    w.push_u32_le(std.f32.to_bits(ext.enc_ln_eps))
+    w.push_u32_le(ext.vocab_bias_off)
+    w.push_u32_le(ext.vocab_pos_off)
+    w.push_u32_le(ext.vocab_emb_norm_w_off)
+    w.push_u32_le(ext.vocab_emb_norm_b_off)
+    w.push_u32_le(ext.sliding_window)
+    w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
+    w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
+    w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
+    let p: u64 = 0u64
+    while p < 7u64 {
+        w.push_u32_le(ext.pad[p])
+        p += 1u64
+    }
+    w.into_vec()
+}
+
+// ----------------------------------------------------------------------------
+// Direct BF16/F16/F32 -> Q4_0 Stack Quantizer & 1152-B PACK4 Tile Packer
+// ----------------------------------------------------------------------------
+
+// Quantize ONE 32-row tile `[32, k_cols]` directly from raw safetensors bytes into
+// exact `HEX2_W4G32_Q4_0` format (`(k_cols / 64) * 1152` bytes) using ONLY stack arrays!
+//   - Zero `[N x K]` FP32 allocation!
+//   - Signed scale `d_raw = signed_max * -0.125`, clamped to `[5.9604645e-8, 65504.0]`,
+//     FP16 round-trip, `q = clamp(round_ties_even(w / d_eff) + 8, 0, 15)`.
+//   - Layout per 64-k superblock (1152 B):
+//       [0..512)    : group 0 PACK4 (4 vectors x 128 B; byte 4*r+j = lo | (hi << 4))
+//       [512..1024) : group 1 PACK4 (4 vectors x 128 B)
+//       [1024..1088): group 0 FP16 scales d[0][0..32]
+//       [1088..1152): group 1 FP16 scales d[1][0..32]
+@overflow(wrap)
+pub fn quantize_raw_tile32_q4_0(
+    raw: [u8],
+    dtype: StDtype,
+    k_cols: u64,
+    mut dst_tile: [u8],
+) {
+    let item_b = st_dtype_itemsize(dtype)
+    let row_b = k_cols * item_b
+    let n_sb = k_cols / ST_Q4_0_SBK
+    let w32: [f32; 32] = [0.0f32; 32]
+    let q32: [u8; 32] = [0u8; 32]
+
+    let r: u64 = 0u64
+    while r < 32u64 {
+        let row_base = r * row_b
+        let s: u64 = 0u64
+        while s < n_sb {
+            let sb_dst = s * ST_Q4_0_SBB
+            let g: u64 = 0u64
+            while g < 2u64 {
+                let col_base = s * ST_Q4_0_SBK + g * 32u64
+                let raw_base = row_base + col_base * item_b
+
+                // Decode 32 elements directly to stack & find signed max-abs element
+                let best_abs = -1.0f32
+                let signed_max = 0.0f32
+                let i: u64 = 0u64
+                while i < 32u64 {
+                    let v = st_decode_elem(raw, raw_base + i * item_b, dtype)
+                    w32[i] = v
+                    let av = std.f32.abs(v)
+                    if av > best_abs {
+                        best_abs = av
+                        signed_max = v
+                    }
+                    i += 1u64
+                }
+
+                // Signed llama.cpp Q4_0 scale: maps largest-magnitude element to -8 end
+                let d_raw = signed_max * -0.125f32
+                let d_abs = std.f32.abs(d_raw)
+                let d_clamped = if d_abs > 0.0f32 {
+                    let mag = std.f32.clamp(d_abs, ST_F16_MIN_SUB, ST_F16_MAX)
+                    std.f32.copysign(mag, d_raw)
+                } else {
+                    0.0f32
+                }
+                let d_f16 = std.f32.to_f16(d_clamped)
+                let d_bits = std.f16.to_bits(d_f16)
+                let d_eff = std.f16.to_f32(d_f16)
+                let inv = if d_eff != 0.0f32 { 1.0f32 / d_eff } else { 0.0f32 }
+
+                // Store FP16 scale at [1024 + g*64 + r*2]
+                st_put_u16_le(mut dst_tile, sb_dst + 1024u64 + g * 64u64 + r * 2u64, d_bits)
+
+                // Quantize 32 elements to [0..15]
+                i = 0u64
+                while i < 32u64 {
+                    let qf = std.f32.round_ties_even(w32[i] * inv) + 8.0f32
+                    let qi = std.num.clamp(qf.to_i32(), 0i32, 15i32)
+                    q32[i] = qi.to_u8()
+                    i += 1u64
+                }
+
+                // Pack 32 nibbles into 4 PACK4 vectors (low nibble = e=2p, high nibble = e=2p+1)
+                let grp_dst = sb_dst + g * 512u64
+                let p: u64 = 0u64
+                while p < 4u64 {
+                    let vec_dst = grp_dst + p * 128u64 + r * 4u64
+                    let lo_base = p * 8u64
+                    let hi_base = lo_base + 4u64
+                    let j: u64 = 0u64
+                    while j < 4u64 {
+                        dst_tile[vec_dst + j] = q32[lo_base + j] | (q32[hi_base + j] << 4u8)
+                        j += 1u64
+                    }
+                    p += 1u64
+                }
+
+                g += 1u64
+            }
+            s += 1u64
+        }
+        r += 1u64
+    }
+}
+
+// Decode ONE 32-row `HEX2_W4G32_Q4_0` tile back to contiguous FP32 `[32 * k_cols]`
+pub fn dequantize_tile32_q4_0(tile: [u8], k_cols: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(32u64 * k_cols, 0.0f32)
+    let n_sb = k_cols / ST_Q4_0_SBK
+    let r: u64 = 0u64
+    while r < 32u64 {
+        let s: u64 = 0u64
+        while s < n_sb {
+            let sb_src = s * ST_Q4_0_SBB
+            let g: u64 = 0u64
+            while g < 2u64 {
+                let d_bits = st_read_u16_le(tile, sb_src + 1024u64 + g * 64u64 + r * 2u64)
+                let d = std.f16.to_f32(std.f16.from_bits(d_bits))
+                let grp_src = sb_src + g * 512u64
+                let col_base = s * ST_Q4_0_SBK + g * 32u64
+                let p: u64 = 0u64
+                while p < 4u64 {
+                    let vec_src = grp_src + p * 128u64 + r * 4u64
+                    let lo_col = col_base + p * 8u64
+                    let hi_col = lo_col + 4u64
+                    let j: u64 = 0u64
+                    while j < 4u64 {
+                        let packed = tile[vec_src + j]
+                        let q_lo = (packed & 0x0Fu8).to_i32() - 8i32
+                        let q_hi = (packed >> 4u8).to_i32() - 8i32
+                        out[r * k_cols + lo_col + j] = d * q_lo.to_f32()
+                        out[r * k_cols + hi_col + j] = d * q_hi.to_f32()
+                        j += 1u64
+                    }
+                    p += 1u64
+                }
+                g += 1u64
+            }
+            s += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+// Quantize ONE 16-row SME INT8 LM-head block `[r0..r0+rows_in_blk)` into `dst_packed` (`16 * k_cols` B)
+// and `dst_scales` (`rows_in_blk` f32s) with `output_multiplier` pre-folded in f64!
+@overflow(wrap)
+priv fn quantize_raw_lmhead_block16_i8(
+    raw: [u8],
+    dtype: StDtype,
+    rows_in_blk: u64,
+    k_cols: u64,
+    output_multiplier: f64,
+    mut dst_packed: [u8],
+    mut dst_scales: [f32],
+) {
+    let item_b = st_dtype_itemsize(dtype)
+    let row_b = k_cols * item_b
+    let k_blk = k_cols / 4u64
+    let rl: u64 = 0u64
+    while rl < rows_in_blk {
+        let rbase = rl * row_b
+        let amax = 0.0f32
+        let c: u64 = 0u64
+        while c < k_cols {
+            let av = std.f32.abs(st_decode_elem(raw, rbase + c * item_b, dtype))
+            if av > amax { amax = av }
+            c += 1u64
+        }
+        let sc_raw = (if amax > 1.0e-8f32 { amax } else { 1.0e-8f32 }) / 127.0f32
+        let inv = 1.0f32 / sc_raw
+        dst_scales[rl] = (sc_raw.to_f64() * output_multiplier).to_f32()
+
+        let kb: u64 = 0u64
+        while kb < k_blk {
+            let dst_base = (kb * 16u64 + rl) * 4u64
+            let col0 = kb * 4u64
+            let j: u64 = 0u64
+            while j < 4u64 {
+                let v = st_decode_elem(raw, rbase + (col0 + j) * item_b, dtype)
+                let qi = std.num.clamp(std.f32.round_ties_even(v * inv).to_i32(), -127i32, 127i32)
+                dst_packed[dst_base + j] = (qi & 0xFFi32).to_u8()
+                j += 1u64
+            }
+            kb += 1u64
+        }
+        rl += 1u64
+    }
+}
+
+// Quantize a row chunk `[rows, k_cols]` of LM head into SME INT8 `[rows_pad/16][K/4][16][4]`
+// plus FP32 row scales with `output_multiplier` pre-folded in f64!
+@overflow(wrap)
+pub fn quantize_raw_lmhead_chunk_i8(
+    raw: [u8],
+    dtype: StDtype,
+    rows: u64,
+    k_cols: u64,
+    output_multiplier: f64,
+) -> (Vec<u8>, Vec<f32>) {
+    let item_b = st_dtype_itemsize(dtype)
+    let row_b = k_cols * item_b
+    let rows_pad = st_align_up_u64(rows, 16u64)
+    let blk_bytes = 16u64 * k_cols
+    let n_blks = rows_pad / 16u64
+    let packed = Vec.filled<u8>(rows_pad * k_cols, 0u8)
+    let scales = Vec.filled<f32>(rows, 0.0f32)
+
+    let rb: u64 = 0u64
+    while rb < n_blks {
+        let r0 = rb * 16u64
+        let take = if rows - r0 < 16u64 { rows - r0 } else { 16u64 }
+        let p_sl = packed.items.slice_mut(rb * blk_bytes, blk_bytes)
+        let s_sl = scales.items.slice_mut(r0, take)
+        quantize_raw_lmhead_block16_i8(
+            raw[r0 * row_b..(r0 + take) * row_b],
+            dtype, take, k_cols, output_multiplier,
+            mut p_sl, mut s_sl,
+        )
+        rb += 1u64
+    }
+    (packed, scales)
+}
+
+// Weightless per-row f64 unit-RMSNorm (`NormedEmbedding`) -> FP16 LE (`2 * dim` bytes)
+pub fn rmsnorm_embed_row_f16(
+    raw: [u8],
+    dtype: StDtype,
+    dim: u64,
+    rms_eps: f32,
+    mut dst_f16_le: [u8],
+) {
+    let item_b = st_dtype_itemsize(dtype)
+    let sum_sq = 0.0f64
+    let i: u64 = 0u64
+    while i < dim {
+        let x = st_decode_elem(raw, i * item_b, dtype).to_f64()
+        sum_sq += x * x
+        i += 1u64
+    }
+    let inv = 1.0f64 / std.f64.sqrt(sum_sq / dim.to_f64() + rms_eps.to_f64())
+    i = 0u64
+    while i < dim {
+        let x = st_decode_elem(raw, i * item_b, dtype).to_f64()
+        let v = std.f32.clamp((x * inv).to_f32(), -ST_F16_MAX, ST_F16_MAX)
+        let bits = std.f16.to_bits(std.f32.to_f16(v))
+        st_put_u16_le(mut dst_f16_le, i * 2u64, bits)
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pure `config.json`, `model.safetensors.index.json`, and Binary Shard Header Parsers
+// ----------------------------------------------------------------------------
+
+pub fn is_vision_tensor_name(name: str) -> bool {
+    name.starts_with("model.vision_") ||
+    name.starts_with("vision_") ||
+    name.starts_with("model.multi_modal_") ||
+    name.starts_with("multi_modal_")
+}
+
+priv fn parse_eos_token_id(tc: std.json.Cursor) -> i32 {
+    let opt = try { tc.opt_field("eos_token_id")? } catch { std.json.Bad { .. } => return -1i32 }
+    let .Some(ec) = opt else { return -1i32 }
+    if try { ec.as_i64()? } is .Ok(v) {
+        return v.to_i32()
+    }
+    // Array form e.g. [200001, 200008]
+    let arr = ec
+    let first = try { arr.next_elem()? } catch { std.json.Bad { .. } => return -1i32 }
+    if first is .Some(fc) {
+        if try { fc.as_i64()? } is .Ok(v) {
+            return v.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn parse_hf_config_json(raw: [u8]) -> StModelConfig fails { SafetensorsError } {
+    if raw.len() == 0u64 {
+        fail SafetensorsError.InvalidConfig { reason: "empty config.json" }
+    }
+    let root = std.json.Cursor.new(raw)
+    let tc = match try { root.opt_field("text_config")? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "malformed config.json" }
+    } {
+        .Some(c) => c
+        .None => root
+    }
+
+    let root_mt = try { root.str_or("model_type", "unknown")? } catch { std.json.Bad { .. } => "unknown" }
+    let model_type = try { tc.str_or("model_type", root_mt)? } catch { std.json.Bad { .. } => root_mt }
+
+    let n_layers = try { tc.field("num_hidden_layers")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "missing num_hidden_layers" }
+    }
+    let dim = try { tc.field("hidden_size")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "missing hidden_size" }
+    }
+    let ffn_dim = try { tc.field("intermediate_size")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "missing intermediate_size" }
+    }
+    let n_heads = try { tc.field("num_attention_heads")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "missing num_attention_heads" }
+    }
+    let n_kv_heads = try { tc.u64_or("num_key_value_heads", n_heads)? } catch {
+        std.json.Bad { .. } => n_heads
+    }
+    let default_hd = if n_heads > 0u64 { dim / n_heads } else { 128u64 }
+    let head_dim = try { tc.u64_or("head_dim", default_hd)? } catch {
+        std.json.Bad { .. } => default_hd
+    }
+    let vocab_size = try { tc.field("vocab_size")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "missing vocab_size" }
+    }
+    if n_layers == 0u64 || n_layers > hexnpu_ir.HEX2_MAX_LAYERS {
+        fail SafetensorsError.InvalidConfig { reason: "num_hidden_layers out of bounds (1..HEX2_MAX_LAYERS)" }
+    }
+    if dim == 0u64 || dim > 0xFFFFFFFFu64 || ffn_dim == 0u64 || ffn_dim > 0xFFFFFFFFu64 {
+        fail SafetensorsError.InvalidConfig { reason: "invalid hidden_size or intermediate_size" }
+    }
+    if n_heads == 0u64 || n_heads > 0xFFFFFFFFu64 || n_kv_heads == 0u64 || n_kv_heads > 0xFFFFFFFFu64 ||
+       head_dim == 0u64 || head_dim > 0xFFFFFFFFu64 {
+        fail SafetensorsError.InvalidConfig { reason: "invalid attention head dimensions" }
+    }
+    if vocab_size == 0u64 || vocab_size > 2097152u64 {
+        fail SafetensorsError.InvalidConfig { reason: "vocab_size out of bounds (1..2097152)" }
+    }
+
+    let bos_id = (try { tc.i64_or("bos_token_id", -1i64)? } catch { std.json.Bad { .. } => -1i64 }).to_i32()
+    let eos_id = parse_eos_token_id(tc)
+    let eot_id: i32 = -1i32
+
+    let rms_norm_eps = (try { tc.f64_or("rms_norm_eps", 1.0e-5f64)? } catch { std.json.Bad { .. } => 1.0e-5f64 }).to_f32()
+    let post_norm_eps = (try { tc.f64_or("post_norm_eps", 1.0e-8f64)? } catch { std.json.Bad { .. } => 1.0e-8f64 }).to_f32()
+    let tc_rope = try { tc.f64_or("rope_theta", 500000.0f64)? } catch { std.json.Bad { .. } => 500000.0f64 }
+    let rope_theta = match try { tc.opt_field("rope_parameters")? } catch { std.json.Bad { .. } => .None } {
+        .Some(rp) => (try { rp.f64_or("rope_theta", tc_rope)? } catch { std.json.Bad { .. } => tc_rope }).to_f32()
+        .None => tc_rope.to_f32()
+    }
+    let sliding_window = (try { tc.u64_or("sliding_window", 2048u64)? } catch { std.json.Bad { .. } => 2048u64 }).to_u32()
+    let qk_scale_factor = (try { tc.f64_or("qk_scale_factor", 1.0f64)? } catch { std.json.Bad { .. } => 1.0f64 }).to_f32()
+    let output_multiplier = try { tc.f64_or("output_multiplier", 1.0f64)? } catch { std.json.Bad { .. } => 1.0f64 }
+    let final_logit_softcapping = (try { tc.f64_or("final_logit_softcapping", 0.0f64)? } catch { std.json.Bad { .. } => 0.0f64 }).to_f32()
+
+    let layer_types: Vec<str> = Vec.with_capacity(n_layers)
+    match try { tc.opt_field("layer_types")? } catch { std.json.Bad { .. } => .None } {
+        .Some(lt_cur) => {
+            let cur = lt_cur
+            while true {
+                let elem = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = elem else { break }
+                let s = try { ec.as_str()? } catch {
+                    std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "non-string in layer_types" }
+                }
+                layer_types.push(s)
+            }
+        }
+        .None => {
+            let i: u64 = 0u64
+            while i < n_layers {
+                layer_types.push("sliding_attention")
+                i += 1u64
+            }
+        }
+    }
+
+    let layer_rope_theta: Vec<f32> = Vec.with_capacity(n_layers)
+    match try { tc.opt_field("layer_rope_theta")? } catch { std.json.Bad { .. } => .None } {
+        .Some(lr_cur) => {
+            let cur = lr_cur
+            while true {
+                let elem = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = elem else { break }
+                let th = try { ec.as_f64()? } catch {
+                    std.json.Bad { .. } => fail SafetensorsError.InvalidConfig { reason: "non-number in layer_rope_theta" }
+                }
+                layer_rope_theta.push(th.to_f32())
+            }
+        }
+        .None => {
+            let i: u64 = 0u64
+            while i < layer_types.len() {
+                if layer_types[i] == "sliding_attention" {
+                    layer_rope_theta.push(rope_theta)
+                } else {
+                    layer_rope_theta.push(0.0f32)
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    if layer_types.len() < n_layers || layer_rope_theta.len() < n_layers {
+        fail SafetensorsError.InvalidConfig { reason: "layer_types/layer_rope_theta shorter than num_hidden_layers" }
+    }
+
+    StModelConfig {
+        model_type: model_type,
+        n_layers: n_layers.to_u32(),
+        dim: dim.to_u32(),
+        ffn_dim: ffn_dim.to_u32(),
+        n_heads: n_heads.to_u32(),
+        n_kv_heads: n_kv_heads.to_u32(),
+        head_dim: head_dim.to_u32(),
+        vocab_size: vocab_size.to_u32(),
+        bos_id: bos_id,
+        eos_id: eos_id,
+        eot_id: eot_id,
+        rms_norm_eps: rms_norm_eps,
+        post_norm_eps: post_norm_eps,
+        rope_theta: rope_theta,
+        sliding_window: sliding_window,
+        qk_scale_factor: qk_scale_factor,
+        output_multiplier: output_multiplier,
+        final_logit_softcapping: final_logit_softcapping,
+        layer_types: layer_types,
+        layer_rope_theta: layer_rope_theta,
+    }
+}
+
+priv fn is_safe_shard_filename(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    true
+}
+
+priv fn insert_unique_sorted_str(mut dst: Vec<str>, s: str) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        if dst[i] == s { return }
+        i += 1u64
+    }
+    dst.push(s.clone())
+    // Insertion sort step keeps shard list deterministic
+    let j = dst.len() - 1u64
+    while j > 0u64 && dst[j - 1u64] > dst[j] {
+        let tmp = dst[j - 1u64].clone()
+        dst[j - 1u64] = dst[j].clone()
+        dst[j] = tmp
+        j -= 1u64
+    }
+}
+
+pub fn parse_safetensors_index_json(raw: [u8]) -> StIndexInfo fails { SafetensorsError } {
+    if raw.len() == 0u64 {
+        fail SafetensorsError.InvalidIndex { reason: "empty index json" }
+    }
+    let root = std.json.Cursor.new(raw)
+    let total_size: u64 = match try { root.opt_field("metadata")? } catch { std.json.Bad { .. } => .None } {
+        .Some(mc) => try { mc.u64_or("total_size", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+        .None => 0u64
+    }
+    let wm_cur = try { root.field("weight_map")? } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidIndex { reason: "missing weight_map" }
+    }
+
+    let shard_names: Vec<str> = Vec.new()
+    let tensor_to_shard: Map<str, str> = Map.new()
+    let skipped_vision: u64 = 0u64
+    let cur = wm_cur
+    while true {
+        let fld = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidIndex { reason: "malformed weight_map entry" }
+        }
+        let .Some(f) = fld else { break }
+        let tname = std.text.from_utf8_lossy(f.key_raw)
+        if is_vision_tensor_name(tname) {
+            skipped_vision += 1u64
+        } else {
+            let shard = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail SafetensorsError.InvalidIndex { reason: "non-string shard in weight_map" }
+            }
+            if !is_safe_shard_filename(shard) {
+                fail SafetensorsError.InvalidIndex { reason: "unsafe shard filename in weight_map" }
+            }
+            insert_unique_sorted_str(mut shard_names, shard)
+            tensor_to_shard.insert(move tname, move shard)
+        }
+    }
+
+    StIndexInfo {
+        total_size: total_size,
+        shard_names: shard_names,
+        tensor_to_shard: tensor_to_shard,
+        skipped_vision_tensors: skipped_vision,
+    }
+}
+
+priv fn parse_st_dtype(s: str) -> StDtype fails { SafetensorsError } {
+    if s == "BF16" { return StDtype.Bf16 }
+    if s == "F16" { return StDtype.F16 }
+    if s == "F32" { return StDtype.F32 }
+    fail SafetensorsError.UnsupportedDtype { dtype: s.clone() }
+}
+
+// Parse JSON header payload `[8..8+hlen)` of a `.safetensors` shard
+pub fn parse_safetensors_header_bytes(
+    shard_path: str,
+    hdr_bytes: [u8],
+    base_off: u64,
+    skip_vision: bool,
+) -> Vec<StTensorMeta> fails { SafetensorsError } {
+    if hdr_bytes.len() == 0u64 {
+        fail SafetensorsError.InvalidHeader { reason: "empty safetensors header" }
+    }
+    let cur = std.json.Cursor.new(hdr_bytes)
+    let out: Vec<StTensorMeta> = Vec.new()
+    while true {
+        let fld = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "malformed safetensors header JSON" }
+        }
+        let .Some(f) = fld else { break }
+        let tname = std.text.from_utf8_lossy(f.key_raw)
+        if tname == "__metadata__" { continue }
+        if skip_vision && is_vision_tensor_name(tname) { continue }
+
+        let dt_str = try { f.value.field("dtype")?.as_str()? } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "missing tensor dtype" }
+        }
+        let dtype = parse_st_dtype(dt_str)?
+
+        let shape: Vec<u64> = Vec.new()
+        let sh_cur = try { f.value.field("shape")? } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "missing tensor shape" }
+        }
+        while true {
+            let elem = try { sh_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = elem else { break }
+            let d = try { ec.as_u64()? } catch {
+                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "invalid shape dim" }
+            }
+            shape.push(d)
+        }
+
+        let off_cur = try { f.value.field("data_offsets")? } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "missing data_offsets" }
+        }
+        let s0 = match (try { off_cur.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+            .Some(o0_c) => try { o0_c.as_u64()? } catch {
+                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "bad data_offsets[0]" }
+            }
+            .None => fail SafetensorsError.InvalidHeader { reason: "missing data_offsets[0]" }
+        }
+        let s1 = match (try { off_cur.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+            .Some(o1_c) => try { o1_c.as_u64()? } catch {
+                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "bad data_offsets[1]" }
+            }
+            .None => fail SafetensorsError.InvalidHeader { reason: "missing data_offsets[1]" }
+        }
+        if s1 < s0 {
+            fail SafetensorsError.InvalidHeader { reason: "negative tensor byte range" }
+        }
+        if s0 > 0xFFFFFFFFFFFFFFFFu64 - base_off {
+            fail SafetensorsError.InvalidHeader { reason: "tensor data_offsets[0] overflows u64" }
+        }
+        let elem_count: u64 = 1u64
+        let shi: u64 = 0u64
+        while shi < shape.len() {
+            let d = shape[shi]
+            if d > 0u64 && elem_count > 0xFFFFFFFFFFFFFFFFu64 / d {
+                fail SafetensorsError.InvalidHeader { reason: "tensor shape product overflows u64" }
+            }
+            elem_count *= d
+            shi += 1u64
+        }
+        let item_b = st_dtype_itemsize(dtype)
+        if elem_count > 0xFFFFFFFFFFFFFFFFu64 / item_b {
+            fail SafetensorsError.InvalidHeader { reason: "tensor expected byte length overflows u64" }
+        }
+        let expected_bytes = elem_count * item_b
+        if s1 - s0 != expected_bytes {
+            fail SafetensorsError.InvalidHeader { reason: "tensor data_offsets span mismatches shape*dtype" }
+        }
+
+        out.push(StTensorMeta {
+            name: tname,
+            shard_path: shard_path.clone(),
+            dtype: dtype,
+            shape: shape,
+            abs_data_off: base_off + s0,
+            byte_len: s1 - s0,
+        })
+    }
+    out
+}
+
+// Parse binary `.safetensors` blob header (`[0..8)` u64 LE `hlen`, `[8..8+hlen)` JSON header)
+pub fn parse_safetensors_blob_header(
+    shard_path: str,
+    blob: [u8],
+    skip_vision: bool,
+) -> Vec<StTensorMeta> fails { SafetensorsError } {
+    if blob.len() < 8u64 {
+        fail SafetensorsError.InvalidHeader { reason: "safetensors file shorter than 8 bytes" }
+    }
+    let hlen = st_read_u64_le(blob, 0u64)
+    if hlen == 0u64 || hlen > blob.len() - 8u64 {
+        fail SafetensorsError.InvalidHeader { reason: "invalid safetensors header length" }
+    }
+    parse_safetensors_header_bytes(shard_path, blob[8u64..8u64 + hlen], 8u64 + hlen, skip_vision)?
+}
+
+// ----------------------------------------------------------------------------
+// Pure `.hex2` v3 Planner (SEG_SRAM, 782-Inst Bytecode, Hex2Header, HEX3 ExtHdr)
+// ----------------------------------------------------------------------------
+
+priv fn make_vm_inst(
+    op: u16,
+    layer: u16,
+    fmt: u16,
+    flags: u16,
+    n: u32,
+    k: u32,
+    w_off: u64,
+    tile_bytes: u32,
+    aux0: u32,
+    aux1: u32,
+) -> hexnpu_ir.Hex2VmInst {
+    hexnpu_ir.Hex2VmInst {
+        op: op,
+        layer: layer,
+        fmt: fmt,
+        flags: flags,
+        n: n,
+        k: k,
+        w_off: w_off,
+        tile_bytes: tile_bytes,
+        aux0: aux0,
+        aux1: aux1,
+        arena: 0u32,
+    }
+}
+
+priv fn push_f32_vec_le(mut dst: Vec<u8>, vals: [f32]) {
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let bits = std.f32.to_bits(vals[i])
+        dst.push((bits & 0xFFu32).to_u8())
+        dst.push(((bits >> 8u32) & 0xFFu32).to_u8())
+        dst.push(((bits >> 16u32) & 0xFFu32).to_u8())
+        dst.push(((bits >> 24u32) & 0xFFu32).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn sram_pad_128(mut dst: Vec<u8>) -> u32 {
+    let aligned = st_align_up_u64(dst.len(), 128u64)
+    if aligned > dst.len() {
+        dst.reserve(aligned - dst.len())
+        while dst.len() < aligned { dst.push(0u8) }
+    }
+    aligned.to_u32()
+}
+
+// Build exact initial `SEG_SRAM` prefix:
+//   [0..128)    : 128-B zero guard
+//   q_norm_off  : `head_dim` FP32 values = `qk_scale_factor` (offset 128 for hd=128)
+//   k_norm_off  : `head_dim` FP32 values = `1.0f32` (offset 640 for hd=128)
+//   rope_off    : `head_dim / 2` FP32 `1.0 / (rope_theta ** (2*i / head_dim))` (offset 1152 for hd=128)
+pub fn build_sram_header_prefix(cfg: StModelConfig) -> Vec<u8> {
+    let sram = Vec.filled<u8>(128u64, 0u8)
+    let hd = cfg.head_dim.to_u64()
+
+    let _ = sram_pad_128(mut sram)
+    let qn = Vec.filled<f32>(hd, cfg.qk_scale_factor)
+    push_f32_vec_le(mut sram, qn.view_of())
+
+    let _ = sram_pad_128(mut sram)
+    let kn = Vec.filled<f32>(hd, 1.0f32)
+    push_f32_vec_le(mut sram, kn.view_of())
+
+    let _ = sram_pad_128(mut sram)
+    let half = hd / 2u64
+    let inv_freq: Vec<f32> = Vec.with_capacity(half)
+    let theta64 = cfg.rope_theta.to_f64()
+    let hd64 = hd.to_f64()
+    let i: u64 = 0u64
+    while i < half {
+        let exp = (2u64 * i).to_f64() / hd64
+        let v = (1.0f64 / std.f64.pow(theta64, exp)).to_f32()
+        inv_freq.push(v)
+        i += 1u64
+    }
+    push_f32_vec_le(mut sram, inv_freq.view_of())
+    sram
+}
+
+// Pure compile planner: computes exact `SEG_SRAM` offsets, `782`-inst `.hex2` v3 bytecode,
+// `Hex2Header`, `Hex2ExtHdr` (`HEX3`), and segment layout with ZERO disk I/O!
+pub fn plan_safetensors_hex2(
+    cfg: StModelConfig,
+    max_seq: u32,
+    layers_limit: u32,
+) -> StCompilePlan fails { SafetensorsError } {
+    let n_layers = if layers_limit > 0u32 && layers_limit < cfg.n_layers {
+        layers_limit
+    } else {
+        cfg.n_layers
+    }
+    let dim = cfg.dim
+    let ffn_dim = cfg.ffn_dim
+    let n_heads = cfg.n_heads
+    let n_kv_heads = cfg.n_kv_heads
+    let head_dim = cfg.head_dim
+    let q_dim = n_heads * head_dim
+    let kv_dim = n_kv_heads * head_dim
+    let vocab_size = cfg.vocab_size
+    let vocab_rows = st_align_up_u32(vocab_size, 64u32)
+
+    if (head_dim != 64u32 && head_dim != 128u32) || n_kv_heads == 0u32 || (n_heads % n_kv_heads) != 0u32 {
+        fail SafetensorsError.InvalidConfig { reason: "unsupported head_dim or GQA ratio" }
+    }
+    if (dim % 128u32) != 0u32 || (ffn_dim % 128u32) != 0u32 ||
+       (q_dim % 128u32) != 0u32 || (kv_dim % 128u32) != 0u32 {
+        fail SafetensorsError.UnalignedDims { dim: dim, ffn_dim: ffn_dim }
+    }
+
+    // Track exact SEG_SRAM cursor (128-B zero guard + q_norm + k_norm + rope_inv_freq)
+    let sram_cursor: u64 = 128u64
+    let q_norm_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+    sram_cursor = q_norm_off.to_u64() + head_dim.to_u64() * 4u64
+
+    let k_norm_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+    sram_cursor = k_norm_off.to_u64() + head_dim.to_u64() * 4u64
+
+    let rope_freq_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+    sram_cursor = rope_freq_off.to_u64() + (head_dim.to_u64() / 2u64) * 4u64
+
+    let insts: Vec<hexnpu_ir.Hex2VmInst> = Vec.with_capacity(n_layers.to_u64() * 15u64 + 2u64)
+    let tiles_plan: Vec<StTilePlanEntry> = Vec.with_capacity(n_layers.to_u64() * 8u64)
+    let layer_norm_offs: Vec<u32> = Vec.with_capacity(n_layers.to_u64() * 4u64)
+
+    let tiles_size: u64 = 0u64
+    let max_k: u32 = 0u32
+    let swa_layers: u32 = 0u32
+    let full_layers: u32 = 0u32
+    let dim_norm_bytes = dim.to_u64() * 4u64
+
+    let l: u32 = 0u32
+    while l < n_layers {
+        let lu16 = l.to_u16()
+        let ltype = cfg.layer_types[l.to_u64()]
+        let ltheta = cfg.layer_rope_theta[l.to_u64()]
+        let att_flags: u16 = if ltype == "sliding_attention" {
+            if ltheta <= 0.0f32 {
+                fail SafetensorsError.InvalidConfig { reason: "sliding_attention requires layer_rope_theta > 0" }
+            }
+            swa_layers += 1u32
+            hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_QK_NORM | hexnpu_ir.HEX2_ATT_SWA
+        } else if ltype == "full_attention" {
+            if ltheta != 0.0f32 {
+                fail SafetensorsError.InvalidConfig { reason: "full_attention requires layer_rope_theta == 0" }
+            }
+            full_layers += 1u32
+            hexnpu_ir.HEX2_ATT_QK_NORM | hexnpu_ir.HEX2_ATT_NO_ROPE
+        } else {
+            fail SafetensorsError.InvalidConfig { reason: "unsupported layer_type" }
+        }
+
+        // 4 Gemma centered norms per layer (128-B aligned in SEG_SRAM)
+        let in_norm_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+        sram_cursor = in_norm_off.to_u64() + dim_norm_bytes
+        let post_attn_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+        sram_cursor = post_attn_off.to_u64() + dim_norm_bytes
+        let pre_ffn_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+        sram_cursor = pre_ffn_off.to_u64() + dim_norm_bytes
+        let post_ffn_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+        sram_cursor = post_ffn_off.to_u64() + dim_norm_bytes
+
+        layer_norm_offs.push(in_norm_off)
+        layer_norm_offs.push(post_attn_off)
+        layer_norm_offs.push(pre_ffn_off)
+        layer_norm_offs.push(post_ffn_off)
+
+        // 1. Pre-attention RMSNorm: X -> XNORM
+        insts.push(make_vm_inst(hexnpu_ir.HEX2_OP_RMSNORM, lu16, 0u16, 0u16, dim, dim, 0u64, 0u32, in_norm_off, 0u32))
+
+        // 2. q_proj: XNORM -> Q
+        let q_off = st_align_up_u64(tiles_size, 1024u64)
+        let tb_dim = ((dim.to_u64() / ST_Q4_0_SBK) * ST_Q4_0_SBB).to_u32()
+        let q_bytes = (q_dim / hexnpu_ir.HEX2_TILE_ROWS).to_u64() * tb_dim.to_u64()
+        tiles_size = q_off + q_bytes
+        if dim > max_k { max_k = dim }
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+            q_dim, dim, q_off, tb_dim, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "self_attn.q_proj.weight", n: q_dim, k: dim, seg_tiles_off: q_off, byte_len: q_bytes })
+
+        // 3. k_proj: XNORM -> K
+        let k_off = st_align_up_u64(tiles_size, 1024u64)
+        let kv_bytes = (kv_dim / hexnpu_ir.HEX2_TILE_ROWS).to_u64() * tb_dim.to_u64()
+        tiles_size = k_off + kv_bytes
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4u16),
+            kv_dim, dim, k_off, tb_dim, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "self_attn.k_proj.weight", n: kv_dim, k: dim, seg_tiles_off: k_off, byte_len: kv_bytes })
+
+        // 4. v_proj: XNORM -> V
+        let v_off = st_align_up_u64(tiles_size, 1024u64)
+        tiles_size = v_off + kv_bytes
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_V << 4u16),
+            kv_dim, dim, v_off, tb_dim, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "self_attn.v_proj.weight", n: kv_dim, k: dim, seg_tiles_off: v_off, byte_len: kv_bytes })
+
+        // 5. Attention (QK-Norm + RoPE/NoPE + SWA/Full GQA -> SLOT_OUT)
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_ATTENTION, lu16, 0u16, att_flags,
+            q_dim, kv_dim, 0u64, 0u32, q_norm_off, k_norm_off,
+        ))
+
+        // 6-7. Attention output gate: SLOT_Q = gate_proj(SLOT_XNORM), SLOT_OUT *= sigmoid(SLOT_Q)
+        let ag_off = st_align_up_u64(tiles_size, 1024u64)
+        tiles_size = ag_off + q_bytes
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+            q_dim, dim, ag_off, tb_dim, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "self_attn.gate_proj.weight", n: q_dim, k: dim, seg_tiles_off: ag_off, byte_len: q_bytes })
+
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_SWIGLU, lu16, 0u16, hexnpu_ir.HEX2_SWIGLU_SIGMOID_MUL,
+            q_dim, q_dim, 0u64, 0u32, 0u32, 0u32,
+        ))
+
+        // 8. o_proj: SLOT_OUT -> SLOT_XNORM (post-norm adds to X)
+        let o_off = st_align_up_u64(tiles_size, 1024u64)
+        let tb_q = ((q_dim.to_u64() / ST_Q4_0_SBK) * ST_Q4_0_SBB).to_u32()
+        let o_bytes = (dim / hexnpu_ir.HEX2_TILE_ROWS).to_u64() * tb_q.to_u64()
+        tiles_size = o_off + o_bytes
+        if q_dim > max_k { max_k = q_dim }
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_OUT | (hexnpu_ir.HEX2_SLOT_XNORM << 4u16),
+            dim, q_dim, o_off, tb_q, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "self_attn.o_proj.weight", n: dim, k: q_dim, seg_tiles_off: o_off, byte_len: o_bytes })
+
+        // 9. Post-attention RMSNorm + residual add: X += RMSNorm(XNORM, 1+w, post_norm_eps)
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_RMSNORM, lu16, 0u16,
+            (hexnpu_ir.HEX2_SLOT_XNORM << 4u16) | hexnpu_ir.HEX2_NORM_POST_EPS | hexnpu_ir.HEX2_NORM_ADD_TO_X,
+            dim, dim, 0u64, 0u32, post_attn_off, 0u32,
+        ))
+
+        // 10. Pre-FFN RMSNorm: X -> XNORM
+        insts.push(make_vm_inst(hexnpu_ir.HEX2_OP_RMSNORM, lu16, 0u16, 0u16, dim, dim, 0u64, 0u32, pre_ffn_off, 0u32))
+
+        // 11-13. SwiGLU FFN: gate_proj -> Q, up_proj -> K, XNORM = SiLU(Q) * K
+        let fg_off = st_align_up_u64(tiles_size, 1024u64)
+        let ffn_bytes = (ffn_dim / hexnpu_ir.HEX2_TILE_ROWS).to_u64() * tb_dim.to_u64()
+        tiles_size = fg_off + ffn_bytes
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+            ffn_dim, dim, fg_off, tb_dim, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "mlp.gate_proj.weight", n: ffn_dim, k: dim, seg_tiles_off: fg_off, byte_len: ffn_bytes })
+
+        let fu_off = st_align_up_u64(tiles_size, 1024u64)
+        tiles_size = fu_off + ffn_bytes
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4u16),
+            ffn_dim, dim, fu_off, tb_dim, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "mlp.up_proj.weight", n: ffn_dim, k: dim, seg_tiles_off: fu_off, byte_len: ffn_bytes })
+
+        insts.push(make_vm_inst(hexnpu_ir.HEX2_OP_SWIGLU, lu16, 0u16, 0u16, ffn_dim, ffn_dim, 0u64, 0u32, 0u32, 0u32))
+
+        // 14. down_proj: SLOT_XNORM -> SLOT_Q
+        let fd_off = st_align_up_u64(tiles_size, 1024u64)
+        let tb_ffn = ((ffn_dim.to_u64() / ST_Q4_0_SBK) * ST_Q4_0_SBB).to_u32()
+        let dn_bytes = (dim / hexnpu_ir.HEX2_TILE_ROWS).to_u64() * tb_ffn.to_u64()
+        tiles_size = fd_off + dn_bytes
+        if ffn_dim > max_k { max_k = ffn_dim }
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_MATMUL, lu16, hexnpu_ir.HEX2_W4G32_Q4_0,
+            hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
+            dim, ffn_dim, fd_off, tb_ffn, 0u32, 0u32,
+        ))
+        tiles_plan.push(StTilePlanEntry { layer: l, suffix: "mlp.down_proj.weight", n: dim, k: ffn_dim, seg_tiles_off: fd_off, byte_len: dn_bytes })
+
+        // 15. Post-FFN RMSNorm + residual add: X += RMSNorm(Q, 1+w, post_norm_eps)
+        insts.push(make_vm_inst(
+            hexnpu_ir.HEX2_OP_RMSNORM, lu16, 0u16,
+            (hexnpu_ir.HEX2_SLOT_Q << 4u16) | hexnpu_ir.HEX2_NORM_POST_EPS | hexnpu_ir.HEX2_NORM_ADD_TO_X,
+            dim, dim, 0u64, 0u32, post_ffn_off, 0u32,
+        ))
+
+        l += 1u32
+    }
+
+    // Final model norm (PLAIN w, NOT 1+w) + HALT
+    let final_norm_off = st_align_up_u64(sram_cursor, 128u64).to_u32()
+    sram_cursor = final_norm_off.to_u64() + dim_norm_bytes
+    insts.push(make_vm_inst(
+        hexnpu_ir.HEX2_OP_RMSNORM, n_layers.to_u16(), 0u16, hexnpu_ir.HEX2_NORM_INPLACE,
+        dim, dim, 0u64, 0u32, final_norm_off, 0u32,
+    ))
+    insts.push(make_vm_inst(hexnpu_ir.HEX2_OP_HALT, 0u16, 0u16, 0u16, 0u32, 0u32, 0u64, 0u32, 0u32, 0u32))
+
+    let manifest_bytes = insts.len() * 40u64
+    let sram_bytes = sram_cursor
+
+    // SEG_VOCAB offsets
+    let lm_packed_bytes = vocab_rows.to_u64() * dim.to_u64()
+    let vocab_scales_off_u64 = st_align_up_u64(lm_packed_bytes, 128u64)
+    if vocab_scales_off_u64 > 0xFFFFFFFFu64 {
+        fail SafetensorsError.InvalidConfig { reason: "vocab_scales_off overflows u32" }
+    }
+    let vocab_scales_off = vocab_scales_off_u64.to_u32()
+    let vocab_emb_off = st_align_up_u64(vocab_scales_off_u64 + vocab_rows.to_u64() * 4u64, 4096u64)
+    let vocab_emb_bytes = vocab_size.to_u64() * dim.to_u64() * 2u64
+    let vocab_bytes = vocab_emb_off + vocab_emb_bytes
+
+    // Segment layout (2 MiB aligned)
+    let manifest_off = ST_MANIFEST_OFF
+    let sram_off = st_align_up_u64(manifest_off + manifest_bytes, ST_SEG_ALIGN)
+    let tiles_off = st_align_up_u64(sram_off + sram_bytes, ST_SEG_ALIGN)
+    let vocab_off = st_align_up_u64(tiles_off + tiles_size, ST_SEG_ALIGN)
+    let total_file_bytes = vocab_off + vocab_bytes
+
+    let runtime_flags = if sram_bytes > ST_SRAM_STREAM_THRESH {
+        hexnpu_ir.HEX2_HDR_SRAM_STREAM
+    } else {
+        0u32
+    }
+
+    let hdr = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC,
+        version: hexnpu_ir.HEX2_VERSION,
+        n_layers: n_layers,
+        dim: dim,
+        ffn_dim: ffn_dim,
+        n_heads: n_heads,
+        n_kv_heads: n_kv_heads,
+        head_dim: head_dim,
+        vocab_size: vocab_size,
+        max_seq: max_seq,
+        rms_eps: cfg.rms_norm_eps,
+        rope_theta: cfg.rope_theta,
+        manifest_off: manifest_off,
+        manifest_bytes: manifest_bytes,
+        sram_off: sram_off,
+        sram_bytes: sram_bytes,
+        tiles_off: tiles_off,
+        tiles_bytes: tiles_size,
+        vocab_off: vocab_off,
+        vocab_bytes: vocab_bytes,
+        n_instructions: insts.len().to_u32(),
+        rope_dim: head_dim,
+        sram_rope_freq_off: rope_freq_off,
+        vocab_scales_off: vocab_scales_off,
+        vocab_emb_off: vocab_emb_off,
+        vocab_rows: vocab_rows,
+        bos_id: cfg.bos_id,
+        eos_id: cfg.eos_id,
+        eot_id: cfg.eot_id,
+        max_k: max_k,
+        pf_n_instructions: 0u32,
+        runtime_flags: runtime_flags,
+        ext_off: hexnpu_ir.HEX2_EXT_OFF_STD,
+    }
+
+    // output_multiplier is pre-folded into SEG_VOCAB LM-head FP32 row_scales -> ext_hdr.output_multiplier = 1.0f32!
+    let ext_hdr = hexnpu_ir.hex2_ext_hdr_empty()
+    ext_hdr.sliding_window = cfg.sliding_window
+    ext_hdr.post_norm_eps = cfg.post_norm_eps
+    ext_hdr.output_multiplier = 1.0f32
+    ext_hdr.final_logit_softcap = cfg.final_logit_softcapping
+
+    StCompilePlan {
+        hdr: hdr,
+        ext_hdr: ext_hdr,
+        insts: insts,
+        tiles_plan: tiles_plan,
+        q_norm_off: q_norm_off,
+        k_norm_off: k_norm_off,
+        rope_freq_off: rope_freq_off,
+        layer_norm_offs: layer_norm_offs,
+        final_norm_off: final_norm_off,
+        sram_bytes: sram_bytes,
+        tiles_bytes: tiles_size,
+        vocab_bytes: vocab_bytes,
+        total_file_bytes: total_file_bytes,
+        swa_layers: swa_layers,
+        full_layers: full_layers,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic Cache Path under `~/.cache/hexengine/hxmfv2/`
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn st_fnv_str(h_in: u64, s: str) -> u64 {
+    let h = h_in
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+priv fn st_hex_nib(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+@overflow(wrap)
+priv fn st_u64_to_hex16(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let sh: u64 = 60u64
+    let step: u64 = 0u64
+    while step < 16u64 {
+        b.push_byte(st_hex_nib(((v >> sh) & 0xFu64).to_u8()))
+        if sh >= 4u64 { sh -= 4u64 }
+        step += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+@overflow(wrap)
+pub fn default_hex2_cache_path(model_dir: str, max_seq: u32, layers_limit: u32) -> str needs { std.sys.Env } {
+    let root = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => if xdg.len() > 0u64 { "${xdg}/hexengine/hxmfv2" } else { "" }
+        .None => ""
+    }
+    let cache_root = if root.len() > 0u64 {
+        root
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(home) => if home.len() > 0u64 { "${home}/.cache/hexengine/hxmfv2" } else { "/tmp/hexengine/hxmfv2" }
+            .None => "/tmp/hexengine/hxmfv2"
+        }
+    }
+    let h: u64 = 14695981039346656037u64
+    h = st_fnv_str(h, "safetensors-hex2-v3:")
+    h = st_fnv_str(h, model_dir)
+    h = (h ^ max_seq.to_u64()) * 1099511628211u64
+    h = (h ^ layers_limit.to_u64()) * 1099511628211u64
+    let key = st_u64_to_hex16(h ^ (h >> 33u64))
+    "${cache_root}/st_${key}/model.hex2"
+}
+
+// ----------------------------------------------------------------------------
+// Low-RSS Streaming File I/O Helpers (Page-Cache Hygiene + Zero Full-Shard Buffering)
+// ----------------------------------------------------------------------------
+
+priv fn fs_read_exact_into(
+    fd: std.os.Fd,
+    at: u64,
+    len: u64,
+    name: str,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { SafetensorsError } {
+    buf.clear()
+    let got: u64 = 0u64
+    while got < len {
+        let n = try { std.sys.Fs.read_at(fd, at + got, len - got, mut buf)? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "read_at failed on ${name}" }
+        }
+        if n == 0u64 {
+            fail SafetensorsError.ShortRead { name: name.clone(), want: len, got: got }
+        }
+        got += n
+    }
+}
+
+priv fn fs_write_all_at(
+    fd: std.os.Fd,
+    at: u64,
+    data: [u8],
+) needs { std.sys.Fs } fails { SafetensorsError } {
+    let written: u64 = 0u64
+    while written < data.len() {
+        let n = try { std.sys.Fs.write_at(fd, at + written, data[written..data.len()])? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "write_at failed" }
+        }
+        if n == 0u64 {
+            fail SafetensorsError.IoFailed { msg: "short write_at (0 bytes)" }
+        }
+        written += n
+    }
+}
+
+// Best-effort page-cache eviction via `madvise(MADV_DONTNEED)` on a read-only fd view
+priv fn best_effort_advise_dontneed(fd: std.os.Fd) needs { std.sys.Fs } {
+    if try { std.sys.Fs.mmap_ro_fd(fd)? } is .Ok(rm) {
+        let advised = try { std.ReadMap.advise(rm, std.MmapAdvice.DontNeed)?; true } catch { std.os.Errno { .. } => false }
+        let closed = try { std.ReadMap.close(move rm)?; true } catch { std.os.Errno { .. } => false }
+        let _ = advised && closed
+    }
+}
+
+priv fn load_safetensors_catalog(
+    model_dir: str,
+) -> Map<str, StTensorMeta> needs { std.sys.Fs } fails { SafetensorsError } {
+    let idx_path = "${model_dir}/model.safetensors.index.json"
+    let shard_paths: Vec<str> = Vec.new()
+    let has_idx = try { std.sys.Fs.exists(idx_path)? } catch { std.sys.IoError { .. } => false }
+    if has_idx {
+        let idx_raw = try { std.sys.Fs.read(idx_path)? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to read index json" }
+        }
+        let info = parse_safetensors_index_json(idx_raw.view_of())?
+        let i: u64 = 0u64
+        while i < info.shard_names.len() {
+            if !is_safe_shard_filename(info.shard_names[i]) {
+                fail SafetensorsError.InvalidIndex { reason: "unsafe shard filename in index" }
+            }
+            shard_paths.push("${model_dir}/${info.shard_names[i]}")
+            i += 1u64
+        }
+    } else {
+        let single = "${model_dir}/model.safetensors"
+        let has_single = try { std.sys.Fs.exists(single)? } catch { std.sys.IoError { .. } => false }
+        if !has_single {
+            fail SafetensorsError.IoFailed { msg: "no model.safetensors[.index.json] in ${model_dir}" }
+        }
+        shard_paths.push(single)
+    }
+
+    let catalog: Map<str, StTensorMeta> = Map.new()
+    let hdr_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let len_buf = std.bytes.Bytes.with_capacity(8u64)
+
+    let si: u64 = 0u64
+    while si < shard_paths.len() {
+        let sp = shard_paths[si].clone()
+        let fd = try { std.sys.Fs.open(sp, std.sys.OpenHow.Read)? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to open shard ${sp}" }
+        }
+        let parse_res = try {
+            fs_read_exact_into(fd, 0u64, 8u64, sp, mut len_buf)?
+            let hlen = st_read_u64_le(len_buf.view_of(), 0u64)
+            if hlen == 0u64 || hlen > 67108864u64 {
+                fail SafetensorsError.InvalidHeader { reason: "invalid shard header length" }
+            }
+            fs_read_exact_into(fd, 8u64, hlen, sp, mut hdr_buf)?
+            parse_safetensors_header_bytes(sp, hdr_buf.view_of(), 8u64 + hlen, true)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        match parse_res {
+            .Ok(metas) => {
+                let mi: u64 = 0u64
+                while mi < metas.len() {
+                    let m = metas[mi].clone()
+                    catalog.insert(m.name.clone(), move m)
+                    mi += 1u64
+                }
+            }
+            .Err(e) => fail e
+        }
+        si += 1u64
+    }
+    catalog
+}
+
+priv fn read_norm_1d(
+    meta: StTensorMeta,
+    dim: u32,
+    add_one: bool,
+    mut raw_buf: std.bytes.Bytes,
+) -> Vec<f32> needs { std.sys.Fs } fails { SafetensorsError } {
+    if meta.shape.len() != 1u64 || meta.shape[0u64] != dim.to_u64() {
+        let gn = if meta.shape.len() > 0u64 { meta.shape[0u64] } else { 0u64 }
+        fail SafetensorsError.ShapeMismatch {
+            name: meta.name.clone(), got_n: gn, got_k: 1u64, exp_n: dim.to_u64(), exp_k: 1u64,
+        }
+    }
+    let item_b = st_dtype_itemsize(meta.dtype)
+    if meta.byte_len != dim.to_u64() * item_b {
+        fail SafetensorsError.InvalidHeader { reason: "1D norm tensor byte_len mismatches dim*dtype" }
+    }
+    let fd = try { std.sys.Fs.open(meta.shard_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "open shard failed for ${meta.name}" }
+    }
+    let rd = try { fs_read_exact_into(fd, meta.abs_data_off, meta.byte_len, meta.name, mut raw_buf)? }
+    std.sys.Fs.close_quiet(move fd)
+    if rd is .Err(e) { fail e }
+
+    let raw = raw_buf.view_of()
+    let out: Vec<f32> = Vec.with_capacity(dim.to_u64())
+    let i: u64 = 0u64
+    while i < dim.to_u64() {
+        let w = st_decode_elem(raw, i * item_b, meta.dtype)
+        if add_one {
+            out.push((1.0f64 + w.to_f64()).to_f32())
+        } else {
+            out.push(w)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn check_existing_hex2_cache(
+    path: str,
+    expected_bytes: u64,
+    expected_max_seq: u32,
+    expected_n_layers: u32,
+) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind != std.sys.FileKind.File || st.len != expected_bytes { return false }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return false }
+    let hdr_b = std.bytes.Bytes.with_capacity(320u64)
+    let ok = match try { std.sys.Fs.read_at(fd, 0u64, 320u64, mut hdr_b)? } {
+        .Ok(n) => {
+            if n < 200u64 {
+                false
+            } else {
+                let v = hdr_b.view_of()
+                let m0 = st_read_u32_le(v, 0u64)
+                let ver = st_read_u32_le(v, 4u64)
+                let n_lay = st_read_u32_le(v, 8u64)
+                let mseq = st_read_u32_le(v, 36u64)
+                let ext_off = st_read_u32_le(v, 164u64)
+                let ext_magic = st_read_u32_le(v, 192u64)
+                m0 == hexnpu_ir.HEX2_MAGIC && ver == hexnpu_ir.HEX2_VERSION &&
+                n_lay == expected_n_layers && mseq == expected_max_seq &&
+                ext_off == hexnpu_ir.HEX2_EXT_OFF_STD && ext_magic == hexnpu_ir.HEX2_EXT_MAGIC
+            }
+        }
+        .Err(_) => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+// Stream ONE 2D matrix `[N, K]` from safetensors -> Q4_0 tiles written directly to `out_fd`
+// in 256-row (8-tile) parallel chunks with `< 16 MiB` transient RAM!
+priv fn stream_matmul_q4_0_to_fd(
+    meta: StTensorMeta,
+    out_fd: std.os.Fd,
+    out_off: u64,
+    exp_n: u32,
+    exp_k: u32,
+    mut raw_buf: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { SafetensorsError } {
+    if meta.shape.len() != 2u64 || meta.shape[0u64] != exp_n.to_u64() || meta.shape[1u64] != exp_k.to_u64() {
+        let gn = if meta.shape.len() > 0u64 { meta.shape[0u64] } else { 0u64 }
+        let gk = if meta.shape.len() > 1u64 { meta.shape[1u64] } else { 0u64 }
+        fail SafetensorsError.ShapeMismatch {
+            name: meta.name.clone(), got_n: gn, got_k: gk, exp_n: exp_n.to_u64(), exp_k: exp_k.to_u64(),
+        }
+    }
+    let n_rows = exp_n.to_u64()
+    let k_cols = exp_k.to_u64()
+    let item_b = st_dtype_itemsize(meta.dtype)
+    let row_b = k_cols * item_b
+    if meta.byte_len != n_rows * row_b {
+        fail SafetensorsError.InvalidHeader { reason: "matmul tensor byte_len mismatches n_rows*row_b" }
+    }
+    let tile_b = (k_cols / ST_Q4_0_SBK) * ST_Q4_0_SBB
+    let chunk_rows: u64 = 256u64 // 8 tiles of 32 rows -> max 10.2 MiB BF16 raw for K=19968!
+
+    let in_fd = try { std.sys.Fs.open(meta.shard_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to open shard for ${meta.name}" }
+    }
+
+    let written: u64 = 0u64
+    let res = try {
+        let r0: u64 = 0u64
+        while r0 < n_rows {
+            let m = if n_rows - r0 < chunk_rows { n_rows - r0 } else { chunk_rows }
+            let want_raw = m * row_b
+            fs_read_exact_into(in_fd, meta.abs_data_off + r0 * row_b, want_raw, meta.name, mut raw_buf)?
+
+            let n_tiles = m / 32u64
+            let out_chunk = Vec.filled<u8>(n_tiles * tile_b, 0u8)
+            let raw_view = raw_buf.view_of()
+            let dt = meta.dtype
+            let tile_raw_b = 32u64 * row_b
+
+            std.tasks.par_for_chunks_mut(mut out_chunk, tile_b) { ti, mut dst_sl =>
+                let src_off = ti * tile_raw_b
+                quantize_raw_tile32_q4_0(raw_view[src_off..src_off + tile_raw_b], dt, k_cols, mut dst_sl)
+            }
+
+            fs_write_all_at(out_fd, out_off + written, out_chunk.view_of())?
+            written += out_chunk.len()
+            r0 += m
+        }
+        written
+    }
+    best_effort_advise_dontneed(in_fd)
+    std.sys.Fs.close_quiet(move in_fd)
+    match res {
+        .Ok(w) => w
+        .Err(e) => fail e
+    }
+}
+
+// Primary streaming compiler entrypoint: compiles HF safetensors dir -> cached `.hex2` v3!
+// Pass `out_hex2_path == ""` to use automatic cache under `~/.cache/hexengine/hxmfv2/`.
+pub fn compile_safetensors_dir_to_hex2(
+    model_dir: str,
+    out_hex2_path: str,
+) -> StCompileReport needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { SafetensorsError } {
+    compile_safetensors_dir_to_hex2_opts(model_dir, out_hex2_path, 4096u32, 0u32, true)?
+}
+
+pub fn compile_safetensors_dir_to_hex2_opts(
+    model_dir: str,
+    out_hex2_path: str,
+    max_seq: u32,
+    layers_limit: u32,
+    use_cache: bool,
+) -> StCompileReport needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { SafetensorsError } {
+    let cfg_path = "${model_dir}/config.json"
+    let cfg_raw = try { std.sys.Fs.read(cfg_path)? } catch {
+        std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to read ${cfg_path}" }
+    }
+    let cfg = parse_hf_config_json(cfg_raw.view_of())?
+    let plan = plan_safetensors_hex2(cfg, max_seq, layers_limit)?
+
+    let final_out = if out_hex2_path.len() > 0u64 {
+        out_hex2_path.clone()
+    } else {
+        default_hex2_cache_path(model_dir, max_seq, layers_limit)
+    }
+
+    if use_cache && check_existing_hex2_cache(final_out, plan.total_file_bytes, plan.hdr.max_seq, plan.hdr.n_layers) {
+        return StCompileReport {
+            out_path: final_out,
+            total_bytes: plan.total_file_bytes,
+            n_layers: plan.hdr.n_layers,
+            n_instructions: plan.hdr.n_instructions,
+            sram_bytes: plan.sram_bytes,
+            tiles_bytes: plan.tiles_bytes,
+            vocab_bytes: plan.vocab_bytes,
+            swa_layers: plan.swa_layers,
+            full_layers: plan.full_layers,
+            cache_hit: true,
+        }
+    }
+
+    let catalog = load_safetensors_catalog(model_dir)?
+    let prefix = if catalog.contains("model.language_model.norm.weight") {
+        "model.language_model."
+    } else {
+        "model."
+    }
+    let embed_name = "${prefix}embed_tokens.weight"
+    let lm_head_name = if catalog.contains("lm_head.weight") { "lm_head.weight" } else { embed_name.clone() }
+    let final_norm_name = "${prefix}norm.weight"
+
+    // 1. Build SEG_SRAM (`5.56 MiB` for Muse-30B: prefix + 4 Gemma 1+w norms/layer + plain final norm)
+    let sram = build_sram_header_prefix(cfg)
+    let norm_raw = std.bytes.Bytes.with_capacity(cfg.dim.to_u64() * 4u64)
+    let norm_suffixes: [str; 4] = [
+        "input_layernorm.weight",
+        "post_attention_layernorm.weight",
+        "pre_feedforward_layernorm.weight",
+        "post_feedforward_layernorm.weight",
+    ]
+    let l: u32 = 0u32
+    while l < plan.hdr.n_layers {
+        let ni: u64 = 0u64
+        while ni < 4u64 {
+            let tname = "${prefix}layers.${l}.${norm_suffixes[ni]}"
+            let .Some(meta) = catalog.lookup(tname) else {
+                fail SafetensorsError.MissingTensor { name: tname }
+            }
+            let vals = read_norm_1d(meta, cfg.dim, true, mut norm_raw)?
+            let _ = sram_pad_128(mut sram)
+            push_f32_vec_le(mut sram, vals.view_of())
+            ni += 1u64
+        }
+        l += 1u32
+    }
+    let .Some(fn_meta) = catalog.lookup(final_norm_name) else {
+        fail SafetensorsError.MissingTensor { name: final_norm_name }
+    }
+    let fn_vals = read_norm_1d(fn_meta, cfg.dim, false, mut norm_raw)?
+    let _ = sram_pad_128(mut sram)
+    push_f32_vec_le(mut sram, fn_vals.view_of())
+
+    // 2. Prepare atomic staging file (`${final_out}.tmp.<ns>`)
+    if try { std.path.parent(final_out)? } is .Ok(parent_dir) {
+        if parent_dir.len() > 0u64 {
+            try { std.sys.Fs.make_dir_all(parent_dir)? } catch {
+                std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "make_dir_all failed" }
+            }
+        }
+    }
+    let tmp_path = "${final_out}.tmp.${std.perf.now_ns()}"
+    let out_fd = try { std.sys.Fs.open(tmp_path, std.sys.OpenHow.ReadWriteCreateTrunc)? } catch {
+        std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to create ${tmp_path}" }
+    }
+
+    let write_res = try {
+        // Pre-allocate exact file size so out-of-order segment offsets are zero-filled
+        try { std.sys.Fs.truncate(out_fd, plan.total_file_bytes)? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "truncate output hex2 failed" }
+        }
+
+        // Write Hex2Header (0), Hex2ExtHdr (192), SEG_MANIFEST (4096), SEG_SRAM (sram_off)
+        let hdr_bytes = encode_hex2_header_le(plan.hdr)
+        let ext_bytes = encode_hex2_ext_hdr_le(plan.ext_hdr)
+        let man_bytes = encode_vm_insts_le(plan.insts.view_of())
+        fs_write_all_at(out_fd, 0u64, hdr_bytes.view_of())?
+        fs_write_all_at(out_fd, plan.hdr.ext_off.to_u64(), ext_bytes.view_of())?
+        fs_write_all_at(out_fd, plan.hdr.manifest_off, man_bytes.view_of())?
+        fs_write_all_at(out_fd, plan.hdr.sram_off, sram.view_of())?
+
+        // 3. Stream SEG_TILES layer-by-layer into Q4_0 1152-B PACK4 tiles
+        let tile_raw = std.bytes.Bytes.with_capacity(256u64 * cfg.ffn_dim.to_u64() * 2u64)
+        let bytes_since_sync: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < plan.tiles_plan.len() {
+            let te = plan.tiles_plan[ti].clone()
+            let tname = "${prefix}layers.${te.layer}.${te.suffix}"
+            let .Some(meta) = catalog.lookup(tname) else {
+                fail SafetensorsError.MissingTensor { name: tname }
+            }
+            let nb = stream_matmul_q4_0_to_fd(
+                meta, out_fd, plan.hdr.tiles_off + te.seg_tiles_off, te.n, te.k, mut tile_raw,
+            )?
+            bytes_since_sync += nb
+            if bytes_since_sync >= ST_SYNC_INTERVAL_BYTES {
+                let synced = try { std.sys.Fs.sync(out_fd, std.os.SyncMode.Ordered)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = synced
+                bytes_since_sync = 0u64
+            }
+            ti += 1u64
+        }
+
+        // 4. Stream SEG_VOCAB: SME INT8 LM head + pre-folded FP32 row scales
+        let .Some(lm_meta) = catalog.lookup(lm_head_name) else {
+            fail SafetensorsError.MissingTensor { name: lm_head_name }
+        }
+        let dim_u64 = cfg.dim.to_u64()
+        let vocab_u64 = cfg.vocab_size.to_u64()
+        let vrows_u64 = plan.hdr.vocab_rows.to_u64()
+        if lm_meta.shape.len() != 2u64 || lm_meta.shape[0u64] != vocab_u64 || lm_meta.shape[1u64] != dim_u64 {
+            let gn = if lm_meta.shape.len() > 0u64 { lm_meta.shape[0u64] } else { 0u64 }
+            let gk = if lm_meta.shape.len() > 1u64 { lm_meta.shape[1u64] } else { 0u64 }
+            fail SafetensorsError.ShapeMismatch {
+                name: lm_head_name, got_n: gn, got_k: gk, exp_n: vocab_u64, exp_k: dim_u64,
+            }
+        }
+        let lm_item_b = st_dtype_itemsize(lm_meta.dtype)
+        let lm_row_b = dim_u64 * lm_item_b
+        if lm_meta.byte_len != vocab_u64 * lm_row_b {
+            fail SafetensorsError.InvalidHeader { reason: "lm_head tensor byte_len mismatches vocab*row_b" }
+        }
+        let lm_fd = try { std.sys.Fs.open(lm_meta.shard_path, std.sys.OpenHow.Read)? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "open shard failed for lm_head" }
+        }
+        let scales = Vec.filled<f32>(vrows_u64, 0.0f32)
+        let lm_chunk: u64 = 512u64 // multiple of 16; 512 x 6656 x 2 = 6.8 MiB!
+        let lm_raw = std.bytes.Bytes.with_capacity(lm_chunk * lm_row_b)
+        let lm_res = try {
+            let lm_written: u64 = 0u64
+            let blk_b = 16u64 * dim_u64
+            let blk_stride = blk_b + 64u64 // 16*dim packed INT8 + 16 LE f32 scales in ONE parallel pass!
+            let dt_lm = lm_meta.dtype
+            let out_mul = cfg.output_multiplier
+            let r0: u64 = 0u64
+            while r0 < vocab_u64 {
+                let m = if vocab_u64 - r0 < lm_chunk { vocab_u64 - r0 } else { lm_chunk }
+                fs_read_exact_into(lm_fd, lm_meta.abs_data_off + r0 * lm_row_b, m * lm_row_b, lm_head_name, mut lm_raw)?
+                let m_pad = st_align_up_u64(m, 16u64)
+                let n_blks = m_pad / 16u64
+                let block_buf = Vec.filled<u8>(n_blks * blk_stride, 0u8)
+                let raw_v = lm_raw.view_of()
+                std.tasks.par_for_chunks_mut(mut block_buf, blk_stride) { bi, mut dst_all =>
+                    let br = bi * 16u64
+                    let take = if m - br < 16u64 { m - br } else { 16u64 }
+                    let local_sc: [f32; 16] = [0.0f32; 16]
+                    quantize_raw_lmhead_block16_i8(
+                        raw_v[br * lm_row_b..(br + take) * lm_row_b],
+                        dt_lm, take, dim_u64, out_mul,
+                        mut dst_all, mut local_sc,
+                    )
+                    let rl: u64 = 0u64
+                    while rl < take {
+                        std.bytes.store_u32_le_slice(mut dst_all, blk_b + rl * 4u64, std.f32.to_bits(local_sc[rl]))
+                        rl += 1u64
+                    }
+                }
+                let bv = block_buf.view_of()
+                let bi: u64 = 0u64
+                while bi < n_blks {
+                    let b_off = bi * blk_stride
+                    fs_write_all_at(out_fd, plan.hdr.vocab_off + lm_written, bv[b_off..b_off + blk_b])?
+                    lm_written += blk_b
+                    let br = bi * 16u64
+                    let take = if m - br < 16u64 { m - br } else { 16u64 }
+                    let rl: u64 = 0u64
+                    while rl < take {
+                        scales[r0 + br + rl] = std.f32.from_bits(st_read_u32_le(bv, b_off + blk_b + rl * 4u64))
+                        rl += 1u64
+                    }
+                    bi += 1u64
+                }
+                r0 += m
+            }
+            let sc_bytes: Vec<u8> = Vec.with_capacity(vrows_u64 * 4u64)
+            push_f32_vec_le(mut sc_bytes, scales.view_of())
+            fs_write_all_at(out_fd, plan.hdr.vocab_off + plan.hdr.vocab_scales_off.to_u64(), sc_bytes.view_of())?
+        }
+        best_effort_advise_dontneed(lm_fd)
+        std.sys.Fs.close_quiet(move lm_fd)
+        if lm_res is .Err(e) { fail e }
+
+        // 5. Stream SEG_VOCAB: NormedEmbedding (f64 unit-RMS FP16 token embeddings)
+        let .Some(emb_meta) = catalog.lookup(embed_name) else {
+            fail SafetensorsError.MissingTensor { name: embed_name }
+        }
+        if emb_meta.shape.len() != 2u64 || emb_meta.shape[0u64] != vocab_u64 || emb_meta.shape[1u64] != dim_u64 {
+            let gn = if emb_meta.shape.len() > 0u64 { emb_meta.shape[0u64] } else { 0u64 }
+            let gk = if emb_meta.shape.len() > 1u64 { emb_meta.shape[1u64] } else { 0u64 }
+            fail SafetensorsError.ShapeMismatch {
+                name: embed_name, got_n: gn, got_k: gk, exp_n: vocab_u64, exp_k: dim_u64,
+            }
+        }
+        let emb_item_b = st_dtype_itemsize(emb_meta.dtype)
+        let emb_row_b = dim_u64 * emb_item_b
+        if emb_meta.byte_len != vocab_u64 * emb_row_b {
+            fail SafetensorsError.InvalidHeader { reason: "embed_tokens tensor byte_len mismatches vocab*row_b" }
+        }
+        let emb_fd = try { std.sys.Fs.open(emb_meta.shard_path, std.sys.OpenHow.Read)? } catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "open shard failed for embed_tokens" }
+        }
+        let emb_chunk: u64 = 512u64
+        let emb_raw = std.bytes.Bytes.with_capacity(emb_chunk * emb_row_b)
+        let emb_f16_row_b = dim_u64 * 2u64
+        let emb_res = try {
+            let r0: u64 = 0u64
+            while r0 < vocab_u64 {
+                let m = if vocab_u64 - r0 < emb_chunk { vocab_u64 - r0 } else { emb_chunk }
+                fs_read_exact_into(emb_fd, emb_meta.abs_data_off + r0 * emb_row_b, m * emb_row_b, embed_name, mut emb_raw)?
+                let out_f16 = Vec.filled<u8>(m * emb_f16_row_b, 0u8)
+                let raw_v = emb_raw.view_of()
+                let edt = emb_meta.dtype
+                let eps = cfg.rms_norm_eps
+                std.tasks.par_for_chunks_mut(mut out_f16, emb_f16_row_b) { ri, mut dst_sl =>
+                    let src_off = ri * emb_row_b
+                    rmsnorm_embed_row_f16(raw_v[src_off..src_off + emb_row_b], edt, dim_u64, eps, mut dst_sl)
+                }
+                fs_write_all_at(
+                    out_fd,
+                    plan.hdr.vocab_off + plan.hdr.vocab_emb_off + r0 * emb_f16_row_b,
+                    out_f16.view_of(),
+                )?
+                r0 += m
+            }
+        }
+        best_effort_advise_dontneed(emb_fd)
+        std.sys.Fs.close_quiet(move emb_fd)
+        if emb_res is .Err(e) { fail e }
+
+        let synced_end = try { std.sys.Fs.sync(out_fd, std.os.SyncMode.Ordered)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = synced_end
+    }
+    std.sys.Fs.close_quiet(move out_fd)
+    if write_res is .Err(e) {
+        let cleaned = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = cleaned
+        fail e
+    }
+
+    try { std.sys.Fs.rename(tmp_path, final_out)? } catch {
+        std.sys.IoError { .. } => {
+            let cleaned = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = cleaned
+            fail SafetensorsError.IoFailed { msg: "atomic rename to ${final_out} failed" }
+        }
+    }
+
+    StCompileReport {
+        out_path: final_out,
+        total_bytes: plan.total_file_bytes,
+        n_layers: plan.hdr.n_layers,
+        n_instructions: plan.hdr.n_instructions,
+        sram_bytes: plan.sram_bytes,
+        tiles_bytes: plan.tiles_bytes,
+        vocab_bytes: plan.vocab_bytes,
+        swa_layers: plan.swa_layers,
+        full_layers: plan.full_layers,
+        cache_hit: false,
+    }
+}

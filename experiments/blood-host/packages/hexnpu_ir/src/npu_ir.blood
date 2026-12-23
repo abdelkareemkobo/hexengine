@@ -30,6 +30,30 @@ pub enum NpuOp {
     SwiGlu { layer: u16, flags: u16, n: u32 },
     CpuExport { layer: u16, flags: u16, n: u32 },
     CpuAdd { layer: u16, flags: u16, n: u32 },
+    RouterTopK {
+        layer: u16,
+        fmt: u16,
+        flags: u16,
+        n_experts: u32,
+        k: u32,
+        arena: u32,
+        w_off: u64,
+        row_bytes: u32,
+        top_k: u32,
+        scale_bits: u32,
+    },
+    ExpertFfn {
+        layer: u16,
+        gu_fmt: u16,
+        dn_fmt: u16,
+        flags: u16,
+        expert_ffn_dim: u32,
+        dim: u32,
+        table_off: u64,
+        gu_tile_bytes: u32,
+        dn_tile_bytes: u32,
+        n_experts: u32,
+    },
     Raw { op: u16, layer: u16, fmt: u16, flags: u16, n: u32, k: u32, w_off: u64, tile_bytes: u32, aux0: u32, aux1: u32, arena: u32 },
 }
 
@@ -46,6 +70,8 @@ pub enum IrError {
     NestedCpuExport { pc: u32, layer: u16 },
     UnmatchedCpuAdd { pc: u32, layer: u16 },
     DanglingCpuExport { layer: u16 },
+    InvalidMoeRouter { pc: u32, n_experts: u32, top_k: u32 },
+    InvalidMoeExpertFfn { pc: u32, n_experts: u32, expert_ffn_dim: u32 },
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -80,6 +106,19 @@ pub fn lift_vm_inst(ins: Hex2VmInst) -> NpuOp {
     }
     if ins.op == HEX2_OP_CPU_ADD {
         return NpuOp.CpuAdd { layer: ins.layer, flags: ins.flags, n: ins.n }
+    }
+    if ins.op == HEX2_OP_ROUTER_TOPK {
+        return NpuOp.RouterTopK {
+            layer: ins.layer, fmt: ins.fmt, flags: ins.flags, n_experts: ins.n, k: ins.k,
+            arena: ins.arena, w_off: ins.w_off, row_bytes: ins.tile_bytes, top_k: ins.aux0, scale_bits: ins.aux1,
+        }
+    }
+    if ins.op == HEX2_OP_EXPERT_FFN {
+        return NpuOp.ExpertFfn {
+            layer: ins.layer, gu_fmt: ins.fmt & 0xFFu16, dn_fmt: (ins.fmt >> 8u16) & 0xFFu16, flags: ins.flags,
+            expert_ffn_dim: ins.n, dim: ins.k, table_off: ins.w_off,
+            gu_tile_bytes: ins.tile_bytes, dn_tile_bytes: ins.aux0, n_experts: ins.aux1,
+        }
     }
     NpuOp.Raw {
         op: ins.op, layer: ins.layer, fmt: ins.fmt, flags: ins.flags, n: ins.n, k: ins.k,
@@ -116,6 +155,15 @@ pub fn lower_npu_op(node: NpuOp) -> Hex2VmInst {
         NpuOp.CpuAdd { layer, flags, n } => Hex2VmInst {
             op: HEX2_OP_CPU_ADD, layer: layer, fmt: 0u16, flags: flags, n: n, k: 0u32,
             w_off: 0u64, tile_bytes: 0u32, aux0: 0u32, aux1: 0u32, arena: 0u32,
+        }
+        NpuOp.RouterTopK { layer, fmt, flags, n_experts, k, arena, w_off, row_bytes, top_k, scale_bits } => Hex2VmInst {
+            op: HEX2_OP_ROUTER_TOPK, layer: layer, fmt: fmt, flags: flags, n: n_experts, k: k,
+            w_off: w_off, tile_bytes: row_bytes, aux0: top_k, aux1: scale_bits, arena: arena,
+        }
+        NpuOp.ExpertFfn { layer, gu_fmt, dn_fmt, flags, expert_ffn_dim, dim, table_off, gu_tile_bytes, dn_tile_bytes, n_experts } => Hex2VmInst {
+            op: HEX2_OP_EXPERT_FFN, layer: layer, fmt: (gu_fmt & 0xFFu16) | ((dn_fmt & 0xFFu16) << 8u16),
+            flags: flags, n: expert_ffn_dim, k: dim,
+            w_off: table_off, tile_bytes: gu_tile_bytes, aux0: dn_tile_bytes, aux1: n_experts, arena: 0u32,
         }
         NpuOp.Raw { op, layer, fmt, flags, n, k, w_off, tile_bytes, aux0, aux1, arena } => Hex2VmInst {
             op: op, layer: layer, fmt: fmt, flags: flags, n: n, k: k,
@@ -227,6 +275,44 @@ pub fn verify_npu_ir(
                 }
                 export_open = false
                 n_sync_pairs += 1u32
+            }
+            NpuOp.RouterTopK { layer: _, fmt, flags: _, n_experts, k, arena, w_off, row_bytes, top_k, scale_bits: _ } => {
+                if n_experts == 0u32 || top_k == 0u32 || top_k.to_u64() > HEX2_MOE_MAX_TOPK || top_k > n_experts ||
+                   (fmt != HEX2_W_FP32 && fmt != HEX2_W_FP16) || k == 0u32 || row_bytes == 0u32 {
+                    return .Err(IrError.InvalidMoeRouter { pc: pc.to_u32(), n_experts: n_experts, top_k: top_k })
+                }
+                if arena >= n_arenas {
+                    return .Err(IrError.ArenaOutOfBounds { pc: pc.to_u32(), arena: arena, n_arenas: n_arenas })
+                }
+                let lim = arena_sizes[arena.to_u64()]
+                if w_off > lim {
+                    return .Err(IrError.DmaRangeOverflow { pc: pc.to_u32(), arena: arena })
+                }
+                let span = n_experts.to_u64() * row_bytes.to_u64()
+                if span > lim - w_off {
+                    return .Err(IrError.DmaRangeOutOfBounds { pc: pc.to_u32(), arena: arena, end_off: w_off + span, arena_bytes: lim })
+                }
+            }
+            NpuOp.ExpertFfn { layer: _, gu_fmt, dn_fmt, flags: _, expert_ffn_dim, dim: edim, table_off, gu_tile_bytes, dn_tile_bytes, n_experts } => {
+                if n_experts == 0u32 || expert_ffn_dim == 0u32 || expert_ffn_dim % HEX2_TILE_ROWS != 0u32 ||
+                   edim == 0u32 || edim % HEX2_TILE_ROWS != 0u32 ||
+                   gu_fmt < HEX2_W4G32_Q4_0 || gu_fmt > HEX2_W8G32_Q8_0 ||
+                   dn_fmt < HEX2_W4G32_Q4_0 || dn_fmt > HEX2_W8G32_Q8_0 ||
+                   gu_tile_bytes == 0u32 || dn_tile_bytes == 0u32 {
+                    return .Err(IrError.InvalidMoeExpertFfn { pc: pc.to_u32(), n_experts: n_experts, expert_ffn_dim: expert_ffn_dim })
+                }
+                if n_arenas == 0u32 {
+                    return .Err(IrError.ArenaOutOfBounds { pc: pc.to_u32(), arena: 0u32, n_arenas: 0u32 })
+                }
+                let lim0 = arena_sizes[0u64]
+                if table_off > lim0 {
+                    return .Err(IrError.DmaRangeOverflow { pc: pc.to_u32(), arena: 0u32 })
+                }
+                let tbl_span = n_experts.to_u64() * 24u64
+                if tbl_span > lim0 - table_off {
+                    return .Err(IrError.DmaRangeOutOfBounds { pc: pc.to_u32(), arena: 0u32, end_off: table_off + tbl_span, arena_bytes: lim0 })
+                }
+                n_matmuls += 1u32
             }
             NpuOp.Raw { op, .. } => {
                 return .Err(IrError.UnsupportedRawOp { pc: pc.to_u32(), op: op })
