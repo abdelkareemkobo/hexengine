@@ -1,0 +1,840 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Pure-Blood Zero-Python Cohere Transcribe ASR Audio Frontend & Tokenizer
+//   - 16-bit PCM RIFF/WAVE loader + multi-channel downmix + 16 kHz resampler
+//     (box average for sr > 16 kHz, linear interpolation for sr < 16 kHz)
+//     + 0.97 pre-emphasis
+//   - Exact 512-pt FP64 radix-2 Cooley-Tukey FFT + 128-bin log-Mel spectrogram
+//     (GGUF `frontend.mel_filterbank` + `frontend.window`, `ln(x + 2^-24)`,
+//      unbiased FP64 per-feature normalization over `0..valid_frames`, zeroed
+//      trailing padding frame)
+//   - 8x depthwise-separable Conv2D subsampling (`enc.pre_encode.*`) ->
+//     `[T_enc x 1280]` FP32, parallelized across Oryon cores via
+//     `std.tasks.par_for_chunks_mut` and supporting Q4_0 / Q8_0 / F32 / F16 /
+//     BF16 / Q4_K / Q6_K via `dequant_ggml_row_f32`!
+//   - Pure-Blood Cohere Transcribe prompt builder (10 tokens) and UTF-8
+//     SentencePiece detokenizer (preserving Arabic & English!).
+// ============================================================================
+
+pub const ASR_SR: u32 = 16000u32
+pub const ASR_N_FFT: u64 = 512u64
+pub const ASR_HOP: u64 = 160u64
+pub const ASR_WIN: u64 = 400u64
+pub const ASR_MELS: u64 = 128u64
+pub const ASR_FREQ: u64 = 257u64
+pub const ASR_PI: f64 = 3.14159265358979323846f64
+pub const ASR_LOG_GUARD: f64 = 5.9604644775390625e-8f64 // 2^-24
+
+@inline
+priv fn asr_read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn asr_read_i16_le(b: [u8], off: u64) -> i16 {
+    asr_read_u16_le(b, off).to_i16()
+}
+
+@inline
+priv fn asr_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1u64].to_u32() << 8u32) |
+    (b[off + 2u64].to_u32() << 16u32) |
+    (b[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn asr_tag4_eq(b: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[off] == c0 && b[off + 1u64] == c1 && b[off + 2u64] == c2 && b[off + 3u64] == c3
+}
+
+// Parse a 16-bit PCM RIFF/WAVE byte buffer -> 16 kHz mono FP32 with 0.97 pre-emphasis applied.
+@overflow(wrap)
+pub fn asr_parse_wav_preemph(bytes: [u8]) -> (Vec<f32>, f64) fails { NpuError } {
+    if bytes.len() < 44u64 { fail NpuError.InvalidHex2 { code: -70i32 } }
+    // "RIFF" ... "WAVE"
+    if !asr_tag4_eq(bytes, 0u64, 82u8, 73u8, 70u8, 70u8) ||
+       !asr_tag4_eq(bytes, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        fail NpuError.InvalidHex2 { code: -71i32 }
+    }
+
+    let fmt_tag: u16 = 0u16
+    let ch: u16 = 0u16
+    let sr: u32 = 0u32
+    let bps: u16 = 0u16
+    let data_off: u64 = 0u64
+    let data_bytes: u32 = 0u32
+    let found_fmt = false
+    let found_data = false
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= bytes.len() {
+        let csz = asr_read_u32_le(bytes, pos + 4u64)
+        let body = pos + 8u64
+        let padded = ((csz.to_u64() + 1u64) / 2u64) * 2u64
+        if asr_tag4_eq(bytes, pos, 102u8, 109u8, 116u8, 32u8) && csz >= 16u32 { // "fmt "
+            if body + 16u64 > bytes.len() { break }
+            fmt_tag = asr_read_u16_le(bytes, body)
+            ch = asr_read_u16_le(bytes, body + 2u64)
+            sr = asr_read_u32_le(bytes, body + 4u64)
+            bps = asr_read_u16_le(bytes, body + 14u64)
+            found_fmt = true
+            if found_fmt && found_data { break }
+            if padded > bytes.len() - body { break }
+            pos = body + padded
+        } else if asr_tag4_eq(bytes, pos, 100u8, 97u8, 116u8, 97u8) { // "data"
+            data_off = body
+            data_bytes = csz
+            found_data = true
+            if found_fmt && found_data { break }
+            if padded > bytes.len() - body { break }
+            pos = body + padded
+        } else {
+            if padded > bytes.len() - body { break }
+            pos = body + padded
+        }
+    }
+
+    let frame_bytes = 2u32 * ch.to_u32()
+    if !found_fmt || !found_data || fmt_tag != 1u16 || sr < 8000u32 || sr > 192000u32 ||
+       ch < 1u16 || ch > 8u16 || bps != 16u16 ||
+       data_bytes < frame_bytes || (data_bytes % frame_bytes) != 0u32 ||
+       data_bytes > 268435456u32 || data_off > bytes.len() ||
+       data_bytes.to_u64() > bytes.len() - data_off {
+        fail NpuError.InvalidHex2 { code: -72i32 }
+    }
+
+    let n_in = (data_bytes / frame_bytes).to_u64()
+    if sr == ASR_SR && ch == 1u16 {
+        let wav: Vec<f32> = Vec.with_capacity(n_in)
+        let prev = asr_read_i16_le(bytes, data_off).to_f32() / 32768.0f32
+        wav.push(prev)
+        let i: u64 = 1u64
+        while i < n_in {
+            let cur = asr_read_i16_le(bytes, data_off + i * 2u64).to_f32() / 32768.0f32
+            wav.push(cur - 0.97f32 * prev)
+            prev = cur
+            i += 1u64
+        }
+        return (wav, n_in.to_f64() / ASR_SR.to_f64())
+    }
+
+    // Multi-channel downmix to mono [-1, 1)
+    let ch_u = ch.to_u64()
+    let inv_ch = 1.0f32 / (ch.to_f32() * 32768.0f32)
+    let src: Vec<f32> = Vec.with_capacity(n_in)
+    let i: u64 = 0u64
+    while i < n_in {
+        let acc = 0.0f32
+        let base = data_off + i * ch_u * 2u64
+        let c: u64 = 0u64
+        while c < ch_u {
+            acc += asr_read_i16_le(bytes, base + c * 2u64).to_f32()
+            c += 1u64
+        }
+        src.push(acc * inv_ch)
+        i += 1u64
+    }
+
+    // Resample to 16000 Hz if needed
+    let wav: Vec<f32> = if sr == ASR_SR {
+        src
+    } else {
+        let ratio = sr.to_f64() / ASR_SR.to_f64()
+        let raw_n = (n_in.to_f64() / ratio).to_u64()
+        let n_samp = if raw_n < 1u64 { 1u64 } else { raw_n }
+        let rs: Vec<f32> = Vec.with_capacity(n_samp)
+        if sr > ASR_SR {
+            let k: u64 = 0u64
+            while k < n_samp {
+                let a = (k.to_f64() * ratio).to_u64()
+                let b0 = ((k + 1u64).to_f64() * ratio).to_u64()
+                let b1 = if b0 <= a { a + 1u64 } else { b0 }
+                let b = if b1 > n_in { n_in } else { b1 }
+                let acc = 0.0f32
+                let j = a
+                while j < b {
+                    acc += src[j]
+                    j += 1u64
+                }
+                rs.push(acc / (b - a).to_f32())
+                k += 1u64
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < n_samp {
+                let pos_f = k.to_f64() * ratio
+                let i0 = pos_f.to_u64()
+                let i0c = if i0 < n_in { i0 } else { n_in - 1u64 }
+                let i1 = if i0c + 1u64 < n_in { i0c + 1u64 } else { n_in - 1u64 }
+                let frac = (pos_f - i0c.to_f64()).to_f32()
+                rs.push(src[i0c] * (1.0f32 - frac) + src[i1] * frac)
+                k += 1u64
+            }
+        }
+        rs
+    }
+
+    // In-place backward pre-emphasis: wav[i] -= 0.97f32 * wav[i - 1]
+    let n_samp = wav.len()
+    if n_samp > 1u64 {
+        let idx = n_samp - 1u64
+        while idx >= 1u64 {
+            wav[idx] = wav[idx] - 0.97f32 * wav[idx - 1u64]
+            idx -= 1u64
+        }
+    }
+    (wav, n_samp.to_f64() / ASR_SR.to_f64())
+}
+
+// In-place FP64 radix-2 Cooley-Tukey 512-point FFT
+@overflow(wrap)
+pub fn asr_fft512_f64(mut re: [f64], mut im: [f64]) {
+    let n = ASR_N_FFT
+    if re.len() < n || im.len() < n { return }
+    let i: u64 = 1u64
+    let j: u64 = 0u64
+    while i < n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        i += 1u64
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let ang = -2.0f64 * ASR_PI / len.to_f64()
+        let wlr = std.f64.cos(ang)
+        let wli = std.f64.sin(ang)
+        let half = len >> 1u64
+        let start: u64 = 0u64
+        while start < n {
+            let wr = 1.0f64
+            let wi = 0.0f64
+            let k: u64 = 0u64
+            while k < half {
+                let p0 = start + k
+                let p1 = p0 + half
+                let ur = re[p0]
+                let ui = im[p0]
+                let vr = re[p1] * wr - im[p1] * wi
+                let vi = re[p1] * wi + im[p1] * wr
+                re[p0] = ur + vr
+                im[p0] = ui + vi
+                re[p1] = ur - vr
+                im[p1] = ui - vi
+                let nwr = wr * wlr - wi * wli
+                wi = wr * wli + wi * wlr
+                wr = nwr
+                k += 1u64
+            }
+            start += len
+        }
+        len = len << 1u64
+    }
+}
+
+// Compute [T_mel x 128] FP32 normalized log-Mel spectrogram.
+// `fb` is [128 x 257] FP32 row-major (`frontend.mel_filterbank`), `win400` is [400] FP32 (`frontend.window`).
+@overflow(wrap)
+pub fn asr_compute_mel(wav: [f32], fb: [f32], win400: [f32]) -> (Vec<f32>, u64) fails { NpuError } {
+    let n_samp = wav.len()
+    let valid_frames = n_samp / ASR_HOP
+    if valid_frames < 2u64 || fb.len() < ASR_MELS * ASR_FREQ || win400.len() < ASR_WIN {
+        fail NpuError.InvalidHex2 { code: -73i32 }
+    }
+    let t_mel = valid_frames + 1u64
+    let mel: Vec<f32> = Vec.with_capacity(t_mel * ASR_MELS)
+    let z: u64 = 0u64
+    while z < t_mel * ASR_MELS { mel.push(0.0f32); z += 1u64 }
+
+    let re: Vec<f64> = Vec.with_capacity(ASR_N_FFT)
+    let im: Vec<f64> = Vec.with_capacity(ASR_N_FFT)
+    z = 0u64
+    while z < ASR_N_FFT { re.push(0.0f64); im.push(0.0f64); z += 1u64 }
+    let mag2: Vec<f32> = Vec.with_capacity(ASR_FREQ)
+    z = 0u64
+    while z < ASR_FREQ { mag2.push(0.0f32); z += 1u64 }
+
+    let left_pad = (ASR_N_FFT - ASR_WIN) / 2u64 // 56
+    let half_win = (ASR_WIN / 2u64).to_i64()    // 200
+    let n_samp_i = n_samp.to_i64()
+
+    let t: u64 = 0u64
+    while t < t_mel {
+        let center = (t * ASR_HOP).to_i64()
+        let zi: u64 = 0u64
+        while zi < ASR_N_FFT {
+            re[zi] = 0.0f64
+            im[zi] = 0.0f64
+            zi += 1u64
+        }
+        let k: u64 = 0u64
+        while k < ASR_WIN {
+            let idx = center - half_win + k.to_i64()
+            if idx >= 0i64 && idx < n_samp_i {
+                re[left_pad + k] = wav[idx.to_u64()].to_f64() * win400[k].to_f64()
+            }
+            k += 1u64
+        }
+        asr_fft512_f64(mut re, mut im)
+        let b: u64 = 0u64
+        while b < ASR_FREQ {
+            mag2[b] = (re[b] * re[b] + im[b] * im[b]).to_f32()
+            b += 1u64
+        }
+        let mt_off = t * ASR_MELS
+        let m: u64 = 0u64
+        while m < ASR_MELS {
+            let fb_off = m * ASR_FREQ
+            let acc = std.simd.f32x4.splat(0.0f32)
+            let bi: u64 = 0u64
+            while bi < 256u64 {
+                let vf = std.simd.f32x4.load_slice(fb, fb_off + bi)
+                let vm = std.simd.f32x4.load_slice(mag2, bi)
+                acc = std.simd.f32x4.fma(vf, vm, acc)
+                bi += 4u64
+            }
+            let lanes = std.simd.f32x4.to_array(acc)
+            let sum_f32 = lanes[0] + lanes[1] + lanes[2] + lanes[3] + fb[fb_off + 256u64] * mag2[256u64]
+            mel[mt_off + m] = std.f64.ln(sum_f32.to_f64() + ASR_LOG_GUARD).to_f32()
+            m += 1u64
+        }
+        t += 1u64
+    }
+
+    // Per-feature unbiased FP64 normalization over 0..valid_frames, zeroing trailing frame
+    let vf_f64 = valid_frames.to_f64()
+    let denom_f64 = (valid_frames - 1u64).to_f64()
+    let m: u64 = 0u64
+    while m < ASR_MELS {
+        let mean = 0.0f64
+        let tf: u64 = 0u64
+        while tf < valid_frames {
+            mean += mel[tf * ASR_MELS + m].to_f64()
+            tf += 1u64
+        }
+        mean = mean / vf_f64
+        let var_sum = 0.0f64
+        tf = 0u64
+        while tf < valid_frames {
+            let d = mel[tf * ASR_MELS + m].to_f64() - mean
+            var_sum += d * d
+            tf += 1u64
+        }
+        let inv = 1.0f64 / (std.f64.sqrt(var_sum / denom_f64) + 1.0e-5f64)
+        tf = 0u64
+        while tf < valid_frames {
+            let idx = tf * ASR_MELS + m
+            mel[idx] = ((mel[idx].to_f64() - mean) * inv).to_f32()
+            tf += 1u64
+        }
+        mel[valid_frames * ASR_MELS + m] = 0.0f32
+        m += 1u64
+    }
+    (mel, t_mel)
+}
+
+@inline
+priv fn asr_relu(x: f32) -> f32 {
+    if x > 0.0f32 { x } else { 0.0f32 }
+}
+
+// Conv2D (1 -> C, k=3 s=2 p=1) + bias + ReLU, parallelized across output channels `oc`.
+@overflow(wrap)
+priv fn asr_sub_conv0_relu(
+    in_mel: [f32],
+    w: [f32],
+    b: [f32],
+    mut out: [f32],
+    c_ch: u64,
+    h_in: u64,
+    w_in: u64,
+    oh_n: u64,
+    ow_n: u64,
+) needs { std.tasks.Tasks } {
+    let hw = oh_n * ow_n
+    let hi = h_in.to_i64()
+    let wi = w_in.to_i64()
+    std.tasks.par_for_chunks_mut(mut out, hw) { oc, mut dst =>
+        if oc < c_ch {
+            let w_base = oc * 9u64
+            let bias = b[oc]
+            let oh: u64 = 0u64
+            while oh < oh_n {
+                let ow: u64 = 0u64
+                while ow < ow_n {
+                    let sum = bias
+                    let kh: u64 = 0u64
+                    while kh < 3u64 {
+                        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                        if ih >= 0i64 && ih < hi {
+                            let row_off = ih.to_u64() * w_in
+                            let kw: u64 = 0u64
+                            while kw < 3u64 {
+                                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                                if iw >= 0i64 && iw < wi {
+                                    sum += in_mel[row_off + iw.to_u64()] * w[w_base + kh * 3u64 + kw]
+                                }
+                                kw += 1u64
+                            }
+                        }
+                        kh += 1u64
+                    }
+                    dst[oh * ow_n + ow] = asr_relu(sum)
+                    ow += 1u64
+                }
+                oh += 1u64
+            }
+        }
+    }
+}
+
+// Depthwise (k=3 s=2 p=1) + Pointwise (1x1) + ReLU, both stages parallelized across Oryon cores!
+@overflow(wrap)
+priv fn asr_sub_dw_pw_relu(
+    in_feat: [f32],
+    dw_w: [f32],
+    dw_b: [f32],
+    pw_w: [f32],
+    pw_b: [f32],
+    mut tmp_dw: [f32],
+    mut out: [f32],
+    c_ch: u64,
+    h_in: u64,
+    w_in: u64,
+    oh_n: u64,
+    ow_n: u64,
+) needs { std.tasks.Tasks } {
+    let hw_in = h_in * w_in
+    let hw_out = oh_n * ow_n
+    let hi = h_in.to_i64()
+    let wi = w_in.to_i64()
+
+    // Stage 1: Depthwise Conv2D per channel
+    std.tasks.par_for_chunks_mut(mut tmp_dw, hw_out) { c, mut dst =>
+        if c < c_ch {
+            let src_base = c * hw_in
+            let w_base = c * 9u64
+            let bias = dw_b[c]
+            let oh: u64 = 0u64
+            while oh < oh_n {
+                let ow: u64 = 0u64
+                while ow < ow_n {
+                    let sum = bias
+                    let kh: u64 = 0u64
+                    while kh < 3u64 {
+                        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                        if ih >= 0i64 && ih < hi {
+                            let row_off = src_base + ih.to_u64() * w_in
+                            let kw: u64 = 0u64
+                            while kw < 3u64 {
+                                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                                if iw >= 0i64 && iw < wi {
+                                    sum += in_feat[row_off + iw.to_u64()] * dw_w[w_base + kh * 3u64 + kw]
+                                }
+                                kw += 1u64
+                            }
+                        }
+                        kh += 1u64
+                    }
+                    dst[oh * ow_n + ow] = sum
+                    ow += 1u64
+                }
+                oh += 1u64
+            }
+        }
+    }
+
+    // Stage 2: Pointwise 1x1 Conv2D + ReLU per output channel
+    let dw_view = tmp_dw[0u64..c_ch * hw_out]
+    std.tasks.par_for_chunks_mut(mut out, hw_out) { oc, mut dst =>
+        if oc < c_ch {
+            let pw_base = oc * c_ch
+            let bias = pw_b[oc]
+            let i: u64 = 0u64
+            while i < hw_out { dst[i] = bias; i += 1u64 }
+            let ic: u64 = 0u64
+            while ic < c_ch {
+                let wt = pw_w[pw_base + ic]
+                let vw = std.simd.f32x4.splat(wt)
+                let src_base = ic * hw_out
+                let k: u64 = 0u64
+                while k + 4u64 <= hw_out {
+                    let vd = std.simd.f32x4.load_slice(dst, k)
+                    let vs = std.simd.f32x4.load_slice(dw_view, src_base + k)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, vw, vd), mut dst, k)
+                    k += 4u64
+                }
+                while k < hw_out {
+                    dst[k] = dst[k] + dw_view[src_base + k] * wt
+                    k += 1u64
+                }
+                ic += 1u64
+            }
+            i = 0u64
+            while i < hw_out { dst[i] = asr_relu(dst[i]); i += 1u64 }
+        }
+    }
+}
+
+pub fn asr_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > 0xFFFFFFFFFFFFFFFFu64 / b { return .None }
+    .Some(a * b)
+}
+
+pub fn asr_validate_subsampling_shapes(
+    c_ch: u64,
+    enc_d: u64,
+    sub_in: u64,
+    w3: u64,
+    c0w_len: u64,
+    c2w_len: u64,
+    c2b_len: u64,
+    c3w_len: u64,
+    c3b_len: u64,
+    c5w_len: u64,
+    c5b_len: u64,
+    c6w_len: u64,
+    c6b_len: u64,
+    out_b_len: u64,
+) -> bool {
+    if c_ch == 0u64 || c_ch > 4096u64 || enc_d == 0u64 || enc_d > 16384u64 || w3 == 0u64 || w3 > 4096u64 {
+        return false
+    }
+    let dw_need = c_ch * 9u64
+    let pw_need = c_ch * c_ch
+    if c_ch * w3 != sub_in { return false }
+    c0w_len == dw_need &&
+    c2w_len == dw_need && c2b_len == c_ch &&
+    c3w_len == pw_need && c3b_len == c_ch &&
+    c5w_len == dw_need && c5b_len == c_ch &&
+    c6w_len == pw_need && c6b_len == c_ch &&
+    out_b_len == enc_d
+}
+
+priv fn asr_tensor_numel(ti: gguf.TensorInfo) -> Option<u64> {
+    if ti.n_dims == 0u32 || ti.n_dims > 4u32 { return .None }
+    let prod: u64 = 1u64
+    let d: u32 = 0u32
+    while d < ti.n_dims {
+        let dim = ti.dims[d.to_u64()]
+        if dim == 0u64 { return .None }
+        let .Some(next) = asr_checked_mul_u64(prod, dim) else { return .None }
+        if next > 67108864u64 { return .None }
+        prod = next
+        d += 1u32
+    }
+    .Some(prod)
+}
+
+pub fn asr_load_tensor_f32(
+    gbytes: [u8],
+    info: gguf.Info,
+    t_map: Map<str, gguf.TensorInfo>,
+    name: str,
+) -> Vec<f32> fails { NpuError } {
+    let .Some(ti) = t_map.lookup(name) else { fail NpuError.GgufFailed { code: -30i32 } }
+    if !is_supported_dequant_wtype(ti.elem_type) { fail NpuError.GgufFailed { code: -40i32 } }
+    let .Some(n) = asr_tensor_numel(ti) else { fail NpuError.GgufFailed { code: -42i32 } }
+    let need = ggml_tensor_row_bytes(ti.elem_type, n)
+    if need == 0u64 || !check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, need) {
+        fail NpuError.GgufFailed { code: -43i32 }
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { out.push(0.0f32); i += 1u64 }
+    dequant_ggml_row_f32(gbytes, info.data_offset + ti.offset, ti.elem_type, n, mut out)
+    out
+}
+
+// End-to-end pure-Blood ASR audio frontend:
+//   WAV -> 16 kHz mono + pre-emphasis -> [T_mel x 128] log-Mel -> 8x Conv2D subsampling -> [T_enc x 1280] FP32
+pub fn asr_run_frontend(
+    gbytes: [u8],
+    info: gguf.Info,
+    t_map: Map<str, gguf.TensorInfo>,
+    wav_path: str,
+    max_enc_len: u32,
+) -> (Vec<f32>, u32, u32, f64) needs { std.os.Libc, std.tasks.Tasks } fails { NpuError } {
+    let wmap = try { std.os.mmap_ro(wav_path)? } catch { std.os.Errno { code } => fail NpuError.InvalidHex2 { code: code } }
+    let (wav, audio_s) = try { asr_parse_wav_preemph(wmap.view_of())? } catch { e => {
+        let _ = close_readmap_checked(move wmap)
+        fail e
+    }}
+    let _ = close_readmap_checked(move wmap)
+
+    let fb = asr_load_tensor_f32(gbytes, info, t_map, "frontend.mel_filterbank")?
+    let win400 = asr_load_tensor_f32(gbytes, info, t_map, "frontend.window")?
+    let (mel, t_mel) = asr_compute_mel(wav, fb, win400)?
+
+    let c0w = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.0.weight")?
+    let c0b = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.0.bias")?
+    let c2w = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.2.weight")?
+    let c2b = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.2.bias")?
+    let c3w = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.3.weight")?
+    let c3b = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.3.bias")?
+    let c5w = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.5.weight")?
+    let c5b = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.5.bias")?
+    let c6w = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.6.weight")?
+    let c6b = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.conv.6.bias")?
+    let out_b = asr_load_tensor_f32(gbytes, info, t_map, "enc.pre_encode.out.bias")?
+    let .Some(out_wt) = t_map.lookup("enc.pre_encode.out.weight") else { fail NpuError.GgufFailed { code: -30i32 } }
+    if out_wt.n_dims != 2u32 || !is_supported_dequant_wtype(out_wt.elem_type) {
+        fail NpuError.GgufFailed { code: -40i32 }
+    }
+
+    let c_ch = c0b.len()
+    let sub_in = out_wt.dims[0]
+    let enc_d = out_wt.dims[1]
+
+    let h1 = (t_mel - 1u64) / 2u64 + 1u64
+    let w1 = (ASR_MELS - 1u64) / 2u64 + 1u64
+    let h2 = (h1 - 1u64) / 2u64 + 1u64
+    let w2 = (w1 - 1u64) / 2u64 + 1u64
+    let h3 = (h2 - 1u64) / 2u64 + 1u64
+    let w3 = (w2 - 1u64) / 2u64 + 1u64
+    if !asr_validate_subsampling_shapes(
+        c_ch, enc_d, sub_in, w3,
+        c0w.len(), c2w.len(), c2b.len(), c3w.len(), c3b.len(),
+        c5w.len(), c5b.len(), c6w.len(), c6b.len(), out_b.len(),
+    ) || h3 == 0u64 || h3 > max_enc_len.to_u64() {
+        fail NpuError.InvalidHex2 { code: -74i32 }
+    }
+
+    let row_bytes = ggml_tensor_row_bytes(out_wt.elem_type, sub_in)
+    let .Some(out_w_bytes) = asr_checked_mul_u64(enc_d, row_bytes) else {
+        fail NpuError.GgufFailed { code: -43i32 }
+    }
+    if row_bytes == 0u64 || !check_tensor_bounds(gbytes.len(), info.data_offset, out_wt.offset, out_w_bytes) {
+        fail NpuError.GgufFailed { code: -43i32 }
+    }
+
+    let .Some(c_h1) = asr_checked_mul_u64(c_ch, h1) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(b1_len) = asr_checked_mul_u64(c_h1, w1) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(c_h2) = asr_checked_mul_u64(c_ch, h2) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(b2_len) = asr_checked_mul_u64(c_h2, w2) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(c_h3) = asr_checked_mul_u64(c_ch, h3) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(b3_len) = asr_checked_mul_u64(c_h3, w3) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(flat_len) = asr_checked_mul_u64(h3, sub_in) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    let .Some(out_len) = asr_checked_mul_u64(enc_d, h3) else { fail NpuError.InvalidHex2 { code: -74i32 } }
+    if b1_len > 268435456u64 || b2_len > 268435456u64 || b3_len > 268435456u64 ||
+       flat_len > 268435456u64 || out_len > 268435456u64 || b3_len > b2_len {
+        fail NpuError.InvalidHex2 { code: -74i32 }
+    }
+
+    let b1: Vec<f32> = Vec.with_capacity(b1_len)
+    let dw: Vec<f32> = Vec.with_capacity(b2_len)
+    let b2: Vec<f32> = Vec.with_capacity(b2_len)
+    let b3: Vec<f32> = Vec.with_capacity(b3_len)
+    let z: u64 = 0u64
+    while z < b1_len { b1.push(0.0f32); z += 1u64 }
+    z = 0u64
+    while z < b2_len { dw.push(0.0f32); b2.push(0.0f32); z += 1u64 }
+    z = 0u64
+    while z < b3_len { b3.push(0.0f32); z += 1u64 }
+
+    asr_sub_conv0_relu(mel, c0w, c0b, mut b1, c_ch, t_mel, ASR_MELS, h1, w1)
+    asr_sub_dw_pw_relu(b1, c2w, c2b, c3w, c3b, mut dw, mut b2, c_ch, h1, w1, h2, w2)
+    asr_sub_dw_pw_relu(b2, c5w, c5b, c6w, c6b, mut dw.items.slice_mut(0u64, b3_len), mut b3, c_ch, h2, w2, h3, w3)
+
+    // Flatten [C x h3 x w3] -> [h3 x (C * w3)] (C outer, w3 inner)
+    let flat: Vec<f32> = Vec.with_capacity(flat_len)
+    z = 0u64
+    while z < flat_len { flat.push(0.0f32); z += 1u64 }
+    let tf: u64 = 0u64
+    while tf < h3 {
+        let c: u64 = 0u64
+        while c < c_ch {
+            let dst_off = tf * sub_in + c * w3
+            let src_off = (c * h3 + tf) * w3
+            let f: u64 = 0u64
+            while f < w3 {
+                flat[dst_off + f] = b3[src_off + f]
+                f += 1u64
+            }
+            c += 1u64
+        }
+        tf += 1u64
+    }
+
+    // Parallel linear projection `enc.pre_encode.out`: dequantize each row `n` ONCE across all `h3` frames!
+    let out_t: Vec<f32> = Vec.with_capacity(out_len)
+    z = 0u64
+    while z < out_len { out_t.push(0.0f32); z += 1u64 }
+
+    let out_w_base = info.data_offset + out_wt.offset
+    let out_wtype = out_wt.elem_type
+    let flat_v = flat.view_of()
+    let out_b_v = out_b.view_of()
+    let rows_per_chunk: u64 = 16u64
+    std.tasks.par_for_chunks_mut(mut out_t, rows_per_chunk * h3) { ci, mut dst_chunk =>
+        let n0 = ci * rows_per_chunk
+        let chunk_n = dst_chunk.len() / h3
+        let w_row: Vec<f32> = Vec.with_capacity(sub_in)
+        let zi: u64 = 0u64
+        while zi < sub_in { w_row.push(0.0f32); zi += 1u64 }
+        let ni: u64 = 0u64
+        while ni < chunk_n {
+            let n = n0 + ni
+            if n >= enc_d { break }
+            dequant_ggml_row_f32(gbytes, out_w_base + n * row_bytes, out_wtype, sub_in, mut w_row)
+            let bias = out_b_v[n]
+            let t_i: u64 = 0u64
+            while t_i < h3 {
+                let x_off = t_i * sub_in
+                let acc0 = std.simd.f32x4.splat(0.0f32)
+                let acc1 = std.simd.f32x4.splat(0.0f32)
+                let k: u64 = 0u64
+                while k + 8u64 <= sub_in {
+                    acc0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w_row, k), std.simd.f32x4.load_slice(flat_v, x_off + k), acc0)
+                    acc1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w_row, k + 4u64), std.simd.f32x4.load_slice(flat_v, x_off + k + 4u64), acc1)
+                    k += 8u64
+                }
+                let s4 = std.simd.f32x4.to_array(std.simd.f32x4.add(acc0, acc1))
+                let s = s4[0] + s4[1] + s4[2] + s4[3]
+                while k < sub_in {
+                    s += w_row[k] * flat_v[x_off + k]
+                    k += 1u64
+                }
+                dst_chunk[ni * h3 + t_i] = s + bias
+                t_i += 1u64
+            }
+            ni += 1u64
+        }
+    }
+
+    // Transpose [enc_d x h3] -> [h3 x enc_d]
+    let enc_in: Vec<f32> = Vec.with_capacity(h3 * enc_d)
+    z = 0u64
+    while z < h3 * enc_d { enc_in.push(0.0f32); z += 1u64 }
+    let t_i: u64 = 0u64
+    while t_i < h3 {
+        let n: u64 = 0u64
+        while n < enc_d {
+            enc_in[t_i * enc_d + n] = out_t[n * h3 + t_i]
+            n += 1u64
+        }
+        t_i += 1u64
+    }
+    (enc_in, h3.to_u32(), enc_d.to_u32(), audio_s)
+}
+
+// --- Pure-Blood Cohere Transcribe Prompt Builder & SentencePiece UTF-8 Detokenizer ---
+
+pub struct AsrVocab {
+    pub tokens: Vec<str>,
+    pub token_to_id: Map<str, u32>,
+}
+
+pub fn asr_load_vocab_from_gguf(gbytes: [u8]) -> AsrVocab fails { NpuError } {
+    let .Some(tok_arr) = gguf.get_array_info(gbytes, "tokenizer.ggml.tokens") else {
+        fail NpuError.GgufFailed { code: -50i32 }
+    }
+    let n_vocab = tok_arr.count
+    let tokens: Vec<str> = Vec.with_capacity(n_vocab)
+    let token_to_id: Map<str, u32> = Map.new()
+    let pos = tok_arr.data_offset
+    let i: u64 = 0u64
+    while i < n_vocab {
+        let .Some(sr) = gguf.read_str_span(gbytes, pos, gguf.MAX_STR_LEN) else {
+            fail NpuError.GgufFailed { code: -51i32 }
+        }
+        let s = sr.span.to_str(gbytes) ?? ""
+        token_to_id.insert(s.clone(), i.to_u32())
+        tokens.push(move s)
+        pos = sr.next
+        i += 1u64
+    }
+    AsrVocab { tokens: tokens, token_to_id: token_to_id }
+}
+
+pub fn asr_build_prompt(vocab: AsrVocab, lang: str) -> Vec<u32> fails { NpuError } {
+    let eff_lang = if lang.len() == 0u64 { "en" } else { lang }
+    let sp_bytes: Vec<u8> = [0xE2u8, 0x96u8, 0x81u8] // U+2581 "▁"
+    let sp_tok = hexnpu_tok.slice_to_str_lossy(sp_bytes)
+    let lang_tok = "<|${eff_lang}|>"
+    let pieces: Vec<str> = [
+        sp_tok,
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|emo:undefined|>",
+        lang_tok.clone(),
+        lang_tok,
+        "<|pnc|>",
+        "<|noitn|>",
+        "<|notimestamp|>",
+        "<|nodiarize|>",
+    ]
+    let out: Vec<u32> = Vec.with_capacity(10u64)
+    let i: u64 = 0u64
+    while i < pieces.len() {
+        let .Some(id) = vocab.token_to_id.lookup(pieces[i]) else {
+            fail NpuError.GgufFailed { code: -52i32 }
+        }
+        out.push(id)
+        i += 1u64
+    }
+    out
+}
+
+priv fn asr_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() } // '0'..'9'
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 } // 'A'..'F'
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 } // 'a'..'f'
+    -1i32
+}
+
+// Decode SentencePiece ASR output IDs into valid UTF-8 (preserving Arabic & English!).
+// Skips `<|...` control tokens, decodes `<0xHH>` raw UTF-8 bytes, converts `▁` (E2 96 81) to space after first non-space token.
+pub fn asr_detokenize(tokens: [str], ids: [u32]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(ids.len() * 6u64 + 16u64)
+    let started = false
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i].to_u64()
+        if id < tokens.len() {
+            let sb = std.bytes.of_str(tokens[id])
+            let sl = sb.len()
+            if sl >= 2u64 && sb[0] == 60u8 && sb[1] == 124u8 {
+                // Skip `<|...` special/control tokens
+            } else if sl == 6u64 && sb[0] == 60u8 && sb[1] == 48u8 && sb[2] == 120u8 && sb[5] == 62u8 {
+                // `<0xHH>` raw UTF-8 byte token
+                let hi = asr_hex_nibble(sb[3])
+                let lo = asr_hex_nibble(sb[4])
+                if hi >= 0i32 && lo >= 0i32 {
+                    out.push(((hi << 4i32) | lo).to_u8())
+                    started = true
+                }
+            } else if !started && sl == 3u64 && sb[0] == 0xE2u8 && sb[1] == 0x96u8 && sb[2] == 0x81u8 {
+                // Suppress leading standalone `▁`
+            } else {
+                let q: u64 = 0u64
+                while q < sl {
+                    if q + 2u64 < sl && sb[q] == 0xE2u8 && sb[q + 1u64] == 0x96u8 && sb[q + 2u64] == 0x81u8 {
+                        if started { out.push(32u8) } // ' '
+                        q += 3u64
+                    } else {
+                        out.push(sb[q])
+                        started = true
+                        q += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    hexnpu_tok.slice_to_str_lossy(out)
+}

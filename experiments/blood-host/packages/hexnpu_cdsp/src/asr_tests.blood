@@ -1,0 +1,478 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Pure-Blood Unit Proofs for Cohere Transcribe ASR (`BLOOD_TEST_VM=1`)
+//   1. WAV loader: 16 kHz mono + pre-emphasis, stereo 24 kHz -> 16 kHz box
+//      downmix + pre-emphasis, 8 kHz -> 16 kHz linear upsample + pre-emphasis
+//   2. 512-pt FP64 radix-2 FFT accuracy (pure sine wave at bin k = 17)
+//   3. Log-Mel spectrogram unbiased per-feature norm & zeroed trailing frame
+//   4. FP64 BatchNorm1d folding + `[k x D]` transpose exact parity
+//   5. F16 -> `HEX2_W8G32_Q8_0` 32-row tile quantization cosine > 0.999
+//   6. Arabic & English SentencePiece ASR detokenizer (`<0xHH>`, `▁`, `<|...`)
+// ============================================================================
+
+priv fn push_wav_u16(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push((v >> 8u16).to_u8())
+}
+
+priv fn push_wav_u32(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn build_synthetic_wav(sr: u32, ch: u16, samples: [i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    // "RIFF"
+    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
+    push_wav_u32(mut out, riff_size)
+    // "WAVE"
+    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
+    // "fmt "
+    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
+    push_wav_u32(mut out, 16u32)
+    push_wav_u16(mut out, 1u16) // PCM
+    push_wav_u16(mut out, ch)
+    push_wav_u32(mut out, sr)
+    push_wav_u32(mut out, sr * ch.to_u32() * 2u32)
+    push_wav_u16(mut out, ch * 2u16)
+    push_wav_u16(mut out, 16u16)
+    // "data"
+    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
+    push_wav_u32(mut out, data_bytes)
+    let i: u64 = 0u64
+    while i < samples.len() {
+        push_wav_u16(mut out, samples[i].to_u16())
+        i += 1u64
+    }
+    out
+}
+
+test "verify: WAV loader mono + stereo 24k->16k box resample + 8k->16k linear + pre-emphasis" {
+    // 1. 16 kHz mono: [16384, 16384, 0, -16384] -> raw [0.5, 0.5, 0.0, -0.5]
+    //    preemph: [0.5, 0.5 - 0.97*0.5 = 0.015, 0 - 0.97*0.5 = -0.485, -0.5 - 0 = -0.5]
+    let mono_s: Vec<i16> = [16384i16, 16384i16, 0i16, -16384i16]
+    let w_mono = build_synthetic_wav(16000u32, 1u16, mono_s)
+    let res1 = try { asr_parse_wav_preemph(w_mono)? }
+    assert res1 is .Ok(_)
+    if res1 is .Ok((wav, dur)) {
+        assert wav.len() == 4u64
+        assert std.f64.abs(dur - 4.0f64 / 16000.0f64) < 1.0e-9f64
+        assert std.f32.abs(wav[0] - 0.5f32) < 1.0e-5f32
+        assert std.f32.abs(wav[1] - 0.015f32) < 1.0e-5f32
+        assert std.f32.abs(wav[2] - (-0.485f32)) < 1.0e-5f32
+        assert std.f32.abs(wav[3] - (-0.5f32)) < 1.0e-5f32
+    }
+
+    // 2. Stereo 24 kHz constant amplitude: L=+16384, R=+16384 -> mono +0.5 -> 24k->16k (ratio 1.5)
+    //    60 input frames -> 40 output samples at 16 kHz; sample[0]=0.5, sample[i>=1]=0.015 after pre-emphasis
+    let st_s: Vec<i16> = Vec.with_capacity(120u64)
+    let i: u64 = 0u64
+    while i < 60u64 {
+        st_s.push(16384i16)
+        st_s.push(16384i16)
+        i += 1u64
+    }
+    let w_st = build_synthetic_wav(24000u32, 2u16, st_s)
+    let res2 = try { asr_parse_wav_preemph(w_st)? }
+    assert res2 is .Ok(_)
+    if res2 is .Ok((wav2, dur2)) {
+        assert wav2.len() == 40u64
+        assert std.f64.abs(dur2 - 40.0f64 / 16000.0f64) < 1.0e-9f64
+        assert std.f32.abs(wav2[0] - 0.5f32) < 1.0e-5f32
+        assert std.f32.abs(wav2[10] - 0.015f32) < 1.0e-5f32
+    }
+
+    // 3. Mono 8 kHz ramp -> linear upsample to 16 kHz (2x samples)
+    let up_s: Vec<i16> = [0i16, 16384i16, 32767i16, 16384i16]
+    let w_up = build_synthetic_wav(8000u32, 1u16, up_s)
+    let res3 = try { asr_parse_wav_preemph(w_up)? }
+    assert res3 is .Ok(_)
+    if res3 is .Ok((wav3, _)) {
+        assert wav3.len() == 8u64
+        // Before preemph: idx 0 = 0.0, idx 1 = 0.25, idx 2 = 0.5
+        assert std.f32.abs(wav3[0] - 0.0f32) < 1.0e-5f32
+        assert std.f32.abs(wav3[1] - 0.25f32) < 1.0e-4f32
+        assert std.f32.abs(wav3[2] - (0.5f32 - 0.97f32 * 0.25f32)) < 1.0e-4f32
+    }
+}
+
+test "verify: 512-pt FP64 radix-2 FFT pure sine peak at bin 17" {
+    let re: Vec<f64> = Vec.with_capacity(512u64)
+    let im: Vec<f64> = Vec.with_capacity(512u64)
+    let k_bin = 17.0f64
+    let n: u64 = 0u64
+    while n < 512u64 {
+        let ang = 2.0f64 * ASR_PI * k_bin * n.to_f64() / 512.0f64
+        re.push(std.f64.cos(ang))
+        im.push(0.0f64)
+        n += 1u64
+    }
+    asr_fft512_f64(mut re, mut im)
+
+    let peak_mag = std.f64.sqrt(re[17] * re[17] + im[17] * im[17])
+    assert std.f64.abs(peak_mag - 256.0f64) < 1.0e-9f64
+    // Conjugate bin 512 - 17 = 495 also 256.0
+    let conj_mag = std.f64.sqrt(re[495] * re[495] + im[495] * im[495])
+    assert std.f64.abs(conj_mag - 256.0f64) < 1.0e-9f64
+
+    // All other bins must be ~0
+    let b: u64 = 0u64
+    while b < 512u64 {
+        if b != 17u64 && b != 495u64 {
+            let mag = std.f64.sqrt(re[b] * re[b] + im[b] * im[b])
+            assert mag < 1.0e-9f64
+        }
+        b += 1u64
+    }
+}
+
+test "verify: log-Mel unbiased per-feature norm and zeroed trailing padding frame" {
+    // 1024 samples -> valid_frames = 1024 / 160 = 6, T_mel = 7
+    let wav: Vec<f32> = Vec.with_capacity(1024u64)
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let t = i.to_f64() / 16000.0f64
+        // Chirp-like varying amplitude so every Mel bin has non-zero variance across frames
+        let amp = 0.2f64 + 0.8f64 * (i.to_f64() / 1024.0f64)
+        let s = amp * (std.f64.sin(2.0f64 * ASR_PI * 440.0f64 * t) + 0.5f64 * std.f64.sin(2.0f64 * ASR_PI * 1760.0f64 * t))
+        wav.push(s.to_f32())
+        i += 1u64
+    }
+    let win400: Vec<f32> = Vec.with_capacity(400u64)
+    i = 0u64
+    while i < 400u64 {
+        let h = 0.5f64 * (1.0f64 - std.f64.cos(2.0f64 * ASR_PI * i.to_f64() / 400.0f64))
+        win400.push(h.to_f32())
+        i += 1u64
+    }
+    // Simple non-negative filterbank [128 x 257] covering bins 1..256
+    let fb: Vec<f32> = Vec.with_capacity(128u64 * 257u64)
+    let m: u64 = 0u64
+    while m < 128u64 {
+        let b: u64 = 0u64
+        while b < 257u64 {
+            let center = 1u64 + m * 2u64
+            let w = if b == center || b == center + 1u64 { 0.5f32 } else { 0.0f32 }
+            fb.push(w)
+            b += 1u64
+        }
+        m += 1u64
+    }
+
+    let mel_res = try { asr_compute_mel(wav, fb, win400)? }
+    assert mel_res is .Ok(_)
+    if mel_res is .Ok((mel, t_mel)) {
+        assert t_mel == 7u64
+        let valid_frames: u64 = 6u64
+        // Check trailing frame [valid_frames, :] is strictly 0.0f32
+        let fm: u64 = 0u64
+        while fm < 128u64 {
+            assert mel[valid_frames * 128u64 + fm] == 0.0f32
+            fm += 1u64
+        }
+        // Check unbiased per-feature normalization on active bins (mean ~ 0, unbiased std ~ 1)
+        let active_bin: u64 = 7u64 // covers bin 15 (440 Hz ~ bin 14..15)
+        let mean = 0.0f64
+        let tf: u64 = 0u64
+        while tf < valid_frames {
+            mean += mel[tf * 128u64 + active_bin].to_f64()
+            tf += 1u64
+        }
+        mean = mean / valid_frames.to_f64()
+        assert std.f64.abs(mean) < 1.0e-5f64
+        let var_sum = 0.0f64
+        tf = 0u64
+        while tf < valid_frames {
+            let d = mel[tf * 128u64 + active_bin].to_f64() - mean
+            var_sum += d * d
+            tf += 1u64
+        }
+        let std_val = std.f64.sqrt(var_sum / (valid_frames - 1u64).to_f64())
+        assert std.f64.abs(std_val - 1.0f64) < 1.0e-3f64
+    }
+}
+
+test "verify: FP64 BatchNorm1d folding and [k x D] transpose parity" {
+    let dim: u64 = 4u64
+    let kernel: u64 = 3u64
+    // dw_w is [D x k]
+    let dw_w: Vec<f32> = [
+        1.0f32, 2.0f32, 3.0f32,
+        -1.0f32, 0.5f32, 4.0f32,
+        2.0f32, -2.0f32, 1.0f32,
+        0.25f32, 0.5f32, 0.75f32,
+    ]
+    let dw_b: Vec<f32> = [0.1f32, -0.2f32, 0.3f32, 0.4f32]
+    let bn_w: Vec<f32> = [1.5f32, 0.8f32, 2.0f32, 0.5f32]
+    let bn_b: Vec<f32> = [0.05f32, 0.1f32, -0.15f32, 0.2f32]
+    let bn_m: Vec<f32> = [0.2f32, -0.1f32, 0.0f32, 0.5f32]
+    let bn_v: Vec<f32> = [0.25f32, 1.0f32, 4.0f32, 0.04f32]
+
+    let fold_res = try { asr_fold_conv_bn_f64(dw_w, dw_b, bn_w, bn_b, bn_m, bn_v, dim, kernel)? }
+    assert fold_res is .Ok(_)
+    let (fw, fb) = match fold_res {
+        .Ok(pair) => pair
+        .Err(_) => return
+    }
+    assert fw.len() == kernel * dim
+    assert fb.len() == dim
+
+    // Check folded conv(x) == BN(dw_conv(x)) for arbitrary input x[k x D]
+    let x: Vec<f32> = [
+        0.3f32, -0.7f32, 1.2f32, 0.4f32,
+        -0.5f32, 0.9f32, -0.2f32, 1.1f32,
+        0.8f32, 0.1f32, 0.6f32, -0.3f32,
+    ]
+    let d: u64 = 0u64
+    while d < dim {
+        let raw_conv = dw_b[d].to_f64()
+        let folded_conv = fb[d].to_f64()
+        let j: u64 = 0u64
+        while j < kernel {
+            raw_conv += dw_w[d * kernel + j].to_f64() * x[j * dim + d].to_f64()
+            folded_conv += fw[j * dim + d].to_f64() * x[j * dim + d].to_f64()
+            j += 1u64
+        }
+        let bn_ref = (raw_conv - bn_m[d].to_f64()) / std.f64.sqrt(bn_v[d].to_f64() + 1.0e-5f64) * bn_w[d].to_f64() + bn_b[d].to_f64()
+        assert std.f64.abs(folded_conv - bn_ref) < 1.0e-5f64
+        d += 1u64
+    }
+}
+
+test "verify: F16 -> HEX2_W8G32_Q8_0 32-row tile quantization cosine > 0.999" {
+    let k_cols: u64 = 128u64 // 2 superblocks of 64k
+    let n_rows: u64 = 32u64
+    let f16_raw: Vec<u8> = Vec.with_capacity(n_rows * k_cols * 2u64)
+    let ref_f32: Vec<f32> = Vec.with_capacity(n_rows * k_cols)
+
+    let r: u64 = 0u64
+    while r < n_rows {
+        let k: u64 = 0u64
+        while k < k_cols {
+            let v = std.f64.sin(((r * k_cols + k + 1u64).to_f64()) * 0.137f64).to_f32() * (0.25f32 + (r % 5u64).to_f32() * 0.3f32)
+            let h = v.to_f16()
+            let hb = std.f16.to_bits(h)
+            f16_raw.push((hb & 0xFFu16).to_u8())
+            f16_raw.push((hb >> 8u16).to_u8())
+            ref_f32.push(std.f16.to_f32(h))
+            k += 1u64
+        }
+        r += 1u64
+    }
+
+    let tile_bytes = (k_cols / 64u64) * 2176u64
+    let tile: Vec<u8> = Vec.with_capacity(tile_bytes)
+    let z: u64 = 0u64
+    while z < tile_bytes { tile.push(0u8); z += 1u64 }
+
+    asr_pack_float_tile_as_q8_0(f16_raw, hexnpu_ir.GGML_T_F16, 0u64, k_cols * 2u64, k_cols, mut tile)
+
+    // Dequantize HEX2_W8G32_Q8_0 tile back to FP32 and verify cosine similarity > 0.9999
+    let dot = 0.0f64
+    let na = 0.0f64
+    let nb = 0.0f64
+    let sb: u64 = 0u64
+    while sb < k_cols / 64u64 {
+        let sbo = sb * 2176u64
+        let g: u64 = 0u64
+        while g < 2u64 {
+            let go = sbo + g * 1024u64
+            let d_off = sbo + 2048u64 + g * 64u64
+            let k_base = (sb * 2u64 + g) * 32u64
+            let ri: u64 = 0u64
+            while ri < 32u64 {
+                let d_bits = tile[d_off + ri * 2u64].to_u16() | (tile[d_off + ri * 2u64 + 1u64].to_u16() << 8u16)
+                let d_sc = std.f16.to_f32(std.f16.from_bits(d_bits))
+                let e: u64 = 0u64
+                while e < 8u64 {
+                    let l: u64 = 0u64
+                    while l < 4u64 {
+                        let q = tile[go + e * 128u64 + ri * 4u64 + l].to_i32() - 128i32
+                        let got = (d_sc * q.to_f32()).to_f64()
+                        let want = ref_f32[ri * k_cols + k_base + e * 4u64 + l].to_f64()
+                        dot += got * want
+                        na += got * got
+                        nb += want * want
+                        l += 1u64
+                    }
+                    e += 1u64
+                }
+                ri += 1u64
+            }
+            g += 1u64
+        }
+        sb += 1u64
+    }
+    let cos = dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+    assert cos > 0.9999f64
+}
+
+test "verify: Arabic and English ASR detokenizer (<0xHH> UTF-8 + U+2581 spacing + <|... skip)" {
+    let sp_b: Vec<u8> = [0xE2u8, 0x96u8, 0x81u8]
+    let sp = hexnpu_tok.slice_to_str_lossy(sp_b)
+    // Arabic word "السلام" (0xD8 0xA7 0xD9 0x84 0xD8 0xB3 0xD9 0x84 0xD8 0xA7 0xD9 0x85)
+    let salam_b: Vec<u8> = [
+        0xE2u8, 0x96u8, 0x81u8,
+        0xD8u8, 0xA7u8, 0xD9u8, 0x84u8, 0xD8u8, 0xB3u8, 0xD9u8, 0x84u8, 0xD8u8, 0xA7u8, 0xD9u8, 0x85u8,
+    ]
+    let salam_tok = hexnpu_tok.slice_to_str_lossy(salam_b)
+    let world_b: Vec<u8> = [0xE2u8, 0x96u8, 0x81u8, 119u8, 111u8, 114u8, 108u8, 100u8] // "▁world"
+    let world_tok = hexnpu_tok.slice_to_str_lossy(world_b)
+
+    let vocab: Vec<str> = [
+        "<|startoftranscript|>", // 0
+        "<|ar|>",                // 1
+        sp,                      // 2: standalone ▁
+        salam_tok,               // 3: ▁السلام
+        "<0x20>",                // 4: space byte
+        "<0xD8>",                // 5: UTF-8 byte 1 of 'ا'
+        "<0xA7>",                // 6: UTF-8 byte 2 of 'ا'
+        world_tok,               // 7: ▁world
+        "<|endoftext|>",         // 8
+    ]
+    let ids: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+    let got = asr_detokenize(vocab, ids)
+    let want_b: Vec<u8> = [
+        0xD8u8, 0xA7u8, 0xD9u8, 0x84u8, 0xD8u8, 0xB3u8, 0xD9u8, 0x84u8, 0xD8u8, 0xA7u8, 0xD9u8, 0x85u8,
+        32u8,
+        0xD8u8, 0xA7u8,
+        32u8,
+        119u8, 111u8, 114u8, 108u8, 100u8,
+    ]
+    let want = hexnpu_tok.slice_to_str_lossy(want_b)
+    assert got == want
+}
+
+priv fn build_synthetic_wav_data_before_fmt(sr: u32, ch: u16, samples: [i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    // "RIFF"
+    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
+    push_wav_u32(mut out, riff_size)
+    // "WAVE"
+    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
+    // "data" BEFORE "fmt "
+    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
+    push_wav_u32(mut out, data_bytes)
+    let i: u64 = 0u64
+    while i < samples.len() {
+        push_wav_u16(mut out, samples[i].to_u16())
+        i += 1u64
+    }
+    // "fmt "
+    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
+    push_wav_u32(mut out, 16u32)
+    push_wav_u16(mut out, 1u16)
+    push_wav_u16(mut out, ch)
+    push_wav_u32(mut out, sr)
+    push_wav_u32(mut out, sr * ch.to_u32() * 2u32)
+    push_wav_u16(mut out, ch * 2u16)
+    push_wav_u16(mut out, 16u16)
+    out
+}
+
+test "verify: WAV data-before-fmt chunk ordering and truncated WAV rejection" {
+    let mono_s: Vec<i16> = [16384i16, 16384i16, 0i16, -16384i16]
+    let w_rev = build_synthetic_wav_data_before_fmt(16000u32, 1u16, mono_s)
+    let res = try { asr_parse_wav_preemph(w_rev)? }
+    assert res is .Ok(_)
+    if res is .Ok((wav, dur)) {
+        assert wav.len() == 4u64
+        assert std.f64.abs(dur - 4.0f64 / 16000.0f64) < 1.0e-9f64
+        assert std.f32.abs(wav[0] - 0.5f32) < 1.0e-5f32
+        assert std.f32.abs(wav[1] - 0.015f32) < 1.0e-5f32
+        assert std.f32.abs(wav[2] - (-0.485f32)) < 1.0e-5f32
+        assert std.f32.abs(wav[3] - (-0.5f32)) < 1.0e-5f32
+    }
+
+    // Truncated WAV (cuts off last 2 bytes of payload) must be rejected
+    let trunc = w_rev.view_of()[0u64..w_rev.len() - 2u64]
+    let bad_trunc = try { asr_parse_wav_preemph(trunc)? }
+    assert bad_trunc is .Err(_)
+}
+
+test "verify: ASR bounds, shape, arena cap, arch, and decoder activation guards" {
+    // 1. Embedding tensor bounds & dimension validation
+    let ok_emb = try {
+        asr_validate_emb_bounds(1024u64 + 100u64 * 4096u64, 1024u64, 2u32, 1024u64, 100u64, hexnpu_ir.GGML_T_F32, 0u64, 1024u64)?
+    }
+    assert ok_emb is .Ok((100u32, 4096u64))
+
+    // Truncated file length must fail
+    let trunc_emb = try {
+        asr_validate_emb_bounds(1024u64 + 100u64 * 4096u64 - 1u64, 1024u64, 2u32, 1024u64, 100u64, hexnpu_ir.GGML_T_F32, 0u64, 1024u64)?
+    }
+    assert trunc_emb is .Err(_)
+
+    // Wrong n_dims or vocab > 1048576 must fail
+    let r_rank = try {
+        asr_validate_emb_bounds(1024u64 + 100u64 * 4096u64, 1024u64, 1u32, 1024u64, 100u64, hexnpu_ir.GGML_T_F32, 0u64, 1024u64)?
+    }
+    assert r_rank is .Err(_)
+
+    let r_huge = try {
+        asr_validate_emb_bounds(0xFFFFFFFFFFFFFFFFu64, 0u64, 2u32, 1024u64, 2000000u64, hexnpu_ir.GGML_T_F32, 0u64, 1024u64)?
+    }
+    assert r_huge is .Err(_)
+
+    // Checked u64 multiplication overflow guard
+    assert asr_checked_mul_u64(0x100000000u64, 0x100000000u64) is .None
+    assert asr_checked_mul_u64(256u64, 16u64) is .Some(4096u64)
+
+    // 2. Subsampling shape checks
+    assert asr_validate_subsampling_shapes(256u64, 1280u64, 4096u64, 16u64, 2304u64, 2304u64, 256u64, 65536u64, 256u64, 2304u64, 256u64, 65536u64, 256u64, 1280u64)
+    // Short out_b or c6w must be rejected
+    assert !asr_validate_subsampling_shapes(256u64, 1280u64, 4096u64, 16u64, 2304u64, 2304u64, 256u64, 65536u64, 256u64, 2304u64, 256u64, 65536u64, 256u64, 1279u64)
+    assert !asr_validate_subsampling_shapes(256u64, 1280u64, 4096u64, 16u64, 2304u64, 2304u64, 256u64, 65536u64, 256u64, 2304u64, 256u64, 65535u64, 256u64, 1280u64)
+
+    // 3. Fold BN and embed LN truncated-slice rejections
+    let short_v: Vec<f32> = [1.0f32, 2.0f32]
+    let full_v: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let bad_fold = try { asr_fold_conv_bn_f64(short_v, full_v, full_v, full_v, full_v, full_v, 4u64, 3u64)? }
+    assert bad_fold is .Err(_)
+    let out_ln: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let bad_ln = try { asr_embed_token_ln(full_v, full_v, full_v, full_v, 4u64, 1u64, 1.0e-5f32, mut out_ln)? }
+    assert bad_ln is .Err(_)
+
+    // 4. 256 MiB arena cap enforcement
+    let cap = hexnpu_ir.HEX2_ARENA_MAX_BYTES
+    let over_nb = try { asr_place_arena_slot(4096u64, 0u32, cap + 128u64)? }
+    assert over_nb is .Err(_)
+    let over_fill = try { asr_place_arena_slot(cap + 128u64, 0u32, 1024u64)? }
+    assert over_fill is .Err(_)
+    let rollover = try { asr_place_arena_slot(cap - 64u64, 0u32, 1024u64)? }
+    assert rollover is .Ok((1u32, 0u64, 1024u64))
+
+    // 5. Decoder activation slot resolution & upfront arch validation
+    let act_relu = try { asr_resolve_dec_act("relu")? }
+    assert act_relu is .Ok((hexnpu_ir.HEX2_SWIGLU_RELU, hexnpu_ir.HEX2_SLOT_XNORM))
+    let act_silu = try { asr_resolve_dec_act("silu")? }
+    assert act_silu is .Ok((hexnpu_ir.HEX2_SWIGLU_SILU, hexnpu_ir.HEX2_SLOT_Q))
+    let act_bad = try { asr_resolve_dec_act("gelu")? }
+    assert act_bad is .Err(_)
+
+    assert asr_validate_arch(48u32, 1280u32, 5120u32, 16u32, 9u32, 1024u32, 8u32, 1024u32, 4096u32, 8u32, 1024u32)
+    // Non-divisible heads or 2 * dec_layers > HEX2_MAX_LAYERS must fail
+    assert !asr_validate_arch(48u32, 1280u32, 5120u32, 15u32, 9u32, 1024u32, 8u32, 1024u32, 4096u32, 8u32, 1024u32)
+    assert !asr_validate_arch(48u32, 1280u32, 5120u32, 16u32, 9u32, 1024u32, 65u32, 1024u32, 4096u32, 8u32, 1024u32)
+}
+
+test "verify: ASR max_new clamping (default 512 cap vs explicit > cap_max vs explicit 64)" {
+    // dec_max_seq=1024, n_prompt=10 -> cap_max=1014, def_cap=512
+    assert asr_clamp_max_new(1024u32, 10u32, 0u32) == 512u32
+    assert asr_clamp_max_new(1024u32, 10u32, 64u32) == 64u32
+    assert asr_clamp_max_new(1024u32, 10u32, 700u32) == 700u32
+    assert asr_clamp_max_new(1024u32, 10u32, 2000u32) == 1014u32
+    // When cap_max < 512, default clamps to cap_max too
+    assert asr_clamp_max_new(200u32, 10u32, 0u32) == 190u32
+    assert asr_clamp_max_new(200u32, 10u32, 500u32) == 190u32
+    // When prompt fills or exceeds dec_max_seq -> 0
+    assert asr_clamp_max_new(10u32, 10u32, 64u32) == 0u32
+    assert asr_clamp_max_new(8u32, 10u32, 0u32) == 0u32
+}

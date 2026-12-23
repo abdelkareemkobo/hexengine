@@ -30,6 +30,9 @@ pub const HEX2_OP_CPU_EXPORT: u16 = 5u16
 pub const HEX2_OP_CPU_ADD: u16 = 6u16
 pub const HEX2_OP_ROUTER_TOPK: u16 = 7u16
 pub const HEX2_OP_EXPERT_FFN: u16 = 8u16
+pub const HEX2_OP_REL_POS_ATTN: u16 = 9u16
+pub const HEX2_OP_CONV_DW: u16 = 10u16
+pub const HEX2_OP_CROSS_ATTN: u16 = 11u16
 
 pub const HEX2_W4G32_Q4_0: u16 = 1u16
 pub const HEX2_W4G32_Q4_1: u16 = 2u16
@@ -54,12 +57,22 @@ pub const HEX2_SLOT_Q: u16 = 2u16
 pub const HEX2_SLOT_K: u16 = 3u16
 pub const HEX2_SLOT_V: u16 = 4u16
 pub const HEX2_SLOT_OUT: u16 = 5u16
+pub const HEX2_SLOT_POS: u16 = 6u16
+pub const HEX2_SLOT_POS_P: u16 = 7u16
 pub const HEX2_NORM_INPLACE: u16 = 1u16
+pub const HEX2_NORM_LAYERNORM: u16 = 2u16
 pub const HEX2_NORM_POST_EPS: u16 = 4u16
 pub const HEX2_NORM_ADD_TO_X: u16 = 8u16
 pub const HEX2_MM_ADD_TO_DST: u16 = 256u16 // 1 << 8
 pub const HEX2_MM_BIAS: u16 = 512u16       // 1 << 9
+pub const HEX2_MM_HALF_RES: u16 = 1024u16  // 1 << 10
+pub const HEX2_SWIGLU_SWIGLU: u16 = 0u16
+pub const HEX2_SWIGLU_SILU: u16 = 1u16
+pub const HEX2_SWIGLU_RELU: u16 = 2u16
+pub const HEX2_SWIGLU_GLU: u16 = 3u16
 pub const HEX2_SWIGLU_SIGMOID_MUL: u16 = 4u16
+pub const HEX2_CONV_SILU: u16 = 1u16
+pub const HEX2_XATTN_WRITE_KV: u16 = 1u16
 pub const HEX2_ATT_NEOX: u16 = 1u16
 pub const HEX2_ATT_QK_NORM: u16 = 2u16
 pub const HEX2_ATT_NO_ROPE: u16 = 4u16
@@ -71,9 +84,11 @@ pub const HEX2_RTR_RENORM: u16 = 32u16        // 1 << 5
 pub const HEX2_ACT_SWIGLU: u16 = 0u16
 
 pub const HEX2_STEP_PREFILL: u32 = 2u32
+pub const HEX2_STEP_ENCODE: u32 = 4u32
 pub const HEX2_STEP_TAP_HIDDEN: u32 = 8u32
 pub const HEX2_KV_Q8_0: u32 = 0u32
 pub const HEX2_KV_Q4_0: u32 = 1u32
+pub const HEX2_HDR_ASR: u32 = 4u32            // 1 << 2
 pub const HEX2_HDR_MOE: u32 = 16u32           // 1 << 4
 pub const HEX2_HDR_SRAM_STREAM: u32 = 32u32   // 1 << 5
 pub const HEX2_EXT_MAGIC: u32 = 0x33584548u32 // "HEX3"
@@ -160,6 +175,7 @@ pub const MBOX_OFF_DSP_EVT: u64 = 136u64
 
 // Step descriptor field offsets inside HEX2_WORK_STEP_OFF
 pub const STEP_OFF_T_TOTAL: u64 = 80u64
+pub const STEP_OFF_ENC_LEN: u64 = 92u64
 
 // 1. Hex2Header (exact 168-byte binary header shared with dsp/ — borrowed by view, not Copy!)
 @repr(C)

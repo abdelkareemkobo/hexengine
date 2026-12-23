@@ -1033,7 +1033,7 @@ pub fn pack_tile_q6_k_to_q4_0(
     }
 }
 
-priv fn pack_one_tile(
+pub fn pack_one_tile(
     fmt: hexnpu_ir.TileFmt,
     raw: [u8],
     base_off: u64,
@@ -1160,7 +1160,7 @@ pub fn ggml_tensor_row_bytes(wtype: u32, ncol: u64) -> u64 {
 
 // --- SRAM Helper (128-B aligned FP32 segment) ---
 
-priv fn sram_push_f32_slice(mut sram: Vec<u8>, vals: [f32]) -> u32 {
+pub fn sram_push_f32_slice(mut sram: Vec<u8>, vals: [f32]) -> u32 {
     let off = align_up_u64(sram.len(), 128u64)
     let pad = off - sram.len()
     sram.reserve(pad + vals.len() * 4u64)
@@ -1264,7 +1264,7 @@ priv struct GgufPackJob {
     dst_off: u64,
 }
 
-priv fn push_vm_inst_gguf(mut w: std.bytes.Writer, ins: hexnpu_ir.Hex2VmInst) {
+pub fn push_vm_inst_gguf(mut w: std.bytes.Writer, ins: hexnpu_ir.Hex2VmInst) {
     w.push_u16_le(ins.op)
     w.push_u16_le(ins.layer)
     w.push_u16_le(ins.fmt)
@@ -1278,18 +1278,19 @@ priv fn push_vm_inst_gguf(mut w: std.bytes.Writer, ins: hexnpu_ir.Hex2VmInst) {
     w.push_u32_le(ins.arena)
 }
 
-// Shared CDSP Session Initializer (used by BOTH cold `compile_gguf_to_npu_opts` AND warm `HxmfV2` cache load!):
-// Flushes weight arenas, writes arena table, allocates KV slabs in `kv_fmt` (Q8_0 or Q4_0), calls `cdsp_init` + `serve_start`!
-pub fn cdsp_init_session_from_mapped_arenas(
+// Shared CDSP Session Initializer (used by cold LLM, warm `HxmfV2`, AND Track C ASR with `2 * dec_layers` KV slabs!):
+// Flushes weight arenas, writes arena table, allocates `kv_layers` KV slabs in `kv_fmt` (Q8_0 or Q4_0), calls `cdsp_init` + `serve_start`!
+pub fn cdsp_init_session_with_kv_layers(
     handle: u64,
     move work: MappedArena,
     move arenas: Vec<MappedArena>,
-    n_layers: u32,
+    kv_layers: u32,
     dim: u32,
     kv_dim: u32,
     ctx_len: u32,
     kv_fmt: hexnpu_ir.KvFmt,
 ) -> CdspSession needs { FastrpcShim, std.tasks.Tasks } fails { NpuError } {
+    let n_layers = kv_layers
     let av = arenas.view_linear()
     let n_arenas = av.len()
     let clean_addrs: Vec<u64> = Vec.with_capacity(n_arenas)
@@ -1437,6 +1438,19 @@ pub fn cdsp_init_session_from_mapped_arenas(
         vtcm_bytes: info_out[0],
         go_seq: 0u32,
     }
+}
+
+pub fn cdsp_init_session_from_mapped_arenas(
+    handle: u64,
+    move work: MappedArena,
+    move arenas: Vec<MappedArena>,
+    n_layers: u32,
+    dim: u32,
+    kv_dim: u32,
+    ctx_len: u32,
+    kv_fmt: hexnpu_ir.KvFmt,
+) -> CdspSession needs { FastrpcShim, std.tasks.Tasks } fails { NpuError } {
+    cdsp_init_session_with_kv_layers(handle, move work, move arenas, n_layers, dim, kv_dim, ctx_len, kv_fmt)?
 }
 
 // ============================================================================
@@ -1827,8 +1841,8 @@ pub fn compile_gguf_to_npu_opts(
             gui += 1u64
         }
 
-        ir_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: 0u16, n: f_dsp })
-        if pf_full { pf_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: 0u16, n: ffn_dim }) }
+        ir_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: f_dsp })
+        if pf_full { pf_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: ffn_dim }) }
 
         let .Some(ti_d) = t_map.lookup("${p}ffn_down.weight") else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -35i32 } }
         let .Some(tf_d_orig) = tile_fmt_from_ggml(ti_d.elem_type) else { let _ = close_readmap_checked(move gmap); fail NpuError.GgufFailed { code: -36i32 } }

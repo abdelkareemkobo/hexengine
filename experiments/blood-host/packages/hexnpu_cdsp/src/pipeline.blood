@@ -119,6 +119,22 @@ pub fn exact_lm_argmax_scratch(
     )
 }
 
+pub fn exact_lm_argmax_bias_scratch(
+    mut ex: ExactLmScratch,
+    b8_bytes: [u8],
+    s8_bytes: [u8],
+    bias: [f32],
+    h_cur: [f32],
+    dim: u64,
+    vocab_size: u64,
+    vocab_rows: u64,
+) -> u32 needs { std.tasks.Tasks } {
+    blood_lm_argmax_zerocopy_bias(
+        b8_bytes, s8_bytes, bias, h_cur, dim, vocab_size, vocab_rows,
+        mut ex.q0, mut ex.q1, mut ex.res, mut ex.a0_bcast, mut ex.a1_bcast, mut ex.chunk_best,
+    )
+}
+
 // --- 4. Orthogonal Typed Services ---
 
 pub service EmbedService {

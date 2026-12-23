@@ -33,6 +33,13 @@ priv fn parse_f32_default(s: str, fallback: f32) -> f32 {
     }
 }
 
+priv fn default_cohere_asr_gguf() -> str needs { std.sys.Fs } {
+    let q4_p = "/home/kobo/hexagon/models/cohere-transcribe-arabic-07-2026-Q4_0.gguf"
+    let q8_p = "/home/kobo/.local/share/hex/models/custom/910de5c9c57f9fd8.gguf"
+    let has_q4 = try { std.sys.Fs.exists(q4_p)? } catch { std.sys.IoError { .. } => false }
+    if has_q4 { q4_p } else { q8_p }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -40,6 +47,9 @@ pub fn main() -> u8 {
         let do_diagnose = false
         let do_serve = false
         let do_bench_dyn = false
+        let asr_wav_path = ""
+        let asr_lang = "en"
+        let gguf_explicit = false
         let serve_port: u16 = 8089u16
         let serve_idle_ms: u64 = 6000u64
         let use_sketch = true
@@ -52,6 +62,7 @@ pub fn main() -> u8 {
         let prompt_text = ""
         let cpu_r: u32 = 0u32
         let n_gen: u32 = 64u32
+        let n_gen_explicit = false
         let ctx_len: u32 = 1024u32
         let ctx_explicit = false
         let kv_fmt = hexnpu_ir.KvFmt.Q8_0
@@ -184,13 +195,36 @@ pub fn main() -> u8 {
             if a == "--hxmf-mixed" { mixed_prec = true }
             if a == "gguf-1b" {
                 gguf_target = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
+                gguf_explicit = true
             }
             if a == "gguf-8b" {
                 gguf_target = "/home/kobo/hexagon/models/Qwen3-8B-Q4_K_M.gguf"
+                gguf_explicit = true
+            }
+            if a == "cohere-asr" {
+                gguf_target = default_cohere_asr_gguf()
+                gguf_explicit = true
             }
             if a == "gguf" && i + 1u64 < args.len() {
                 i += 1u64
-                gguf_target = args[i]
+                gguf_target = args[i].clone()
+                gguf_explicit = true
+            }
+            if a == "asr" || a == "--asr" {
+                if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                    write_line("Error: ${a} requires a WAV file path argument (usage: hexnpu asr <audio.wav> [--lang <code>])\n")
+                    return 1u8
+                }
+                i += 1u64
+                asr_wav_path = args[i]
+            }
+            if a == "--lang" {
+                if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                    write_line("Error: --lang requires a language code argument (e.g. --lang en or --lang ar)\n")
+                    return 1u8
+                }
+                i += 1u64
+                asr_lang = args[i]
             }
             if a == "muse-30b" {
                 safetensors_dir = "/home/kobo/hexagon/models/Muse-Glimmer-1.5-30B"
@@ -226,7 +260,10 @@ pub fn main() -> u8 {
             }
             if a.starts_with("n=") {
                 let nv = parse_u64_default(a[2u64..a.len()], 64u64)
-                if nv >= 1u64 && nv <= 4096u64 { n_gen = nv.to_u32() }
+                if nv >= 1u64 && nv <= 4096u64 {
+                    n_gen = nv.to_u32()
+                    n_gen_explicit = true
+                }
             }
             if a == "costream=1024" { cpu_r = 1024u32 }
             if a == "costream=1280" { cpu_r = 1280u32 }
@@ -304,7 +341,11 @@ pub fn main() -> u8 {
             provide { hexnpu_cdsp.CdspHw } {
                 let slot = hexnpu_cdsp.cdsp_slot_new()
                 try {
-                    if do_test_moe {
+                    if asr_wav_path.len() > 0u64 {
+                        let asr_model = if gguf_explicit { gguf_target.clone() } else { default_cohere_asr_gguf() }
+                        let asr_max_new: u32 = if n_gen_explicit { n_gen } else { 0u32 }
+                        hexnpu_cdsp.run_live_asr_gguf(slot, asr_model, asr_wav_path, asr_lang, kv_fmt, asr_max_new)?
+                    } else if do_test_moe {
                         hexnpu_cdsp.run_live_moe_parity_proof(slot)?
                     } else if do_serve {
                         run_http_server(gguf_target, serve_port, compile_opts, serve_idle_ms, spec_mode, spec_k)?

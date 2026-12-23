@@ -255,6 +255,195 @@ pub fn blood_lm_argmax_zerocopy(
     best.id
 }
 
+// Zero-copy 16-row block exact two-row INT8 LM-head kernel with additive FP32 `bias[v]` (for ASR tied LM head + `head.bias`)!
+@inline @overflow(wrap)
+priv fn blood_lm_block16_bytes_bias(
+    b8_blk: [u8],
+    s8_bytes: [u8],
+    bias: [f32],
+    a0_bcast: [i8],
+    a1_bcast: [i8],
+    s0: f32,
+    s1: f32,
+    k4: u64,
+    row_base: u64,
+    vocab_size: u64,
+    cur: BestTok,
+) -> BestTok
+    requires b8_blk.len >= k4 * 64u64 && a0_bcast.len >= k4 * 16u64 && a1_bcast.len >= k4 * 16u64 && s8_bytes.len >= (row_base + 16u64) * 4u64 && bias.len >= row_base + 16u64
+{
+    let c0_0 = std.simd.i32x4.splat(0i32)
+    let c0_1 = std.simd.i32x4.splat(0i32)
+    let c0_2 = std.simd.i32x4.splat(0i32)
+    let c0_3 = std.simd.i32x4.splat(0i32)
+    let c1_0 = std.simd.i32x4.splat(0i32)
+    let c1_1 = std.simd.i32x4.splat(0i32)
+    let c1_2 = std.simd.i32x4.splat(0i32)
+    let c1_3 = std.simd.i32x4.splat(0i32)
+
+    let ki: u64 = 0u64
+    let woff: u64 = 0u64
+    let aoff: u64 = 0u64
+    while ki < k4 {
+        let a0 = std.simd.i8x16.load_slice(a0_bcast, aoff)
+        let a1 = std.simd.i8x16.load_slice(a1_bcast, aoff)
+        let w0 = std.simd.i8x16.load(b8_blk, woff)
+        let w1 = std.simd.i8x16.load(b8_blk, woff + 16u64)
+        let w2 = std.simd.i8x16.load(b8_blk, woff + 32u64)
+        let w3 = std.simd.i8x16.load(b8_blk, woff + 48u64)
+
+        c0_0 = std.simd.i8x16.sdot(c0_0, w0, a0)
+        c0_1 = std.simd.i8x16.sdot(c0_1, w1, a0)
+        c0_2 = std.simd.i8x16.sdot(c0_2, w2, a0)
+        c0_3 = std.simd.i8x16.sdot(c0_3, w3, a0)
+
+        c1_0 = std.simd.i8x16.sdot(c1_0, w0, a1)
+        c1_1 = std.simd.i8x16.sdot(c1_1, w1, a1)
+        c1_2 = std.simd.i8x16.sdot(c1_2, w2, a1)
+        c1_3 = std.simd.i8x16.sdot(c1_3, w3, a1)
+
+        woff += 64u64
+        aoff += 16u64
+        ki += 1u64
+    }
+
+    let vs0 = std.simd.f32x4.splat(s0)
+    let vs1 = std.simd.f32x4.splat(s1)
+    let sb = row_base * 4u64
+    let sc0 = std.simd.f32x4.load(s8_bytes, sb)
+    let sc1 = std.simd.f32x4.load(s8_bytes, sb + 16u64)
+    let sc2 = std.simd.f32x4.load(s8_bytes, sb + 32u64)
+    let sc3 = std.simd.f32x4.load(s8_bytes, sb + 48u64)
+
+    let l0 = std.simd.f32x4.mul(sc0, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_0), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_0), vs0)))
+    let l1 = std.simd.f32x4.mul(sc1, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_1), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_1), vs0)))
+    let l2 = std.simd.f32x4.mul(sc2, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_2), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_2), vs0)))
+    let l3 = std.simd.f32x4.mul(sc3, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_3), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_3), vs0)))
+
+    let a_0 = std.simd.f32x4.to_array(l0)
+    let a_1 = std.simd.f32x4.to_array(l1)
+    let a_2 = std.simd.f32x4.to_array(l2)
+    let a_3 = std.simd.f32x4.to_array(l3)
+
+    let bv = cur.val
+    let bi = cur.id
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let r0 = row_base + j
+        if r0 < vocab_size {
+            let v0 = a_0[j] + bias[r0]
+            if v0 > bv || (v0 == bv && r0.to_u32() < bi) { bv = v0; bi = r0.to_u32() }
+        }
+        let r1 = row_base + 4u64 + j
+        if r1 < vocab_size {
+            let v1 = a_1[j] + bias[r1]
+            if v1 > bv || (v1 == bv && r1.to_u32() < bi) { bv = v1; bi = r1.to_u32() }
+        }
+        let r2 = row_base + 8u64 + j
+        if r2 < vocab_size {
+            let v2 = a_2[j] + bias[r2]
+            if v2 > bv || (v2 == bv && r2.to_u32() < bi) { bv = v2; bi = r2.to_u32() }
+        }
+        let r3 = row_base + 12u64 + j
+        if r3 < vocab_size {
+            let v3 = a_3[j] + bias[r3]
+            if v3 > bv || (v3 == bv && r3.to_u32() < bi) { bv = v3; bi = r3.to_u32() }
+        }
+        j += 1u64
+    }
+    BestTok { val: bv, id: bi }
+}
+
+@overflow(wrap)
+pub fn blood_lm_argmax_zerocopy_bias(
+    b8_bytes: [u8],
+    s8_bytes: [u8],
+    bias: [f32],
+    h: [f32],
+    dim: u64,
+    vocab_size: u64,
+    vocab_rows: u64,
+    mut q0: [i8],
+    mut q1: [i8],
+    mut res: [f32],
+    mut a0_bcast: [i8],
+    mut a1_bcast: [i8],
+    mut chunk_best: [BestTok],
+) -> u32 needs { std.tasks.Tasks } {
+    let k4 = dim / 4u64
+    let n_rb = vocab_rows / 16u64
+    let chunk: u64 = 64u64
+    let n_chunks = (n_rb + chunk - 1u64) / chunk
+    if h.len() < dim || q0.len() < dim || q1.len() < dim || res.len() < dim { return 0u32 }
+    if a0_bcast.len() < k4 * 16u64 || a1_bcast.len() < k4 * 16u64 { return 0u32 }
+    if b8_bytes.len() < n_rb * k4 * 64u64 || s8_bytes.len() < vocab_rows * 4u64 || bias.len() < vocab_rows { return 0u32 }
+    if chunk_best.len() < n_chunks { return 0u32 }
+
+    let s0 = blood_quant_i8(h, mut q0, dim)
+    let d: u64 = 0u64
+    while d < dim {
+        res[d] = h[d] - s0 * q0[d].to_f32()
+        d += 1u64
+    }
+    let s1 = blood_quant_i8(res, mut q1, dim)
+
+    let ki: u64 = 0u64
+    while ki < k4 {
+        let base_k = ki * 4u64
+        let base_b = ki * 16u64
+        let g: u64 = 0u64
+        while g < 4u64 {
+            let p = base_b + g * 4u64
+            a0_bcast[p] = q0[base_k]
+            a0_bcast[p + 1u64] = q0[base_k + 1u64]
+            a0_bcast[p + 2u64] = q0[base_k + 2u64]
+            a0_bcast[p + 3u64] = q0[base_k + 3u64]
+            a1_bcast[p] = q1[base_k]
+            a1_bcast[p + 1u64] = q1[base_k + 1u64]
+            a1_bcast[p + 2u64] = q1[base_k + 2u64]
+            a1_bcast[p + 3u64] = q1[base_k + 3u64]
+            g += 1u64
+        }
+        ki += 1u64
+    }
+
+    let blk_bytes = k4 * 64u64
+    std.tasks.par_for_chunks_mut(mut chunk_best, 1u64) { ci, mut sl =>
+        let rb0 = ci * chunk
+        let rb1 = if rb0 + chunk < n_rb { rb0 + chunk } else { n_rb }
+        let cur = BestTok { val: -1.0e30f32, id: 0u32 }
+        let rb = rb0
+        while rb < rb1 {
+            let off = rb * blk_bytes
+            cur = blood_lm_block16_bytes_bias(
+                b8_bytes[off..off + blk_bytes],
+                s8_bytes,
+                bias,
+                a0_bcast,
+                a1_bcast,
+                s0,
+                s1,
+                k4,
+                rb * 16u64,
+                vocab_size,
+                cur,
+            )
+            rb += 1u64
+        }
+        sl[0] = cur
+    }
+
+    let best = BestTok { val: -1.0e30f32, id: 0u32 }
+    let c: u64 = 0u64
+    while c < n_chunks {
+        if chunk_best[c].val > best.val || (chunk_best[c].val == best.val && chunk_best[c].id < best.id) {
+            best = chunk_best[c]
+        }
+        c += 1u64
+    }
+    best.id
+}
+
 // Trap-free orthonormal FWHT-128 over consecutive 128-float blocks (subtraction-form bounds proof!)
 @overflow(wrap)
 pub fn fwht128_blocks(mut x: [f32], n: u64)
