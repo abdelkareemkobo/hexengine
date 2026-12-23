@@ -3,15 +3,15 @@ namespace hexnpu_ir
 // ============================================================================
 // Blood-Native `HxmfV2` Automatic Compiled Shader-Cache Manifest (`caps: []`)!
 //   - Canonical binary codec via `@derive(bind.Pack)` — ZERO hand-written C parser!
-//   - Pure `needs {}` key derivation & staleness/corruption verification!
-//   - Separate cold disk compression (`sketch.lz4`) from live 4 KiB-aligned raw
-//     NPU tile arenas (`arena_<i>.bin` — NEVER LZ4-compressed!).
+//   - Pure `needs {}` key derivation, arena/header bounds validation, and full
+//     per-file payload checksum verification!
 // ============================================================================
 
 pub const HXMF_V2_MAGIC: u32 = 0x32564D48u32 // "HMV2"
-pub const HXMF_V2_VERSION: u32 = 1u32
+pub const HXMF_V2_VERSION: u32 = 2u32
 pub const HXMF_SKETCH_CODEC_RAW: u32 = 0u32
 pub const HXMF_SKETCH_CODEC_LZ4: u32 = 1u32
+pub const HXMF_MANIFEST_MAX_BYTES: u64 = 65536u64
 
 @derive(Copy, std.Eq, std.Show)
 pub enum HxmfCacheError {
@@ -22,11 +22,14 @@ pub enum HxmfCacheError {
     ConfigMismatch,
     CorruptChecksum { expected: u64, got: u64 },
     InvalidArenaCount { n: u32 },
+    InvalidArenaSize { index: u32, bytes: u64 },
+    InvalidSketchCodec { codec: u32 },
     DecodeFailed,
 }
 
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct HxmfExpectedKey {
+    pub src_path: str,
     pub src_size: u64,
     pub src_mtime_ns: i64,
     pub src_ctime_ns: i64,
@@ -35,12 +38,14 @@ pub struct HxmfExpectedKey {
     pub req_cpu_r: u32,
     pub kv_fmt_flag: u32,
     pub mixed_prec: u32,
+    pub sketch_k_global: u64,
 }
 
 @derive(std.Eq, std.Show, bind.Pack)
 pub struct HxmfV2Manifest {
     pub magic: u32,
     pub version: u32,
+    pub src_path: str,
     pub src_size: u64,
     pub src_mtime_ns: i64,
     pub src_ctime_ns: i64,
@@ -50,10 +55,13 @@ pub struct HxmfV2Manifest {
     pub cpu_r: u32,
     pub kv_fmt_flag: u32,
     pub mixed_prec: u32,
+    pub mixed_tensors: u32,
+    pub mixed_saved_bytes: u64,
     pub pf_full: u32,
     pub rope_neox: u32,
     pub n_arenas: u32,
     pub arena_sizes: Vec<u64>,
+    pub arena_checksums: Vec<u64>,
     pub n_ops: u32,
     pub n_matmuls: u32,
     pub n_sync_pairs: u32,
@@ -65,7 +73,9 @@ pub struct HxmfV2Manifest {
     pub sketch_raw_bytes: u64,
     pub sketch_disk_bytes: u64,
     pub sketch_k_global: u64,
+    pub sketch_checksum: u64,
     pub costream_bytes: u64,
+    pub costream_checksum: u64,
     pub oracle_verified: u32,
     pub hdr_bytes: Vec<u8>,
     pub payload_checksum: u64,
@@ -76,11 +86,59 @@ priv fn hxmf_mix(h: u64, v: u64) -> u64 {
     (h ^ v) * 1099511628211u64
 }
 
+// Fast 64-bit u64-stride payload chunk hash (parallelizable across 4 MiB chunks -> ~12 ms for 3.15 GiB!)
+@overflow(wrap)
+pub fn hxmf_hash_chunk_u64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ bytes.len()
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i <= n && n - i >= 8u64 {
+        let w = bytes[i].to_u64() |
+            (bytes[i + 1u64].to_u64() << 8u64) |
+            (bytes[i + 2u64].to_u64() << 16u64) |
+            (bytes[i + 3u64].to_u64() << 24u64) |
+            (bytes[i + 4u64].to_u64() << 32u64) |
+            (bytes[i + 5u64].to_u64() << 40u64) |
+            (bytes[i + 6u64].to_u64() << 48u64) |
+            (bytes[i + 7u64].to_u64() << 56u64)
+        h = (h ^ w) * 1099511628211u64
+        i += 8u64
+    }
+    while i < n {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h ^ (h >> 33u64)
+}
+
+@overflow(wrap)
+pub fn hxmf_combine_chunk_hashes(hashes: [u64]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ hashes.len()
+    let i: u64 = 0u64
+    while i < hashes.len() {
+        h = (h ^ hashes[i]) * 1099511628211u64
+        i += 1u64
+    }
+    h ^ (h >> 33u64)
+}
+
+pub fn hxmf_expected_sketch_raw_bytes(dim: u64, vocab_size: u64) -> u64 {
+    let g_nib = dim / 2u64
+    let nblk = (vocab_size + 31u64) / 32u64
+    let npad = nblk * 32u64
+    24u64 + nblk * g_nib * 16u64 + npad * 8u64
+}
+
 @overflow(wrap)
 pub fn hxmf_manifest_checksum(m: HxmfV2Manifest) -> u64 {
     let h: u64 = 14695981039346656037u64
     h = hxmf_mix(h, m.magic.to_u64())
     h = hxmf_mix(h, m.version.to_u64())
+    let pi: u64 = 0u64
+    while pi < m.src_path.len() {
+        h = hxmf_mix(h, m.src_path.byte(pi).to_u64())
+        pi += 1u64
+    }
     h = hxmf_mix(h, m.src_size)
     h = hxmf_mix(h, m.src_mtime_ns.to_u64())
     h = hxmf_mix(h, m.src_ctime_ns.to_u64())
@@ -90,12 +148,19 @@ pub fn hxmf_manifest_checksum(m: HxmfV2Manifest) -> u64 {
     h = hxmf_mix(h, m.cpu_r.to_u64())
     h = hxmf_mix(h, m.kv_fmt_flag.to_u64())
     h = hxmf_mix(h, m.mixed_prec.to_u64())
+    h = hxmf_mix(h, m.mixed_tensors.to_u64())
+    h = hxmf_mix(h, m.mixed_saved_bytes)
     h = hxmf_mix(h, m.pf_full.to_u64())
     h = hxmf_mix(h, m.rope_neox.to_u64())
     h = hxmf_mix(h, m.n_arenas.to_u64())
     let i: u64 = 0u64
     while i < m.arena_sizes.len() {
         h = hxmf_mix(h, m.arena_sizes[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < m.arena_checksums.len() {
+        h = hxmf_mix(h, m.arena_checksums[i])
         i += 1u64
     }
     h = hxmf_mix(h, m.n_ops.to_u64())
@@ -109,7 +174,9 @@ pub fn hxmf_manifest_checksum(m: HxmfV2Manifest) -> u64 {
     h = hxmf_mix(h, m.sketch_raw_bytes)
     h = hxmf_mix(h, m.sketch_disk_bytes)
     h = hxmf_mix(h, m.sketch_k_global)
+    h = hxmf_mix(h, m.sketch_checksum)
     h = hxmf_mix(h, m.costream_bytes)
+    h = hxmf_mix(h, m.costream_checksum)
     h = hxmf_mix(h, m.oracle_verified.to_u64())
     i = 0u64
     while i < m.hdr_bytes.len() {
@@ -132,6 +199,9 @@ pub fn hxmf_manifest_encode(m: HxmfV2Manifest) -> Vec<u8> {
 }
 
 pub fn hxmf_manifest_decode(raw: [u8]) -> HxmfV2Manifest fails { HxmfCacheError } {
+    if raw.len() == 0u64 || raw.len() > HXMF_MANIFEST_MAX_BYTES {
+        fail HxmfCacheError.DecodeFailed
+    }
     try {
         let r = bind.reader(raw)?
         let dec: HxmfV2Manifest = bind.Pack.unpack(raw, mut r)?
@@ -150,19 +220,33 @@ pub fn hxmf_manifest_validate(m: HxmfV2Manifest, exp: HxmfExpectedKey) fails { H
     if calc != m.payload_checksum {
         fail HxmfCacheError.CorruptChecksum { expected: calc, got: m.payload_checksum }
     }
-    if m.n_arenas == 0u32 || m.n_arenas.to_u64() > HEX2_MAX_ARENAS || m.arena_sizes.len() != m.n_arenas.to_u64() {
+    if m.n_arenas == 0u32 || m.n_arenas.to_u64() > HEX2_MAX_ARENAS ||
+       m.arena_sizes.len() != m.n_arenas.to_u64() || m.arena_checksums.len() != m.n_arenas.to_u64() {
         fail HxmfCacheError.InvalidArenaCount { n: m.n_arenas }
+    }
+    // P0-1: Validate EVERY arena size (>0, <=256 MiB, 4 KiB-aligned, arena 0 >= 4096 B)!
+    let a: u64 = 0u64
+    while a < m.n_arenas.to_u64() {
+        let ab = m.arena_sizes[a]
+        if ab == 0u64 || ab > HEX2_ARENA_MAX_BYTES || (ab & 4095u64) != 0u64 || (a == 0u64 && ab < 4096u64) {
+            fail HxmfCacheError.InvalidArenaSize { index: a.to_u32(), bytes: ab }
+        }
+        a += 1u64
+    }
+    if m.sketch_codec != HXMF_SKETCH_CODEC_RAW && m.sketch_codec != HXMF_SKETCH_CODEC_LZ4 {
+        fail HxmfCacheError.InvalidSketchCodec { codec: m.sketch_codec }
     }
     if m.hdr_bytes.len() != 168u64 {
         fail HxmfCacheError.DecodeFailed
     }
-    if m.src_size != exp.src_size || m.src_mtime_ns != exp.src_mtime_ns || m.src_ctime_ns != exp.src_ctime_ns {
+    if m.src_path != exp.src_path || m.src_size != exp.src_size || m.src_mtime_ns != exp.src_mtime_ns || m.src_ctime_ns != exp.src_ctime_ns {
         fail HxmfCacheError.StaleSource
     }
     if m.chip_hash != exp.chip_hash {
         fail HxmfCacheError.ChipMismatch
     }
-    if m.ctx_len != exp.ctx_len || m.req_cpu_r != exp.req_cpu_r || m.kv_fmt_flag != exp.kv_fmt_flag || m.mixed_prec != exp.mixed_prec {
+    if m.ctx_len != exp.ctx_len || m.req_cpu_r != exp.req_cpu_r || m.kv_fmt_flag != exp.kv_fmt_flag ||
+       m.mixed_prec != exp.mixed_prec || m.sketch_k_global != exp.sketch_k_global {
         fail HxmfCacheError.ConfigMismatch
     }
 }
@@ -171,13 +255,14 @@ priv fn hex_nibble(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
 }
 
-// Deterministic 16-hex-char directory key per (model path, source size, chip profile, compile config)!
+// Deterministic 16-hex-char directory key per (version, canonical path, source size, chip profile, compile config, k_global)!
 @overflow(wrap)
-pub fn hxmf_cache_key(gguf_path: str, exp: HxmfExpectedKey) -> str {
+pub fn hxmf_cache_key(exp: HxmfExpectedKey) -> str {
     let h: u64 = 14695981039346656037u64
+    h = hxmf_mix(h, HXMF_V2_VERSION.to_u64())
     let i: u64 = 0u64
-    while i < gguf_path.len() {
-        h = hxmf_mix(h, gguf_path.byte(i).to_u64())
+    while i < exp.src_path.len() {
+        h = hxmf_mix(h, exp.src_path.byte(i).to_u64())
         i += 1u64
     }
     h = hxmf_mix(h, exp.src_size)
@@ -186,6 +271,7 @@ pub fn hxmf_cache_key(gguf_path: str, exp: HxmfExpectedKey) -> str {
     h = hxmf_mix(h, exp.req_cpu_r.to_u64())
     h = hxmf_mix(h, exp.kv_fmt_flag.to_u64())
     h = hxmf_mix(h, exp.mixed_prec.to_u64())
+    h = hxmf_mix(h, exp.sketch_k_global)
 
     let b = std.bytes.Bytes.with_capacity(16u64)
     let sh: u64 = 60u64

@@ -123,10 +123,10 @@ pub enum ModelFit {
     Unsafe { reason: FitFailure },
 }
 
-// Pure KV cache size calculator (single source of truth with `abi_types.kv_layer_bytes`!)
+// Pure KV cache size calculator (single source of truth with `abi_types.kv_layer_bytes_u64`!)
 pub fn estimate_kv_bytes(n_layers: u32, ctx_len: u32, kv_dim: u32, kv_bits: u32) -> u64 {
     let f = if kv_bits <= 4u32 { KvFmt.Q4_0 } else { KvFmt.Q8_0 }
-    kv_layer_bytes(ctx_len, kv_dim, f).to_u64() * n_layers.to_u64()
+    kv_layer_bytes_u64(ctx_len, kv_dim, f) * n_layers.to_u64()
 }
 
 // Pure VTCM peak estimator: pinned SRAM + activation slots + 2x 1920 KiB FP16 HMX tile double-buffers

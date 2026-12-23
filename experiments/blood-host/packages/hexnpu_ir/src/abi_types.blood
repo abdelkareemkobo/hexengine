@@ -88,11 +88,11 @@ pub fn kv_fmt_name(f: KvFmt) -> str {
     }
 }
 
-// Exact match to `include/hex2_format.h` (`hex2_kv_plane`, `hex2_kv_q_stride`, `hex2_kv_layer_bytes_fmt`):
-//   Q8_0: kq [rows x kv_dim],     ks [rows x kv_dim/16], vq [rows x kv_dim],     vs [rows x kv_dim/16]
-//   Q4_0: kq [rows x kv_dim / 2], ks [rows x kv_dim/16], vq [rows x kv_dim / 2], vs [rows x kv_dim/16]
-pub fn kv_plane_bytes(rows: u32, stride: u32) -> u32 {
-    (rows * stride + 4095u32) & 0xFFFFF000u32
+// Exact match to `include/hex2_format.h` (`hex2_kv_plane`, `hex2_kv_q_stride`, `hex2_kv_layer_bytes_fmt`),
+// computed in `u64` to avoid `u32` multiplication overflow on large `ctx_len`!
+pub fn kv_plane_bytes_u64(rows: u32, stride: u32) -> u64 {
+    let prod = rows.to_u64() * stride.to_u64()
+    ((prod + 4095u64) / 4096u64) * 4096u64
 }
 
 pub fn kv_q_stride(kv_dim: u32, f: KvFmt) -> u32 {
@@ -102,10 +102,16 @@ pub fn kv_q_stride(kv_dim: u32, f: KvFmt) -> u32 {
     }
 }
 
+pub fn kv_layer_bytes_u64(rows: u32, kv_dim: u32, f: KvFmt) -> u64 {
+    let q_plane = kv_plane_bytes_u64(rows, kv_q_stride(kv_dim, f))
+    let s_plane = kv_plane_bytes_u64(rows, kv_dim >> 4u32)
+    2u64 * (q_plane + s_plane)
+}
+
 pub fn kv_layer_bytes(rows: u32, kv_dim: u32, f: KvFmt) -> u32 {
-    let q_plane = kv_plane_bytes(rows, kv_q_stride(kv_dim, f))
-    let s_plane = kv_plane_bytes(rows, kv_dim >> 4u32)
-    2u32 * (q_plane + s_plane)
+    let lb = kv_layer_bytes_u64(rows, kv_dim, f)
+    if lb > 0xFFFFFFFFu64 { return 0u32 }
+    lb.to_u32()
 }
 
 // Workspace dma-buf byte offsets (must match dsp/hex2_dsp.c!)

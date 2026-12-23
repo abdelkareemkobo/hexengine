@@ -118,11 +118,26 @@ pub fn main() -> u8 {
             if a == "verify-sketch" { verify_sketch = true }
             if a == "--kv" && i + 1u64 < args.len() {
                 i += 1u64
-                if args[i] == "q4" || args[i] == "q4_0" { kv_fmt = hexnpu_ir.KvFmt.Q4_0 }
-                if args[i] == "q8" || args[i] == "q8_0" { kv_fmt = hexnpu_ir.KvFmt.Q8_0 }
+                if args[i] == "q4" || args[i] == "q4_0" {
+                    kv_fmt = hexnpu_ir.KvFmt.Q4_0
+                } else if args[i] == "q8" || args[i] == "q8_0" {
+                    kv_fmt = hexnpu_ir.KvFmt.Q8_0
+                } else {
+                    write_line("Error: unsupported --kv format '${args[i]}' (expected q4 or q8)\n")
+                    return 1u8
+                }
             }
-            if a == "kv=q4" || a == "kv=q4_0" { kv_fmt = hexnpu_ir.KvFmt.Q4_0 }
-            if a == "kv=q8" || a == "kv=q8_0" { kv_fmt = hexnpu_ir.KvFmt.Q8_0 }
+            if a.starts_with("kv=") {
+                let kv_val = a[3u64..a.len()]
+                if kv_val == "q4" || kv_val == "q4_0" {
+                    kv_fmt = hexnpu_ir.KvFmt.Q4_0
+                } else if kv_val == "q8" || kv_val == "q8_0" {
+                    kv_fmt = hexnpu_ir.KvFmt.Q8_0
+                } else {
+                    write_line("Error: unsupported kv format '${kv_val}' (expected q4 or q8)\n")
+                    return 1u8
+                }
+            }
             if a == "--no-cache" { use_cache = false }
             if a == "--hxmf-mixed" { mixed_prec = true }
             if a == "--sketch-raw" { sketch_lz4 = false }
@@ -192,7 +207,7 @@ pub fn main() -> u8 {
                     ctx_len: 1024u32,
                     req_cpu_r: cpu_r,
                     kv_fmt: kv_fmt,
-                    need_exact_vocab: !use_sketch || verify_sketch,
+                    need_exact_vocab: !do_serve && (!use_sketch || verify_sketch),
                     use_cache: use_cache,
                     mixed_prec: mixed_prec,
                     sketch_lz4: sketch_lz4,

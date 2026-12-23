@@ -4,13 +4,12 @@ namespace hexnpu_cdsp
 // Blood-Native `HxmfV2` Automatic Compiled Shader-Cache (`packages/hexnpu_cdsp`)!
 //   - User input stays standard `.gguf` — zero manual format conversion!
 //   - Cache directory: `$XDG_CACHE_HOME/hexengine/hxmfv2/<key>/` (fallback `$HOME/.cache/...`)
-//   - Atomic publish via staging dir `<key>.tmp.<ns>` + `std.sys.Fs.rename`
-//   - Separation of cold vs live storage:
-//       * `manifest.bin`: `@derive(bind.Pack)` `HxmfV2Manifest` (staleness + checksum verified!)
-//       * `arena_<i>.bin`: 4 KiB-aligned RAW DSP weight tiles (NEVER LZ4-compressed!)
-//         loaded straight into `rpcmem` via `mmap_ro` + `rpcmem_write` + `MADV_DONTNEED`!
-//       * `sketch.lz4` (or `sketch.bin`): 2-bit FWHT LM-head sketch compressed via `pkg/lz4`
-//       * `costream.bin`: pre-packed CPU FFN slices when `cpu_r > 0`
+//   - Hardened atomic publish (P0-2): never deletes live cache before swap (`rename` aside to `.old`,
+//     `rename` `.tmp` into place, restore `.old` on failure, sweep stale `.tmp`/`.old` dirs).
+//   - Full integrity (P0-1, P0-4, P1-1):
+//       * Stats `manifest.bin` (regular file, <= 64 KiB) + ALL payload files BEFORE touching CDSP
+//       * Validates `HxmfV2Manifest`, parsed `Hex2Header`, `arena_0[0..168] == hdr_bytes`, exact
+//         `sketch_raw_bytes`, and parallel 4 MiB-chunk checksums over every arena, sketch & costream!
 // ============================================================================
 
 pub linear struct LoadedGgufBundle {
@@ -49,10 +48,13 @@ priv fn hxmf_stat_expected_key(
     gguf_path: str,
     profile: hexnpu_ir.ChipProfile,
     opts: CompileOptions,
+    k_global: u64,
 ) -> Option<(str, hexnpu_ir.HxmfExpectedKey)> needs { std.sys.Fs } {
     let resolved = try { std.sys.Fs.resolve(gguf_path)? } catch { std.sys.IoError { .. } => gguf_path.clone() }
     let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != std.sys.FileKind.File { return .None }
     let exp = hexnpu_ir.HxmfExpectedKey {
+        src_path: resolved,
         src_size: st.len,
         src_mtime_ns: st.modified.ns,
         src_ctime_ns: st.changed.ns,
@@ -61,38 +63,10 @@ priv fn hxmf_stat_expected_key(
         req_cpu_r: opts.req_cpu_r,
         kv_fmt_flag: hexnpu_ir.kv_fmt_flag(opts.kv_fmt),
         mixed_prec: if opts.mixed_prec { 1u32 } else { 0u32 },
+        sketch_k_global: k_global,
     }
-    let key = hexnpu_ir.hxmf_cache_key(resolved, exp)
+    let key = hexnpu_ir.hxmf_cache_key(exp)
     .Some((key, exp))
-}
-
-priv fn hxmf_write_arena_streaming(
-    arena: MappedArena,
-    path: str,
-) needs { std.sys.Fs, FastrpcShim } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-    let total = arena.bytes
-    let chunk_cap: u64 = 16777216u64 // 16 MiB bounded scratch so cold save never spikes RSS!
-    let buf: Vec<u8> = Vec.with_capacity(if total < chunk_cap { total } else { chunk_cap })
-    let z: u64 = 0u64
-    let init_len = if total < chunk_cap { total } else { chunk_cap }
-    while z < init_len { buf.push(0u8); z += 1u64 }
-
-    let wr = try {
-        let off: u64 = 0u64
-        while off < total {
-            let take = if total - off < chunk_cap { total - off } else { chunk_cap }
-            let sl = buf.items.slice_mut(0u64, take)
-            FastrpcShim.rpcmem_read(arena.addr, off, mut sl, take)
-            std.sys.Fs.write_all(fd, buf.view_of()[0u64..take])?
-            off += take
-        }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    match wr {
-        .Ok(_) => ()
-        .Err(e) => fail e
-    }
 }
 
 priv fn cleanup_dir_best_effort(path: str) needs { std.sys.Fs } {
@@ -100,8 +74,88 @@ priv fn cleanup_dir_best_effort(path: str) needs { std.sys.Fs } {
     let _ = ok
 }
 
+priv fn sweep_stale_staging_dirs(parent: str, key: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(parent)? } catch { std.sys.IoError { .. } => return }
+    let tmp_pfx = "${key}.tmp."
+    let old_pfx = "${key}.old."
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.starts_with(tmp_pfx) || nm.starts_with(old_pfx) {
+            cleanup_dir_best_effort("${parent}/${nm}")
+        }
+        i += 1u64
+    }
+}
+
+// Compute chunked 4 MiB hash of a slice in parallel across Oryon cores (exact same chunking as writer!)
+priv fn hxmf_hash_slice_parallel(bytes: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let chunk_b: u64 = 4194304u64
+    let n = bytes.len()
+    if n == 0u64 { return hexnpu_ir.hxmf_combine_chunk_hashes([]) }
+    let n_ch = (n + chunk_b - 1u64) / chunk_b
+    let ch_hashes: Vec<u64> = Vec.with_capacity(n_ch)
+    let i: u64 = 0u64
+    while i < n_ch { ch_hashes.push(0u64); i += 1u64 }
+    std.tasks.par_for_chunks_mut(mut ch_hashes, 1u64) { ci, mut sl =>
+        let off = ci * chunk_b
+        let take = if n - off < chunk_b { n - off } else { chunk_b }
+        sl[0] = hexnpu_ir.hxmf_hash_chunk_u64(bytes[off..off + take])
+    }
+    hexnpu_ir.hxmf_combine_chunk_hashes(ch_hashes.view_of())
+}
+
+// Stream raw arena to disk in 4 MiB chunks AND compute the exact same chunked 64-bit checksum in one pass!
+priv fn hxmf_write_arena_streaming(
+    arena: MappedArena,
+    path: str,
+) -> u64 needs { std.sys.Fs, FastrpcShim } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let total = arena.bytes
+    let chunk_b: u64 = 4194304u64 // matches 4 MiB parallel reader chunks!
+    let init_len = if total < chunk_b { total } else { chunk_b }
+    let buf: Vec<u8> = Vec.with_capacity(init_len)
+    let z: u64 = 0u64
+    while z < init_len { buf.push(0u8); z += 1u64 }
+    let n_ch = if total > 0u64 { (total + chunk_b - 1u64) / chunk_b } else { 0u64 }
+    let ch_hashes: Vec<u64> = Vec.with_capacity(n_ch)
+
+    let wr = try {
+        let off: u64 = 0u64
+        while off < total {
+            let take = if total - off < chunk_b { total - off } else { chunk_b }
+            let sl = buf.items.slice_mut(0u64, take)
+            FastrpcShim.rpcmem_read(arena.addr, off, mut sl, take)
+            let v = buf.view_of()[0u64..take]
+            ch_hashes.push(hexnpu_ir.hxmf_hash_chunk_u64(v))
+            std.sys.Fs.write_all(fd, v)?
+            off += take
+        }
+        hexnpu_ir.hxmf_combine_chunk_hashes(ch_hashes.view_of())
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match wr {
+        .Ok(chk) => chk
+        .Err(e) => fail e
+    }
+}
+
+priv fn hxmf_validate_cached_hdr(
+    hdr: hexnpu_ir.Hex2Header,
+    opts: CompileOptions,
+) -> bool {
+    if hdr.magic != hexnpu_ir.HEX2_MAGIC || hdr.version != hexnpu_ir.HEX2_VERSION { return false }
+    if hdr.dim == 0u32 || hdr.dim % 128u32 != 0u32 || hdr.ffn_dim == 0u32 || hdr.ffn_dim % 32u32 != 0u32 { return false }
+    if hdr.vocab_size == 0u32 || hdr.n_layers == 0u32 || hdr.n_layers.to_u64() > hexnpu_ir.HEX2_MAX_LAYERS { return false }
+    if hdr.n_heads == 0u32 || hdr.n_kv_heads == 0u32 || hdr.head_dim == 0u32 { return false }
+    if hdr.max_seq != opts.ctx_len { return false }
+    if hdr.runtime_flags != hexnpu_ir.kv_fmt_flag(opts.kv_fmt) { return false }
+    true
+}
+
 priv fn hxmf_save_bundle(
     cache_dir: str,
+    key: str,
     exp: hexnpu_ir.HxmfExpectedKey,
     sess: CdspSession,
     hdr: hexnpu_ir.Hex2Header,
@@ -110,54 +164,63 @@ priv fn hxmf_save_bundle(
     cpu_r: u32,
     pf_full: bool,
     rope_neox: bool,
+    mixed_tensors: u32,
+    mixed_saved_bytes: u64,
     sk: SketchLm,
     cs: BloodCostream,
     use_lz4_sketch: bool,
-) -> (bool, u32, u64, u64) needs { std.sys.Fs, FastrpcShim } {
+) -> (bool, u32, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, FastrpcShim } {
     let parent = try { std.path.parent(cache_dir)? } catch { std.NotFound { .. } => return (false, 0u32, 0u64, 0u64) }
     try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return (false, 0u32, 0u64, 0u64) }
 
-    let tmp_dir = "${cache_dir}.tmp.${std.perf.now_ns()}"
+    let nonce = "${std.os.current_pid()}.${std.perf.now_ns()}"
+    let tmp_dir = "${cache_dir}.tmp.${nonce}"
+    let old_dir = "${cache_dir}.old.${nonce}"
     try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => return (false, 0u32, 0u64, 0u64) }
 
     let av = sess.arenas.view_linear()
     let n_arenas = av.len()
     let arena_sizes: Vec<u64> = Vec.with_capacity(n_arenas)
+    let arena_checksums: Vec<u64> = Vec.with_capacity(n_arenas)
     let a: u64 = 0u64
     while a < n_arenas {
         arena_sizes.push(av[a].bytes)
         let apath = "${tmp_dir}/arena_${a}.bin"
-        let ok_a = try { hxmf_write_arena_streaming(av[a], apath)?; true } catch { std.sys.IoError { .. } => false }
-        if !ok_a {
-            cleanup_dir_best_effort(tmp_dir)
-            return (false, 0u32, 0u64, 0u64)
+        let chk_res = try { hxmf_write_arena_streaming(av[a], apath)? }
+        match chk_res {
+            .Ok(chk) => arena_checksums.push(chk)
+            .Err(_) => {
+                cleanup_dir_best_effort(tmp_dir)
+                return (false, 0u32, 0u64, 0u64)
+            }
         }
         a += 1u64
     }
 
-    // Save 2-bit FWHT sketch (`sketch.lz4` via Blood `pkg/lz4`, or raw `sketch.bin`)
     let sk_raw = sketch_lm_serialize_raw(sk)
     let sk_raw_bytes = sk_raw.len()
-    let (sk_codec, sk_disk_bytes, sk_ok): (u32, u64, bool) = if use_lz4_sketch {
+    let (sk_codec, sk_disk_bytes, sk_chk, sk_ok): (u32, u64, u64, bool) = if use_lz4_sketch {
         let compressed = lz4.compress_frame(sk_raw.view_of())
         let c_len = compressed.len()
+        let chk = hxmf_hash_slice_parallel(compressed.view_of())
         let ok_s = try { std.sys.Fs.write("${tmp_dir}/sketch.lz4", compressed)?; true } catch { std.sys.IoError { .. } => false }
-        (hexnpu_ir.HXMF_SKETCH_CODEC_LZ4, c_len, ok_s)
+        (hexnpu_ir.HXMF_SKETCH_CODEC_LZ4, c_len, chk, ok_s)
     } else {
+        let chk = hxmf_hash_slice_parallel(sk_raw.view_of())
         let ok_s = try { std.sys.Fs.write("${tmp_dir}/sketch.bin", sk_raw)?; true } catch { std.sys.IoError { .. } => false }
-        (hexnpu_ir.HXMF_SKETCH_CODEC_RAW, sk_raw_bytes, ok_s)
+        (hexnpu_ir.HXMF_SKETCH_CODEC_RAW, sk_raw_bytes, chk, ok_s)
     }
     if !sk_ok {
         cleanup_dir_best_effort(tmp_dir)
         return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
     }
 
-    // Save pre-packed co-stream slices if `cpu_r > 0`
     let cs_bytes: u64 = 0u64
+    let cs_chk: u64 = 0u64
     if cpu_r > 0u32 {
         let cs_res = try { costream_save_bin(cs.shared, "${tmp_dir}/costream.bin")? }
         match cs_res {
-            .Ok(nb) => cs_bytes = nb
+            .Ok((nb, chk)) => { cs_bytes = nb; cs_chk = chk }
             .Err(_) => {
                 cleanup_dir_best_effort(tmp_dir)
                 return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
@@ -165,16 +228,19 @@ priv fn hxmf_save_bundle(
         }
     }
 
-    let (dsp_bytes, cpu_bytes, kv_bytes): (u64, u64, u64) = match fit {
+    let (dsp_bytes, fit_cpu_bytes, kv_bytes): (u64, u64, u64) = match fit {
         hexnpu_ir.ModelFit.PureNpu { dsp_bytes: d, kv_bytes: k, .. } => (d, 0u64, k)
         hexnpu_ir.ModelFit.CoStream { dsp_bytes: d, cpu_bytes: c, kv_bytes: k, .. } => (d, c, k)
         hexnpu_ir.ModelFit.HybridGpu { dsp_bytes: d, kv_bytes: k, .. } => (d, 0u64, k)
         hexnpu_ir.ModelFit.Unsafe { .. } => (0u64, 0u64, 0u64)
     }
+    // P1-5: When explicit `req_cpu_r` overrides a `PureNpu` fit, record actual `costream.bin` size!
+    let cpu_bytes = if cpu_r > 0u32 && fit_cpu_bytes == 0u64 { cs_bytes } else { fit_cpu_bytes }
 
     let man = hexnpu_ir.HxmfV2Manifest {
         magic: hexnpu_ir.HXMF_V2_MAGIC,
         version: hexnpu_ir.HXMF_V2_VERSION,
+        src_path: exp.src_path.clone(),
         src_size: exp.src_size,
         src_mtime_ns: exp.src_mtime_ns,
         src_ctime_ns: exp.src_ctime_ns,
@@ -184,10 +250,13 @@ priv fn hxmf_save_bundle(
         cpu_r: cpu_r,
         kv_fmt_flag: exp.kv_fmt_flag,
         mixed_prec: exp.mixed_prec,
+        mixed_tensors: mixed_tensors,
+        mixed_saved_bytes: mixed_saved_bytes,
         pf_full: if pf_full { 1u32 } else { 0u32 },
         rope_neox: if rope_neox { 1u32 } else { 0u32 },
         n_arenas: n_arenas.to_u32(),
         arena_sizes: arena_sizes,
+        arena_checksums: arena_checksums,
         n_ops: ir_proof.n_ops,
         n_matmuls: ir_proof.n_matmuls,
         n_sync_pairs: ir_proof.n_sync_pairs,
@@ -199,7 +268,9 @@ priv fn hxmf_save_bundle(
         sketch_raw_bytes: sk_raw_bytes,
         sketch_disk_bytes: sk_disk_bytes,
         sketch_k_global: sk.k_global,
+        sketch_checksum: sk_chk,
         costream_bytes: cs_bytes,
+        costream_checksum: cs_chk,
         oracle_verified: 0u32,
         hdr_bytes: encode_hex2_header(hdr),
         payload_checksum: 0u64,
@@ -212,13 +283,24 @@ priv fn hxmf_save_bundle(
         return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
     }
 
-    // Atomic directory swap: remove any stale target dir first, then rename staging dir into place!
-    cleanup_dir_best_effort(cache_dir)
+    // P0-2: Atomic publish — move existing `cache_dir` aside to `old_dir` BEFORE renaming `tmp_dir` into place!
+    let had_old = try { std.sys.Fs.exists(cache_dir)? } catch { std.sys.IoError { .. } => false }
+    let moved_old = if had_old {
+        try { std.sys.Fs.rename(cache_dir, old_dir)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
     let ok_ren = try { std.sys.Fs.rename(tmp_dir, cache_dir)?; true } catch { std.sys.IoError { .. } => false }
     if !ok_ren {
+        if moved_old {
+            let restored = try { std.sys.Fs.rename(old_dir, cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = restored
+        }
         cleanup_dir_best_effort(tmp_dir)
         return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
     }
+    if moved_old { cleanup_dir_best_effort(old_dir) }
+    sweep_stale_staging_dirs(parent, key)
     (true, sk_codec, sk_disk_bytes, sk_raw_bytes)
 }
 
@@ -231,32 +313,55 @@ priv fn hxmf_try_load_cached(
     want_sketch: bool,
 ) -> Option<LoadedGgufBundle> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } {
     let t0 = std.perf.now_ns()
-    let man_raw = try { std.sys.Fs.read("${cache_dir}/manifest.bin")? } catch { std.sys.IoError { .. } => return .None }
+
+    // P0-4: Stat `manifest.bin` (must be regular file, <= 64 KiB) BEFORE reading!
+    let man_path = "${cache_dir}/manifest.bin"
+    let st_m = try { std.sys.Fs.stat(man_path)? } catch { std.sys.IoError { .. } => return .None }
+    if st_m.kind != std.sys.FileKind.File || st_m.len == 0u64 || st_m.len > hexnpu_ir.HXMF_MANIFEST_MAX_BYTES {
+        return .None
+    }
+    let man_raw = try { std.sys.Fs.read(man_path)? } catch { std.sys.IoError { .. } => return .None }
     let .Ok(man) = try { hexnpu_ir.hxmf_manifest_decode(man_raw.view_of())? } else { return .None }
     let .Ok(_) = try { hexnpu_ir.hxmf_manifest_validate(man, exp)? } else { return .None }
-    if want_sketch && man.sketch_k_global != k_global { return .None }
 
     let .Some(hdr) = parse_hex2_header(man.hdr_bytes.view_of()) else { return .None }
+    if !hxmf_validate_cached_hdr(hdr, opts) { return .None }
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
     let kv_dim = hdr.n_kv_heads * hdr.head_dim
 
-    // Verify all raw arena files exist with exact expected byte lengths BEFORE touching CDSP!
+    // P0-4: Exact expected sketch payload size derived from validated `(dim, vocab_size)`!
+    let exp_sk_raw = hexnpu_ir.hxmf_expected_sketch_raw_bytes(dim, vocab_size)
+    if want_sketch && man.sketch_raw_bytes != exp_sk_raw { return .None }
+
+    // P1-1: Stat ALL required cache files BEFORE opening CDSP or allocating arenas!
     let n_arenas = man.n_arenas.to_u64()
     let a: u64 = 0u64
     while a < n_arenas {
         let st_a = try { std.sys.Fs.stat("${cache_dir}/arena_${a}.bin")? } catch { std.sys.IoError { .. } => return .None }
-        if st_a.len != man.arena_sizes[a] { return .None }
+        if st_a.kind != std.sys.FileKind.File || st_a.len != man.arena_sizes[a] { return .None }
         a += 1u64
     }
+    let sk_path = if man.sketch_codec == hexnpu_ir.HXMF_SKETCH_CODEC_LZ4 {
+        "${cache_dir}/sketch.lz4"
+    } else {
+        "${cache_dir}/sketch.bin"
+    }
+    if want_sketch {
+        let st_s = try { std.sys.Fs.stat(sk_path)? } catch { std.sys.IoError { .. } => return .None }
+        if st_s.kind != std.sys.FileKind.File || st_s.len != man.sketch_disk_bytes || st_s.len == 0u64 { return .None }
+    }
+    if man.cpu_r > 0u32 {
+        let st_c = try { std.sys.Fs.stat("${cache_dir}/costream.bin")? } catch { std.sys.IoError { .. } => return .None }
+        if st_c.kind != std.sys.FileKind.File || st_c.len != man.costream_bytes || st_c.len < 48u64 { return .None }
+    }
 
-    // Open zero-copy GGUF vocab source (emb + top-K rerank directly from `.gguf` mmap!)
-    let vsrc = match try { open_gguf_vocab_source(gguf_path, dim)? } {
+    // Open zero-copy GGUF vocab source (validates exact `[dim, vocab_size]` shape & EOF bounds!)
+    let vsrc = match try { open_gguf_vocab_source(gguf_path, dim, vocab_size)? } {
         .Ok(s) => s
         .Err(_) => return .None
     }
 
-    // Open CDSP handle, allocate work + linear arenas, stream raw 4 KiB-aligned tiles directly into rpcmem!
     FastrpcShim.rpcmem_init()
     let h_out: Vec<u64> = [0u64]
     if FastrpcShim.cdsp_open(mut h_out) != 0i32 {
@@ -310,7 +415,22 @@ priv fn hxmf_try_load_cached(
             return .None
         }}
         let fbytes = amap_file.view_of()
-        if fbytes.len() != abytes {
+        let hdr_ok = if a == 0u64 {
+            if fbytes.len() < 168u64 {
+                false
+            } else {
+                let eq = true
+                let hi: u64 = 0u64
+                while hi < 168u64 {
+                    if fbytes[hi] != man.hdr_bytes[hi] { eq = false; break }
+                    hi += 1u64
+                }
+                eq
+            }
+        } else {
+            true
+        }
+        if fbytes.len() != abytes || !hdr_ok {
             let _ = close_readmap_checked(move amap_file)
             rpcmem_free_linear(move abuf)
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
@@ -320,20 +440,34 @@ priv fn hxmf_try_load_cached(
             let _ = close_readmap_checked(move map)
             return .None
         }
-        // Parallel 18C 4 MiB-chunk copy straight from `mmap_ro` into DMA `rpcmem`!
+
+        // Parallel 18C 4 MiB-chunk copy into DMA `rpcmem` + full payload checksum verification in ONE pass!
         let chunk_b: u64 = 4194304u64
         let n_ch = (abytes + chunk_b - 1u64) / chunk_b
-        let ch_marks: Vec<u8> = Vec.with_capacity(n_ch)
+        let ch_hashes: Vec<u64> = Vec.with_capacity(n_ch)
         let ci: u64 = 0u64
-        while ci < n_ch { ch_marks.push(0u8); ci += 1u64 }
+        while ci < n_ch { ch_hashes.push(0u64); ci += 1u64 }
         let dst_a = abuf.addr
-        std.tasks.par_for_chunks_mut(mut ch_marks, 1u64) { c_idx, _sl =>
+        std.tasks.par_for_chunks_mut(mut ch_hashes, 1u64) { c_idx, mut sl =>
             let off = c_idx * chunk_b
             let take = if abytes - off < chunk_b { abytes - off } else { chunk_b }
-            FastrpcShim.rpcmem_write(dst_a, off, fbytes[off..off + take], take)
+            let slice = fbytes[off..off + take]
+            sl[0] = hexnpu_ir.hxmf_hash_chunk_u64(slice)
+            FastrpcShim.rpcmem_write(dst_a, off, slice, take)
         }
-        let _ = ArmOryonIsa.madv_dontneed(fbytes, 0u64, abytes)
+        safe_madv_dontneed(fbytes, 0u64, abytes)
         let _ = close_readmap_checked(move amap_file)
+
+        let calc_chk = hexnpu_ir.hxmf_combine_chunk_hashes(ch_hashes.view_of())
+        if calc_chk != man.arena_checksums[a] {
+            rpcmem_free_linear(move abuf)
+            arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
+            release_mapped_arena(move work, true)
+            let _ = FastrpcShim.cdsp_close(handle)
+            let GgufVocabSource { map, .. } = vsrc
+            let _ = close_readmap_checked(move map)
+            return .None
+        }
 
         let amap_cdsp = match try { map_arena_to_cdsp(move abuf)? } {
             .Ok(m) => m
@@ -360,20 +494,29 @@ priv fn hxmf_try_load_cached(
     }
     let load_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
 
-    // Load cached 2-bit FWHT sketch (`sketch.lz4` or `sketch.bin`)
+    // Load & checksum-verify cached 2-bit FWHT sketch!
     let t_sk0 = std.perf.now_ns()
     let sk = if want_sketch {
+        let disk_opt: Option<Vec<u8>> = try { std.sys.Fs.read(sk_path)? }
+        let .Some(disk_bytes) = disk_opt else {
+            let _ = cdsp_session_close(move sess)
+            let GgufVocabSource { map, .. } = vsrc
+            let _ = close_readmap_checked(move map)
+            return .None
+        }
+        if disk_bytes.len() != man.sketch_disk_bytes || hxmf_hash_slice_parallel(disk_bytes.view_of()) != man.sketch_checksum {
+            let _ = cdsp_session_close(move sess)
+            let GgufVocabSource { map, .. } = vsrc
+            let _ = close_readmap_checked(move map)
+            return .None
+        }
         let sk_raw_opt: Option<Vec<u8>> = if man.sketch_codec == hexnpu_ir.HXMF_SKETCH_CODEC_LZ4 {
-            let comp_opt: Option<Vec<u8>> = try { std.sys.Fs.read("${cache_dir}/sketch.lz4")? }
-            match comp_opt {
-                .Some(cb) => match try { lz4.decompress_frame(cb.view_of(), man.sketch_raw_bytes)? } {
-                    .Ok(dec) => .Some(dec)
-                    .Err(_) => .None
-                }
-                .None => .None
+            match try { lz4.decompress_frame(disk_bytes.view_of(), man.sketch_raw_bytes)? } {
+                .Ok(dec) => .Some(dec)
+                .Err(_) => .None
             }
         } else {
-            try { std.sys.Fs.read("${cache_dir}/sketch.bin")? }
+            .Some(disk_bytes)
         }
         let .Some(sk_raw) = sk_raw_opt else {
             let _ = cdsp_session_close(move sess)
@@ -393,11 +536,11 @@ priv fn hxmf_try_load_cached(
     }
     let sketch_ms = (std.perf.now_ns() - t_sk0).to_f64() / 1.0e6
 
-    // Load cached pre-packed co-stream slices if `cpu_r > 0`
+    // Load & checksum-verify cached pre-packed co-stream slices if `cpu_r > 0`
     let t_cs0 = std.perf.now_ns()
     let cs = if man.cpu_r > 0u32 {
         let .Some(loaded_cs) = costream_load_bin(
-            "${cache_dir}/costream.bin", hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(),
+            "${cache_dir}/costream.bin", hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(), man.costream_checksum,
         ) else {
             let _ = cdsp_session_close(move sess)
             let GgufVocabSource { map, .. } = vsrc
@@ -458,16 +601,14 @@ priv fn hxmf_try_load_cached(
         sketch_codec: man.sketch_codec,
         sketch_disk_bytes: man.sketch_disk_bytes,
         sketch_raw_bytes: man.sketch_raw_bytes,
-        mixed_tensors: 0u32,
-        mixed_saved_bytes: 0u64,
+        mixed_tensors: man.mixed_tensors,
+        mixed_saved_bytes: man.mixed_saved_bytes,
         load_ms: load_ms,
         sketch_ms: sketch_ms,
         costream_ms: costream_ms,
     })
 }
 
-// High-level HxmfV2-backed loader: tries warm cache first, falls back to direct `.gguf -> NPU` compile
-// and atomically saves the `HxmfV2` shader-cache for subsequent runs!
 pub fn load_or_compile_gguf_bundle(
     gguf_path: str,
     cache_root: str,
@@ -476,23 +617,21 @@ pub fn load_or_compile_gguf_bundle(
     k_global: u64,
     want_sketch: bool,
 ) -> LoadedGgufBundle needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    // Only use HxmfV2 cache in default zero-copy on-demand mode (`!opts.need_exact_vocab`)!
-    let cache_info: Option<(str, hexnpu_ir.HxmfExpectedKey)> = if opts.use_cache && !opts.need_exact_vocab && want_sketch && cache_root.len() > 0u64 {
-        match hxmf_stat_expected_key(gguf_path, profile, opts) {
-            .Some((key, exp)) => .Some(("${cache_root}/${key}", exp))
+    let cache_info: Option<(str, str, hexnpu_ir.HxmfExpectedKey)> = if opts.use_cache && !opts.need_exact_vocab && want_sketch && cache_root.len() > 0u64 {
+        match hxmf_stat_expected_key(gguf_path, profile, opts, k_global) {
+            .Some((key, exp)) => .Some(("${cache_root}/${key}", key, exp))
             .None => .None
         }
     } else {
         .None
     }
 
-    if cache_info is .Some((cdir, exp)) {
+    if cache_info is .Some((cdir, _key, exp)) {
         if hxmf_try_load_cached(cdir, gguf_path, exp, opts, k_global, want_sketch) is .Some(bundle) {
             return bundle
         }
     }
 
-    // Cold path: compile directly from `.gguf` -> `rpcmem` arenas + build 2-bit FWHT sketch + load co-stream!
     let t_c0 = std.perf.now_ns()
     let compiled = compile_gguf_to_npu_opts(gguf_path, profile, opts)?
     let load_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
@@ -521,8 +660,9 @@ pub fn load_or_compile_gguf_bundle(
     let costream_ms = (std.perf.now_ns() - t_cs0).to_f64() / 1.0e6
 
     let (saved, sk_codec, sk_disk, sk_raw): (bool, u32, u64, u64) = match cache_info {
-        .Some((cdir, exp)) => hxmf_save_bundle(
-            cdir, exp, sess, vocab.hdr, fit, ir_proof, cpu_r, pf_full, rope_neox, sk, cs, opts.sketch_lz4,
+        .Some((cdir, key, exp)) => hxmf_save_bundle(
+            cdir, key, exp, sess, vocab.hdr, fit, ir_proof, cpu_r, pf_full, rope_neox,
+            mixed_tensors, mixed_saved_bytes, sk, cs, opts.sketch_lz4,
         )
         .None => (false, 0u32, 0u64, 0u64)
     }

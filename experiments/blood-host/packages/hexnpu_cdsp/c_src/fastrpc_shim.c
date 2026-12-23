@@ -23,6 +23,7 @@ void fshim_rpcmem_init(void) {
 }
 
 uint64_t fshim_rpcmem_alloc(uint64_t bytes) {
+    if (bytes == 0ULL || bytes > (uint64_t)INT32_MAX) return 0ULL;
     void *p = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)bytes);
     return (uint64_t)(uintptr_t)p;
 }
@@ -64,14 +65,24 @@ void fshim_rpcmem_store_u32(uint64_t addr, uint64_t off, uint32_t val) {
 }
 
 void fshim_dc_clean(uint64_t addr, uint64_t off, uint64_t len) {
-    const uint8_t *p = (const uint8_t *)(uintptr_t)addr + off;
-    for (size_t o = 0; o < (size_t)len; o += 64) __asm__ volatile("dc cvac, %0" :: "r"(p + o) : "memory");
+    if (!addr || !len) return;
+    const uintptr_t raw = (uintptr_t)addr + (uintptr_t)off;
+    const uintptr_t end = raw + (uintptr_t)len;
+    if (raw < (uintptr_t)addr || end < raw) return;
+    for (uintptr_t p = raw & ~(uintptr_t)63U; p < end; p += 64U) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
 void fshim_dc_inval(uint64_t addr, uint64_t off, uint64_t len) {
-    const uint8_t *p = (const uint8_t *)(uintptr_t)addr + off;
-    for (size_t o = 0; o < (size_t)len; o += 64) __asm__ volatile("dc civac, %0" :: "r"(p + o) : "memory");
+    if (!addr || !len) return;
+    const uintptr_t raw = (uintptr_t)addr + (uintptr_t)off;
+    const uintptr_t end = raw + (uintptr_t)len;
+    if (raw < (uintptr_t)addr || end < raw) return;
+    for (uintptr_t p = raw & ~(uintptr_t)63U; p < end; p += 64U) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

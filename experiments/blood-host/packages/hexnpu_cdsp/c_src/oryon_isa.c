@@ -18,6 +18,7 @@ int32_t oryon_madv_dontneed(const uint8_t *base, uint64_t off, uint64_t len) {
     if (base == nullptr || len < 4096ULL) return 0;
     const uintptr_t raw_start = (uintptr_t)base + (uintptr_t)off;
     const uintptr_t raw_end = raw_start + (uintptr_t)len;
+    if (raw_start < (uintptr_t)base || raw_end < raw_start) return 0;
     const uintptr_t start = (raw_start + 4095ULL) & ~(uintptr_t)4095ULL;
     const uintptr_t end = raw_end & ~(uintptr_t)4095ULL;
     if (end <= start) return 0;

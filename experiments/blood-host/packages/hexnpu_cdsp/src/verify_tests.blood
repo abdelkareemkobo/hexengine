@@ -2262,45 +2262,87 @@ test "verify: M4c SafeOracle mixed-precision Q6_K -> Q4_0 down-pack cosine > 0.9
     assert cos > 0.99
 }
 
-test "verify: M4c HxmfV2 costream binary cache save/load bit-exact round-trip" {
+test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 hardening" {
     provide { std.sys.Host, std.tasks.PoolTasks, CdspHw } {
+        // P0-5: `ggml_tensor_row_bytes` rejects unaligned K-quants & 0-col tensors!
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q4_K, 128u64) == 0u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q6_K, 128u64) == 0u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q4_0, 16u64) == 0u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q4_K, 256u64) == 144u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q6_K, 256u64) == 210u64
+        assert !check_tensor_bounds(1000u64, 512u64, 400u64, 100u64)
+        assert check_tensor_bounds(1000u64, 512u64, 400u64, 88u64)
+
         let td = try { std.r#test.TempDir.with_prefix("hxmf_cs_")? } catch { std.sys.IoError { .. } => { assert false; return } }
         let path = "${td.path()}/costream.bin"
 
-        let m_gate = CostreamMatrix {
-            wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64,
-            q: [1i8, -2i8, 3i8, -4i8, 5i8, -6i8, 7i8, -8i8],
-            s: [0.25f32.to_f16(), 0.5f32.to_f16()],
-            m: [],
-        }
-        let m_up = CostreamMatrix {
-            wtype: hexnpu_ir.GGML_T_Q4_K, row_stride: 144u64,
-            q: [9i8, 10i8, -11i8, 12i8],
-            s: [],
-            m: [],
-        }
-        let m_down = CostreamMatrix {
-            wtype: hexnpu_ir.GGML_T_Q4_1, row_stride: 0u64,
-            q: [-1i8, 2i8, -3i8, 4i8],
-            s: [0.125f32.to_f16()],
-            m: [-0.5f32.to_f16()],
-        }
-        let layers: Vec<Q4LayerWeights> = [Q4LayerWeights { gate: m_gate, up: m_up, down: m_down }]
-        let cs = costream_build_from_layers(move layers, 1u64, 256u64, 512u64, 256u64)
-        let saved_bytes = try { costream_save_bin(cs.shared, path)? } catch { std.sys.IoError { .. } => { assert false; 0u64 } }
-        assert saved_bytes > 100u64
+        // Exact valid [cpu_r=2 x dim=256] gate/up & [dim=256 x cpu_r=2] -> use [cpu_r=32 x dim=256] Q4_0 / Q4_1 / Q4_K!
+        let dim: u64 = 256u64
+        let cpu_r: u64 = 32u64
+        let q_gu: Vec<i8> = Vec.with_capacity(cpu_r * 8u64 * 16u64)
+        let s_gu: Vec<f16> = Vec.with_capacity(cpu_r * 8u64)
+        let i: u64 = 0u64
+        while i < cpu_r * 8u64 * 16u64 { q_gu.push(((i % 13u64).to_i32() - 6i32).to_i8()); i += 1u64 }
+        i = 0u64
+        while i < cpu_r * 8u64 { s_gu.push(0.25f32.to_f16()); i += 1u64 }
 
-        let .Some(cs2) = costream_load_bin(path, 1u64, 256u64, 512u64, 256u64) else {
+        let q_up: Vec<i8> = Vec.with_capacity(cpu_r * 144u64)
+        i = 0u64
+        while i < cpu_r * 144u64 { q_up.push((i % 17u64).to_i8()); i += 1u64 }
+
+        let q_dn: Vec<i8> = Vec.with_capacity(dim * 16u64)
+        let s_dn: Vec<f16> = Vec.with_capacity(dim)
+        let m_dn: Vec<f16> = Vec.with_capacity(dim)
+        i = 0u64
+        while i < dim * 16u64 { q_dn.push(((i % 9u64).to_i32() - 4i32).to_i8()); i += 1u64 }
+        i = 0u64
+        while i < dim { s_dn.push(0.125f32.to_f16()); m_dn.push(-0.5f32.to_f16()); i += 1u64 }
+
+        let m_gate = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64, q: q_gu, s: s_gu, m: [] }
+        let m_up = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_K, row_stride: 144u64, q: q_up, s: [], m: [] }
+        let m_down = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_1, row_stride: 0u64, q: q_dn, s: s_dn, m: m_dn }
+        let layers: Vec<Q4LayerWeights> = [Q4LayerWeights { gate: m_gate, up: m_up, down: m_down }]
+        let cs = costream_build_from_layers(move layers, 1u64, dim, 512u64, cpu_r)
+        let (saved_bytes, saved_chk) = try { costream_save_bin(cs.shared, path)? } catch { std.sys.IoError { .. } => { assert false; (0u64, 0u64) } }
+        assert saved_bytes > 1000u64 && saved_chk != 0u64
+
+        let .Some(cs2) = costream_load_bin(path, 1u64, dim, 512u64, cpu_r, saved_chk) else {
             let closed_err = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
             let _ = closed_err
             assert false
             return
         }
         assert cs2.shared.layers.len() == 1u64
-        assert cs2.shared.layers[0].gate.wtype == hexnpu_ir.GGML_T_Q4_0
-        assert cs2.shared.layers[0].gate.q.len() == 8u64 && cs2.shared.layers[0].gate.q[3] == -4i8
+        assert cs2.shared.layers[0].gate.wtype == hexnpu_ir.GGML_T_Q4_0 && cs2.shared.layers[0].gate.q[3] == -3i8
         assert cs2.shared.layers[0].up.wtype == hexnpu_ir.GGML_T_Q4_K && cs2.shared.layers[0].up.row_stride == 144u64
-        assert cs2.shared.layers[0].down.m.len() == 1u64
+        assert cs2.shared.layers[0].down.m.len() == dim
+
+        // P0-3: Wrong expected checksum rejected!
+        assert costream_load_bin(path, 1u64, dim, 512u64, cpu_r, saved_chk ^ 1u64) is .None
+
+        // P0-3: Single bit flip inside payload rejected by checksum!
+        let bad_bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+        if bad_bytes.len() > 100u64 {
+            bad_bytes[90] = bad_bytes[90] ^ 0xFFu8
+            let bad_path = "${td.path()}/costream_corrupt.bin"
+            let wr_bad = try { std.sys.Fs.write(bad_path, bad_bytes)?; true } catch { std.sys.IoError { .. } => false }
+            assert wr_bad
+            assert costream_load_bin(bad_path, 1u64, dim, 512u64, cpu_r, 0u64) is .None
+        }
+
+        // P0-3: Huge u64 overflow in s_len/m_len rejected cleanly WITHOUT trapping!
+        let ovf = std.bytes.Writer.with_capacity(88u64)
+        ovf.push_u32_le(COSTREAM_BIN_MAGIC)
+        ovf.push_u32_le(COSTREAM_BIN_VERSION)
+        ovf.push_u64_le(1u64); ovf.push_u64_le(dim); ovf.push_u64_le(512u64); ovf.push_u64_le(cpu_r)
+        ovf.push_u32_le(hexnpu_ir.GGML_T_Q4_0); ovf.push_u32_le(0u32)
+        ovf.push_u64_le(0u64); ovf.push_u64_le(0xFFFFFFFFFFFFFFF0u64); ovf.push_u64_le(0x8000000000000000u64); ovf.push_u64_le(0u64)
+        ovf.push_u64_le(0u64)
+        let ovf_path = "${td.path()}/costream_ovf.bin"
+        let wr_ovf = try { std.sys.Fs.write(ovf_path, ovf.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+        assert wr_ovf
+        assert costream_load_bin(ovf_path, 1u64, dim, 512u64, cpu_r, 0u64) is .None
+
         let closed_ok = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
         assert closed_ok
     }

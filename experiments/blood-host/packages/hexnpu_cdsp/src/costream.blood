@@ -1294,9 +1294,27 @@ pub fn costream_build_from_layers(
     }
 }
 
-// --- HxmfV2 Pre-Packed Co-Stream Binary Cache (Streaming Write / Zero-Copy Read) ---
+// --- HxmfV2 Pre-Packed Co-Stream Binary Cache (Magic + Checksum + Exact Dimension Validation) ---
 
-priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub const COSTREAM_BIN_MAGIC: u32 = 0x31534348u32 // "HCS1"
+pub const COSTREAM_BIN_VERSION: u32 = 1u32
+
+// Exact expected (row_stride, q_len, s_len, m_len) for a Co-Stream matrix of shape [nrows x k_cols]!
+pub fn cs_expected_matrix_lens(wtype: u32, nrows: u64, k_cols: u64) -> Option<(u64, u64, u64, u64)> {
+    let (bk, bb) = ggml_block_info(wtype)
+    if bk == 0u64 || nrows == 0u64 || k_cols == 0u64 || k_cols % bk != 0u64 { return .None }
+    let nb = k_cols / bk
+    if wtype == hexnpu_ir.GGML_T_Q4_0 {
+        return .Some((0u64, nrows * nb * 16u64, nrows * nb, 0u64))
+    }
+    if wtype == hexnpu_ir.GGML_T_Q4_1 {
+        return .Some((0u64, nrows * nb * 16u64, nrows * nb, nrows * nb))
+    }
+    let rs = nb * bb
+    .Some((rs, nrows * rs, 0u64, 0u64))
+}
+
+priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix, mut h_list: Vec<u64>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let hdr = std.bytes.Writer.with_capacity(40u64)
     hdr.push_u32_le(mat.wtype)
     hdr.push_u32_le(0u32)
@@ -1305,10 +1323,10 @@ priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix) -> u64 needs { std.s
     hdr.push_u64_le(mat.s.len())
     hdr.push_u64_le(mat.m.len())
     let hb = hdr.into_vec()
+    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(hb.view_of()))
     std.sys.Fs.write_all(fd, hb.view_of())?
     let written: u64 = 40u64
 
-    // Stream `q` in 1 MiB chunks to keep peak RSS minimal
     let q_len = mat.q.len()
     if q_len > 0u64 {
         let chunk_cap: u64 = 1048576u64
@@ -1319,6 +1337,7 @@ priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix) -> u64 needs { std.s
             cbuf.clear()
             let i: u64 = 0u64
             while i < take { cbuf.push(mat.q[off + i].to_u8()); i += 1u64 }
+            h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(cbuf.view_of()))
             std.sys.Fs.write_all(fd, cbuf.view_of())?
             off += take
             written += take
@@ -1329,6 +1348,7 @@ priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix) -> u64 needs { std.s
         let i: u64 = 0u64
         while i < mat.s.len() { sw.push_u16_le(std.f16.to_bits(mat.s[i])); i += 1u64 }
         let sb = sw.into_vec()
+        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(sb.view_of()))
         std.sys.Fs.write_all(fd, sb.view_of())?
         written += sb.len()
     }
@@ -1337,35 +1357,45 @@ priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix) -> u64 needs { std.s
         let i: u64 = 0u64
         while i < mat.m.len() { mw.push_u16_le(std.f16.to_bits(mat.m[i])); i += 1u64 }
         let mb = mw.into_vec()
+        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(mb.view_of()))
         std.sys.Fs.write_all(fd, mb.view_of())?
         written += mb.len()
     }
     written
 }
 
-pub fn costream_save_bin(sh: CostreamShared, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn costream_save_bin(sh: CostreamShared, path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-    let hdr = std.bytes.Writer.with_capacity(32u64)
+    let hdr = std.bytes.Writer.with_capacity(40u64)
+    hdr.push_u32_le(COSTREAM_BIN_MAGIC)
+    hdr.push_u32_le(COSTREAM_BIN_VERSION)
     hdr.push_u64_le(sh.n_layers)
     hdr.push_u64_le(sh.dim)
     hdr.push_u64_le(sh.ffn_dim)
     hdr.push_u64_le(sh.cpu_r)
     let hb = hdr.into_vec()
+    let h_list: Vec<u64> = Vec.with_capacity(sh.layers.len() * 12u64 + 2u64)
+    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(hb.view_of()))
     let wr_res = try {
         std.sys.Fs.write_all(fd, hb.view_of())?
-        let total: u64 = 32u64
+        let total: u64 = 40u64
         let l: u64 = 0u64
         while l < sh.layers.len() {
-            total += cs_write_matrix(fd, sh.layers[l].gate)?
-            total += cs_write_matrix(fd, sh.layers[l].up)?
-            total += cs_write_matrix(fd, sh.layers[l].down)?
+            total += cs_write_matrix(fd, sh.layers[l].gate, mut h_list)?
+            total += cs_write_matrix(fd, sh.layers[l].up, mut h_list)?
+            total += cs_write_matrix(fd, sh.layers[l].down, mut h_list)?
             l += 1u64
         }
-        total
+        let checksum = hexnpu_ir.hxmf_combine_chunk_hashes(h_list.view_of())
+        let tw = std.bytes.Writer.with_capacity(8u64)
+        tw.push_u64_le(checksum)
+        let tb = tw.into_vec()
+        std.sys.Fs.write_all(fd, tb.view_of())?
+        (total + 8u64, checksum)
     }
     std.sys.Fs.close_quiet(move fd)
     match wr_res {
-        .Ok(tot) => tot
+        .Ok(pair) => pair
         .Err(e) => fail e
     }
 }
@@ -1380,52 +1410,74 @@ priv fn cs_read_u64_le(b: [u8], at: u64) -> u64 {
     cs_read_u32_le(b, at).to_u64() | (cs_read_u32_le(b, at + 4u64).to_u64() << 32u64)
 }
 
-priv fn cs_read_matrix(raw: [u8], pos: u64) -> Option<(CostreamMatrix, u64)> {
-    if pos > raw.len() || raw.len() - pos < 40u64 { return .None }
+// Overflow-safe matrix header validation against exact expected [nrows x k_cols] dimensions!
+priv fn cs_validate_matrix_hdr(raw: [u8], pos: u64, limit: u64, nrows: u64, k_cols: u64) -> Option<(u32, u64, u64, u64, u64, u64)> {
+    if pos > limit || limit - pos < 40u64 { return .None }
     let wtype = cs_read_u32_le(raw, pos)
+    if !is_supported_costream_wtype(wtype) { return .None }
     let row_stride = cs_read_u64_le(raw, pos + 8u64)
     let q_len = cs_read_u64_le(raw, pos + 16u64)
     let s_len = cs_read_u64_le(raw, pos + 24u64)
     let m_len = cs_read_u64_le(raw, pos + 32u64)
+
+    let .Some((exp_rs, exp_q, exp_s, exp_m)) = cs_expected_matrix_lens(wtype, nrows, k_cols) else { return .None }
+    if row_stride != exp_rs || q_len != exp_q || s_len != exp_s || m_len != exp_m { return .None }
+
     let cur = pos + 40u64
-    let need = q_len + s_len * 2u64 + m_len * 2u64
-    if cur > raw.len() || raw.len() - cur < need { return .None }
-
-    let q: Vec<i8> = Vec.with_capacity(q_len)
-    let i: u64 = 0u64
-    while i < q_len { q.push(raw[cur + i].to_i8()); i += 1u64 }
-    cur += q_len
-
-    let s: Vec<f16> = Vec.with_capacity(s_len)
-    i = 0u64
-    while i < s_len {
-        let bits = raw[cur + i * 2u64].to_u16() | (raw[cur + i * 2u64 + 1u64].to_u16() << 8u16)
-        s.push(std.f16.from_bits(bits))
-        i += 1u64
-    }
-    cur += s_len * 2u64
-
-    let m: Vec<f16> = Vec.with_capacity(m_len)
-    i = 0u64
-    while i < m_len {
-        let bits = raw[cur + i * 2u64].to_u16() | (raw[cur + i * 2u64 + 1u64].to_u16() << 8u16)
-        m.push(std.f16.from_bits(bits))
-        i += 1u64
-    }
-    cur += m_len * 2u64
-
-    .Some((CostreamMatrix { wtype: wtype, row_stride: row_stride, q: q, s: s, m: m }, cur))
+    let rem = limit - cur
+    if q_len > rem { return .None }
+    let rem1 = rem - q_len
+    if s_len > rem1 / 2u64 { return .None }
+    let rem2 = rem1 - s_len * 2u64
+    if m_len > rem2 / 2u64 { return .None }
+    let next_pos = cur + q_len + s_len * 2u64 + m_len * 2u64
+    .Some((wtype, row_stride, q_len, s_len, m_len, next_pos))
 }
 
-priv fn cs_skip_matrix_hdr(raw: [u8], pos: u64) -> Option<u64> {
-    if pos > raw.len() || raw.len() - pos < 40u64 { return .None }
-    let q_len = cs_read_u64_le(raw, pos + 16u64)
-    let s_len = cs_read_u64_le(raw, pos + 24u64)
-    let m_len = cs_read_u64_le(raw, pos + 32u64)
+priv fn cs_read_matrix_checked(raw: [u8], pos: u64, limit: u64, nrows: u64, k_cols: u64, mut h_list: Vec<u64>) -> Option<(CostreamMatrix, u64)> {
+    let .Some((wtype, row_stride, q_len, s_len, m_len, next_pos)) = cs_validate_matrix_hdr(raw, pos, limit, nrows, k_cols) else { return .None }
+    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(raw[pos..pos + 40u64]))
     let cur = pos + 40u64
-    let need = q_len + s_len * 2u64 + m_len * 2u64
-    if cur > raw.len() || raw.len() - cur < need { return .None }
-    .Some(cur + need)
+
+    let q: Vec<i8> = Vec.with_capacity(q_len)
+    if q_len > 0u64 {
+        let chunk_cap: u64 = 1048576u64
+        let off: u64 = 0u64
+        while off < q_len {
+            let take = if q_len - off < chunk_cap { q_len - off } else { chunk_cap }
+            h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(raw[cur + off..cur + off + take]))
+            let i: u64 = 0u64
+            while i < take { q.push(raw[cur + off + i].to_i8()); i += 1u64 }
+            off += take
+        }
+        cur += q_len
+    }
+
+    let s: Vec<f16> = Vec.with_capacity(s_len)
+    if s_len > 0u64 {
+        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(raw[cur..cur + s_len * 2u64]))
+        let i: u64 = 0u64
+        while i < s_len {
+            let bits = raw[cur + i * 2u64].to_u16() | (raw[cur + i * 2u64 + 1u64].to_u16() << 8u16)
+            s.push(std.f16.from_bits(bits))
+            i += 1u64
+        }
+        cur += s_len * 2u64
+    }
+
+    let m: Vec<f16> = Vec.with_capacity(m_len)
+    if m_len > 0u64 {
+        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(raw[cur..cur + m_len * 2u64]))
+        let i: u64 = 0u64
+        while i < m_len {
+            let bits = raw[cur + i * 2u64].to_u16() | (raw[cur + i * 2u64 + 1u64].to_u16() << 8u16)
+            m.push(std.f16.from_bits(bits))
+            i += 1u64
+        }
+        cur += m_len * 2u64
+    }
+    if cur != next_pos { return .None }
+    .Some((CostreamMatrix { wtype: wtype, row_stride: row_stride, q: q, s: s, m: m }, next_pos))
 }
 
 pub fn costream_load_bin(
@@ -1434,70 +1486,117 @@ pub fn costream_load_bin(
     dim: u64,
     ffn_dim: u64,
     cpu_r: u64,
+    expected_checksum: u64,
 ) -> Option<BloodCostream> needs { std.os.Libc, std.tasks.Tasks, ArmOryonIsa } {
     let cmap = try { std.os.mmap_ro(path)? } catch { std.os.Errno { .. } => return .None }
     let raw = cmap.view_of()
     let raw_len = raw.len()
-    if raw_len < 32u64 {
+    if raw_len < 48u64 {
         let _ = close_readmap_checked(move cmap)
         return .None
     }
-    let f_nl = cs_read_u64_le(raw, 0u64)
-    let f_dim = cs_read_u64_le(raw, 8u64)
-    let f_ffn = cs_read_u64_le(raw, 16u64)
-    let f_r = cs_read_u64_le(raw, 24u64)
-    if f_nl != n_layers || f_dim != dim || f_ffn != ffn_dim || f_r != cpu_r {
+    let magic = cs_read_u32_le(raw, 0u64)
+    let ver = cs_read_u32_le(raw, 4u64)
+    let f_nl = cs_read_u64_le(raw, 8u64)
+    let f_dim = cs_read_u64_le(raw, 16u64)
+    let f_ffn = cs_read_u64_le(raw, 24u64)
+    let f_r = cs_read_u64_le(raw, 32u64)
+    if magic != COSTREAM_BIN_MAGIC || ver != COSTREAM_BIN_VERSION ||
+       f_nl != n_layers || f_dim != dim || f_ffn != ffn_dim || f_r != cpu_r {
         let _ = close_readmap_checked(move cmap)
         return .None
     }
 
-    // Pass 1 (<5 us): index all per-layer byte offsets and validate total file length!
+    let payload_end = raw_len - 8u64
+    let stored_checksum = cs_read_u64_le(raw, payload_end)
+    if expected_checksum != 0u64 && stored_checksum != expected_checksum {
+        let _ = close_readmap_checked(move cmap)
+        return .None
+    }
+
+    // Pass 1 (<10 us): validate EVERY matrix header (`wtype`, `row_stride`, exact dimensions, overflow-safe bounds)!
     let layer_offs: Vec<u64> = Vec.with_capacity(n_layers)
-    let pos: u64 = 32u64
+    let pos: u64 = 40u64
     let l: u64 = 0u64
     while l < n_layers {
         layer_offs.push(pos)
-        let .Some(p1) = cs_skip_matrix_hdr(raw, pos) else {
+        let .Some((_, _, _, _, _, p1)) = cs_validate_matrix_hdr(raw, pos, payload_end, cpu_r, dim) else {
             let _ = close_readmap_checked(move cmap)
             return .None
         }
-        let .Some(p2) = cs_skip_matrix_hdr(raw, p1) else {
+        let .Some((_, _, _, _, _, p2)) = cs_validate_matrix_hdr(raw, p1, payload_end, cpu_r, dim) else {
             let _ = close_readmap_checked(move cmap)
             return .None
         }
-        let .Some(p3) = cs_skip_matrix_hdr(raw, p2) else {
+        let .Some((_, _, _, _, _, p3)) = cs_validate_matrix_hdr(raw, p2, payload_end, dim, cpu_r) else {
             let _ = close_readmap_checked(move cmap)
             return .None
         }
         pos = p3
         l += 1u64
     }
-    if pos != raw_len {
+    if pos != payload_end {
         let _ = close_readmap_checked(move cmap)
         return .None
     }
 
-    // Pass 2: Parallel 18C load of all layers via `std.tasks.par_map_dynamic`!
+    // Pass 2: Parallel 18C load + chunk hashing with Atomic error tracking (NEVER silently emits empty_m)!
     let empty_m = CostreamMatrix { wtype: 0u32, row_stride: 0u64, q: Vec.new(), s: Vec.new(), m: Vec.new() }
     let layers: Vec<Q4LayerWeights> = Vec.with_capacity(n_layers)
+    let layer_hashes: Vec<Vec<u64>> = Vec.with_capacity(n_layers)
     l = 0u64
     while l < n_layers {
         layers.push(Q4LayerWeights { gate: empty_m.clone(), up: empty_m.clone(), down: empty_m.clone() })
+        layer_hashes.push(Vec.new())
         l += 1u64
     }
+    let parse_err = std.sync.Atomic.new(0u32)
     let offs_v = layer_offs.view_of()
-    std.tasks.par_for_chunks_mut(mut layers, 1u64) { li, mut sl =>
+
+    // Pair layer + per-layer chunk-hash list into one slice so parallel workers record exact chunk hashes!
+    let layer_pairs: Vec<(Q4LayerWeights, Vec<u64>)> = Vec.with_capacity(n_layers)
+    l = 0u64
+    while l < n_layers {
+        layer_pairs.push((Q4LayerWeights { gate: empty_m.clone(), up: empty_m.clone(), down: empty_m.clone() }, Vec.new()))
+        l += 1u64
+    }
+    std.tasks.par_for_chunks_mut(mut layer_pairs, 1u64) { li, mut sl =>
         let p0 = offs_v[li]
-        if cs_read_matrix(raw, p0) is .Some((gm, p1)) {
-            if cs_read_matrix(raw, p1) is .Some((um, p2)) {
-                if cs_read_matrix(raw, p2) is .Some((dm, _p3)) {
-                    sl[0] = Q4LayerWeights { gate: gm, up: um, down: dm }
-                }
-            }
+        let lh: Vec<u64> = Vec.with_capacity(12u64)
+        let ok = if cs_read_matrix_checked(raw, p0, payload_end, cpu_r, dim, mut lh) is .Some((gm, p1)) {
+            if cs_read_matrix_checked(raw, p1, payload_end, cpu_r, dim, mut lh) is .Some((um, p2)) {
+                if cs_read_matrix_checked(raw, p2, payload_end, dim, cpu_r, mut lh) is .Some((dm, _p3)) {
+                    sl[0] = (Q4LayerWeights { gate: gm, up: um, down: dm }, lh)
+                    true
+                } else { false }
+            } else { false }
+        } else { false }
+        if !ok {
+            let _ = parse_err.fetch_add(1u32, std.sync.Ordering.AcqRel)
         }
     }
-    let _ = ArmOryonIsa.madv_dontneed(raw, 0u64, raw_len)
+
+    let hdr_hash = hexnpu_ir.hxmf_hash_chunk_u64(raw[0u64..40u64])
+    safe_madv_dontneed(raw, 0u64, raw_len)
     let _ = close_readmap_checked(move cmap)
+
+    if parse_err.load(std.sync.Ordering.Acquire) != 0u32 { return .None }
+
+    // Combine exact chunk hashes in canonical layer order and verify against trailer + manifest checksum!
+    let all_h: Vec<u64> = Vec.with_capacity(n_layers * 12u64 + 1u64)
+    all_h.push(hdr_hash)
+    layers.clear()
+    l = 0u64
+    while l < n_layers {
+        let (lw, lh) = layer_pairs[l].clone()
+        layers.push(lw)
+        let hi: u64 = 0u64
+        while hi < lh.len() { all_h.push(lh[hi]); hi += 1u64 }
+        l += 1u64
+    }
+    let calc_checksum = hexnpu_ir.hxmf_combine_chunk_hashes(all_h.view_of())
+    if calc_checksum != stored_checksum { return .None }
+
     .Some(costream_build_from_layers(move layers, n_layers, dim, ffn_dim, cpu_r))
 }
 
