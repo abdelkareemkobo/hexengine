@@ -72,18 +72,27 @@ Traditional inference engines carry six hidden assumptions designed for desktop 
 
 ---
 
-## 3. Disciplined 3-Stage Climb (Prove Each Layer on Silicon)
+## 3. Disciplined 4-Milestone Build Plan (Silicon-Gated)
 
-1. **Stage 1 — Verified Core & Direct GGUF (`experiments/blood-host/`, active now):**
-   - Clean ABI (`generated/hex2_blood_abi.{h,wgsl}` actually `#include`d), `0` lint warnings, reusable `SoCWorkerPool`, pure `preflight` safety estimator, typed `NpuOp` IR + VTCM/sync/arena verifier, composable `service`/`layer` + `Channel<TokenEvent>` streaming core.
-   - Direct `.gguf → NPU` (no Python `.hex2`) proven on **both `Llama-3.2-1B` (`>=250 tok/s`) and `Qwen3-8B`** (with `Q4_K`/`Q6_K` + optional on-device `HxmfV2` + `PF03` overlapped host rotation).
-2. **Stage 2 — Compound Multi-Unit & Non-Traditional Speedups:**
-   - Unified `StepBatch(M)` (`EAGLE-3` + `Suffix64` + forced-grammar skipping + continuous batching on HMX's flat wall).
-   - `SharedDmaTensor` zero-copy `Adreno X2-90` (`dp4acc` + `abi.Wgsl`) offload for MoE/30B overflow + `ThermalWrap` live governor.
-   - Hierarchical block-summary KV + activation-driven `DMA64` sparsity + `LWT-SE` wavefronts gated by `OracleGateLayer`.
-3. **Stage 3 — Full Platform & Ecosystem:**
-   - `pkg/trie` + `pkg/cache` + `pkg/kv` + `pkg/lz4` Radix Prefix KV (RAM + NVMe).
-   - Native multimodal (`pkg/audio`, `pkg/flac`, `pkg/image`) + `pkg/grammar` on `cpu0–5` + `pkg/http` OpenAI/Anthropic SSE/WS + `pkg/tui` live SoC studio + `--emit cdylib` (`libhexengine.so`).
+Keep `host/` (`v0.3`) untouched as the stable C baseline and `dsp/` as the lean Hexagon v81 VM. Every milestone requires bit-exact parity + measured silicon proof before advancing:
+
+1. **Milestone 1 — Match/Beat C on `Llama-3.2-1B` (Active Now):**
+   - Real single-source ABI (`generated/hex2_blood_abi.h` `#include`d), `0` lint warnings, reusable `SoCWorkerPool`, pure `preflight` + `npu_ir` verifier, composable `service`/`layer` + `Channel<TokenEvent>` core.
+   - Add `MADV_DONTNEED` page-cache drop and keep only `ArmOryonIsa` micro-leaves that **measure faster** in paired runs (rejecting anything that regresses on silicon, like `LDXR`/`WFET` cache-line ping-pong).
+   - **Gate:** `>= 245–251 tok/s` bit-exact, `0` lint, all `pkg/verify` proofs green, `hwkb audit --strict` clean, `power-saver` restored.
+2. **Milestone 2 — Direct `.gguf → NPU` Across Real Models (Kill Offline Python `.hex2`):**
+   - `pkg/gguf → preflight (ModelFit) → typed NpuOp IR (+ VTCM/sync/arena proof) → 18C PoolTasks tile packing (Q4_0/Q4_K/Q6_K/Q8_0) → RpcmemBuf (+ MADV_DONTNEED)`.
+   - Per-op Oryon CPU fallback for any op `dsp/` doesn't implement yet (Day-1 model compatibility without DSP bloat).
+   - **Gate:** Both **`Llama-3.2-1B`** and **`Qwen3-8B`** (plus a second arch/MoE) run directly from `.gguf` with matched PPL/tokens vs `llama.cpp`, `<75 °C` NPU, and measured RSS+DMA.
+3. **Milestone 3 — Daily-Driver Usability, Diagnostics & Harness Interop:**
+   - Native BPE tokenizer, chat templates, stop tokens, `pkg/grammar` JSON/tool-call masking (`cpu0–5`), `pkg/http` OpenAI/Anthropic SSE server with `pkg/trie` prefix KV reuse, 6s idle CDSP release/resume, and `--emit cdylib --emit-header hexengine.h` (`libhexengine.so` for `llama.cpp`/external harnesses).
+   - Built-in `hexnpu diagnose` / bottleneck report (Section 10 below).
+   - **Gate:** Usable as daily local backend for coding agents/CLI with zero CDSP hangs, zero KV corruption, and reliable tool calls.
+4. **Milestone 4 — Compound Multi-Unit & Modality Multipliers (One at a Time, Gated Against Milestone 3):**
+   - Unified `StepBatch(M)` (`EAGLE-3` / `Suffix64` / forced-grammar skipping on HMX's flat `M=4..64` wall).
+   - `SharedDmaTensor` Adreno X2-90 offload (`dp4acc` + `21 MiB` GMEM local-read + `UBWC v6` sparse) for `30B MoE` / `48K` KV + `ThermalWrap` live governor.
+   - Optional on-device `HxmfV2` packing (`~2.6 GiB` 8B) + overlapped `PF03` rotation.
+   - Native multimodal (`pkg/audio` Cohere Nano/Parakeet, `pkg/image`) + `pkg/ui` live `19.2 MHz` SoC Studio.
 
 ---
 
@@ -157,3 +166,91 @@ Blood's `std.simd` currently exposes 128-bit NEON (`sdot`, `udot`, `swizzle`, `f
   5. **Shared `pkg/trie` Prefix KV + `pkg/lz4` NVMe spill:** Deduplicates shared system/repo KV across multi-turn chats & parallel agents.
   6. **Zero Python RSS + leak-proof `linear struct` teardown:** Eliminates `150–400 MiB` of Python/FastAPI server overhead and prevents `rpcmem`/SMMU leaks over long daemon uptime.
 - **Honest physics caveat:** Quantized active weights and active KV still occupy their real bytes in RAM/DMA (Blood doesn't compress resident bytes by magic—the savings come from eliminating duplicate copies, Python RSS, unused KV prefixes, and enabling safe mixed-precision `HxmfV2`/Q4 KV).
+
+---
+
+## 7. Deep Blood-Lang Superpowers Still Untapped (`blood-lang.org`)
+
+Features verified on `blood-lang.org` that push HexEngine far beyond "safe C":
+
+1. **Refinement Types (`type T = U where ...`) with Zero-Cost Niche Optimization & Exhaustive Narrowing:**
+   - Encode Snapdragon X2 hardware invariants directly as types—checked once at the boundary (`.check(x)`), then proven everywhere with zero inner-loop runtime checks and automatic `Option<T>` niche packing:
+     - `type VtcmBytes = u64 where self <= 8_388_608`
+     - `type HvxAligned = u64 where self % 128 == 0 && self <= 8_388_608`
+     - `type HmxTileOff = u64 where self % 2048 == 0`
+     - `type DcvsLatencyUs = u32 where self >= 2` *(makes the `latency = 1` silent rejection bug unrepresentable)*
+     - `type ArenaId = u8 where self < 24` *(`Option<ArenaId>` = 1 byte!)*
+     - `type BatchM = u32 where self >= 1 && self <= 64` *(HMX flat wall; eliminates `m == 0` / `m > cap` checks)*
+     - `type OryonPrimeCore = u8 where self >= 6 && self <= 17` *(makes accidental `cpu0` spin-pinning unrepresentable)*
+2. **Compile-Time Metaprogramming (`@derive` runs Blood functions at compile time):**
+   - **`@derive(Copy, std.SoA)`:** Auto-generates SIMD-friendly Structure-of-Arrays columns (`Candidate.SoA`, KV block summaries, MoE routing tuples) instead of hand-splitting parallel `Vec`s.
+   - **`@derive(http.Api)`:** Declarative typed OpenAI/Anthropic/Audio REST endpoints right on a Blood `service`.
+   - **`@derive(cli.Command)`:** Zero-boilerplate typed CLI flags.
+   - **Custom Blood `@derive`s:** Generate aligned tile codecs, arch dispatchers, or ABI bindings directly at compile time.
+3. **First-Class `all`, `race`, `race_ok`, and `scope(max_concurrency = N)`:**
+   - `all { run_dsp()?, run_cpu_costream()? }` auto-cancels and joins siblings on any failure (no orphaned workers or CDSP wedging).
+   - `race_ok { ... }` cleanly races fast speculative/cache paths against reliable fallbacks with guaranteed cleanup.
+   - `scope(max_concurrency = N)` bounds multi-request serving without hand-rolled queues.
+4. **Definition-Addressed Incremental Compilation (`.blood/store`):**
+   - Edits to one kernel recheck and re-run **only** the definitions and tests that reach it in milliseconds—dramatically speeding up optimization/research loops (`hex-lab`).
+5. **One Native UI Across Linux (Omarchy), macOS, and Browser Wasm (`pkg/ui`):**
+   - Build `studio/` (live SoC VTCM/HMX/HVX/Oryon/Adreno inspector + chat/audio playground) once in Blood `pkg/ui`, shipping both as a native Omarchy desktop app and a tiny WebAssembly browser UI.
+6. **Zero-`unsafe` Range-Proven SIMD & No Lifetime Annotations:**
+   - Blood's loop-bound prover removes SIMD bounds checks automatically in safe code (proven faster than hand-tuned C/C++/Rust in `simdjson` `1.42×`, `libdeflate` `1.38×`, `libjpeg-turbo` `1.23×`, `ripgrep` `2.37×`), with lexical view checking and zero Rust `<'a>` lifetime ceremony.
+
+---
+
+## 8. Deep-Root "Bloody" Engine Patterns (Designing the Engine *Around* Blood)
+
+Rather than bolting Blood features onto a C design, root every core subsystem in Blood's strongest primitives:
+
+1. **Silicon Physics as Refinement Types (`pkg/hex-types`):**
+   - Replace raw `u32`/`u64` across the engine with refined types (`VtcmOff`, `VtcmSize`, `HmxTileOff`, `ArenaId`, `BatchM`, `DcvsLatencyUs`, `PrimeCoreId`, `SafeNpuTempC`, `Q4GroupDim`) — zero-cost `Option<T>` niche packing, automatic inner-loop check elimination, and compile-time impossibility of violating `hwkb` hardware laws.
+2. **Columnar `@derive(std.SoA)` Everywhere Hot Data Lives + Custom Compile-Time `@derive(HexFormat)`:**
+   - Store `Candidate.SoA`, `KvBlockSummary.SoA`, and `MoeRoute.SoA` as compiler-generated SIMD columns (zero AoS gather overhead).
+   - Use custom compile-time Blood `@derive`s to generate format byte-size proofs, `abi.C`/`abi.Wgsl` headers, scalar `Reference` codecs, and `pkg/verify.compare` harnesses from one 20-line declarative format struct (`Q4_0`, `Q4_K`, `HxmfV2`, `WeightF8`, `WeightC_BitNet`).
+3. **Zero-Copy Linear Cache-Coherency Typestates (`linear struct DmaTensor`):**
+   - Encode `CpuWritableDma → clean_for_device → DeviceReadableDma → submit_dsp/adreno → DeviceFinishedDma → inval_for_cpu → CpuReadableDma` as linear moves—making missed `dc cvac`/`dc civac` flushes, stale reads, or aliased DMA/Vulkan access compile errors with zero runtime overhead.
+4. **Structured `all` / `race_ok` / `scope(max_concurrency = N)` Orchestration:**
+   - `all { run_hmx()?, run_oryon_ffn()?, run_adreno_moe()? }` guarantees clean cancellation/join if any unit fails or throttles.
+   - `race_ok` races fast speculative/cache/forced-grammar paths against `SafeOracle` fallbacks with automatic cleanup.
+5. **Declarative Zero-Boilerplate Edge (`@derive(http.Api)`, `@derive(cli.Command)`, `@derive(std.Json)`, `@derive(bind.Pack)`):**
+   - Generate OpenAI/Anthropic/Audio REST routes, typed CLI flags, `ChipProfile` configs, and canonical binary caches directly from Blood types.
+6. **Sub-Second Live Silicon Dev Loop (`.blood/store` + `--emit dylib --state-type ResidentState` + `pkg/ui`):**
+   - Keep an 8B/30B model + CDSP session resident in memory while Blood's definition-addressed compiler incrementally checks, proves (`pkg/verify`), and hot-reloads a modified kernel/recipe in `<1 s`, plotting the live `19.2 MHz` QTimer SoC timeline inside `studio/` (`pkg/ui` on Omarchy + Wasm).
+7. **Capability-Sandboxed Community Recipes (`caps: []`):**
+   - Model-specific recipes live as pure `caps: []` Blood packages (`ArchSpec → Vec<NpuOp>`), compiler-guaranteed never to touch disk, network, FFI, or raw CDSP handles.
+
+---
+
+## 9. Practical Modern-Workload Requirements (Grounded)
+
+1. **Shared Prefix & Forkable KV (`pkg/trie` + `pkg/kv`):** Coding agents and parallel subagents reuse 90% of the same system prompt/files; share immutable KV prefix pages zero-copy across requests and rewind cleanly on retries or voice barge-in (`CancelToken` + `SpecKvTracker`).
+2. **Polymorphic `LayerState` & `<think>` KV Management:** Support hybrid models (`Recurrent` in VTCM, `SlidingWindow` in GMEM, `GlobalPaged` in DDR/NVMe) and optional `<think>` span eviction/compression at `</think>` so long reasoning traces don't exhaust `48K` KV on turn 2.
+3. **Standard Drop-In Compatibility:** Exact BPE tokenizer, chat templates, stop tokens, `pkg/grammar` JSON/tool calls, standard OpenAI/Anthropic HTTP/SSE, and `--emit cdylib` (`libhexengine.so`) so existing apps work without custom APIs.
+4. **Laptop-Friendly Shared Daemon:** One daemon owns the single CDSP session (`ActiveCdspSlot`), yields Oryon cores cleanly under OS load/battery (`ThermalWrap`), and releases CDSP after 6s idle.
+
+---
+
+## 10. Built-In Diagnostics, Bottleneck Analysis & Fast Dev Loop (Why Blood Makes Engine Work 5× Easier)
+
+Beyond raw `tok/s`, 80% of real inference engineering is answering three questions fast: **"Why is this model producing bad output?"**, **"Where is the real bottleneck?"**, and **"Did my optimization actually win?"** Blood answers all three natively inside the engine:
+
+### A. "Why is this model outputting bad tokens / NaNs / wrong tool calls?"
+- **One-Command Layer/Op Bisect (`hexnpu diagnose`):** Runs the same prompt through Blood's pure scalar `Reference` VM and live Hexagon CDSP (`HEX2_STEP_DUMP`), reporting per-layer cosine, max-abs error, NaN detection, and outlier spikes (`amax > 60000`) to pinpoint the **exact first divergent op**—no manual C `printf`s or throwaway Python diff scripts.
+- **Automatic Shrinking & `bt1_` Replay (`pkg/verify.compare` + `Tasks.Deterministic`):** When a kernel, quant unpacker, or KV rollback fails, Blood shrinks the failing input/schedule and emits a deterministic `bt1_` replay token you can re-run offline in milliseconds without risking a CDSP hang.
+- **Plain-English Pre-Flight Report (`preflight.blood`, `needs {}`):** Before loading weights, explains exact RAM/DMA/VTCM headroom, unsupported ops/quants, and why the planner chose `PureNpu`, `CoStream`, `HybridGpu`, or `Unsafe`.
+
+### B. "Why is this model slow, and what should I optimize next?"
+- **Compiler-Level Proof & Codegen Visibility (`blood profile`):**
+  - `--static` & `--prove`: lists exact surviving bounds traps and register spills per function (`100.0%` vs `87.5%` proved).
+  - `--fn SUBSTR --asm`: inspects exact generated ARM64 assembly in 1 second.
+  - `--alloc`, `--heap-live`, and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`: catches accidental hot-path allocations or copies automatically.
+- **Hardware-Level Bottleneck Breakdown (`TelemetryStatsWrap` + `19.2 MHz` Shared QTimer):**
+  - `Hex2StepDesc` already exports `t_norm`, `t_quant`, `t_mat`, `t_mat_wait` (DMA stall), `t_mat_hvx`, `t_dma_idle`, `t_sync_wait`, `t_attn`, `t_swiglu`, `t_hmx`, `weight_bytes`, and `t_total` on the same `19.2 MHz` clock Oryon and Adreno read.
+  - Turns raw ticks into an immediate bottleneck diagnosis after any run: **DRAM-bound vs DMA-stalled vs HVX/HMX-bound vs CPU sync-wait vs LM-head vs thermal throttle vs DCVS cold-ramp (`8.7×` dip)**—telling you the *actual* next highest-leverage knob.
+
+### C. "Did my change actually help, and did it break anything else?"
+- **Thermally Fair Interleaved Benchmarks (`blood profile --against OLD --runs 6` & `blood bench --compare REF`):** Runs old and new binaries interleaved in pairs so thermal drift never fakes a speedup, and exits non-zero on instruction, allocation, or copy regressions.
+- **Millisecond Incremental Dev Loop (`.blood/store` + `--emit dylib --state-type ResidentState`):** Edits recheck and re-test only affected definitions in milliseconds; hot-reload swaps kernels/policies onto an already-loaded model & CDSP session without waiting to reload multi-GB weights.
+- **Zero-Regression Guardrails (`blood lint` + `pkg/verify.breaks` + `hwkb audit --strict`):** Catches swallowed errors, integer underflows, missing `requires`, mutated-spec regressions, and Snapdragon silicon traps automatically before touching live hardware.

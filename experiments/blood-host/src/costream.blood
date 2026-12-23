@@ -501,7 +501,7 @@ pub fn costream_decode_step_wave_addr(
     mut cm: CostreamMain,
     in_h: [f32],
     pos: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim } fails { NpuError } {
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let n_layers = sh.n_layers
     let dim = sh.dim
     let cpu_r = sh.cpu_r

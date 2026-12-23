@@ -194,7 +194,7 @@ pub layer MockEmbed(dim: u64): EmbedService {
     }
 }
 
-pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeBackend needs { FastrpcShim } {
+pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
         let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
             cdsp_step_sync_addr(mut s, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?
@@ -223,7 +223,7 @@ priv fn costream_session_decode(
     ctrl: SoCWaveControl,
     in_h: [f32],
     pos: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim } fails { NpuError } {
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     costream_reset_barriers(sh)
     let _ = soc_wave_wake_step(ctrl)
     cs_sess_m.with_try { mut pair =>
@@ -235,7 +235,7 @@ pub layer LiveCoStreamBackend(
     cs_sess_m: view std.sync.Mutex<CoStreamSession>,
     sh: view CostreamShared,
     ctrl: view SoCWaveControl,
-): ComputeBackend needs { FastrpcShim } {
+): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
         let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
             cdsp_step_sync_addr(mut pair.sess, in_h, n_prompt, 0u32, HEX2_STEP_PREFILL)?

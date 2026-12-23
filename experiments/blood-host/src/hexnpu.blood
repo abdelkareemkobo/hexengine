@@ -61,7 +61,7 @@ priv fn run_live_npu(
     verify_sketch: bool,
     cpu_r: u32,
     n_gen: u32,
-) needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc, FastrpcShim } fails { NpuError } {
+) needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     // 0. Enforce single active CDSP session via linear `ActiveCdspSlot` permit!
     let slot_permit = cdsp_slot_acquire(slot)?
     let t_open0 = std.perf.now_ns()
@@ -319,8 +319,8 @@ priv fn run_live_npu(
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
-            provide { std.tasks.PoolTasks } {
-                provide { FastrpcShim } {
+            provide { FastrpcShim } {
+                provide { ArmOryonIsa } {
                     let args = std.os.args()
                     let do_emit_abi = false
                     let use_sketch = true
@@ -331,7 +331,13 @@ pub fn main() -> u8 {
                         if args[i] == "emit-abi" { do_emit_abi = true }
                         if args[i] == "exact-lm" { use_sketch = false }
                         if args[i] == "verify-sketch" { verify_sketch = true }
+                        if args[i] == "costream=1024" { cpu_r = 1024u32 }
+                        if args[i] == "costream=1280" { cpu_r = 1280u32 }
+                        if args[i] == "costream=1408" { cpu_r = 1408u32 }
                         if args[i] == "costream" { cpu_r = 1536u32 }
+                        if args[i] == "costream=1792" { cpu_r = 1792u32 }
+                        if args[i] == "costream=2048" { cpu_r = 2048u32 }
+                        if args[i] == "costream=2560" { cpu_r = 2560u32 }
                         i += 1u64
                     }
                     if do_emit_abi {
@@ -342,22 +348,25 @@ pub fn main() -> u8 {
                             std.sys.IoError { .. } => { write_line("ABI header emit IO error\n"); 1u8 }
                         }
                     }
-                    let slot = cdsp_slot_new()
-                    let model = "/home/kobo/.cache/hexengine/v2_models/Llama-3.2-1B-Instruct-Q4_0-68c1b410666a.hex2"
-                    let gguf_path = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
-                    let prompt: Vec<u32> = [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
-                    let rc: u8 = try {
-                        run_live_npu(slot, model, gguf_path, prompt, use_sketch, verify_sketch, cpu_r, 64u32)?
-                        0u8
-                    } catch {
-                        NpuError.OpenFailed { code } => { write_line("NPU open failed: ${code}\n"); 1u8 }
-                        NpuError.AllocFailed { bytes } => { write_line("rpcmem alloc failed: ${bytes} B\n"); 2u8 }
-                        NpuError.MapFailed { code } => { write_line("fastrpc mmap failed: ${code}\n"); 3u8 }
-                        NpuError.InitFailed { code } => { write_line("cdsp init failed: ${code}\n"); 4u8 }
-                        NpuError.ServeFailed => { write_line("cdsp serve start failed\n"); 5u8 }
-                        NpuError.StepFailed { code } => { write_line("cdsp step failed: ${code}\n"); 6u8 }
-                        NpuError.InvalidHex2 { code } => { write_line("invalid .hex2: ${code}\n"); 7u8 }
-                        NpuError.GgufFailed { code } => { write_line("gguf load failed: ${code}\n"); 8u8 }
+                    // Keep all 18 Oryon cores available for PoolTasks (LM-Head + 3 memory ports)!
+                    let rc: u8 = provide { std.tasks.PoolTasks } {
+                        let slot = cdsp_slot_new()
+                        let model = "/home/kobo/.cache/hexengine/v2_models/Llama-3.2-1B-Instruct-Q4_0-68c1b410666a.hex2"
+                        let gguf_path = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
+                        let prompt: Vec<u32> = [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
+                        try {
+                            run_live_npu(slot, model, gguf_path, prompt, use_sketch, verify_sketch, cpu_r, 64u32)?
+                            0u8
+                        } catch {
+                            NpuError.OpenFailed { code } => { write_line("NPU open failed: ${code}\n"); 1u8 }
+                            NpuError.AllocFailed { bytes } => { write_line("rpcmem alloc failed: ${bytes} B\n"); 2u8 }
+                            NpuError.MapFailed { code } => { write_line("fastrpc mmap failed: ${code}\n"); 3u8 }
+                            NpuError.InitFailed { code } => { write_line("cdsp init failed: ${code}\n"); 4u8 }
+                            NpuError.ServeFailed => { write_line("cdsp serve start failed\n"); 5u8 }
+                            NpuError.StepFailed { code } => { write_line("cdsp step failed: ${code}\n"); 6u8 }
+                            NpuError.InvalidHex2 { code } => { write_line("invalid .hex2: ${code}\n"); 7u8 }
+                            NpuError.GgufFailed { code } => { write_line("gguf load failed: ${code}\n"); 8u8 }
+                        }
                     }
                     rc
                 }

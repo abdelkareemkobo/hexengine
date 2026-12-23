@@ -246,7 +246,7 @@ priv fn kv_layer_bytes_q8(rows: u32, kv_dim: u32) -> u32 {
 
 // 100% Pure Blood `.hex2` Typed `NpuOp` IR Patcher + Pure VTCM/DMA/Sync Verifier + Linear CdspSession Builder!
 // Every program is verified by pure `verify_npu_ir` BEFORE a single rpcmem arena is mapped to CDSP!
-pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) -> CdspSession needs { FastrpcShim } fails { NpuError } {
+pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) -> CdspSession needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     FastrpcShim.rpcmem_init()
     let file = mf.map.view_of()
     let fh = mf.hdr.clone()
@@ -525,6 +525,10 @@ pub fn build_cdsp_session_from_hex2(mf: MappedHex2, ctx_len: u32, cpu_r: u32) ->
         }
         ci += 1u64
     }
+
+    // Drop duplicate file-backed tile pages from Linux page cache now that arenas hold the packed tiles!
+    // Keeps `vocab_off..` untouched so zero-copy LM-head & embeddings stay resident!
+    let _ = ArmOryonIsa.madv_dontneed(file, fh.tiles_off, fh.tiles_bytes)
 
     // Write Hex2ArenaTable into workspace (HEX2_WORK_ARENA_OFF)
     let atw = std.bytes.Writer.with_capacity(8u64 + HEX2_MAX_ARENAS * 16u64)
