@@ -1,0 +1,153 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` Verification Proofs for M4c:
+//   1. Native DSP `HEX2_KV_Q4_0` vs `HEX2_KV_Q8_0` slab sizing & preflight RAM accounting
+//   2. `HxmfV2Manifest` `@derive(bind.Pack)` round-trip + invalid-magic / stale-mtime /
+//      stale-ctime / chip-mismatch / config-mismatch / corrupt-checksum rejection!
+// ============================================================================
+
+test "verify: M4c HEX2_KV_Q4_0 vs HEX2_KV_Q8_0 exact slab sizing and preflight accounting" {
+    assert kv_fmt_flag(KvFmt.Q8_0) == HEX2_KV_Q8_0
+    assert kv_fmt_flag(KvFmt.Q4_0) == HEX2_KV_Q4_0
+    assert kv_fmt_bits(KvFmt.Q8_0) == 8u32
+    assert kv_fmt_bits(KvFmt.Q4_0) == 4u32
+
+    // Qwen3-8B: 36 layers, kv_dim = 8 * 128 = 1024, ctx_len = 1024
+    //   Q8_0: q_plane = 1024*1024 = 1 MiB, s_plane = 1024*64 = 64 KiB -> layer = 2*(1048576 + 65536) = 2,228,224 B
+    //   Q4_0: q_plane = 1024*512 = 512 KiB, s_plane = 1024*64 = 64 KiB -> layer = 2*(524288 + 65536) = 1,179,648 B
+    let lb_q8 = kv_layer_bytes(1024u32, 1024u32, KvFmt.Q8_0)
+    let lb_q4 = kv_layer_bytes(1024u32, 1024u32, KvFmt.Q4_0)
+    assert lb_q8 == 2228224u32
+    assert lb_q4 == 1179648u32
+    assert lb_q4 < lb_q8
+
+    let tot_q8 = estimate_kv_bytes(36u32, 1024u32, 1024u32, 8u32)
+    let tot_q4 = estimate_kv_bytes(36u32, 1024u32, 1024u32, 4u32)
+    assert tot_q8 == 36u64 * 2228224u64
+    assert tot_q4 == 36u64 * 1179648u64
+
+    // Llama-3.2-1B: 16 layers, kv_dim = 8 * 64 = 512, ctx_len = 1024
+    //   Q8_0: q_plane = 512 KiB, s_plane = 32 KiB -> 1,114,112 B/layer
+    //   Q4_0: q_plane = 256 KiB, s_plane = 32 KiB -> 589,824 B/layer
+    assert kv_layer_bytes(1024u32, 512u32, KvFmt.Q8_0) == 1114112u32
+    assert kv_layer_bytes(1024u32, 512u32, KvFmt.Q4_0) == 589824u32
+
+    // Preflight accounts for exact Q4_0 KV savings!
+    let caps = snapdragon_x2_elite_caps()
+    let spec_8b = ModelSpec {
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
+        n_kv_heads: 8u32, head_dim: 128u32, vocab_size: 151936u32,
+        sram_bytes: 1200000u64, tiles_bytes: 4300000000u64, vocab_bytes: 150000000u64,
+    }
+    let fit_q8 = preflight_estimate(caps, spec_8b, 1024u32, 8u32)
+    let fit_q4 = preflight_estimate(caps, spec_8b, 1024u32, 4u32)
+    match (fit_q8, fit_q4) {
+        (ModelFit.CoStream { kv_bytes: kv8, .. }, ModelFit.CoStream { kv_bytes: kv4, .. }) => {
+            assert kv8 == tot_q8
+            assert kv4 == tot_q4
+            assert kv4 < kv8
+        }
+        _ => assert false
+    }
+}
+
+priv fn make_sample_hxmf_manifest(exp: HxmfExpectedKey) -> HxmfV2Manifest {
+    let hdr: Vec<u8> = Vec.with_capacity(168u64)
+    let i: u64 = 0u64
+    while i < 168u64 { hdr.push((i & 0xFFu64).to_u8()); i += 1u64 }
+    let m = HxmfV2Manifest {
+        magic: HXMF_V2_MAGIC,
+        version: HXMF_V2_VERSION,
+        src_size: exp.src_size,
+        src_mtime_ns: exp.src_mtime_ns,
+        src_ctime_ns: exp.src_ctime_ns,
+        chip_hash: exp.chip_hash,
+        ctx_len: exp.ctx_len,
+        req_cpu_r: exp.req_cpu_r,
+        cpu_r: 3584u32,
+        kv_fmt_flag: exp.kv_fmt_flag,
+        mixed_prec: exp.mixed_prec,
+        pf_full: 0u32,
+        rope_neox: 1u32,
+        n_arenas: 2u32,
+        arena_sizes: [268435456u64, 134217728u64],
+        n_ops: 470u32,
+        n_matmuls: 252u32,
+        n_sync_pairs: 36u32,
+        vtcm_peak: 5200000u64,
+        dsp_bytes: 3100000000u64,
+        cpu_bytes: 1100000000u64,
+        kv_bytes: 42467328u64,
+        sketch_codec: HXMF_SKETCH_CODEC_LZ4,
+        sketch_raw_bytes: 155000000u64,
+        sketch_disk_bytes: 120000000u64,
+        sketch_k_global: 256u64,
+        costream_bytes: 1100000000u64,
+        oracle_verified: 1u32,
+        hdr_bytes: hdr,
+        payload_checksum: 0u64,
+    }
+    hxmf_manifest_finalize(mut m)
+    m
+}
+
+test "verify: M4c HxmfV2Manifest bind.Pack round-trip and staleness/corruption rejection" {
+    let prof = snapdragon_x2_elite_profile()
+    let exp = HxmfExpectedKey {
+        src_size: 5027784800u64,
+        src_mtime_ns: 1734900000123456789i64,
+        src_ctime_ns: 1734900000987654321i64,
+        chip_hash: chip_profile_hash(prof),
+        ctx_len: 1024u32,
+        req_cpu_r: 0u32,
+        kv_fmt_flag: HEX2_KV_Q4_0,
+        mixed_prec: 0u32,
+    }
+
+    let m = make_sample_hxmf_manifest(exp)
+    let raw = hxmf_manifest_encode(m)
+    assert raw.len() > 200u64
+    let dec = try { hxmf_manifest_decode(raw)? } catch { _ => { assert false; m } }
+    assert dec == m
+    assert (try { hxmf_manifest_validate(dec, exp)? }) is .Ok(_)
+
+    // 1. Bad magic rejected
+    let bad_magic = dec.clone()
+    bad_magic.magic = 0xDEADBEEFu32
+    assert (try { hxmf_manifest_validate(bad_magic, exp)? }) is .Err(HxmfCacheError.BadMagic { .. })
+
+    // 2. Bad version rejected
+    let bad_ver = dec.clone()
+    bad_ver.version = 99u32
+    assert (try { hxmf_manifest_validate(bad_ver, exp)? }) is .Err(HxmfCacheError.BadVersion { .. })
+
+    // 3. Corrupt checksum rejected (single bit flip in payload)
+    let corrupt = dec.clone()
+    corrupt.dsp_bytes += 1u64
+    assert (try { hxmf_manifest_validate(corrupt, exp)? }) is .Err(HxmfCacheError.CorruptChecksum { .. })
+
+    // 4. Stale mtime / ctime / file size rejected
+    let stale_mtime = HxmfExpectedKey { src_mtime_ns: exp.src_mtime_ns + 1i64, ..exp }
+    assert (try { hxmf_manifest_validate(dec, stale_mtime)? }) is .Err(HxmfCacheError.StaleSource)
+    let stale_ctime = HxmfExpectedKey { src_ctime_ns: exp.src_ctime_ns + 1i64, ..exp }
+    assert (try { hxmf_manifest_validate(dec, stale_ctime)? }) is .Err(HxmfCacheError.StaleSource)
+    let stale_size = HxmfExpectedKey { src_size: exp.src_size + 4096u64, ..exp }
+    assert (try { hxmf_manifest_validate(dec, stale_size)? }) is .Err(HxmfCacheError.StaleSource)
+
+    // 5. ChipProfile mismatch rejected
+    let other_chip = HxmfExpectedKey { chip_hash: exp.chip_hash ^ 1u64, ..exp }
+    assert (try { hxmf_manifest_validate(dec, other_chip)? }) is .Err(HxmfCacheError.ChipMismatch)
+
+    // 6. Config mismatch (kv_fmt or mixed_prec changed) rejected
+    let diff_kv = HxmfExpectedKey { kv_fmt_flag: HEX2_KV_Q8_0, ..exp }
+    assert (try { hxmf_manifest_validate(dec, diff_kv)? }) is .Err(HxmfCacheError.ConfigMismatch)
+    let diff_mix = HxmfExpectedKey { mixed_prec: 1u32, ..exp }
+    assert (try { hxmf_manifest_validate(dec, diff_mix)? }) is .Err(HxmfCacheError.ConfigMismatch)
+
+    // 7. Cache key determinism & separation
+    let k1 = hxmf_cache_key("/models/qwen3-8b.gguf", exp)
+    let k2 = hxmf_cache_key("/models/qwen3-8b.gguf", exp)
+    let k3 = hxmf_cache_key("/models/qwen3-8b.gguf", diff_kv)
+    assert k1.len() == 16u64 && k1 == k2 && k1 != k3
+}

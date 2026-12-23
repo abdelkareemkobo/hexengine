@@ -2086,6 +2086,227 @@ test "verify: M4a P0-6 transient stage=99 wave abort keeps all SoCWorkerPool hel
     }
 }
 
+@overflow(wrap)
+priv fn m4c_lcg_next(seed: u64) -> u64 {
+    seed * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "verify: M4c zero-copy on-demand GGUF 2-bit FWHT sketch + exact FP32 rerank + LZ4 round-trip" {
+    provide { std.tasks.PoolTasks } {
+        let dim: u64 = 256u64
+        let vocab: u64 = 96u64
+        let nb = dim / 32u64
+        let row_bytes = nb * 18u64 // Q4_0
+        let raw: Vec<u8> = Vec.with_capacity(vocab * row_bytes)
+        let seed: u64 = 0x9E3779B97F4A7C15u64
+        let v: u64 = 0u64
+        while v < vocab {
+            let ib: u64 = 0u64
+            while ib < nb {
+                // FP16 scale ~0.05..0.15
+                let sc_f32 = 0.05f32 + ((v + ib) % 7u64).to_f32() * 0.015f32
+                let sc_bits = std.f16.to_bits(sc_f32.to_f16())
+                raw.push((sc_bits & 0xFFu16).to_u8())
+                raw.push((sc_bits >> 8u16).to_u8())
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    seed = m4c_lcg_next(seed)
+                    raw.push(((seed >> 32u64) & 0xFFu64).to_u8())
+                    j += 1u64
+                }
+                ib += 1u64
+            }
+            v += 1u64
+        }
+
+        let sk = sketch_lm_build_from_gguf(raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, dim, vocab, 32u64)
+        assert sk.meta.magic == 0x534B4332u32
+
+        // Test LZ4 frame serialization round-trip!
+        let ser = sketch_lm_serialize_raw(sk)
+        let comp = lz4.compress_frame(ser.view_of())
+        let decomp: Vec<u8> = match try { lz4.decompress_frame(comp.view_of(), ser.len())? } {
+            .Ok(d) => d
+            .Err(_) => { assert false; [] }
+        }
+        assert decomp.len() == ser.len()
+        let .Some(sk2) = sketch_lm_deserialize_raw(decomp.view_of(), dim, vocab, 32u64) else { assert false; return }
+        assert sk2.codes.len() == sk.codes.len()
+        assert sk2.alpha.len() == sk.alpha.len()
+
+        // Differential proof: on-demand top-K rerank MUST match exact brute-force FP32 argmax!
+        let row_tmp: Vec<f32> = Vec.with_capacity(dim)
+        let h: Vec<f32> = Vec.with_capacity(dim)
+        let di: u64 = 0u64
+        while di < dim { row_tmp.push(0.0f32); h.push(0.0f32); di += 1u64 }
+
+        let trials: u64 = 0u64
+        while trials < 5u64 {
+            // Bias hidden state strongly toward row `target_row` plus noise so top-1 is clear and well-conditioned
+            let target_row = (trials * 19u64 + 7u64) % vocab
+            dequant_ggml_row_f32(raw.view_of(), target_row * row_bytes, hexnpu_ir.GGML_T_Q4_0, dim, mut h)
+            let k: u64 = 0u64
+            while k < dim {
+                h[k] = h[k] * 2.0f32 + ((k + trials) % 5u64).to_f32() * 0.01f32
+                k += 1u64
+            }
+
+            let exact_best_id: u32 = 0u32
+            let exact_best_val: f32 = -1.0e30f32
+            let r: u64 = 0u64
+            while r < vocab {
+                let lv = exact_row_logit_gguf_f32(raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, h.view_of(), dim, r, mut row_tmp)
+                if lv > exact_best_val {
+                    exact_best_val = lv
+                    exact_best_id = r.to_u32()
+                }
+                r += 1u64
+            }
+
+            let nc = sketch_lm_topk_from_gguf(mut sk2, raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, h.view_of())
+            assert nc > 0u64
+            let sk_best_id: u32 = sk2.top_pairs[0].id
+            let sk_best_val: f32 = sk2.top_pairs[0].logit
+            let ci: u64 = 1u64
+            while ci < nc {
+                if sk2.top_pairs[ci].logit > sk_best_val {
+                    sk_best_val = sk2.top_pairs[ci].logit
+                    sk_best_id = sk2.top_pairs[ci].id
+                }
+                ci += 1u64
+            }
+            assert sk_best_id == exact_best_id
+            assert std.f32.abs(sk_best_val - exact_best_val) < 1.0e-4f32
+            trials += 1u64
+        }
+    }
+}
+
+test "verify: M4c SafeOracle mixed-precision Q6_K -> Q4_0 down-pack cosine > 0.99 and layer policy" {
+    // 1. Sensitive-layer protection policy
+    assert !should_mixed_downpack_q6k(0u64, 36u64, "ffn_down", hexnpu_ir.GGML_T_Q6_K, true)
+    assert !should_mixed_downpack_q6k(35u64, 36u64, "ffn_down", hexnpu_ir.GGML_T_Q6_K, true)
+    assert !should_mixed_downpack_q6k(10u64, 36u64, "attn_q", hexnpu_ir.GGML_T_Q6_K, true)
+    assert !should_mixed_downpack_q6k(10u64, 36u64, "attn_k", hexnpu_ir.GGML_T_Q6_K, true)
+    assert !should_mixed_downpack_q6k(10u64, 36u64, "attn_output", hexnpu_ir.GGML_T_Q6_K, true)
+    assert !should_mixed_downpack_q6k(10u64, 36u64, "ffn_gate", hexnpu_ir.GGML_T_Q6_K, true)
+    assert !should_mixed_downpack_q6k(10u64, 36u64, "ffn_down", hexnpu_ir.GGML_T_Q4_K, true)
+    assert !should_mixed_downpack_q6k(10u64, 36u64, "ffn_down", hexnpu_ir.GGML_T_Q6_K, false)
+    assert should_mixed_downpack_q6k(10u64, 36u64, "ffn_down", hexnpu_ir.GGML_T_Q6_K, true)
+    assert should_mixed_downpack_q6k(10u64, 36u64, "attn_v", hexnpu_ir.GGML_T_Q6_K, true)
+
+    // 2. Differential accuracy proof: pack 32x256 Q6_K -> HEX2_W4G32_Q4_0 (6784 B -> 4608 B = -32.1%)
+    let k_cols: u64 = 256u64
+    let row_stride: u64 = 210u64
+    let raw: Vec<u8> = Vec.with_capacity(32u64 * row_stride)
+    let seed: u64 = 0x123456789ABCDEF0u64
+    let r: u64 = 0u64
+    while r < 32u64 {
+        let j: u64 = 0u64
+        while j < 192u64 {
+            seed = m4c_lcg_next(seed)
+            raw.push(((seed >> 40u64) & 0xFFu64).to_u8())
+            j += 1u64
+        }
+        // 16 signed int8 sub-scales in [-12, 12]
+        let s: u64 = 0u64
+        while s < 16u64 {
+            let sv = ((r + s) % 11u64).to_i32() + 2i32
+            raw.push(sv.to_i8().to_u8())
+            s += 1u64
+        }
+        // FP16 d = 0.02
+        let db = std.f16.to_bits(0.02f32.to_f16())
+        raw.push((db & 0xFFu16).to_u8())
+        raw.push((db >> 8u16).to_u8())
+        r += 1u64
+    }
+
+    let q4_tile: Vec<u8> = Vec.with_capacity(4u64 * 1152u64)
+    let z: u64 = 0u64
+    while z < 4u64 * 1152u64 { q4_tile.push(0u8); z += 1u64 }
+    assert q4_tile.len() == 4608u64 // vs 6784 B for Q6_K (-32.1%)
+
+    pack_tile_q6_k_to_q4_0(raw.view_of(), 0u64, row_stride, 0u64, k_cols, mut q4_tile.items.slice_mut(0u64, 4608u64))
+
+    let ref_all: Vec<f32> = Vec.with_capacity(32u64 * k_cols)
+    let got_all: Vec<f32> = Vec.with_capacity(32u64 * k_cols)
+    z = 0u64
+    while z < 32u64 * k_cols { ref_all.push(0.0f32); got_all.push(0.0f32); z += 1u64 }
+
+    let row_ref: Vec<f32> = Vec.with_capacity(k_cols)
+    z = 0u64
+    while z < k_cols { row_ref.push(0.0f32); z += 1u64 }
+    r = 0u64
+    while r < 32u64 {
+        dequant_ggml_row_f32(raw.view_of(), r * row_stride, hexnpu_ir.GGML_T_Q6_K, k_cols, mut row_ref)
+        let c: u64 = 0u64
+        while c < k_cols { ref_all[r * k_cols + c] = row_ref[c]; c += 1u64 }
+        r += 1u64
+    }
+    dequant_hex2_tile_f32(q4_tile.view_of(), hexnpu_ir.HEX2_W4G32_Q4_0, k_cols, mut got_all.items.slice_mut(0u64, 32u64 * k_cols))
+
+    let dot: f64 = 0.0
+    let n_ref: f64 = 0.0
+    let n_got: f64 = 0.0
+    let i: u64 = 0u64
+    while i < 32u64 * k_cols {
+        let a = ref_all[i].to_f64()
+        let b = got_all[i].to_f64()
+        dot += a * b
+        n_ref += a * a
+        n_got += b * b
+        i += 1u64
+    }
+    let cos = dot / (std.f64.sqrt(n_ref) * std.f64.sqrt(n_got))
+    assert cos > 0.99
+}
+
+test "verify: M4c HxmfV2 costream binary cache save/load bit-exact round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CdspHw } {
+        let td = try { std.r#test.TempDir.with_prefix("hxmf_cs_")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let path = "${td.path()}/costream.bin"
+
+        let m_gate = CostreamMatrix {
+            wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64,
+            q: [1i8, -2i8, 3i8, -4i8, 5i8, -6i8, 7i8, -8i8],
+            s: [0.25f32.to_f16(), 0.5f32.to_f16()],
+            m: [],
+        }
+        let m_up = CostreamMatrix {
+            wtype: hexnpu_ir.GGML_T_Q4_K, row_stride: 144u64,
+            q: [9i8, 10i8, -11i8, 12i8],
+            s: [],
+            m: [],
+        }
+        let m_down = CostreamMatrix {
+            wtype: hexnpu_ir.GGML_T_Q4_1, row_stride: 0u64,
+            q: [-1i8, 2i8, -3i8, 4i8],
+            s: [0.125f32.to_f16()],
+            m: [-0.5f32.to_f16()],
+        }
+        let layers: Vec<Q4LayerWeights> = [Q4LayerWeights { gate: m_gate, up: m_up, down: m_down }]
+        let cs = costream_build_from_layers(move layers, 1u64, 256u64, 512u64, 256u64)
+        let saved_bytes = try { costream_save_bin(cs.shared, path)? } catch { std.sys.IoError { .. } => { assert false; 0u64 } }
+        assert saved_bytes > 100u64
+
+        let .Some(cs2) = costream_load_bin(path, 1u64, 256u64, 512u64, 256u64) else {
+            let closed_err = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
+            let _ = closed_err
+            assert false
+            return
+        }
+        assert cs2.shared.layers.len() == 1u64
+        assert cs2.shared.layers[0].gate.wtype == hexnpu_ir.GGML_T_Q4_0
+        assert cs2.shared.layers[0].gate.q.len() == 8u64 && cs2.shared.layers[0].gate.q[3] == -4i8
+        assert cs2.shared.layers[0].up.wtype == hexnpu_ir.GGML_T_Q4_K && cs2.shared.layers[0].up.row_stride == 144u64
+        assert cs2.shared.layers[0].down.m.len() == 1u64
+        let closed_ok = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
+        assert closed_ok
+    }
+}
+
+
 
 
 

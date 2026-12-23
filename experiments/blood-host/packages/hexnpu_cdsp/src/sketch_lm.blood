@@ -941,4 +941,506 @@ pub fn sketch_lm_topk_zerocopy(mut sk: SketchLm, b8_bytes: [u8], h: [f32]) -> u6
     g_cnt
 }
 
-// (Dead `sketch_lm_batch_argmax_dynamic` removed per M4a audit P1-7.)
+// ============================================================================
+// M4c Zero-Copy On-Demand GGUF 2-Bit FWHT Sketch + Top-K Exact FP32 Rerank!
+//   - Eliminates the 594 MiB materialized INT8 `b8` table completely!
+//   - Builds `codes` (148 MiB on Qwen3-8B) + `alpha` (0.6 MiB) streaming 32 rows
+//     at a time straight from `mmap_ro` `.gguf` across 18 Oryon cores.
+//   - Reranks ONLY the top-K (`K=256`) candidates on-demand from `mmap_ro` `.gguf`
+//     in exact FP32 (SIMD `f32x4.fma`), touching < 1 MiB of file pages per token!
+// ============================================================================
+
+pub fn sketch_lm_init_scratch(
+    dim: u64,
+    vocab_size: u64,
+    k_global: u64,
+    move codes: Vec<u8>,
+    move alpha: Vec<f32>,
+    move s8p: Vec<f32>,
+) -> SketchLm {
+    let g_nib = dim / 2u64
+    let nblk = (vocab_size + 31u64) / 32u64
+    let npad = nblk * 32u64
+    let q0: Vec<i8> = Vec.with_capacity(dim)
+    let q1: Vec<i8> = Vec.with_capacity(dim)
+    let res: Vec<f32> = Vec.with_capacity(dim)
+    let hrot: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim { q0.push(0i8); q1.push(0i8); res.push(0.0f32); hrot.push(0.0f32); i += 1u64 }
+
+    let tab_u8: Vec<u8> = Vec.with_capacity(g_nib * 16u64)
+    i = 0u64
+    while i < g_nib * 16u64 { tab_u8.push(128u8); i += 1u64 }
+
+    let ex_ch: Vec<u64> = Vec.with_capacity(LMSK_EXACT_CH)
+    let ex_a: Vec<i8> = Vec.with_capacity(LMSK_EXACT_CH)
+    i = 0u64
+    while i < LMSK_EXACT_CH { ex_ch.push(0u64); ex_a.push(0i8); i += 1u64 }
+
+    let chunk_res: Vec<ChunkRes> = Vec.with_capacity(LMSK_N_CHUNKS)
+    i = 0u64
+    while i < LMSK_N_CHUNKS { chunk_res.push(empty_chunk_res()); i += 1u64 }
+
+    let kg = if k_global < vocab_size { k_global } else { vocab_size }
+    let cand_v: Vec<f32> = Vec.with_capacity(kg)
+    let top_ids: Vec<u32> = Vec.with_capacity(kg)
+    let top_pairs: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(kg)
+    i = 0u64
+    while i < kg {
+        cand_v.push(-1.0e30f32)
+        top_ids.push(0u32)
+        top_pairs.push(hexnpu_ir.LogitPair { id: 0u32, logit: -1.0e30f32 })
+        i += 1u64
+    }
+
+    SketchLm {
+        meta: hexnpu_ir.SketchCacheMeta {
+            magic: 0x534B4332u32, // "SKC2" (pure FWHT-128 on-demand sketch)
+            dim: dim,
+            vocab_size: vocab_size,
+            g_nib: g_nib,
+            nblk: nblk,
+            k_global: kg,
+        },
+        dim: dim, vocab_size: vocab_size, g_nib: g_nib, nblk: nblk, npad: npad, k_global: kg,
+        codes: codes, alpha: alpha, s8p: s8p,
+        q0: q0, q1: q1, res: res, hrot: hrot, tab_u8: tab_u8, ex_ch: ex_ch, ex_a: ex_a,
+        chunk_res: chunk_res, cand_v: cand_v, top_ids: top_ids, top_pairs: top_pairs,
+    }
+}
+
+@overflow(wrap)
+pub fn sketch_lm_build_from_gguf(
+    gbytes: [u8],
+    out_off: u64,
+    out_wtype: u32,
+    out_row_bytes: u64,
+    dim: u64,
+    vocab_size: u64,
+    k_global: u64,
+) -> SketchLm needs { std.tasks.Tasks } {
+    let g_nib = dim / 2u64
+    let nblk = (vocab_size + 31u64) / 32u64
+    let npad = nblk * 32u64
+    let blk_code_bytes = g_nib * 16u64
+
+    let codes: Vec<u8> = Vec.with_capacity(nblk * blk_code_bytes)
+    let i: u64 = 0u64
+    while i < nblk * blk_code_bytes { codes.push(0u8); i += 1u64 }
+
+    let alpha: Vec<f32> = Vec.with_capacity(npad)
+    let s8p: Vec<f32> = Vec.with_capacity(npad)
+    i = 0u64
+    while i < npad { alpha.push(0.0f32); s8p.push(1.0f32); i += 1u64 }
+
+    let fs: [f32; 7] = [0.40f32, 0.44f32, 0.48f32, 0.50f32, 0.52f32, 0.56f32, 0.60f32]
+    let block_chunk: u64 = 64u64
+    let n_build_chunks = (nblk + block_chunk - 1u64) / block_chunk
+    let parts: Vec<BuildPart> = Vec.with_capacity(n_build_chunks)
+    let ci: u64 = 0u64
+    while ci < n_build_chunks {
+        let b0 = ci * block_chunk
+        let b1 = if b0 + block_chunk < nblk { b0 + block_chunk } else { nblk }
+        let nb = b1 - b0
+        parts.push(BuildPart {
+            b0: b0, b1: b1,
+            codes: Vec.with_capacity(nb * blk_code_bytes),
+            alpha: Vec.with_capacity(nb * 32u64),
+            s8p: Vec.new(),
+        })
+        ci += 1u64
+    }
+
+    std.tasks.par_for_chunks_mut(mut parts, 1u64) { _idx, mut sl =>
+        let b0 = sl[0].b0
+        let b1 = sl[0].b1
+        let nb = b1 - b0
+        let pc: Vec<u8> = Vec.with_capacity(nb * blk_code_bytes)
+        let pa: Vec<f32> = Vec.with_capacity(nb * 32u64)
+        let row: Vec<f32> = Vec.with_capacity(dim)
+        let k_i: u64 = 0u64
+        while k_i < dim { row.push(0.0f32); k_i += 1u64 }
+        let nib: Vec<u8> = Vec.with_capacity(32u64 * g_nib)
+        k_i = 0u64
+        while k_i < 32u64 * g_nib { nib.push(0u8); k_i += 1u64 }
+
+        let b = b0
+        while b < b1 {
+            let r: u64 = 0u64
+            while r < 32u64 {
+                let v = b * 32u64 + r
+                let nr_off = r * g_nib
+                if v >= vocab_size {
+                    let g: u64 = 0u64
+                    while g < g_nib { nib[nr_off + g] = 0u8; g += 1u64 }
+                    pa.push(0.0f32)
+                } else {
+                    let src_off = out_off + v * out_row_bytes
+                    dequant_ggml_row_f32(gbytes, src_off, out_wtype, dim, mut row)
+                    fwht128_blocks(mut row, dim)
+                    let ss: f64 = 0.0
+                    let kk: u64 = 0u64
+                    while kk < dim {
+                        let rv = row[kk].to_f64()
+                        ss += rv * rv
+                        kk += 1u64
+                    }
+                    let sig = std.f64.sqrt(ss / dim.to_f64()).to_f32()
+                    let best_d: f32 = 1.0e-6f32
+                    let best_e: f64 = 1.0e300
+                    let fi: u64 = 0u64
+                    while fi < 7u64 {
+                        let d_cand = sig * fs[fi]
+                        let d = if d_cand > 1.0e-7f32 { d_cand } else { 1.0e-7f32 }
+                        let e: f64 = 0.0
+                        kk = 0u64
+                        while kk < dim {
+                            let t = (row[kk] - code2(row[kk], d) * d).to_f64()
+                            e += t * t
+                            kk += 1u64
+                        }
+                        if e < best_e { best_e = e; best_d = d }
+                        fi += 1u64
+                    }
+                    pa.push(best_d)
+                    let g: u64 = 0u64
+                    while g < g_nib {
+                        let c0 = ((code2(row[2u64 * g], best_d).to_i32() + 3i32) >> 1i32).to_u8()
+                        let c1 = ((code2(row[2u64 * g + 1u64], best_d).to_i32() + 3i32) >> 1i32).to_u8()
+                        nib[nr_off + g] = c0 | (c1 << 2u8)
+                        g += 1u64
+                    }
+                }
+                r += 1u64
+            }
+            let g: u64 = 0u64
+            while g < g_nib {
+                let jj: u64 = 0u64
+                while jj < 16u64 {
+                    let lo = nib[jj * g_nib + g]
+                    let hi = nib[(jj + 16u64) * g_nib + g]
+                    pc.push(lo | (hi << 4u8))
+                    jj += 1u64
+                }
+                g += 1u64
+            }
+            b += 1u64
+        }
+        sl[0].codes = pc
+        sl[0].alpha = pa
+    }
+
+    let c_pos: u64 = 0u64
+    let a_pos: u64 = 0u64
+    ci = 0u64
+    while ci < n_build_chunks {
+        let pc_len = parts[ci].codes.len()
+        let j: u64 = 0u64
+        while j < pc_len { codes[c_pos] = parts[ci].codes[j]; c_pos += 1u64; j += 1u64 }
+        let pa_len = parts[ci].alpha.len()
+        j = 0u64
+        while j < pa_len {
+            alpha[a_pos] = parts[ci].alpha[j]
+            a_pos += 1u64
+            j += 1u64
+        }
+        ci += 1u64
+    }
+
+    sketch_lm_init_scratch(dim, vocab_size, k_global, move codes, move alpha, move s8p)
+}
+
+@overflow(wrap)
+priv fn sketch_prepare_pure(
+    h: [f32],
+    dim: u64,
+    g_nib: u64,
+    mut hrot: [f32],
+    mut tab_u8: [u8],
+)
+    requires h.len >= dim && hrot.len >= dim && tab_u8.len >= g_nib * 16u64
+{
+    let k: u64 = 0u64
+    while k < dim { hrot[k] = h[k]; k += 1u64 }
+    fwht128_blocks(mut hrot, dim)
+
+    let amax: f32 = 0.0f32
+    k = 0u64
+    while k < dim {
+        let a = std.f32.abs(hrot[k])
+        if a > amax { amax = a }
+        k += 1u64
+    }
+    let inv: f32 = if amax > 0.0f32 { LMSK_AMAX.to_f32() / amax } else { 0.0f32 }
+    let l0: [i32; 16] = [-3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32]
+    let l1: [i32; 16] = [-3i32, -3i32, -3i32, -3i32, -1i32, -1i32, -1i32, -1i32, 1i32, 1i32, 1i32, 1i32, 3i32, 3i32, 3i32, 3i32]
+
+    let g: u64 = 0u64
+    while g < g_nib {
+        let r0 = std.f32.round_ties_even(hrot[2u64 * g] * inv).to_i32()
+        let r1 = std.f32.round_ties_even(hrot[2u64 * g + 1u64] * inv).to_i32()
+        let iq0 = if r0 < -LMSK_AMAX { -LMSK_AMAX } else if r0 > LMSK_AMAX { LMSK_AMAX } else { r0 }
+        let iq1 = if r1 < -LMSK_AMAX { -LMSK_AMAX } else if r1 > LMSK_AMAX { LMSK_AMAX } else { r1 }
+        let base = g * 16u64
+        let c: u64 = 0u64
+        while c < 16u64 {
+            tab_u8[base + c] = (iq0 * l0[c] + iq1 * l1[c] + 128i32).to_u8()
+            c += 1u64
+        }
+        g += 1u64
+    }
+}
+
+// Pure 2-bit FWHT 32-row block scorer: ZERO `b8` accesses!
+@inline @overflow(wrap)
+pub fn sketch_score_block32_pure(
+    w_blk: [u8],
+    tab_u8: [u8],
+    alpha_blk: [f32],
+    g_nib: u64,
+    mut out_sc: [f32],
+) -> f32
+    requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64 && alpha_blk.len >= 32u64 && out_sc.len >= 32u64
+{
+    let c_acc: [i32; 32] = [0i32; 32]
+    let m0f = std.simd.u8x16.splat(0x0Fu8)
+    let s4 = std.simd.u8x16.splat(4u8)
+
+    let g0: u64 = 0u64
+    while g0 < g_nib {
+        let g1 = if g0 + 128u64 < g_nib { g0 + 128u64 } else { g_nib }
+        let s_lo = std.simd.i16x16.splat(0i16)
+        let s_hi = std.simd.i16x16.splat(0i16)
+        let g = g0
+        while g < g1 {
+            let off = g * 16u64
+            let x = std.simd.u8x16.load_slice(w_blk, off)
+            let t = std.simd.u8x16.load_slice(tab_u8, off)
+            let lo = std.simd.u8x16.swizzle(t, x & m0f)
+            let hi = std.simd.u8x16.swizzle(t, x >> s4)
+            s_lo = std.simd.i16x16.wrapping_add(s_lo, std.simd.i16x16.widen_u8(lo))
+            s_hi = std.simd.i16x16.wrapping_add(s_hi, std.simd.i16x16.widen_u8(hi))
+            g += 1u64
+        }
+        let a_lo = std.simd.i16x16.to_array(s_lo)
+        let a_hi = std.simd.i16x16.to_array(s_hi)
+        let r: u64 = 0u64
+        while r < 16u64 {
+            c_acc[r] += a_lo[r].to_i32()
+            c_acc[16u64 + r] += a_hi[r].to_i32()
+            r += 1u64
+        }
+        g0 = g1
+    }
+
+    let vbias = std.simd.i32x4.splat((128u64 * g_nib).to_i32())
+    let vmax = std.simd.f32x4.splat(-1.0e30f32)
+    let g4: u64 = 0u64
+    while g4 < 32u64 {
+        let vc = std.simd.i32x4.from_array([c_acc[g4], c_acc[g4 + 1u64], c_acc[g4 + 2u64], c_acc[g4 + 3u64]])
+        let cf = std.simd.i32x4.to_f32(vc - vbias)
+        let va = std.simd.f32x4.load_slice(alpha_blk, g4)
+        let score = std.simd.f32x4.mul(cf, va)
+        std.simd.f32x4.store_slice(score, mut out_sc, g4)
+        vmax = std.simd.f32x4.max(vmax, score)
+        g4 += 4u64
+    }
+    std.simd.f32x4.reduce_max(vmax)
+}
+
+@inline @overflow(wrap)
+pub fn exact_row_logit_gguf_f32(
+    gbytes: [u8],
+    out_off: u64,
+    out_wtype: u32,
+    out_row_bytes: u64,
+    h: [f32],
+    dim: u64,
+    v: u64,
+    mut row_tmp: [f32],
+) -> f32
+    requires dim % 16u64 == 0u64 && h.len >= dim && row_tmp.len >= dim
+{
+    let src_off = out_off + v * out_row_bytes
+    if src_off > gbytes.len() || gbytes.len() - src_off < out_row_bytes { return -1.0e30f32 }
+    dequant_ggml_row_f32(gbytes, src_off, out_wtype, dim, mut row_tmp)
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    let k: u64 = 0u64
+    while k <= dim && dim - k >= 16u64 {
+        acc0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(row_tmp, k), std.simd.f32x4.load_slice(h, k), acc0)
+        acc1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(row_tmp, k + 4u64), std.simd.f32x4.load_slice(h, k + 4u64), acc1)
+        acc2 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(row_tmp, k + 8u64), std.simd.f32x4.load_slice(h, k + 8u64), acc2)
+        acc3 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(row_tmp, k + 12u64), std.simd.f32x4.load_slice(h, k + 12u64), acc3)
+        k += 16u64
+    }
+    let s = std.simd.f32x4.add(std.simd.f32x4.add(acc0, acc1), std.simd.f32x4.add(acc2, acc3))
+    let a = std.simd.f32x4.to_array(s)
+    a[0] + a[1] + a[2] + a[3]
+}
+
+@overflow(wrap)
+pub fn sketch_lm_topk_from_gguf(
+    mut sk: SketchLm,
+    gbytes: [u8],
+    out_off: u64,
+    out_wtype: u32,
+    out_row_bytes: u64,
+    h: [f32],
+) -> u64 needs { std.tasks.Tasks } {
+    let dim = sk.dim
+    let g_nib = sk.g_nib
+    let nblk = sk.nblk
+    let vocab_size = sk.vocab_size
+    if h.len() < dim || dim % 16u64 != 0u64 { return 0u64 }
+
+    sketch_prepare_pure(h, dim, g_nib, mut sk.hrot, mut sk.tab_u8)
+
+    let chunk_blks = (nblk + LMSK_N_CHUNKS - 1u64) / LMSK_N_CHUNKS
+    let blk_bytes = g_nib * 16u64
+    let codes_v = sk.codes.view_of()
+    let tab_v = sk.tab_u8.view_of()
+    let alpha_v = sk.alpha.view_of()
+
+    std.tasks.par_for_chunks_mut(mut sk.chunk_res, 1u64) { cidx, mut sl =>
+        let b0 = cidx * chunk_blks
+        let b1 = if b0 + chunk_blks < nblk { b0 + chunk_blks } else { nblk }
+        let sc: [f32; 32] = [0.0f32; 32]
+        let lvals: [f32; 24] = [-1.0e30f32; 24]
+        let lids: [u32; 24] = [0u32; 24]
+        let cnt: u64 = 0u64
+        let thr: f32 = -1.0e30f32
+
+        let b = b0
+        while b < b1 {
+            let off = b * blk_bytes
+            let row0 = b * 32u64
+            let bmax = sketch_score_block32_pure(
+                codes_v[off..off + blk_bytes],
+                tab_v,
+                alpha_v[row0..row0 + 32u64],
+                g_nib,
+                mut sc,
+            )
+            if bmax > thr || cnt < LMSK_K_CHUNK {
+                let rmax = if row0 + 32u64 < vocab_size { 32u64 } else { vocab_size - row0 }
+                let r: u64 = 0u64
+                while r < rmax {
+                    if sc[r] > thr || cnt < LMSK_K_CHUNK {
+                        let res_t = insert_topk_fixed(mut lvals, mut lids, cnt, LMSK_K_CHUNK, sc[r], (row0 + r).to_u32())
+                        cnt = res_t.0
+                        thr = res_t.1
+                    }
+                    r += 1u64
+                }
+            }
+            b += 1u64
+        }
+        sl[0] = ChunkRes { cnt: cnt, vals: lvals, ids: lids }
+    }
+
+    let kg = sk.k_global
+    let g_cnt: u64 = 0u64
+    let g_thr: f32 = -1.0e30f32
+    let ci: u64 = 0u64
+    while ci < LMSK_N_CHUNKS {
+        let cr_cnt = sk.chunk_res[ci].cnt
+        let j: u64 = 0u64
+        while j < cr_cnt {
+            let cv = sk.chunk_res[ci].vals[j]
+            if g_cnt == kg && cv <= g_thr { break }
+            let res_t = insert_topk_fixed(mut sk.cand_v, mut sk.top_ids, g_cnt, kg, cv, sk.chunk_res[ci].ids[j])
+            g_cnt = res_t.0
+            g_thr = res_t.1
+            j += 1u64
+        }
+        ci += 1u64
+    }
+
+    let top_ids_v = sk.top_ids.view_of()
+    let pairs_slice = sk.top_pairs.items.slice_mut(0u64, g_cnt)
+    std.tasks.par_for_chunks_mut(mut pairs_slice, 16u64) { cidx, mut sl =>
+        let base = cidx * 16u64
+        let row_tmp: Vec<f32> = Vec.with_capacity(dim)
+        let di: u64 = 0u64
+        while di < dim { row_tmp.push(0.0f32); di += 1u64 }
+        let j: u64 = 0u64
+        while j < sl.len() {
+            let vid = top_ids_v[base + j]
+            let logit = exact_row_logit_gguf_f32(
+                gbytes, out_off, out_wtype, out_row_bytes, h, dim, vid.to_u64(), mut row_tmp,
+            )
+            sl[j] = hexnpu_ir.LogitPair { id: vid, logit: logit }
+            j += 1u64
+        }
+    }
+    g_cnt
+}
+
+// --- HxmfV2 Sketch Cache Serialization (raw bytes -> optionally LZ4-framed on disk) ---
+
+pub fn sketch_lm_serialize_raw(sk: SketchLm) -> Vec<u8> {
+    let total = 24u64 + sk.codes.len() + sk.alpha.len() * 4u64 + sk.s8p.len() * 4u64
+    let w = std.bytes.Writer.with_capacity(total)
+    w.push_u64_le(sk.codes.len())
+    w.push_u64_le(sk.alpha.len())
+    w.push_u64_le(sk.s8p.len())
+    w.push_bytes(sk.codes.view_of())
+    let i: u64 = 0u64
+    while i < sk.alpha.len() {
+        w.push_u32_le(std.f32.to_bits(sk.alpha[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < sk.s8p.len() {
+        w.push_u32_le(std.f32.to_bits(sk.s8p[i]))
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+@inline @overflow(wrap)
+priv fn read_u64_le_sk(bytes: [u8], at: u64) -> u64
+    requires at <= bytes.len && bytes.len - at >= 8u64
+{
+    bytes[at].to_u64() |
+    (bytes[at + 1u64].to_u64() << 8u64) |
+    (bytes[at + 2u64].to_u64() << 16u64) |
+    (bytes[at + 3u64].to_u64() << 24u64) |
+    (bytes[at + 4u64].to_u64() << 32u64) |
+    (bytes[at + 5u64].to_u64() << 40u64) |
+    (bytes[at + 6u64].to_u64() << 48u64) |
+    (bytes[at + 7u64].to_u64() << 56u64)
+}
+
+pub fn sketch_lm_deserialize_raw(raw: [u8], dim: u64, vocab_size: u64, k_global: u64) -> Option<SketchLm> {
+    if raw.len() < 24u64 { return .None }
+    let codes_len = read_u64_le_sk(raw, 0u64)
+    let alpha_len = read_u64_le_sk(raw, 8u64)
+    let s8p_len = read_u64_le_sk(raw, 16u64)
+    let g_nib = dim / 2u64
+    let nblk = (vocab_size + 31u64) / 32u64
+    let npad = nblk * 32u64
+    if codes_len != nblk * g_nib * 16u64 || alpha_len != npad || s8p_len != npad { return .None }
+    let need = 24u64 + codes_len + alpha_len * 4u64 + s8p_len * 4u64
+    if raw.len() != need { return .None }
+
+    let codes: Vec<u8> = Vec.with_capacity(codes_len)
+    let c_off: u64 = 24u64
+    let i: u64 = 0u64
+    while i < codes_len { codes.push(raw[c_off + i]); i += 1u64 }
+
+    let a_off = c_off + codes_len
+    let alpha: Vec<f32> = Vec.with_capacity(alpha_len)
+    i = 0u64
+    while i < alpha_len { alpha.push(read_f32_le(raw, a_off + i * 4u64)); i += 1u64 }
+
+    let s_off = a_off + alpha_len * 4u64
+    let s8p: Vec<f32> = Vec.with_capacity(s8p_len)
+    i = 0u64
+    while i < s8p_len { s8p.push(read_f32_le(raw, s_off + i * 4u64)); i += 1u64 }
+
+    .Some(sketch_lm_init_scratch(dim, vocab_size, k_global, move codes, move alpha, move s8p))
+}

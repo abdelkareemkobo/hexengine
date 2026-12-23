@@ -59,6 +59,54 @@ pub const HEX2_ATT_QK_NORM: u16 = 2u16
 pub const HEX2_STEP_PREFILL: u32 = 2u32
 pub const HEX2_STEP_TAP_HIDDEN: u32 = 8u32
 pub const HEX2_KV_Q8_0: u32 = 0u32
+pub const HEX2_KV_Q4_0: u32 = 1u32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum KvFmt {
+    Q8_0,
+    Q4_0,
+}
+
+pub fn kv_fmt_flag(f: KvFmt) -> u32 {
+    match f {
+        KvFmt.Q8_0 => HEX2_KV_Q8_0
+        KvFmt.Q4_0 => HEX2_KV_Q4_0
+    }
+}
+
+pub fn kv_fmt_bits(f: KvFmt) -> u32 {
+    match f {
+        KvFmt.Q8_0 => 8u32
+        KvFmt.Q4_0 => 4u32
+    }
+}
+
+pub fn kv_fmt_name(f: KvFmt) -> str {
+    match f {
+        KvFmt.Q8_0 => "Q8_0"
+        KvFmt.Q4_0 => "Q4_0"
+    }
+}
+
+// Exact match to `include/hex2_format.h` (`hex2_kv_plane`, `hex2_kv_q_stride`, `hex2_kv_layer_bytes_fmt`):
+//   Q8_0: kq [rows x kv_dim],     ks [rows x kv_dim/16], vq [rows x kv_dim],     vs [rows x kv_dim/16]
+//   Q4_0: kq [rows x kv_dim / 2], ks [rows x kv_dim/16], vq [rows x kv_dim / 2], vs [rows x kv_dim/16]
+pub fn kv_plane_bytes(rows: u32, stride: u32) -> u32 {
+    (rows * stride + 4095u32) & 0xFFFFF000u32
+}
+
+pub fn kv_q_stride(kv_dim: u32, f: KvFmt) -> u32 {
+    match f {
+        KvFmt.Q4_0 => kv_dim >> 1u32
+        KvFmt.Q8_0 => kv_dim
+    }
+}
+
+pub fn kv_layer_bytes(rows: u32, kv_dim: u32, f: KvFmt) -> u32 {
+    let q_plane = kv_plane_bytes(rows, kv_q_stride(kv_dim, f))
+    let s_plane = kv_plane_bytes(rows, kv_dim >> 4u32)
+    2u32 * (q_plane + s_plane)
+}
 
 // Workspace dma-buf byte offsets (must match dsp/hex2_dsp.c!)
 pub const HEX2_WORK_STEP_OFF: u64 = 0u64

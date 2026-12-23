@@ -16,6 +16,7 @@ shareable extern service FastrpcShim {
     fn rpcmem_fd(addr: u64) -> i32 = "fshim_rpcmem_fd"
     fn rpcmem_zero(addr: u64, off: u64, len: u64) = "fshim_rpcmem_zero"
     fn rpcmem_write(addr: u64, off: u64, @ptr src: [u8], len: u64) = "fshim_rpcmem_write"
+    fn rpcmem_read(addr: u64, off: u64, @ptr mut dst: [u8], len: u64) = "fshim_rpcmem_read"
     fn rpcmem_write_f32(addr: u64, off: u64, @ptr src: [f32], n_f32: u64) = "fshim_rpcmem_write_f32"
     fn rpcmem_read_f32(addr: u64, off: u64, @ptr mut dst: [f32], n_f32: u64) = "fshim_rpcmem_read_f32"
     fn rpcmem_load_u32(addr: u64, off: u64) -> u32 = "fshim_rpcmem_load_u32"

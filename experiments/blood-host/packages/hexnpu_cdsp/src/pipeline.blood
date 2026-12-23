@@ -180,7 +180,7 @@ pub fn lm_assets_from_hex2(move mf: MappedHex2, move sk: SketchLm, move ex: Exac
     LmHeadAssets {
         vocab: VocabBacking {
             mf_list: list,
-            compiled: CompiledVocab { hdr: hdr, b8: Vec.new(), s8: Vec.new(), emb: Vec.new() },
+            compiled: compiled_vocab_empty(hdr),
         },
         sk: sk,
         ex: ex,
@@ -222,8 +222,9 @@ pub fn vocab_emb(v: VocabBacking) -> [u8] {
 pub fn drop_lm_assets_shared(move s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) needs { std.os.Libc } {
     std.sync.Shared.release_mutex_with(move s) { move a =>
         let LmHeadAssets { vocab, sk: _, ex: _, emb_tmp: _ } = a
-        let VocabBacking { mf_list, compiled: _ } = vocab
+        let VocabBacking { mf_list, compiled } = vocab
         mf_list.drain_with { move mf => let _ = mapped_hex2_close(move mf) }
+        compiled_vocab_close(move compiled)
     }
 }
 
@@ -238,9 +239,14 @@ pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAsse
     fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
             let dim = a.vocab.compiled.hdr.dim.to_u64()
-            let vocab_size = a.vocab.compiled.hdr.vocab_size
-            let emb = vocab_emb(a.vocab)
-            hex2_read_emb_slice(emb, dim, vocab_size, tok, mut a.emb_tmp)?
+            let mv = a.vocab.mf_list.view_linear()
+            if mv.len() > 0u64 {
+                let vocab_size = a.vocab.compiled.hdr.vocab_size
+                let emb = hex2_vocab_emb_bytes(mv[0])
+                hex2_read_emb_slice(emb, dim, vocab_size, tok, mut a.emb_tmp)?
+            } else {
+                compiled_vocab_read_emb(a.vocab.compiled, tok, mut a.emb_tmp)?
+            }
             if dst.len() < dim { fail NpuError.InvalidHex2 { code: -4i32 } }
             let i: u64 = 0u64
             while i < dim { dst[i] = a.emb_tmp[i]; i += 1u64 }
@@ -616,8 +622,12 @@ pub layer Sketch2BitLmHead(
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = vocab_b8(a.vocab)
-            let nc = sketch_lm_topk_zerocopy(mut a.sk, b8, hidden)
+            let mv = a.vocab.mf_list.view_linear()
+            let nc = if mv.len() > 0u64 {
+                sketch_lm_topk_zerocopy(mut a.sk, hex2_vocab_b8_bytes(mv[0]), hidden)
+            } else {
+                compiled_vocab_sketch_topk(a.vocab.compiled, mut a.sk, hidden)
+            }
             SamplerService.pick_and_accept(a.sk.top_pairs.view_of()[0u64..nc])?
         }
     }
@@ -1239,12 +1249,11 @@ pub fn run_one_shot_gguf_gen(
             return .Err(e)
         }
     }
-    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _ } = compiled
+    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _, mixed_tensors: _, mixed_saved_bytes: _ } = compiled
     let n_layers = vocab.hdr.n_layers.to_u64()
     let dim = vocab.hdr.dim.to_u64()
     let ffn_dim = vocab.hdr.ffn_dim.to_u64()
-    let vocab_size = vocab.hdr.vocab_size.to_u64()
-    let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
+    let sk = compiled_vocab_build_sketch(vocab, 256u64)
     let ex_scratch = exact_lm_scratch_new(128u64, 32u64)
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
     let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))

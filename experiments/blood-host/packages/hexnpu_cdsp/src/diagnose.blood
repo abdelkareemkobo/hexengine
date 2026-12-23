@@ -253,17 +253,17 @@ pub fn run_diagnose_gguf(
     slot: CdspSlot,
     gguf_path: str,
     spec_cfg: SpecRunConfig,
-    req_cpu_r: u32,
+    opts: CompileOptions,
     n_steps: u32,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
-    run_diagnose_gguf_hw(slot, gguf_path, spec_cfg, req_cpu_r, n_steps)?
+    run_diagnose_gguf_hw(slot, gguf_path, spec_cfg, opts, n_steps)?
 }
 
 priv fn run_diagnose_gguf_hw(
     slot: CdspSlot,
     gguf_path: str,
     spec_cfg: SpecRunConfig,
-    req_cpu_r: u32,
+    opts_in: CompileOptions,
     n_steps: u32,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let proc_guard = process_cdsp_acquire()?
@@ -273,13 +273,14 @@ priv fn run_diagnose_gguf_hw(
     }}
     let t0 = std.perf.now_ns()
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
-    let compiled = try { compile_gguf_to_npu(gguf_path, profile, 1024u32, req_cpu_r)? } catch { e => {
+    let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..opts_in }
+    let compiled = try { compile_gguf_to_npu_opts(gguf_path, profile, opts)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail e
     }}
     let compile_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
-    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox } = compiled
+    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox, mixed_tensors: _, mixed_saved_bytes: _ } = compiled
     let hdr = vocab.hdr.clone()
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
@@ -288,6 +289,7 @@ priv fn run_diagnose_gguf_hw(
     let tok = match try { tokenizer_load_gguf(gguf_path)? } {
         .Ok(t) => t
         .Err(_) => {
+            compiled_vocab_close(move vocab)
             let _ = cdsp_session_close(move sess)
             cdsp_slot_release(slot, move slot_permit)
             process_cdsp_release(move proc_guard)
@@ -298,13 +300,14 @@ priv fn run_diagnose_gguf_hw(
     let prompt_text = "The capital of France is"
     let prompt_ids = hexnpu_tok.tokenizer_encode(tok, prompt_text, tok.add_bos)
     if prompt_ids.len() == 0u64 {
+        compiled_vocab_close(move vocab)
         let _ = cdsp_session_close(move sess)
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail NpuError.StepFailed { code: -70i32 }
     }
 
-    let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
+    let sk = compiled_vocab_build_sketch(vocab, 256u64)
     let ex_scratch = exact_lm_scratch_new(dim, vocab_rows)
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
     let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))

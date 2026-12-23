@@ -47,6 +47,10 @@ pub fn main() -> u8 {
         let prompt_text = ""
         let cpu_r: u32 = 0u32
         let n_gen: u32 = 64u32
+        let kv_fmt = hexnpu_ir.KvFmt.Q8_0
+        let use_cache = true
+        let mixed_prec = false
+        let sketch_lz4 = false
 
         let code_prompt = "Complete the following Python module cleanly following the exact same pattern:\n\ndef parse_hex_u8(buf: bytes, off: int) -> int:\n    return buf[off] & 0xFF\n\ndef parse_hex_u16(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8)\n\ndef parse_hex_u32(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8) | ((buf[off + 2] & 0xFF) << 16) | ((buf[off + 3] & 0xFF) << 24)\n\ndef parse_hex_u64(buf: bytes, off: int) -> int:\n    return "
         let json_prompt = "Return ONLY a valid JSON object matching the schema with fields country, capital, population for France:\n"
@@ -112,6 +116,17 @@ pub fn main() -> u8 {
             }
             if a == "exact-lm" { use_sketch = false }
             if a == "verify-sketch" { verify_sketch = true }
+            if a == "--kv" && i + 1u64 < args.len() {
+                i += 1u64
+                if args[i] == "q4" || args[i] == "q4_0" { kv_fmt = hexnpu_ir.KvFmt.Q4_0 }
+                if args[i] == "q8" || args[i] == "q8_0" { kv_fmt = hexnpu_ir.KvFmt.Q8_0 }
+            }
+            if a == "kv=q4" || a == "kv=q4_0" { kv_fmt = hexnpu_ir.KvFmt.Q4_0 }
+            if a == "kv=q8" || a == "kv=q8_0" { kv_fmt = hexnpu_ir.KvFmt.Q8_0 }
+            if a == "--no-cache" { use_cache = false }
+            if a == "--hxmf-mixed" { mixed_prec = true }
+            if a == "--sketch-raw" { sketch_lz4 = false }
+            if a == "--sketch-lz4" { sketch_lz4 = true }
             if a == "gguf-1b" {
                 direct_gguf = true
                 gguf_target = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
@@ -173,13 +188,22 @@ pub fn main() -> u8 {
                     eagle3_path: eagle3_path.clone(),
                     json_schema: json_schema.clone(),
                 }
+                let compile_opts = hexnpu_cdsp.CompileOptions {
+                    ctx_len: 1024u32,
+                    req_cpu_r: cpu_r,
+                    kv_fmt: kv_fmt,
+                    need_exact_vocab: !use_sketch || verify_sketch,
+                    use_cache: use_cache,
+                    mixed_prec: mixed_prec,
+                    sketch_lz4: sketch_lz4,
+                }
                 try {
                     if do_serve {
-                        run_http_server(gguf_target, serve_port, cpu_r, serve_idle_ms, spec_mode, spec_k)?
+                        run_http_server(gguf_target, serve_port, compile_opts, serve_idle_ms, spec_mode, spec_k)?
                     } else if do_diagnose {
-                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, cpu_r, if n_gen > 32u32 { 16u32 } else { n_gen })?
+                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, compile_opts, if n_gen > 32u32 { 16u32 } else { n_gen })?
                     } else if direct_gguf {
-                        hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, cpu_r, n_gen)?
+                        hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, compile_opts, n_gen)?
                     } else {
                         hexnpu_cdsp.run_live_npu_hex2(slot, model, gguf_target, llama_prompt, lm_mode, spec_cfg, cpu_r, n_gen)?
                     }

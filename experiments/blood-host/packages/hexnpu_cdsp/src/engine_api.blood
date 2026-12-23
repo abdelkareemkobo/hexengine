@@ -121,48 +121,40 @@ pub fn active_engine_dim(eng: ActiveServerEngine) -> u64 {
 pub fn active_engine_open(
     slot: CdspSlot,
     gguf_path: str,
-    ctx_len: u32,
-    req_cpu_r: u32,
-) -> ActiveServerEngine needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    cache_root: str,
+    opts: CompileOptions,
+) -> ActiveServerEngine needs { std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let proc_guard = process_cdsp_acquire()?
     let permit = try { cdsp_slot_acquire(slot)? } catch { e => {
         process_cdsp_release(move proc_guard)
         fail e
     }}
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
-    let compiled = try { compile_gguf_to_npu(gguf_path, profile, ctx_len, req_cpu_r)? } catch { e => {
+    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, true)? } catch { e => {
         cdsp_slot_release(slot, move permit)
         process_cdsp_release(move proc_guard)
         fail e
     }}
-    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _ } = compiled
-    let dim = vocab.hdr.dim.to_u64()
-    let vocab_size = vocab.hdr.vocab_size.to_u64()
-    let sk = sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
-    let cs = if cpu_r > 0u32 {
-        try { costream_load_gguf_mmap(gguf_path, vocab.hdr.n_layers.to_u64(), dim, vocab.hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
-            let _ = cdsp_session_close(move sess)
-            cdsp_slot_release(slot, move permit)
-            process_cdsp_release(move proc_guard)
-            fail e
-        }}
-    } else {
-        costream_empty()
-    }
+    let LoadedGgufBundle {
+        sess, vocab, sk, cs, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _,
+        cache_hit: _, cache_saved: _, sketch_codec: _, sketch_disk_bytes: _, sketch_raw_bytes: _,
+        mixed_tensors: _, mixed_saved_bytes: _, load_ms: _, sketch_ms: _, costream_ms: _,
+    } = bundle
     ActiveServerEngine {
         proc_guard: proc_guard, permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
     }
 }
 
 pub fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs { CdspHw } {
-    let ActiveServerEngine { proc_guard, permit, sess, vocab: _, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
+    let ActiveServerEngine { proc_guard, permit, sess, vocab, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
+    compiled_vocab_close(move vocab)
     let _ = cdsp_session_close(move sess)
     cdsp_slot_release(slot, move permit)
     process_cdsp_release(move proc_guard)
 }
 
 pub fn active_engine_read_emb(eng: ActiveServerEngine, tok: u32, mut dst: [f32]) fails { NpuError } {
-    hex2_read_emb_slice(eng.vocab.emb.view_of(), eng.vocab.hdr.dim.to_u64(), eng.vocab.hdr.vocab_size, tok, mut dst)?
+    compiled_vocab_read_emb(eng.vocab, tok, mut dst)?
 }
 
 pub fn active_engine_step_m1(
@@ -317,7 +309,7 @@ pub fn active_engine_prefill_suffix(
             let m_u = if rem < chunk_u { rem } else { chunk_u }
             let k: u64 = 0u64
             while k < m_u {
-                hex2_read_emb_slice(eng.vocab.emb.view_of(), dim, eng.vocab.hdr.vocab_size, prompt_ids[reuse_n + done + k], mut step_in)?
+                compiled_vocab_read_emb(eng.vocab, prompt_ids[reuse_n + done + k], mut step_in)?
                 let d: u64 = 0u64
                 while d < dim { in_h[k * dim + d] = step_in[d]; d += 1u64 }
                 k += 1u64
@@ -334,7 +326,7 @@ pub fn active_engine_prefill_suffix(
     } else {
         let k: u64 = 0u64
         while k < n_new {
-            hex2_read_emb_slice(eng.vocab.emb.view_of(), dim, eng.vocab.hdr.vocab_size, prompt_ids[reuse_n + k], mut step_in)?
+            compiled_vocab_read_emb(eng.vocab, prompt_ids[reuse_n + k], mut step_in)?
             active_engine_step_m1(mut eng, step_in, (reuse_n + k).to_u32(), mut step_out)?
             k += 1u64
         }
@@ -361,7 +353,7 @@ pub fn active_engine_pick_token(
             gs_list.push_linear(move gs)
         }
     }
-    let nc = sketch_lm_topk_zerocopy(mut eng.sk, eng.vocab.b8.view_of(), hidden)
+    let nc = compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
     let raw_cands = eng.sk.top_pairs.view_of()[0u64..nc]
     let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
         match try { gs_list.pop_linear()? } {
@@ -485,6 +477,7 @@ priv fn execute_live_session_hw(
     move slot_permit: ActiveCdspSlot,
     move sess: CdspSession,
     move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+    move preloaded_cs: BloodCostream,
     hdr: hexnpu_ir.Hex2Header,
     rope_neox: bool,
     gguf_path: str,
@@ -548,7 +541,7 @@ priv fn execute_live_session_hw(
         opt_tok_for_print.push(tok)
     }
 
-    let cs = if cpu_r > 0u32 {
+    let cs = if cpu_r > 0u32 && preloaded_cs.shared.n_layers == 0u64 {
         let t_cs0 = std.perf.now_ns()
         let loaded = try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
             release_grammar_vec(move opt_grammar)
@@ -562,7 +555,7 @@ priv fn execute_live_session_hw(
         cdsp_write("  Pure Blood Multi-Quant FFN Co-Stream loaded (${cpu_r}/${hdr.ffn_dim} neurons/layer) in ${cs_ms} ms\n")
         loaded
     } else {
-        costream_empty()
+        preloaded_cs
     }
 
     let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
@@ -850,7 +843,7 @@ pub fn run_live_npu_hex2(
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_hex2(move mf, move sk, move ex_scratch))
     let rope_neox = vocab_size > 140000u64
     execute_live_session_hw(
-        slot, move proc_guard, move slot_permit, move sess, move assets_s, hdr, rope_neox, gguf_path,
+        slot, move proc_guard, move slot_permit, move sess, move assets_s, costream_empty(), hdr, rope_neox, gguf_path,
         prompt, use_sketch, verify_sketch, spec_cfg, cpu_r, cpu_r > 0u32, n_gen,
     )?
 }
@@ -862,51 +855,65 @@ pub fn run_live_npu_gguf(
     prompt_text_override: str,
     lm_mode: LmMode,
     spec_cfg: SpecRunConfig,
-    req_cpu_r: u32,
+    opts_in: CompileOptions,
     n_gen: u32,
-) needs { std.sys.Stdio, std.tasks.Tasks, CdspHw } fails { NpuError } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_sketch = lm_mode != LmMode.Exact
     let verify_sketch = lm_mode == LmMode.SketchVerified
+    let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..opts_in }
     let proc_guard = process_cdsp_acquire()?
     let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
         process_cdsp_release(move proc_guard)
         fail e
     }}
-    let t_c0 = std.perf.now_ns()
+    let t_total0 = std.perf.now_ns()
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
-    let compiled = try { compile_gguf_to_npu(gguf_path, profile, 1024u32, req_cpu_r)? } catch { e => {
+    let cache_root = resolve_hxmf_cache_root()
+    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, use_sketch)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
         fail e
     }}
-    let compile_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
-    let CompiledGgufNpu { sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox } = compiled
+    let total_start_ms = (std.perf.now_ns() - t_total0).to_f64() / 1.0e6
+    let LoadedGgufBundle {
+        sess, vocab, sk, cs, fit, ir_proof, cpu_r, pf_full, rope_neox,
+        cache_hit, cache_saved, sketch_codec, sketch_disk_bytes, sketch_raw_bytes,
+        mixed_tensors, mixed_saved_bytes, load_ms, sketch_ms, costream_ms,
+    } = bundle
     let hdr = vocab.hdr.clone()
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
     let vocab_rows = hdr.vocab_rows.to_u64()
     let vtcm_mib = sess.vtcm_bytes / 1048576u32
+    let kv_name = hexnpu_ir.kv_fmt_name(opts.kv_fmt)
 
-    cdsp_write("=== HexEngine-Blood [Direct Pure-Blood GGUF -> NPU | 5-Pkg Firewall] ===\n")
+    cdsp_write("=== HexEngine-Blood [Direct Pure-Blood GGUF -> NPU | M4c HxmfV2 + Zero-Copy Vocab] ===\n")
     cdsp_write("  ChipProfile: ${profile.name}\n")
-    cdsp_write("  Pre-flight: ${format_fit_desc_cdsp(fit)}\n")
+    cdsp_write("  Pre-flight: ${format_fit_desc_cdsp(fit)} | KV=${kv_name}\n")
     cdsp_write("  IR Proof: ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, ${ir_proof.n_sync_pairs} sync pairs, VTCM peak ${ir_proof.vtcm_peak / 1024u64} KiB\n")
-    cdsp_write("  Compiled ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) R=${cpu_r} pf_full=${pf_full} | VTCM=${vtcm_mib} MiB | ${compile_ms} ms\n")
+    let cache_tag = if cache_hit {
+        "HxmfV2 WARM HIT"
+    } else if cache_saved {
+        "HxmfV2 COLD (cached)"
+    } else if !opts.use_cache {
+        "HxmfV2 BYPASSED (--no-cache)"
+    } else {
+        "HxmfV2 COLD (uncached)"
+    }
+    cdsp_write("  Startup [${cache_tag}]: total=${total_start_ms} ms (arenas=${load_ms} ms, sketch=${sketch_ms} ms, costream=${costream_ms} ms)\n")
+    if sketch_raw_bytes > 0u64 {
+        let cname = if sketch_codec == hexnpu_ir.HXMF_SKETCH_CODEC_LZ4 { "lz4" } else { "raw" }
+        cdsp_write("  HxmfV2 Sketch [${cname}]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk (${sketch_raw_bytes.to_f64() / 1048576.0} MiB raw)\n")
+    }
+    if opts.mixed_prec && mixed_tensors > 0u32 {
+        cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+    }
+    cdsp_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) R=${cpu_r} pf_full=${pf_full} | VTCM=${vtcm_mib} MiB | Vocab RAM: on-demand mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB, emb=${vocab.emb.len() / 1048576u64} MiB)\n")
 
     let ex_scratch = if !use_sketch || verify_sketch {
         exact_lm_scratch_new(dim, vocab_rows)
     } else {
         exact_lm_scratch_new(128u64, 32u64)
-    }
-    let t_sk0 = std.perf.now_ns()
-    let sk = if use_sketch {
-        sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), dim, vocab_size, 256u64)
-    } else {
-        sketch_lm_build_zerocopy(vocab.b8.view_of(), vocab.s8.view_of(), 128u64, 32u64, 32u64)
-    }
-    if use_sketch {
-        let sk_ms = (std.perf.now_ns() - t_sk0).to_f64() / 1.0e6
-        cdsp_write("  Pure Blood 2-bit FWHT Sketch built in ${sk_ms} ms (${sk.codes.len().to_f64() / 1048576.0} MiB)\n")
     }
 
     let prompt_buf: Vec<u32> = if prompt_override.len() > 0u64 {
@@ -927,7 +934,7 @@ pub fn run_live_npu_gguf(
 
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
     execute_live_session_hw(
-        slot, move proc_guard, move slot_permit, move sess, move assets_s, hdr, rope_neox, gguf_path,
+        slot, move proc_guard, move slot_permit, move sess, move assets_s, move cs, hdr, rope_neox, gguf_path,
         prompt_buf, use_sketch, verify_sketch, spec_cfg, cpu_r, pf_full, n_gen,
     )?
 }

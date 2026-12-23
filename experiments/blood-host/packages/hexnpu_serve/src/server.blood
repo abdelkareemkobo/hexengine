@@ -112,9 +112,9 @@ pub fn sse_queue_next_action(
 
 pub linear struct ServerRuntime {
     pub gguf_path: str,
+    pub cache_root: str,
     pub model_name: str,
-    pub req_cpu_r: u32,
-    pub ctx_len: u32,
+    pub compile_opts: hexnpu_cdsp.CompileOptions,
     pub idle_timeout_ms: u64,
     pub spec_mode: hexnpu_ir.SpecMode,
     pub spec_k: u64,
@@ -135,7 +135,7 @@ pub linear struct ServerRuntime {
 
 pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
-        gguf_path: _, model_name: _, req_cpu_r: _, ctx_len: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
+        gguf_path: _, cache_root: _, model_name: _, compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
         tok: _, gv, slot, active_eng, active_flight,
         last_activity_ms: _, idle_releases: _, idle_resumes: _,
         prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
@@ -383,11 +383,11 @@ pub fn extract_tool_call_fields(text: str) -> (str, str) {
 
 // --- Engine Ensure Active (Transparent 6s Idle Resume!) + Single-Step Runner ---
 
-priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     if rt.active_eng.len() > 0u64 { return }
 
-    let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.ctx_len, rt.req_cpu_r)?
+    let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts)?
     rt.active_eng.push_linear(move eng)
     rt.active_kv_tokens.clear()
     if rt.idle_releases > 0u64 {
@@ -403,7 +403,7 @@ priv fn server_begin_flight(
     request_id: u64,
     conn_id: http.ConnId,
     now_ms: u64,
-) -> SseGenFlight needs { std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
+) -> SseGenFlight needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
     server_ensure_active(mut rt, now_ms)?
     let prompt_ids = hexnpu_tok.tokenizer_encode_chat(rt.tok, req.msgs, true)
     if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
@@ -555,7 +555,7 @@ priv fn server_advance_flight(
     let pos = rt.active_kv_tokens.len().to_u32()
     let max_vm = hexnpu_cdsp.active_engine_max_verify_m(eng).to_u64()
     let rem_toks = (fl.max_tokens - fl.step_idx).to_u64()
-    let rem_ctx = if rt.ctx_len > pos { (rt.ctx_len - pos).to_u64() } else { 0u64 }
+    let rem_ctx = if rt.compile_opts.ctx_len > pos { (rt.compile_opts.ctx_len - pos).to_u64() } else { 0u64 }
     let max_k: u64 = if max_vm > 1u64 { max_vm - 1u64 } else { 0u64 }
     let cfg_k = if rt.spec_k > 0u64 { rt.spec_k } else { hexnpu_ir.SPEC_DEFAULT_K }
     if cfg_k < max_k { max_k = cfg_k }
@@ -643,7 +643,7 @@ priv fn server_advance_flight(
                 let st_tmp = hexnpu_ir.spec_stats_new()
                 let vres_opt = try {
                     hexnpu_ir.spec_verify_greedy(
-                        draft, target_toks, rt.tok.stop_ids.view_of(), pos, rem_toks.to_u32(), rt.ctx_len, mut st_tmp,
+                        draft, target_toks, rt.tok.stop_ids.view_of(), pos, rem_toks.to_u32(), rt.compile_opts.ctx_len, mut st_tmp,
                     )?
                 }
                 match vres_opt {
@@ -753,7 +753,7 @@ priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<Server
 
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
     defer drop_server_runtime_shared(move rt_s)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", 1u32)?
@@ -1019,12 +1019,12 @@ pub layer IdleReleaseTicker(
 pub fn run_http_server(
     gguf_path: str,
     port: u16,
-    req_cpu_r: u32,
+    compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64,
     spec_mode: hexnpu_ir.SpecMode,
     spec_k: u64,
 ) needs {
-    std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
 } fails { hexnpu_cdsp.NpuError } {
     let tok = match try { hexnpu_cdsp.load_gguf_tokenizer(gguf_path)? } {
         .Ok(t) => t
@@ -1034,11 +1034,12 @@ pub fn run_http_server(
     let model_name = if tok.vocab.len() > 140000u64 { "qwen3-8b-hexnpu" } else { "llama-3.2-1b-hexnpu" }
     let now_ms = std.sys.Clock.now() / 1000000u64
 
+    let cache_root = hexnpu_cdsp.resolve_hxmf_cache_root()
     let rt = ServerRuntime {
         gguf_path: gguf_path.clone(),
+        cache_root: cache_root,
         model_name: model_name,
-        req_cpu_r: req_cpu_r,
-        ctx_len: 1024u32,
+        compile_opts: compile_opts,
         idle_timeout_ms: idle_ms,
         spec_mode: spec_mode,
         spec_k: spec_k,

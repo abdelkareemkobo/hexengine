@@ -43,6 +43,10 @@ void fshim_rpcmem_write(uint64_t addr, uint64_t off, const uint8_t *src, uint64_
     if (addr && src && len) memcpy((uint8_t *)(uintptr_t)addr + off, src, (size_t)len);
 }
 
+void fshim_rpcmem_read(uint64_t addr, uint64_t off, uint8_t *dst, uint64_t len) {
+    if (addr && dst && len) memcpy(dst, (const uint8_t *)(uintptr_t)addr + off, (size_t)len);
+}
+
 void fshim_rpcmem_write_f32(uint64_t addr, uint64_t off, const float *src, uint64_t n_f32) {
     if (addr && src && n_f32) memcpy((uint8_t *)(uintptr_t)addr + off, src, (size_t)n_f32 * sizeof(float));
 }
