@@ -1,0 +1,311 @@
+namespace studio
+
+priv enum Msg {
+    Endpoint(str), Prompt(str), Limit(str), Temp(str), Preset(Preset),
+    SelectModel(str), ToggleThink(u64), ToggleRail,
+    Schema, Stream, Clear, Send, Poll, Tick, Drain,
+}
+
+priv fn on(
+    mut s: Console,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    now: u64,
+    switches: std.sync.Channel<ModelSwitchReq>,
+) -> Option<Request> {
+    if !s.polling || msg is .Tick {
+        s.polling = true
+        cmds.after(std.time.millis(500), .Tick)
+    }
+    match move msg {
+        .Endpoint(value) => {
+            s.endpoint = move value
+            s.health = .None
+            s.models.clear()
+            s.notice = ""
+            s.checking = false
+            s.last_poll = 0
+        }
+        .Prompt(value) => { s.prompt = move value; s.notice = "" }
+        .Limit(value) => { s.limit = move value; s.notice = "" }
+        .Temp(value) => { s.temp = move value; s.notice = "" }
+        .Preset(p) => {
+            s.schema = p == .Json
+            s.prompt = example(p)
+            s.notice = ""
+        }
+        .SelectModel(file_name) => {
+            if s.busy || !s.switching.is_empty() { return .None }
+            let .Some(ep) = loopback(s.endpoint) else {
+                s.notice = "Use http://127.0.0.1 with a valid port."
+                return .None
+            }
+            s.switching = file_name.clone()
+            s.notice = ""
+            if switches.try_send(ModelSwitchReq { endpoint: ep, model_file: file_name }).is_err() {
+                s.switching = ""
+                s.notice = "Model switcher busy."
+            } else {
+                cmds.after(std.time.millis(50), .Drain)
+            }
+        }
+        .ToggleThink(idx) => {
+            if idx < s.turns.len() {
+                s.turns[idx].show_think = !s.turns[idx].show_think
+            }
+        }
+        .ToggleRail => s.show_rail = !s.show_rail
+        .Schema => s.schema = !s.schema
+        .Stream => s.stream = !s.stream
+        .Clear => {
+            if !s.busy {
+                s.turns.clear()
+                s.rates.clear()
+                s.prompt = ""
+                s.notice = ""
+            }
+        }
+        .Send => {
+            if !s.switching.is_empty() { return .None }
+            let req = begin_turn(mut s, now)
+            if req.is_some() { cmds.after(std.time.millis(20), .Drain) }
+            return move req
+        }
+        .Poll => {
+            s.last_poll = 0
+            s.notice = if loopback(s.endpoint).is_none() { "Use http://127.0.0.1 with a valid port." } else { "" }
+        }
+        .Tick => ()
+        .Drain => { if s.busy || !s.switching.is_empty() { cmds.after(std.time.millis(25), .Drain) } }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    let config = http.ClientReactorConfig {
+        allow_http: true, allow_private_ips: true, max_idle_per_host: 0,
+        max_stream_body_bytes: .Some(1048576),
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), ui.WindowHost } {
+        let requests = std.sync.Channel.new<Request>(1)
+        let polls = std.sync.Channel.new<str>(1)
+        let switches = std.sync.Channel.new<ModelSwitchReq>(1)
+        let events = std.sync.Channel.new<Update>(128)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move polls)
+        defer std.sync.Channel.release(move switches)
+        defer std.sync.Channel.release(move events)
+        scope {
+            let reader = fork { monitor(polls, events) }
+            let writer = fork { generate(requests, events) }
+            let loader = fork { switcher(switches, events) }
+            let initial = Console { sensors: sample() }
+            let code = ui.app.run<Console, Msg>("HexEngine v0.4 · SoC Studio", 1280.0, 820.0, move initial, draw,
+                { mut s, move msg, mut cmds =>
+                    let now = std.sys.Clock.now()
+                    while events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+                    if on(mut s, move msg, mut cmds, now, switches) is .Some(req) {
+                        if requests.try_send(move req).is_err() { apply_update(mut s, .Failed("Request queue busy.")) }
+                    }
+                    if !s.checking && (s.last_poll == 0 || now.saturating_sub(s.last_poll) >= 1000000000) {
+                        if polls.try_send(s.endpoint.trim()).is_ok() {
+                            s.last_poll = now
+                            s.checking = loopback(s.endpoint).is_some()
+                        }
+                    }
+                })
+            std.sync.Channel.close(requests)
+            std.sync.Channel.close(polls)
+            std.sync.Channel.close(switches)
+            std.sync.Channel.close(events)
+            std.tasks.Task.join_ok(move reader)
+            std.tasks.Task.join_ok(move writer)
+            std.tasks.Task.join_ok(move loader)
+            code
+        }
+    }
+}
+
+// OpenCode Desktop style turn: full-column left-accented user block + editorial assistant block below,
+// with smooth glide-in entry animation and collapsible reasoning disclosure.
+priv fn turn_view(t: Turn, mut v: ui.View<Msg>, i: u64, active: bool) {
+    let turn_motion = v.style(ui.Style {
+        animate: true,
+        fade_enter: true,
+        enter_dy: 14.0,
+        transition: .Curve(ui.motion.GLIDE.enter),
+    })
+    let user_box = v.style(ui.Style {
+        bg: .Some(color(RAISED)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        radius: 10.0,
+        animate: true,
+        transition: .Curve(ui.motion.SETTLE.enter),
+    })
+    let accent_bar = surface(mut v, EMERALD, 2.0)
+    let think_btn = v.style(ui.Style {
+        bg: .Some(color(SURFACE)),
+        hover_bg: .Some(color(RAISED)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        color: .Some(color(MUTED)),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        animate: true,
+        transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    let think_body = v.style(ui.Style {
+        bg: .Some(color(SURFACE)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        radius: 9.0,
+        animate: true,
+        fade_enter: true,
+        enter_dy: 6.0,
+        transition: .Curve(ui.motion.SETTLE.enter),
+    })
+    let split = split_think(t.answer)
+    let show_reasoning = !split.thinking.is_empty() && (t.show_think || (split.still_thinking && active))
+
+    v.col_at("turn", i, ui.Box { style: turn_motion, gap: 12.0 }) { mut v =>
+        // User prompt block (OpenCode Desktop style: full-column subtle card with crisp left emerald accent)
+        v.row("user-card", ui.Box { style: user_box, align: .Start, gap: 12.0, pad: ui.Insets.xy(14.0, 11.0) }) { mut v =>
+            v.rect("accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, min_h: 22.0, style: accent_bar })
+            v.col("user-body", ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v, "who", "YOU", 10.5, ui.FACE_SEMIBOLD, FAINT)
+                label(mut v, "question", t.prompt, 14.5, ui.FACE_REGULAR, TEXT)
+            }
+        }
+
+        // Assistant response block (editorial, borderless, quiet header + collapsible <think> + body)
+        v.col("assistant", ui.Box { gap: 9.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            v.row("asst-hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if active {
+                    spinner(mut v, "asst-spin", EMERALD)
+                } else {
+                    let dot = surface(mut v, if t.error.is_empty() { EMERALD } else { RED }, 999.0)
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
+                }
+                let model_lbl = if !t.model.is_empty() { short_model_label(t.model) } else { "HexEngine" }
+                label(mut v, "model-name", model_lbl, 12.5, ui.FACE_SEMIBOLD, TEXT_SOFT)
+                v.space()
+                if t.tokens > 0 || !t.finish.is_empty() {
+                    let count = if t.estimated { "~${t.tokens}" } else { "${t.tokens}" }
+                    let finish = if active { "streaming" } else if !t.error.is_empty() { "interrupted" } else { t.finish.clone() }
+                    label(mut v, "metrics", "${rate_text(t)} tok/s · TTFT ${latency(t)} · $count tok · $finish",
+                        11.5, ui.FACE_MONO, FAINT)
+                }
+            }
+
+            if !split.thinking.is_empty() {
+                v.row("think-hdr", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                    let caption = if split.still_thinking && active {
+                        "▾ Thinking…"
+                    } else if show_reasoning {
+                        "▾ Hide reasoning"
+                    } else {
+                        "▸ Show reasoning"
+                    }
+                    v.button_styled("toggle-think", caption, think_btn, .ToggleThink(i))
+                }
+                if show_reasoning {
+                    v.col("think", ui.Box { style: think_body, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                        label(mut v, "th-body", split.thinking, 12.5, ui.FACE_REGULAR, MUTED)
+                    }
+                }
+            }
+
+            if !split.reply.is_empty() {
+                let ans_style = v.style(ui.Style {
+                    color: .Some(color(TEXT)),
+                    font: ui.Font.sized(15.0, ui.FACE_REGULAR),
+                    fade_enter: true,
+                    enter_dy: 4.0,
+                })
+                v.text("answer", split.reply, ans_style)
+            } else if active && split.thinking.is_empty() {
+                label(mut v, "waiting", "Thinking on Hexagon v81…", 14.0, ui.FACE_REGULAR, MUTED)
+            }
+
+            if !t.error.is_empty() {
+                label(mut v, "error", t.error, 13.0, ui.FACE_MEDIUM, RED)
+            }
+        }
+    }
+}
+
+priv fn starter_card(mut v: ui.View<Msg>, key: str, title: str, p: Preset) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(SURFACE)),
+        hover_bg: .Some(color(RAISED)),
+        pressed_bg: .Some(color(HOVER)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        hover_border: .Some(color(BORDER_HI)),
+        color: .Some(color(TEXT_SOFT)),
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+        radius: 10.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+        animate: true,
+        transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    v.button_styled(key, title, style, .Preset(p))
+}
+
+priv fn conversation(s: Console, mut v: ui.View<Msg>, small: bool, chat_w: f32) {
+    let shimmer_w = std.num.max(120.0, std.num.min(chat_w, 780.0) - 28.0)
+    v.col("chat", ui.Box { h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+        if s.turns.is_empty() {
+            let empty_style = v.style(ui.Style {
+                animate: true,
+                fade_enter: true,
+                enter_dy: 10.0,
+                transition: .Curve(ui.motion.GLIDE.enter),
+            })
+            v.col("start", ui.Box { h: .Fill, max_w: 780.0, align: .Center, justify: .Center, gap: 12.0, style: empty_style }) { mut v =>
+                mark(mut v, 1.9, s.health is .Some(h) && h.cdsp_active)
+                let active_name = if s.health is .Some(h) { short_model_label(h.model) } else { "HexEngine v0.4" }
+                label(mut v, "heading", active_name, 24.0, ui.FACE_SEMIBOLD, TEXT)
+                let hint = if !s.polling { "Connecting to local Hexagon v81 server…" }
+                    else if s.health.is_none() { "Start hexnpu_blood --serve on port 8089." }
+                    else { "Snapdragon X2 Elite · Hexagon v81 NPU · Pick a prompt or type below" }
+                label(mut v, "hint", hint, 13.5, ui.FACE_REGULAR, MUTED)
+                v.row("starters", ui.Box { w: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                    starter_card(mut v, "st-prose", "Explain Prefix KV", .Prose)
+                    starter_card(mut v, "st-code", "Write Python Code", .Code)
+                    starter_card(mut v, "st-json", "Strict JSON Schema", .Json)
+                    starter_card(mut v, "st-ar", "Arabic Prompt", .Arabic)
+                }
+            }
+        } else {
+            // Stable key + natural chronological order (oldest top -> newest bottom, like OpenCode Desktop)
+            v.scroll("history", ui.Box { h: .Fill, max_w: 780.0, gap: 22.0, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
+                for i in 0..s.turns.len() {
+                    let is_latest = i + 1 == s.turns.len()
+                    turn_view(s.turns[i], mut v, i, is_latest && s.busy)
+                }
+            }
+        }
+        composer(s, mut v, small, shimmer_w)
+    }
+}
+
+priv fn draw(s: Console, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let small = w < 1020.0
+    let pad: f32 = if small { 14.0 } else { 20.0 }
+    let rail_w = std.num.clamp(w * 0.27, 270.0, 336.0)
+    let chat_w = if s.show_rail { std.num.max(320.0, w - rail_w - 3.0 * pad) } else { std.num.max(320.0, w - 2.0 * pad) }
+    let style = surface(mut v, BACKDROP, 0.0)
+    v.col("studio", ui.Box { h: .Fill, style }) { mut v =>
+        header(s, mut v, small)
+        v.row("body", ui.Box { h: .Fill, pad: ui.Insets.all(pad), gap: pad }) { mut v =>
+            conversation(s, mut v, small, chat_w)
+            if s.show_rail {
+                rail(s, mut v, rail_w, small)
+            }
+        }
+    }
+}

@@ -1,0 +1,424 @@
+namespace studio
+
+@derive(std.Json)
+priv struct Health {
+    status: str,
+    model: str,
+    cdsp_active: bool,
+    idle_releases: u64,
+    idle_resumes: u64,
+    prefix_entries: u64,
+    prefix_hits: u64,
+    reused_tokens: u64,
+}
+
+priv fn parse_health(body: str) -> Option<Health> {
+    let h = std.json.decode<Health>(body) catch { std.json.Bad { .. } => return .None }
+    if h.status != "ok" || h.model.trim().is_empty() { return .None }
+    .Some(move h)
+}
+
+// Reconstruct the authority from a decimal port. Never pass arbitrary input to HTTP.
+priv fn loopback(value: str) -> Option<str> {
+    let port = value.trim().strip_prefix("http://127.0.0.1:") catch { std.NotFound {} => return .None }
+    let n = std.num.parse_u16(port) ?? 0
+    if n == 0 || port != "$n" { return .None }
+    .Some("http://127.0.0.1:$n")
+}
+
+@derive(Copy, Eq)
+priv enum Preset { Prose, Code, Json, Arabic }
+
+priv fn example(p: Preset) -> str {
+    match p {
+        .Prose => "Explain how a prefix cache speeds up a second chat turn in three sentences."
+        .Code => "Write a Python function that returns the longest common prefix of two lists. Include one test."
+        .Json => "Return the capital of France as a JSON object with one string field named city."
+        .Arabic => "اشرح باختصار كيف تسرّع الذاكرة المؤقتة توليد النصوص."
+    }
+}
+
+@derive(std.Json)
+priv struct Message { role: str, content: str }
+
+priv struct Request {
+    endpoint: str,
+    body: str,
+    stream: bool,
+}
+
+priv struct Delta {
+    text: str = "",
+    finish: str = "",
+    usage: Option<u64> = .None,
+}
+
+priv enum Piece { Content(Delta), Done, Invalid }
+
+// The streaming server sends one JSON object per data line, ending in an
+// empty delta with finish_reason and a separate [DONE] sentinel.
+priv fn parse_choice(json: str, stream: bool) -> Delta fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let choice = root.field("choices")?.index(0)?
+    let finish = choice.str_or("finish_reason", "")?
+    if stream {
+        let d = choice.field("delta")?
+        return Delta { text: d.str_or("content", "")?, finish }
+    }
+    Delta {
+        text: choice.field("message")?.field("content")?.as_str()?,
+        finish,
+        usage: .Some(root.field("usage")?.field("completion_tokens")?.as_u64()?),
+    }
+}
+
+priv fn parse_piece(json: str, stream: bool) -> Piece {
+    if stream && json == "[DONE]" { return .Done }
+    let bytes = std.bytes.of_str(json)
+    let cursor = std.json.Cursor.new(bytes)
+    let doc = cursor.next_doc() catch { std.json.Bad { .. } => return .Invalid }
+    if doc.is_none() || !cursor.at_end() { return .Invalid }
+    let d = parse_choice(json, stream) catch { std.json.Bad { .. } => return .Invalid }
+    .Content(move d)
+}
+
+// Split bytes before decoding so a network read may end inside a UTF-8 scalar.
+priv fn feed(mut pending: std.bytes.Bytes, bytes: [u8]) -> Vec<Piece> {
+    let events: Vec<Piece> = []
+    for b in bytes {
+        if b != '\n' {
+            if pending.len() >= 65536 {
+                events.push(.Invalid)
+                break
+            }
+            pending.push_byte(b)
+            continue
+        }
+        let line = pending.to_str() catch {
+            std.Malformed { .. } => {
+                events.push(.Invalid)
+                break
+            }
+        }
+        pending.clear()
+        if line.starts_with("data:") {
+            events.push(parse_piece(line[5..line.len()].trim(), true))
+        }
+    }
+    events
+}
+
+@derive(Copy, Eq)
+priv enum Heat { Normal, Warm, Hot }
+
+priv fn classify(mc: u64) -> Heat {
+    if mc >= 75000 { .Hot } else if mc >= 65000 { .Warm } else { .Normal }
+}
+
+@derive(Copy)
+priv struct Memory { used: u64, available: u64 }
+
+priv struct Sensors {
+    hvx: Option<u64> = .None,
+    hmx: Option<u64> = .None,
+    cpu: Option<u64> = .None,
+    gpu: Option<u64> = .None,
+    ddr_mhz: Option<u64> = .None,
+    gpu_mhz: Option<u64> = .None,
+    ram: Option<Memory> = .None,
+}
+
+priv fn temperature(raw: str) -> Option<u64> {
+    let n = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if n > 150000 { .None } else { .Some(n) }
+}
+
+priv fn peak(previous: Option<u64>, n: u64) -> Option<u64> {
+    .Some(std.num.max(previous ?? 0, n))
+}
+
+priv fn record_zone(mut s: Sensors, name: str, raw: str) {
+    let .Some(n) = temperature(raw) else { return }
+    if name.starts_with("nsphvx") { s.hvx = peak(s.hvx, n) }
+    else if name.starts_with("nsphmx") { s.hmx = peak(s.hmx, n) }
+    else if name.starts_with("cpu-") { s.cpu = peak(s.cpu, n) }
+    else if name.starts_with("gpu") { s.gpu = peak(s.gpu, n) }
+}
+
+priv fn mhz(raw: str) -> Option<u64> {
+    let hz = std.num.parse_u64(raw.trim()) ?? 0
+    if hz < 1000000 { .None } else { .Some(hz / 1000000) }
+}
+
+priv fn memory(raw: str) -> Option<Memory> {
+    let total: u64 = 0
+    let available: Option<u64> = .None
+    for line in raw.lines() {
+        let parts = line.split_whitespace()
+        if parts.len() != 3 || parts[2] != "kB" { continue }
+        if parts[0] == "MemTotal:" { total = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "MemAvailable:" {
+            available = (try std.num.parse_u64(parts[1])).ok()
+        }
+    }
+    let free = available?
+    if total == 0 || free > total { return .None }
+    .Some(Memory { used: total - free, available: free })
+}
+
+priv struct SplitAnswer {
+    thinking: str,
+    reply: str,
+    still_thinking: bool,
+}
+
+priv fn split_think(raw: str) -> SplitAnswer {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("<think>") {
+        return SplitAnswer { thinking: "", reply: trimmed, still_thinking: false }
+    }
+    let body = trimmed[7..trimmed.len()]
+    let end_idx = body.find("</think>") catch {
+        std.NotFound {} => {
+            return SplitAnswer { thinking: body.trim(), reply: "", still_thinking: true }
+        }
+    }
+    let think_part = body[0..end_idx].trim()
+    let after_start = end_idx + 8
+    let reply_part = if after_start < body.len() { body[after_start..body.len()].trim() } else { "" }
+    SplitAnswer { thinking: think_part, reply: reply_part, still_thinking: false }
+}
+
+priv struct Turn {
+    prompt: str,
+    model: str = "",
+    answer: str = "",
+    start_ns: u64,
+    first_ns: Option<u64> = .None,
+    tokens: u64 = 0,
+    rate: f32 = 0.0,
+    estimated: bool = true,
+    finish: str = "",
+    error: str = "",
+    show_think: bool = false,
+}
+
+priv fn ttft(t: Turn) -> Option<u64> {
+    let first = t.first_ns?
+    .Some(first.saturating_sub(t.start_ns) / 1000000)
+}
+
+priv fn throughput(intervals: u64, elapsed_ns: u64) -> f32 {
+    if elapsed_ns == 0 { return 0.0 }
+    intervals.to_f32() * 1000000000.0 / elapsed_ns.to_f32()
+}
+
+priv fn rolling(mut values: Vec<f32>, rate: f32) {
+    if values.len() >= 60 { values = values.slice(1, values.len()) }
+    values.push(rate)
+}
+
+priv fn spark_height(rate: f32, maximum: f32, height: f32) -> f32 {
+    if maximum <= 0.0 { return 0.0 }
+    height * rate / maximum
+}
+
+@derive(std.Json)
+priv struct DiskModelCard {
+    id: str,
+    owned_by: str,
+}
+
+@derive(std.Json)
+priv struct DiskModelsReply {
+    data: Vec<DiskModelCard>,
+}
+
+priv fn parse_models(body: str) -> Vec<DiskModelCard> {
+    let parsed = std.json.decode<DiskModelsReply>(body) catch { std.json.Bad { .. } => return [] }
+    parsed.data
+}
+
+priv fn short_model_label(file_name: str) -> str {
+    let base = file_name.strip_suffix(".gguf") catch { std.NotFound {} => file_name.clone() }
+    let trimmed = base.replace("-Instruct", "").replace("-instruct", "")
+    if trimmed.len() <= 24 { return trimmed }
+    let stop = trimmed.floor_char_boundary(24)
+    "${trimmed[0..stop]}…"
+}
+
+priv struct ModelSwitchReq {
+    endpoint: str,
+    model_file: str,
+}
+
+priv struct Console {
+    endpoint: str = "http://127.0.0.1:8089",
+    health: Option<Health> = .None,
+    models: Vec<DiskModelCard> = [],
+    switching: str = "",
+    sensors: Sensors = Sensors {},
+    events: Vec<str> = [],
+    prompt: str = "",
+    limit: str = "128",
+    temp: str = "0.0",
+    schema: bool = false,
+    stream: bool = true,
+    turns: Vec<Turn> = [],
+    rates: Vec<f32> = [],
+    busy: bool = false,
+    notice: str = "",
+    polling: bool = false,
+    checking: bool = false,
+    last_poll: u64 = 0,
+    show_rail: bool = true,
+}
+
+priv fn log_event(mut s: Console, move event: str) {
+    if s.events.len() >= 5 { s.events = s.events.slice(1, s.events.len()) }
+    s.events.push(move event)
+}
+
+priv fn observe(mut s: Console, move result: Option<Health>) {
+    s.checking = false
+    if result is .Some(h) {
+        if s.health is .Some(old) && old.model == h.model {
+            if h.prefix_hits > old.prefix_hits {
+                let count = h.reused_tokens.saturating_sub(old.reused_tokens)
+                log_event(mut s, "Prefix KV hit · +$count tok")
+            }
+            if h.idle_releases > old.idle_releases { log_event(mut s, "Idle · CDSP released") }
+            if h.idle_resumes > old.idle_resumes { log_event(mut s, "CDSP resumed") }
+        } else {
+            log_event(mut s, "Connected · ${h.model}")
+        }
+    } else if s.health.is_some() || s.events.is_empty() {
+        log_event(mut s, "Offline · retrying")
+    }
+    s.health = move result
+}
+
+priv fn build_request(s: Console, prompt: str) -> Result<Request, str> {
+    let .Some(endpoint) = loopback(s.endpoint) else { return .Err("Use http://127.0.0.1 with a port from 1 to 65535.") }
+    if prompt.is_empty() { return .Err("Enter a prompt or choose a preset.") }
+    let limit = std.num.parse_u64(s.limit) ?? 0
+    if limit == 0 || limit > 512 { return .Err("Max tokens must be between 1 and 512.") }
+    let temp = std.num.parse_f64(s.temp) ?? -1.0
+    if !(temp >= 0.0 && temp <= 2.0) { return .Err("Temperature must be between 0 and 2.") }
+    let model = if s.health is .Some(h) { h.model } else { "local" }
+    // The server reads at most 64 messages. Reserve a slot for this prompt.
+    let messages: Vec<Message> = []
+    for i in s.turns.len().saturating_sub(31)..s.turns.len() {
+        let t = s.turns[i]
+        if t.error.is_empty() && !t.answer.is_empty() {
+            messages.push(Message { role: "user", content: t.prompt.clone() })
+            messages.push(Message { role: "assistant", content: t.answer.clone() })
+        }
+    }
+    messages.push(Message { role: "user", content: prompt.clone() })
+    let format = if s.schema {
+        r#","response_format":{"type":"json_schema","json_schema":{"name":"capital","strict":true,"schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}}"#
+    } else { "" }
+    let body = "{\"model\":${std.json.encode(model)},\"messages\":${std.json.encode(messages)},\"stream\":${s.stream},\"max_tokens\":$limit,\"temperature\":${std.json.encode(temp)}$format}"
+    .Ok(Request { endpoint, body, stream: s.stream })
+}
+
+priv fn begin_turn(mut s: Console, now: u64) -> Option<Request> {
+    if s.busy { return .None }
+    let prompt = s.prompt.trim()
+    match build_request(s, prompt) {
+        .Err(message) => {
+            s.notice = move message
+            .None
+        }
+        .Ok(req) => {
+            s.busy = true
+            s.notice = ""
+            s.prompt = ""
+            let active_model = if s.health is .Some(h) { h.model.clone() } else { "HexEngine" }
+            s.turns.push(Turn { prompt, model: active_model, start_ns: now })
+            .Some(move req)
+        }
+    }
+}
+
+priv enum Update {
+    Status { endpoint: str, value: Option<Health>, models: Vec<DiskModelCard> },
+    Switched { model: str },
+    SwitchFailed(str),
+    Sample(Sensors),
+    Text { delta: Delta, at: u64 },
+    Complete,
+    Failed(str),
+}
+
+priv fn append_delta(mut t: Turn, d: Delta, now: u64) {
+    t.answer.push(d.text)
+    if !d.finish.is_empty() { t.finish = d.finish.clone() }
+    if d.usage is .Some(n) {
+        // A buffered response provides exact counts but no first-token time.
+        t.estimated = false
+        t.tokens = n
+        t.rate = throughput(n, now.saturating_sub(t.start_ns))
+    } else if !d.text.is_empty() {
+        t.tokens += 1
+        let first = t.first_ns ?? now
+        t.first_ns = .Some(first)
+        let decode_ns = now.saturating_sub(first)
+        let total_ns = now.saturating_sub(t.start_ns)
+        if t.tokens > 1 && decode_ns >= 50000000 {
+            t.rate = throughput(t.tokens - 1, decode_ns)
+        } else if total_ns > 0 {
+            t.rate = throughput(t.tokens, total_ns)
+        }
+    }
+}
+
+priv fn apply_update(mut s: Console, move event: Update) {
+    match move event {
+        .Status { endpoint, value, models } => {
+            if s.endpoint.trim() == endpoint {
+                if !models.is_empty() { s.models = move models }
+                observe(mut s, move value)
+            }
+        }
+        .Switched { model } => {
+            s.switching = ""
+            s.notice = ""
+            s.turns.clear()
+            s.rates.clear()
+            s.last_poll = 0
+            log_event(mut s, "Loaded · $model")
+        }
+        .SwitchFailed(reason) => {
+            s.switching = ""
+            s.notice = move reason
+        }
+        .Sample(sample) => s.sensors = sample
+        .Text { delta, at } => {
+            if !s.busy { return }
+            let i = s.turns.len() - 1
+            append_delta(mut s.turns[i], delta, at)
+            let rate = s.turns[i].rate
+            if rate > 0.0 && (!delta.text.is_empty() || delta.usage.is_some()) { rolling(mut s.rates, rate) }
+        }
+        .Complete => {
+            if !s.busy { return }
+            let i = s.turns.len() - 1
+            if s.turns[i].finish.is_empty() { s.turns[i].finish = "done" }
+            s.busy = false
+            s.last_poll = 0
+        }
+        .Failed(reason) => {
+            if !s.busy { return }
+            let i = s.turns.len() - 1
+            s.turns[i].error = move reason
+            if s.prompt.is_empty() { s.prompt = s.turns[i].prompt.clone() }
+            s.busy = false
+            s.last_poll = 0
+        }
+    }
+}

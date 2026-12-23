@@ -1,0 +1,293 @@
+namespace studio
+
+// Refined obsidian-carbon operator palette (OpenCode-inspired dark surface hierarchy + crisp emerald accent)
+priv const BACKDROP: u32 = 0x09090b
+priv const SURFACE: u32 = 0x111114
+priv const RAISED: u32 = 0x17171c
+priv const HOVER: u32 = 0x222229
+priv const BORDER: u32 = 0x24242d
+priv const BORDER_HI: u32 = 0x343442
+priv const TEXT: u32 = 0xf4f4f5
+priv const TEXT_SOFT: u32 = 0xd4d4d8
+priv const MUTED: u32 = 0x8e8e98
+priv const FAINT: u32 = 0x5c5c66
+priv const EMERALD: u32 = 0x34d399
+priv const EMERALD_BG: u32 = 0x0f2922
+priv const EMERALD_BD: u32 = 0x1c4a3c
+priv const EMERALD_BTN: u32 = 0x10b981
+priv const EMERALD_BTN_HOV: u32 = 0x34d399
+priv const AMBER: u32 = 0xfbbf24
+priv const RED: u32 = 0xf87171
+priv const RED_BG: u32 = 0x2b1619
+
+priv fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn surface(mut v: ui.View<Msg>, bg: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color(bg)), radius })
+}
+
+priv fn card_style(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color(SURFACE)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        radius,
+        animate: true,
+        transition: .Curve(ui.motion.SETTLE.enter),
+    })
+}
+
+priv fn type_style(mut v: ui.View<Msg>, size: f32, face: u8, ink: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, face: u8, ink: u32) {
+    let style = type_style(mut v, size, face, ink)
+    v.text(key, value, style)
+}
+
+// Centered button using `button_styled` with balanced padding and smooth spring transitions
+priv fn pill_btn(mut v: ui.View<Msg>, key: str, title: str, primary: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if primary { EMERALD_BTN } else { RAISED })),
+        hover_bg: .Some(color(if primary { EMERALD_BTN_HOV } else { HOVER })),
+        pressed_bg: .Some(color(if primary { 0x059669 } else { BORDER_HI })),
+        border_w: if primary { 0.0 } else { 1.0 },
+        border: if primary { .None } else { .Some(color(BORDER)) },
+        color: .Some(color(if primary { BACKDROP } else { TEXT_SOFT })),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+        animate: true,
+        transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    v.button_styled(key, title, style, move msg)
+}
+
+priv fn toggle_pill(mut v: ui.View<Msg>, key: str, title: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { EMERALD_BG } else { RAISED })),
+        hover_bg: .Some(color(if active { 0x15382e } else { HOVER })),
+        border_w: 1.0,
+        border: .Some(color(if active { EMERALD_BD } else { BORDER })),
+        color: .Some(color(if active { EMERALD } else { MUTED })),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        animate: true,
+        transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    v.button_styled(key, title, style, move msg)
+}
+
+priv fn field_style(mut v: ui.View<Msg>, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color(BACKDROP)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        pressed_border: .Some(color(EMERALD)),
+        caret_ink: .Some(color(EMERALD)),
+        font: ui.Font.sized(size, face),
+        color: .Some(color(TEXT)),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+}
+
+priv fn badge(mut v: ui.View<Msg>, key: str, value: str, ink: u32, bg: u32, bd: u32) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(bg)),
+        border_w: 1.0,
+        border: .Some(color(bd)),
+        radius: 999.0,
+        animate: true,
+        transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(10.0, 4.0), style }) { mut v =>
+        label(mut v, "value", value, 11.5, ui.FACE_SEMIBOLD, ink)
+    }
+}
+
+priv fn shorten(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let stop = value.floor_char_boundary(limit)
+    "${value[0..stop]}…"
+}
+
+priv fn segment(mut ctx: ui.canvas.Ctx, x: f32, y: f32, x2: f32, y2: f32, width: f32, ink: u32) {
+    ctx.line(ui.canvas.Pt { x, y }, ui.canvas.Pt { x: x2, y: y2 },
+        ui.canvas.StrokeStyle { width, ink: color(ink) })
+}
+
+priv fn mark(mut v: ui.View<Msg>, scale: f32, active: bool) {
+    v.canvas("hex", ui.Size { w: 24.0 * scale, h: 26.0 * scale }) { mut ctx, _time =>
+        let x: Vec<f32> = [12.0, 21.5, 21.5, 12.0, 2.5, 2.5, 12.0]
+        let y: Vec<f32> = [2.0, 7.5, 18.5, 24.0, 18.5, 7.5, 2.0]
+        let outer = ui.canvas.StrokeStyle {
+            width: 1.8 * scale,
+            ink: color(EMERALD),
+            drift: if active { .Breathe { period_ns: 1600000000, low: 0.45 } } else { .Still },
+        }
+        let inner = ui.canvas.StrokeStyle { width: 1.4 * scale, ink: color(EMERALD) }
+        for i in 0..6 {
+            ctx.line(ui.canvas.Pt { x: x[i]*scale, y: y[i]*scale },
+                ui.canvas.Pt { x: x[i+1]*scale, y: y[i+1]*scale }, outer)
+            if i % 2 == 1 {
+                ctx.line(ui.canvas.Pt { x: x[i]*scale, y: y[i]*scale },
+                    ui.canvas.Pt { x: 12.0*scale, y: 13.0*scale }, inner)
+            }
+        }
+    }
+}
+
+// Smooth GPU-driven spinning arc indicator (Paint-only Drift.Spin, zero draw rebuilds)
+priv fn spinner(mut v: ui.View<Msg>, key: str, ink: u32) {
+    v.canvas(key, ui.Size { w: 14.0, h: 14.0 }) { mut ctx, _time =>
+        let center = ui.canvas.Pt { x: 7.0, y: 7.0 }
+        ctx.arc(center, 4.8, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 1.5, ink: color(BORDER_HI) })
+        ctx.arc(center, 4.8, 0.0, 2.1, ui.canvas.StrokeStyle {
+            width: 1.9,
+            ink: color(ink),
+            drift: .Spin { rad_per_s: 7.0 },
+        })
+    }
+}
+
+// Subtle shimmering activity line along the top edge of the composer while streaming or loading
+priv fn stream_shimmer(mut v: ui.View<Msg>, key: str, width: f32, ink: u32) {
+    v.canvas(key, ui.Size { w: width, h: 3.0 }) { mut ctx, _time =>
+        let p0 = ui.canvas.Pt { x: 0.0, y: 1.5 }
+        let p1 = ui.canvas.Pt { x: width, y: 1.5 }
+        ctx.line(p0, p1, ui.canvas.StrokeStyle { width: 1.0, ink: color(BORDER) })
+        ctx.line(p0, p1, ui.canvas.StrokeStyle {
+            width: 2.2,
+            ink: color(ink),
+            s0: 0.0,
+            s1: 0.34,
+            tail_feather_px: 22.0,
+            drift: .Slide { period_ns: 1250000000 },
+        })
+    }
+}
+
+// Single-row compact operator top bar (clean, quiet, zero visual clutter)
+priv fn header(s: Console, mut v: ui.View<Msg>, small: bool) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(SURFACE)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        radius: 0.0,
+    })
+    let pad: f32 = if small { 14.0 } else { 20.0 }
+    let npu_hot = s.busy || (s.health is .Some(h) && h.cdsp_active)
+    v.row("header", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(pad, 10.0), style }) { mut v =>
+        mark(mut v, 0.95, npu_hot)
+        label(mut v, "title", "HexEngine", 15.5, ui.FACE_BOLD, TEXT)
+        badge(mut v, "ver", "v0.4", MUTED, RAISED, BORDER)
+        if !s.switching.is_empty() {
+            v.row("load-ind", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                spinner(mut v, "load-spin", AMBER)
+                badge(mut v, "power", "Loading ${short_model_label(s.switching)}…", AMBER, 0x261f12, 0x4a3b18)
+            }
+        } else if s.busy {
+            v.row("gen-ind", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                spinner(mut v, "gen-spin", EMERALD)
+                badge(mut v, "power", "NPU ACTIVE", EMERALD, EMERALD_BG, EMERALD_BD)
+            }
+        } else if s.health is .Some(h) {
+            if h.cdsp_active { badge(mut v, "power", "● NPU ACTIVE", EMERALD, EMERALD_BG, EMERALD_BD) }
+            else { badge(mut v, "power", "○ IDLE · 0 W", MUTED, RAISED, BORDER) }
+        } else {
+            badge(mut v, "power", "● OFFLINE", RED, RED_BG, 0x4c2227)
+        }
+        v.space()
+        if !small {
+            let fstyle = field_style(mut v, 12.0, ui.FACE_MONO)
+            v.field("endpoint", "Server", s.endpoint, ui.FieldSpec { w: .Fixed { pt: 185.0 }, style: fstyle },
+                { move value => Msg.Endpoint(move value) })
+            v.on_key(.Enter, ui.Mods {}, .Poll)
+        }
+        let btn_txt = if !s.polling { "Connect" } else if s.health.is_none() { "Reconnect" } else { "Refresh" }
+        pill_btn(mut v, "poll", btn_txt, false, .Poll)
+        toggle_pill(mut v, "rail-toggle", if s.show_rail { "SoC Panel" } else { "SoC Panel · Off" }, s.show_rail, .ToggleRail)
+    }
+}
+
+priv fn preset_chip(mut v: ui.View<Msg>, key: str, title: str, p: Preset) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(RAISED)),
+        hover_bg: .Some(color(HOVER)),
+        pressed_bg: .Some(color(BORDER_HI)),
+        border_w: 1.0,
+        border: .Some(color(BORDER)),
+        color: .Some(color(MUTED)),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        radius: 999.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        animate: true,
+        transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    v.button_styled(key, title, style, .Preset(p))
+}
+
+// OpenCode-style centered sleek bottom composer card with subtle streaming shimmer
+priv fn composer(s: Console, mut v: ui.View<Msg>, small: bool, shimmer_w: f32) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(SURFACE)),
+        border_w: 1.0,
+        border: .Some(color(if s.busy { EMERALD_BD } else { BORDER_HI })),
+        radius: 14.0,
+        animate: true,
+        transition: .Curve(ui.motion.SETTLE.enter),
+    })
+    v.col("composer", ui.Box { style, max_w: 780.0, gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        if s.busy || !s.switching.is_empty() {
+            stream_shimmer(mut v, "shimmer", shimmer_w, if s.busy { EMERALD } else { AMBER })
+        }
+        v.row("entry", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let field = field_style(mut v, 14.5, ui.FACE_REGULAR)
+            v.field("prompt", "Ask HexEngine on Hexagon v81…", s.prompt,
+                ui.FieldSpec { style: field, h: .Fixed { pt: 42.0 } },
+                { move value => Msg.Prompt(move value) })
+            v.on_key(.Enter, ui.Mods {}, .Send)
+            if s.busy {
+                v.row("busy-pill", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    spinner(mut v, "send-spin", EMERALD)
+                    badge(mut v, "busy", "Streaming", EMERALD, EMERALD_BG, EMERALD_BD)
+                }
+            } else if !s.switching.is_empty() {
+                badge(mut v, "switching", "Switching…", AMBER, 0x261f12, 0x4a3b18)
+            } else {
+                pill_btn(mut v, "send", "Send ↵", true, .Send)
+            }
+        }
+        v.row("toolbar", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            preset_chip(mut v, "prose", "Prose", .Prose)
+            preset_chip(mut v, "code", "Code", .Code)
+            preset_chip(mut v, "json", "JSON", .Json)
+            preset_chip(mut v, "arabic", "Arabic", .Arabic)
+            v.space()
+            let fspec = ui.FieldSpec { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 28.0 }, style: field_style(mut v, 12.0, ui.FACE_MONO) }
+            if !small {
+                label(mut v, "max-lbl", "Max", 11.5, ui.FACE_MEDIUM, FAINT)
+                v.field("limit", "Max", s.limit, fspec, { move value => Msg.Limit(move value) })
+                label(mut v, "tmp-lbl", "Temp", 11.5, ui.FACE_MEDIUM, FAINT)
+                v.field("temp", "Temp", s.temp, fspec, { move value => Msg.Temp(move value) })
+            }
+            toggle_pill(mut v, "stream", if s.stream { "Stream" } else { "Buffered" }, s.stream, .Stream)
+            toggle_pill(mut v, "schema", if s.schema { "JSON Schema" } else { "Schema" }, s.schema, .Schema)
+            if !s.busy && !s.turns.is_empty() {
+                toggle_pill(mut v, "clear", "Clear", false, .Clear)
+            }
+        }
+        if !s.notice.is_empty() {
+            let nstyle = v.style(ui.Style {
+                color: .Some(color(AMBER)),
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+                fade_enter: true,
+                enter_dy: 4.0,
+            })
+            v.text("notice", s.notice, nstyle)
+        }
+    }
+}

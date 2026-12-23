@@ -1,0 +1,200 @@
+namespace studio
+
+priv const HEALTH_JSON: str = r#"{"status":"ok","model":"Qwen3-8B","cdsp_active":true,"idle_releases":1,"idle_resumes":1,"prefix_entries":3,"prefix_hits":2,"reused_tokens":30}"#
+priv const STREAM: str = "data: {\"choices\":[{\"delta\":{\"content\":\"أهلاً\"},\"finish_reason\":null}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+priv const BUFFERED: str = r#"{"choices":[{"message":{"role":"assistant","content":"Paris"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}"#
+
+test "health validates fields and emits only lifecycle changes" {
+    assert parse_health("not json").is_none()
+    assert parse_health("{}").is_none()
+    assert parse_health(HEALTH_JSON.replace("ok\"", "down\"")).is_none()
+    let s = Console {}
+    observe(mut s, parse_health(HEALTH_JSON))
+    observe(mut s, parse_health(HEALTH_JSON))
+    assert s.events.len() == 1
+    let .Some(h) = s.health.clone() else { assert false; return }
+    assert h.cdsp_active && h.prefix_entries == 3 && h.reused_tokens == 30
+    h.reused_tokens = 60
+    h.prefix_hits = 3
+    h.idle_releases = 2
+    h.cdsp_active = false
+    observe(mut s, .Some(move h))
+    assert s.events[1].contains("+30 tok")
+    assert s.events[2].contains("released")
+    observe(mut s, .None)
+    observe(mut s, .None)
+    assert s.events.len() == 4 && s.health.is_none()
+    observe(mut s, parse_health(HEALTH_JSON))
+    assert s.events.len() == 5 && s.health.is_some()
+}
+
+test "loopback only and safe request encoding including JSON schema" {
+    assert loopback("http://127.0.0.1:8089").is_some()
+    assert loopback("http://localhost:8089").is_none()
+    assert loopback("http://127.0.0.1:65536").is_none()
+    assert loopback("http://127.0.0.1:0").is_none()
+    assert loopback("http://127.0.0.1:80@host").is_none()
+    let s = Console { prompt: "line\n\"quoted\" مرحبا", schema: true, temp: "0.4" }
+    let .Some(r) = begin_turn(mut s, 10) else { assert false; return }
+    let raw = std.bytes.of_str(r.body)
+    let root = std.json.Cursor.new(raw)
+    assert root.field("messages")?.index(0)?.field("content")?.as_str()? == s.turns[0].prompt
+    assert root.field("temperature")?.as_f64()? == 0.4
+    assert root.field("max_tokens")?.as_u64()? == 128
+    assert root.field("stream")?.as_bool()?
+    let rf = root.field("response_format")?
+    assert rf.field("type")?.as_str()? == "json_schema"
+    assert rf.field("json_schema")?.field("schema")?.field("required")?.index(0)?.as_str()? == "city"
+    assert begin_turn(mut s, 15).is_none()
+    apply_update(mut s, .Failed("busy"))
+    assert !s.busy && s.prompt.contains("مرحبا")
+    s.limit = "513"
+    assert begin_turn(mut s, 20).is_none()
+    s.limit = "512"
+    s.temp = "NaN"
+    assert begin_turn(mut s, 30).is_none()
+}
+
+test "history stays inside the server's 64-message window" {
+    let s = Console { prompt: "newest" }
+    for i in 0..40 { s.turns.push(Turn { prompt: "q$i", answer: "a$i", start_ns: 0 }) }
+    let .Some(r) = begin_turn(mut s, 42) else { assert false; return }
+    let raw = std.bytes.of_str(r.body)
+    let msgs = std.json.Cursor.new(raw).field("messages")?
+    assert msgs.index(0)?.field("content")?.as_str()? == "q9"
+    assert msgs.index(61)?.field("role")?.as_str()? == "assistant"
+    assert msgs.index(62)?.field("content")?.as_str()? == "newest"
+    assert !r.body.contains("response_format")
+}
+
+test "SSE handles split bytes, CRLF, final reason, and DONE" {
+    let pending = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(STREAM)
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let pieces = feed(mut pending, raw[i..i+1])
+        for p in pieces {
+            match p {
+                .Content(d) => {
+                    if n == 0 { assert d.text == "أهلاً" }
+                    else { assert n == 1 && d.finish == "stop" && d.text.is_empty() }
+                }
+                .Done => assert n == 2
+                .Invalid => assert false
+            }
+            n += 1
+        }
+    }
+    assert n == 3 && pending.is_empty()
+}
+
+test "partial SSE stays pending and malformed events cannot complete a turn" {
+    let pending = std.bytes.Bytes.new()
+    assert feed(mut pending, std.bytes.of_str(": ping\ndata: {")).is_empty()
+    assert !pending.is_empty()
+    let events = feed(mut pending, std.bytes.of_str("bad\ndata: {}\ndata: [DONE]\n"))
+    assert events.len() == 3
+    assert events[0] is .Invalid && events[1] is .Invalid && events[2] is .Done
+    assert parse_piece(BUFFERED, true) is .Invalid
+    assert parse_piece("${BUFFERED} trailing", false) is .Invalid
+}
+
+test "TTFT, decode rate, sparkline and buffered usage" {
+    let s = Console { prompt: "hello" }
+    assert begin_turn(mut s, 10000000).is_some()
+    apply_update(mut s, .Text { delta: Delta {}, at: 20000000 })
+    assert ttft(s.turns[0]).is_none()
+    apply_update(mut s, .Text { delta: Delta { text: "a" }, at: 60000000 })
+    assert ttft(s.turns[0]) == .Some(50)
+    // Burst (< 50ms decode_ns) falls back to total_ns so buffered socket bursts never report 100k+ tok/s.
+    apply_update(mut s, .Text { delta: Delta { text: "b" }, at: 61000000 })
+    assert s.turns[0].rate > 35.0 && s.turns[0].rate < 45.0
+    // Steady decode (>= 50ms decode_ns) measures decode_ns directly: 2 intervals / 0.05s = 40.0 tok/s.
+    apply_update(mut s, .Text { delta: Delta { text: "c" }, at: 110000000 })
+    apply_update(mut s, .Text { delta: Delta { finish: "length" }, at: 120000000 })
+    apply_update(mut s, .Complete)
+    assert !s.busy && s.turns[0].finish == "length"
+    assert s.turns[0].answer == "abc" && s.turns[0].tokens == 3
+    assert s.rates.len() == 3 && s.turns[0].rate == 40.0
+    assert throughput(1, 0) == 0.0
+    for i in 1..=64 { rolling(mut s.rates, i.to_f32()) }
+    assert s.rates.len() == 60 && s.rates[0] == 5.0
+    assert spark_height(5.0, 10.0, 30.0) == 15.0
+    assert spark_height(0.0, 0.0, 30.0) == 0.0
+    let .Content(d) = parse_piece(BUFFERED, false) else { assert false; return }
+    let t = Turn { prompt: "capital", start_ns: 0 }
+    append_delta(mut t, d, 100000000)
+    assert t.tokens == 2 && t.rate == 20.0 && !t.estimated && ttft(t).is_none()
+}
+
+test "split_think and disk model list parsing" {
+    let plain = split_think("Hello world")
+    assert plain.thinking.is_empty() && plain.reply == "Hello world" && !plain.still_thinking
+    let open = split_think("<think>\nstep 1")
+    assert open.thinking == "step 1" && open.reply.is_empty() && open.still_thinking
+    let closed = split_think("<think>reason</think>\nFinal answer.")
+    assert closed.thinking == "reason" && closed.reply == "Final answer." && !closed.still_thinking
+    let models = parse_models(r#"{"data":[{"id":"Llama-3.2-1B-Instruct-Q4_0.gguf","owned_by":"active"},{"id":"Qwen3-8B-Q4_K_M.gguf","owned_by":"disk"}]}"#)
+    assert models.len() == 2 && models[0].owned_by == "active"
+    assert short_model_label("Llama-3.2-1B-Instruct-Q4_0.gguf") == "Llama-3.2-1B-Q4_0"
+}
+
+test "thermal peaks, exact thresholds, clocks and available memory" {
+    let s = Sensors {}
+    record_zone(mut s, "nsphvx-1-thermal", "65000\n")
+    record_zone(mut s, "nsphvx-2-thermal", "60000")
+    record_zone(mut s, "nsphmx-0-thermal", "-273000")
+    assert s.hvx == .Some(65000) && s.hmx.is_none()
+    assert temperature("bad").is_none() && temperature("200000").is_none()
+    assert classify(64999) == .Normal && classify(65000) == .Warm
+    assert classify(74999) == .Warm && classify(75000) == .Hot
+    assert mhz("3686000000\n") == .Some(3686)
+    assert mhz("1").is_none() && mhz("unknown").is_none()
+    let .Some(m) = memory("MemTotal: 1000 kB\nMemFree: 20 kB\nMemAvailable:  125 kB\n") else { assert false; return }
+    assert m.available == 125 && m.used == 875
+    assert memory("MemTotal: 40 kB\nMemAvailable: 44 kB").is_none()
+    assert memory("MemTotal: 40 kB").is_none()
+}
+
+test "telemetry tolerates missing sysfs files and reads glymur names" {
+    provide { std.sys.MemFs } {
+        assert sample().cpu.is_none()
+        let zone = "/sys/class/thermal/thermal_zone31"
+        let gpu = "/sys/class/devfreq/3d00000.gpu"
+        std.sys.Fs.make_dir_all(zone)?
+        std.sys.Fs.make_dir_all(gpu)?
+        std.sys.write_text("$zone/type", "cpu-1-2-0-thermal\n")?
+        std.sys.write_text("$zone/temp", "45500\n")?
+        std.sys.write_text("$gpu/cur_freq", "310000000\n")?
+        let s = sample()
+        assert s.cpu == .Some(45500) && s.gpu_mhz == .Some(310) && s.ram.is_none()
+    }
+}
+
+test "HTTP adapter streams single-byte reads and handles busy and truncated replies" {
+    let config = http.ClientStubConfig.empty().with_chunk_size(1)
+    provide { http.Client.Stub(move config), std.sys.Clock.Fixed } {
+        let req = Request { endpoint: "http://127.0.0.1:8089", body: "{}", stream: true }
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        assert health_check(req.endpoint)?.is_some()
+        let events = std.sync.Channel.new<Update>(8)
+        defer std.sync.Channel.release(move events)
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STREAM)
+        assert complete(req, events)? is .Complete
+        assert events.len() == 2
+        let .Ok(.Text { delta, .. }) = events.try_recv() else { assert false; return }
+        assert delta.text == "أهلاً"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 429, "")
+        let .Failed(reason) = complete(req, events)? else { assert false; return }
+        assert reason.contains("429")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {")
+        assert complete(req, events)? is .Failed(_)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, BUFFERED)
+        req.stream = false
+        assert complete(req, events)? is .Complete
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

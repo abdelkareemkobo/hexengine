@@ -1,0 +1,181 @@
+namespace studio
+
+priv fn decimal(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }
+
+priv fn degrees(value: Option<u64>) -> str {
+    if value is .Some(n) { "${decimal(n / 100)} °C" } else { "—" }
+}
+
+priv fn frequency(value: Option<u64>) -> str {
+    if value is .Some(n) { "$n MHz" } else { "—" }
+}
+
+priv fn gib(kb: u64) -> str {
+    "${decimal((kb.to_f64() / 104857.6 + 0.5).to_u64())} GiB"
+}
+
+priv fn rate_text(t: Turn) -> str {
+    if t.rate <= 0.0 { return "—" }
+    let prefix = if t.estimated { "~" } else { "" }
+    "$prefix${decimal((t.rate * 10.0 + 0.5).to_u64())}"
+}
+
+priv fn latency(t: Turn) -> str {
+    if ttft(t) is .Some(ms) { "$ms ms" } else { "—" }
+}
+
+priv fn eyebrow(mut v: ui.View<Msg>, key: str, title: str) {
+    label(mut v, key, title, 11.0, ui.FACE_SEMIBOLD, FAINT)
+}
+
+priv fn plot(mut v: ui.View<Msg>, samples: Vec<f32>, width: f32) {
+    let maximum: f32 = 0.0
+    for value in samples { if value > maximum { maximum = value } }
+    v.canvas("rate-plot", ui.Size { w: width, h: 42.0 }) { mut ctx, _time =>
+        for row in 0..3 {
+            let y = 3.0 + 18.0 * row.to_f32()
+            segment(mut ctx, 0.0, y, width, y, 1.0, BORDER)
+        }
+        if samples.len() < 2 { return }
+        let step = (width - 4.0) / (samples.len() - 1).to_f32()
+        let prev = 39.0 - spark_height(samples[0], maximum, 34.0)
+        for i in 1..samples.len() {
+            let x = 2.0 + step * i.to_f32()
+            let y = 39.0 - spark_height(samples[i], maximum, 34.0)
+            segment(mut ctx, x - step, prev, x, y, 2.0, EMERALD)
+            prev = y
+        }
+    }
+}
+
+priv fn kv_row(mut v: ui.View<Msg>, key: str, title: str, value: str, ink: u32) {
+    v.row(key, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        label(mut v, "title", title, 12.5, ui.FACE_REGULAR, MUTED)
+        v.space()
+        label(mut v, "value", value, 12.5, ui.FACE_MONO, ink)
+    }
+}
+
+priv fn thermal_bar(mut v: ui.View<Msg>, key: str, value: Option<u64>, width: f32) {
+    let ink = if value is .Some(mc) {
+        match classify(mc) {
+            .Normal => EMERALD
+            .Warm => AMBER
+            .Hot => RED
+        }
+    } else { MUTED }
+    let target = if value is .Some(mc) {
+        std.num.min(mc, 95000).to_f32() / 95000.0
+    } else { 0.0 }
+    // Smooth native Blood spring on the gauge fill (never stack Style.animate on top of View.spring)
+    let frac = v.spring("bar-$key", target, ui.motion.SETTLE)
+    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+        kv_row(mut v, "row", key, degrees(value), ink)
+        let track = surface(mut v, RAISED, 3.0)
+        v.row("track", ui.Box { h: .Fixed { pt: 5.0 }, style: track }) { mut v =>
+            if value.is_some() {
+                let length = std.num.max(4.0, width * frac)
+                let fill = surface(mut v, ink, 3.0)
+                v.rect("level", ui.Box { w: .Fixed { pt: length }, h: .Fill, style: fill })
+            }
+        }
+    }
+}
+
+// Clickable Disk Model Switcher card (lists every .gguf on /home/kobo/hexagon/models/)
+priv fn model_picker(s: Console, mut v: ui.View<Msg>, card: ui.Box) {
+    v.col("models", card) { mut v =>
+        v.row("m-hdr", ui.Box { align: .Center }) { mut v =>
+            eyebrow(mut v, "eyebrow", "MODELS ON DISK")
+            v.space()
+            label(mut v, "cnt", "${s.models.len()} GGUF", 11.0, ui.FACE_MONO, FAINT)
+        }
+        if s.models.is_empty() {
+            let active = if s.health is .Some(h) { shorten(h.model, 26) } else { "Connecting…" }
+            label(mut v, "fallback", active, 12.5, ui.FACE_MONO, MUTED)
+        } else {
+            for i in 0..s.models.len() {
+                let m = s.models[i]
+                let is_active = m.owned_by == "active"
+                let is_loading = s.switching == m.id
+                let style = v.style(ui.Style {
+                    bg: .Some(color(if is_active { EMERALD_BG } else { RAISED })),
+                    hover_bg: .Some(color(if is_active { 0x15382e } else { HOVER })),
+                    border_w: 1.0,
+                    border: .Some(color(if is_active { EMERALD_BD } else { BORDER })),
+                    color: .Some(color(if is_active { EMERALD } else if is_loading { AMBER } else { TEXT_SOFT })),
+                    font: ui.Font.sized(12.5, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(11.0, 7.0),
+                    animate: true,
+                    transition: .Curve(ui.motion.SWIFT.enter),
+                })
+                let prefix = if is_active { "● " } else if is_loading { "◌ " } else { "○ " }
+                let caption = "${prefix}${short_model_label(m.id)}"
+                v.button_styled("model-$i", caption, style, .SelectModel(m.id.clone()))
+            }
+        }
+    }
+}
+
+priv fn rail(s: Console, mut v: ui.View<Msg>, width: f32, small: bool) {
+    let pad: f32 = if small { 12.0 } else { 15.0 }
+    let inner = width - 2.0 * pad
+    let style = card_style(mut v, 12.0)
+    let card = ui.Box { style, gap: 9.0, pad: ui.Insets.all(pad) }
+    v.scroll("rail", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 12.0 }) { mut v =>
+        // 1. Live Disk Model Switcher
+        model_picker(s, mut v, card)
+
+        // 2. Throughput Hero Card
+        v.col("throughput", card) { mut v =>
+            eyebrow(mut v, "eyebrow", if s.busy { "LIVE THROUGHPUT" } else { "THROUGHPUT" })
+            let (rate, delay) = if s.turns.is_empty() { ("—", "—") } else {
+                let t = s.turns[s.turns.len() - 1]
+                (rate_text(t), latency(t))
+            }
+            v.row("speed", ui.Box { align: .Baseline, gap: 6.0 }) { mut v =>
+                label(mut v, "rate", rate, 30.0, ui.FACE_BOLD, TEXT)
+                label(mut v, "unit", "tok/s", 12.5, ui.FACE_MEDIUM, MUTED)
+                v.space()
+                label(mut v, "ttft", "TTFT $delay", 11.5, ui.FACE_MONO, MUTED)
+            }
+            plot(mut v, s.rates, inner)
+            let kv = if s.health is .Some(h) { "${h.prefix_hits} hits · ${h.reused_tokens} tok" } else { "—" }
+            kv_row(mut v, "prefix-kv", "Prefix KV", kv, EMERALD)
+        }
+
+        // 3. Hexagon v81 NPU Card
+        v.col("npu", card) { mut v =>
+            v.row("npu-hdr", ui.Box { align: .Center }) { mut v =>
+                eyebrow(mut v, "eyebrow", "HEXAGON v81 NPU")
+                v.space()
+                let idle = if s.health is .Some(h) { "${h.idle_releases}/${h.idle_resumes} idle" } else { "—" }
+                label(mut v, "idle-cnt", idle, 11.0, ui.FACE_MONO, FAINT)
+            }
+            thermal_bar(mut v, "HVX", s.sensors.hvx, inner)
+            thermal_bar(mut v, "HMX", s.sensors.hmx, inner)
+        }
+
+        // 4. Snapdragon X2 Elite SoC Card
+        v.col("soc", card) { mut v =>
+            eyebrow(mut v, "eyebrow", "SNAPDRAGON X2 ELITE")
+            kv_row(mut v, "cpu", "CPU / GPU", "${degrees(s.sensors.cpu)}  ·  ${degrees(s.sensors.gpu)}", TEXT_SOFT)
+            kv_row(mut v, "clocks", "DDR / GPU", "${frequency(s.sensors.ddr_mhz)}  ·  ${frequency(s.sensors.gpu_mhz)}", TEXT_SOFT)
+            let mem = if s.sensors.ram is .Some(m) { "${gib(m.used)} / ${gib(m.available)} free" } else { "—" }
+            kv_row(mut v, "ram", "Memory", mem, TEXT_SOFT)
+        }
+
+        // 5. Compact CDSP Lifecycle Log
+        v.col("log", card) { mut v =>
+            eyebrow(mut v, "eyebrow", "LIFECYCLE")
+            if s.events.is_empty() {
+                label(mut v, "empty", "Waiting for server…", 12.0, ui.FACE_REGULAR, FAINT)
+            }
+            for i in 0..s.events.len() {
+                let row = s.events.len() - 1 - i
+                label(mut v, "event-$i", s.events[row], 11.5, ui.FACE_MONO, if i == 0 { TEXT_SOFT } else { FAINT })
+            }
+        }
+    }
+}

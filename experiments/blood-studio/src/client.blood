@@ -1,0 +1,113 @@
+namespace studio
+
+priv fn health_check(endpoint: str) -> Option<Health> needs { http.Client } fails { http.ClientError } {
+    let request = http.ClientRequest.get("$endpoint/health")
+        .with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 })
+        .with_max_response_bytes(65536)
+    let reply = http.Client.execute(request)?
+    if reply.status != 200 { return .None }
+    parse_health(reply.text()?)
+}
+
+priv fn list_models(endpoint: str) -> Vec<DiskModelCard> needs { http.Client } fails { http.ClientError } {
+    let request = http.ClientRequest.get("$endpoint/v1/models")
+        .with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 })
+        .with_max_response_bytes(65536)
+    let reply = http.Client.execute(request)?
+    if reply.status != 200 { return [] }
+    parse_models(reply.text()?)
+}
+
+priv fn load_model_remote(req: ModelSwitchReq) -> Update needs { http.Client } fails { http.ClientError } {
+    let body = "{\"model\":${std.json.encode(req.model_file)}}"
+    let request = http.ClientRequest.post("${req.endpoint}/v1/models/load")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 30000, idle_ms: 15000, total_ms: 60000 })
+        .with_max_response_bytes(65536)
+    let reply = http.Client.execute(request)?
+    if reply.status != 200 {
+        let msg = reply.text() ?? "HTTP ${reply.status}"
+        return .SwitchFailed("Model switch failed: $msg")
+    }
+    .Switched { model: short_model_label(req.model_file) }
+}
+
+priv fn http_error(status: u16) -> str {
+    match status {
+        400 => "400 · Check the prompt and JSON schema."
+        429 => "429 · Engine busy. Retry after the active turn."
+        503 => "503 · Engine unavailable. Check the server."
+        _ => "HTTP $status · Chat request failed."
+    }
+}
+
+priv fn complete(req: Request, events: std.sync.Channel<Update>) -> Update
+    needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let request = http.ClientRequest.post("${req.endpoint}/v1/chat/completions")
+        .with_json_body(req.body)
+        .with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 20000, idle_ms: 10000, total_ms: 90000 })
+        .with_max_response_bytes(1048576)
+    let opened = http.Client.open(request)?
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.BodyHandle.close_quiet(move body)
+    if status != 200 { return .Failed(http_error(status)) }
+
+    let pending = std.bytes.Bytes.new()
+    let read_size: u64 = if req.stream { 256 } else { 8192 }
+    loop {
+        let chunk = http.Client.read_body(mut body, read_size)?
+        let now = std.sys.Clock.now()
+        if req.stream {
+            for piece in move feed(mut pending, chunk.data) {
+                match move piece {
+                    .Content(delta) => {
+                        if events.send(.Text { delta, at: now }).is_err() { return .Failed("Window closed.") }
+                    }
+                    .Done => return .Complete
+                    .Invalid => return .Failed("Malformed event from server.")
+                }
+            }
+        } else {
+            pending.push_bytes(chunk.data)
+        }
+        if chunk.done { break }
+    }
+    if req.stream { return .Failed("Stream ended before [DONE].") }
+    let text = pending.to_str() catch { std.Malformed { .. } => return .Failed("Invalid UTF-8 in reply.") }
+    let .Content(delta) = parse_piece(text, false) else { return .Failed("Invalid completion response.") }
+    let _ = events.send(.Text { delta, at: std.sys.Clock.now() })
+    .Complete
+}
+
+priv fn monitor(polls: std.sync.Channel<str>, events: std.sync.Channel<Update>)
+    needs { std.sys.Fs, http.Client } {
+    while (try polls.recv()) is .Ok(endpoint) {
+        if events.send(.Sample(sample())).is_err() { break }
+        if loopback(endpoint).is_none() { continue }
+        let value = health_check(endpoint) ?? .None
+        let models = if value.is_some() { list_models(endpoint) ?? [] } else { [] }
+        if events.send(.Status { endpoint, value, models }).is_err() { break }
+    }
+}
+
+priv fn switcher(switches: std.sync.Channel<ModelSwitchReq>, events: std.sync.Channel<Update>)
+    needs { http.Client } {
+    while (try switches.recv()) is .Ok(req) {
+        let result = match (try load_model_remote(req)) {
+            .Ok(ev) => move ev
+            .Err(e) => Update.SwitchFailed(e.describe())
+        }
+        if events.send(move result).is_err() { break }
+    }
+}
+
+priv fn generate(requests: std.sync.Channel<Request>, events: std.sync.Channel<Update>)
+    needs { http.Client, std.sys.Clock } {
+    while (try requests.recv()) is .Ok(req) {
+        let result = match (try complete(req, events)) {
+            .Ok(event) => move event
+            .Err(e) => Update.Failed(e.describe())
+        }
+        if events.send(move result).is_err() { break }
+    }
+}
