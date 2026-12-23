@@ -366,23 +366,8 @@ pub fn cdsp_step_wait_addr(sess: CdspSession, m: u32) -> (StepMetrics, u64, u64)
     (StepMetrics { dsp_us: dsp_us }, work_addr, n_f32)
 }
 
-// Wait for the posted CDSP step to finish and copy `out_h` + QTimer `dsp_us`
-pub fn cdsp_step_wait(sess: CdspSession, mut out_h: [f32], m: u32) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    let n_need = m.to_u64() * sess.dim
-    if out_h.len() < n_need { fail NpuError.StepFailed { code: -6i32 } }
-    let (sm, work_addr, n_f32) = cdsp_step_wait_addr(sess, m)?
-    FastrpcShim.rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
-    sm
-}
-
 // Synchronous step helper returning `(StepMetrics, work_addr, n_f32)` (zero outer-mut capture for Mutex layers!)
 pub fn cdsp_step_sync_addr(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     cdsp_step_post(mut sess, in_h, m, pos0, flags)?
     cdsp_step_wait_addr(sess, m)?
-}
-
-// Synchronous step helper (post + wait)
-pub fn cdsp_step_sync(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32, mut out_h: [f32]) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cdsp_step_post(mut sess, in_h, m, pos0, flags)?
-    cdsp_step_wait(sess, mut out_h, m)?
 }

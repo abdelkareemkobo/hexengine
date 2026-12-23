@@ -19,88 +19,6 @@ pub fn load_gguf_tokenizer(gguf_path: str) -> hexnpu_tok.BpeTokenizer needs { Cd
     tokenizer_load_gguf(gguf_path)?
 }
 
-pub fn preflight_gguf_file(gguf_path: str, ctx_len: u32) -> Result<(u32, u32, u64), i32> needs { CdspHw } {
-    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => return .Err(if code > 0i32 { 0i32 - code } else { -2i32 }) }
-    let gbytes = gmap.view_of()
-    let res = preflight_validate_gguf_bytes_core(gbytes, ctx_len)
-    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
-    let _ = close_readmap_checked(move gmap)
-    res
-}
-
-pub fn preflight_validate_gguf_bytes_core(gbytes: [u8], ctx_len: u32) -> Result<(u32, u32, u64), i32> {
-    let info = gguf.inspect(gbytes, gbytes.len())
-    if !info.is_ok() { return .Err(-22i32) }
-    let arch = gguf.get_str(gbytes, "general.architecture") ?? ""
-    if !is_supported_model_arch(arch) { return .Err(-22i32) }
-    if gguf.get_str(gbytes, "${arch}.rope.scaling.type") is .Some(st) {
-        if st != "" && st != "none" && st != "linear" { return .Err(-22i32) }
-    }
-    let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
-    let dim = gguf.get_u32(gbytes, "${arch}.embedding_length") ?? 0u32
-    let ffn_dim = gguf.get_u32(gbytes, "${arch}.feed_forward_length") ?? 0u32
-    let n_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count") ?? 0u32
-    let n_kv_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count_kv") ?? n_heads
-    let head_dim = gguf.get_u32(gbytes, "${arch}.attention.key_length") ?? (if n_heads > 0u32 { dim / n_heads } else { 0u32 })
-    if n_layers == 0u32 || dim == 0u32 || ffn_dim == 0u32 || n_heads == 0u32 || head_dim == 0u32 { return .Err(-22i32) }
-    if dim % 128u32 != 0u32 || ffn_dim % 32u32 != 0u32 { return .Err(-22i32) }
-
-    let .Some(ti_emb) = gguf.find_tensor(gbytes, info, "token_embd.weight") else { return .Err(-22i32) }
-    if !is_supported_dequant_wtype(ti_emb.elem_type) { return .Err(-22i32) }
-    let vocab_size = ti_emb.dims[1].to_u32()
-    if vocab_size == 0u32 { return .Err(-22i32) }
-    if gguf.find_tensor(gbytes, info, "output.weight") is .Some(ti_out) {
-        if !is_supported_dequant_wtype(ti_out.elem_type) { return .Err(-22i32) }
-    }
-
-    let tiles_est: u64 = 0u64
-    let matmul_count: u64 = 0u64
-    let tit = gguf.TensorIter.new(info)
-    while true {
-        let .Some(ti) = tit.next(gbytes) else { break }
-        if ti.name.to_str(gbytes) is .Some(nm) {
-            if nm.starts_with("blk.") && nm.ends_with(".weight") && ti.n_dims == 2u32 {
-                let .Some(tf) = tile_fmt_from_ggml(ti.elem_type) else { return .Err(-22i32) }
-                let (_, sbk, sbb, _, _) = tile_fmt_spec(tf)
-                let k_u = ti.dims[0]
-                let n_u = ti.dims[1]
-                if k_u == 0u64 || k_u % sbk != 0u64 || k_u % 64u64 != 0u64 || n_u == 0u64 || n_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 {
-                    return .Err(-22i32)
-                }
-                let tb = (k_u / sbk) * sbb
-                tiles_est += (n_u / hexnpu_ir.HEX2_TILE_ROWS.to_u64()) * tb
-                matmul_count += 1u64
-            }
-        }
-    }
-    if matmul_count != n_layers.to_u64() * 7u64 { return .Err(-22i32) }
-
-    let sram_est = (n_layers.to_u64() * 4u64 + 4u64) * (((dim.to_u64() * 4u64 + 127u64) / 128u64) * 128u64)
-    let vocab_est = vocab_size.to_u64() * dim.to_u64() * 3u64
-    let spec = hexnpu_ir.ModelSpec {
-        n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
-        n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
-        sram_bytes: sram_est, tiles_bytes: tiles_est, vocab_bytes: vocab_est,
-    }
-    let fit = hexnpu_ir.preflight_estimate(hexnpu_ir.snapdragon_x2_elite_caps(), spec, ctx_len, 8u32)
-    match fit {
-        hexnpu_ir.ModelFit.PureNpu { dsp_bytes, .. } => .Ok((1u32, 0u32, dsp_bytes / 1048576u64))
-        hexnpu_ir.ModelFit.CoStream { cpu_r, dsp_bytes, .. } => .Ok((2u32, cpu_r, dsp_bytes / 1048576u64))
-        hexnpu_ir.ModelFit.HybridGpu { dsp_bytes, .. } => .Ok((3u32, 0u32, dsp_bytes / 1048576u64))
-        hexnpu_ir.ModelFit.Unsafe { .. } => .Ok((4u32, 0u32, 0u64))
-    }
-}
-
-// Encapsulated one-shot GGUF generation for C-ABI (`hexnpu_cabi` never needs C sources!)
-pub fn run_one_shot_gguf_gen_safe(
-    path: str,
-    prompt_str: str,
-    n_gen: u32,
-    req_cpu_r: u32,
-) -> Result<str, NpuError> needs { std.tasks.Tasks, CdspHw } {
-    run_one_shot_gguf_gen(path, prompt_str, n_gen, req_cpu_r)
-}
-
 // --- 2. Encapsulated Linear `ActiveServerEngine` (Hides ALL CDSP/FFI from `hexnpu_serve`!) ---
 
 pub linear struct ActiveServerEngine {
@@ -204,15 +122,6 @@ pub struct SpecRunConfig {
     pub spec_k: u64,
     pub eagle3_path: str,
     pub json_schema: str,
-}
-
-pub fn default_spec_run_config() -> SpecRunConfig {
-    SpecRunConfig {
-        mode: hexnpu_ir.SpecMode.None,
-        spec_k: 0u64,
-        eagle3_path: "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf",
-        json_schema: "",
-    }
 }
 
 pub fn active_engine_max_verify_m(eng: ActiveServerEngine) -> u32 {
@@ -775,79 +684,6 @@ pub enum LmMode {
     SketchVerified,
 }
 
-pub fn run_live_npu_hex2(
-    slot: CdspSlot,
-    model_path: str,
-    gguf_path: str,
-    prompt: [u32],
-    lm_mode: LmMode,
-    spec_cfg: SpecRunConfig,
-    cpu_r: u32,
-    n_gen: u32,
-) needs { std.sys.Stdio, std.tasks.Tasks, CdspHw } fails { NpuError } {
-    let use_sketch = lm_mode != LmMode.Exact
-    let verify_sketch = lm_mode == LmMode.SketchVerified
-    let proc_guard = process_cdsp_acquire()?
-    let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
-        process_cdsp_release(move proc_guard)
-        fail e
-    }}
-    let t_open0 = std.perf.now_ns()
-    let mf = try { mapped_hex2_open(model_path)? } catch { e => {
-        cdsp_slot_release(slot, move slot_permit)
-        process_cdsp_release(move proc_guard)
-        fail e
-    }}
-    let hdr = mf.hdr.clone()
-    let dim = hdr.dim.to_u64()
-    let vocab_size = hdr.vocab_size.to_u64()
-    let vocab_rows = hdr.vocab_rows.to_u64()
-
-    let fit = hexnpu_ir.preflight_estimate(hexnpu_ir.snapdragon_x2_elite_caps(), hexnpu_ir.model_spec_from_hex2(hdr), 1024u32, 8u32)
-    if fit is hexnpu_ir.ModelFit.Unsafe { .. } {
-        let _ = mapped_hex2_close(move mf)
-        cdsp_slot_release(slot, move slot_permit)
-        process_cdsp_release(move proc_guard)
-        fail NpuError.InvalidHex2 { code: -19i32 }
-    }
-
-    let sess = try { build_cdsp_session_from_hex2(mf, 1024u32, cpu_r)? } catch { e => {
-        let _ = mapped_hex2_close(move mf)
-        cdsp_slot_release(slot, move slot_permit)
-        process_cdsp_release(move proc_guard)
-        fail e
-    }}
-    let vtcm_mib = sess.vtcm_bytes / 1048576u32
-    let open_ms = (std.perf.now_ns() - t_open0).to_f64() / 1.0e6
-
-    cdsp_write("=== HexEngine-Blood [.hex2 Zero-Copy + 5-Pkg Firewall] ===\n")
-    cdsp_write("  Pre-flight: ${format_fit_desc_cdsp(fit)}\n")
-    cdsp_write("  Loaded ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) | VTCM=${vtcm_mib} MiB | init ${open_ms} ms\n")
-
-    let ex_scratch = if !use_sketch || verify_sketch {
-        exact_lm_scratch_new(dim, vocab_rows)
-    } else {
-        exact_lm_scratch_new(128u64, 32u64)
-    }
-    let t_sk0 = std.perf.now_ns()
-    let sk = if use_sketch {
-        sketch_lm_build_zerocopy(hex2_vocab_b8_bytes(mf), hex2_vocab_s8_bytes(mf), dim, vocab_size, 256u64)
-    } else {
-        sketch_lm_build_zerocopy(hex2_vocab_b8_bytes(mf), hex2_vocab_s8_bytes(mf), 128u64, 32u64, 32u64)
-    }
-    if use_sketch {
-        let sk_ms = (std.perf.now_ns() - t_sk0).to_f64() / 1.0e6
-        cdsp_write("  Pure Blood 2-bit FWHT Sketch built zero-copy in ${sk_ms} ms (${sk.codes.len().to_f64() / 1048576.0} MiB)\n")
-    }
-
-    let assets_s = std.sync.Shared.new_mutex(lm_assets_from_hex2(move mf, move sk, move ex_scratch))
-    let rope_neox = vocab_size > 140000u64
-    execute_live_session_hw(
-        slot, move proc_guard, move slot_permit, move sess, move assets_s, costream_empty(), hdr, rope_neox, gguf_path,
-        prompt, use_sketch, verify_sketch, spec_cfg, cpu_r, cpu_r > 0u32, n_gen,
-    )?
-}
-
 pub fn run_live_npu_gguf(
     slot: CdspSlot,
     gguf_path: str,
@@ -902,8 +738,7 @@ pub fn run_live_npu_gguf(
     }
     cdsp_write("  Startup [${cache_tag}]: total=${total_start_ms} ms (arenas=${load_ms} ms, sketch=${sketch_ms} ms, costream=${costream_ms} ms)\n")
     if sketch_raw_bytes > 0u64 {
-        let cname = if sketch_codec == hexnpu_ir.HXMF_SKETCH_CODEC_LZ4 { "lz4" } else { "raw" }
-        cdsp_write("  HxmfV2 Sketch [${cname}]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk (${sketch_raw_bytes.to_f64() / 1048576.0} MiB raw)\n")
+        cdsp_write("  HxmfV2 Sketch [raw]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk\n")
     }
     if opts.mixed_prec && mixed_tensors > 0u32 {
         cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")

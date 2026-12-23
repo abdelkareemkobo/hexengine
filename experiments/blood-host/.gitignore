@@ -1,6 +1,6 @@
 # Blood store, fetched packages, and build outputs
 .blood/
-hexnpu_blood
+hexnpu_blood*
 *.so
 *.so.*
 *.dylib
@@ -10,10 +10,12 @@ hexnpu_blood
 *.profdata
 default.profraw
 
-# Host-staged Qualcomm FastRPC runtime library (copy locally via scripts or cp -L)
+# Host-staged Qualcomm FastRPC runtime library & SDK headers (stage from /home/kobo/hexagon/fastrpc/)
 c_src/lib/libcdsprpc.so
 c_src/lib/libcdsprpc.so.*
 packages/hexnpu/c_src/lib/libcdsprpc.so
 packages/hexnpu/c_src/lib/libcdsprpc.so.*
 packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so
 packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.*
+packages/hexnpu_cdsp/c_src/fastrpc
+packages/hexnpu_cdsp/c_src/fastrpc/

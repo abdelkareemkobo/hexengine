@@ -10,7 +10,6 @@ namespace hexnpu_ir
 pub const HXMF_V2_MAGIC: u32 = 0x32564D48u32 // "HMV2"
 pub const HXMF_V2_VERSION: u32 = 2u32
 pub const HXMF_SKETCH_CODEC_RAW: u32 = 0u32
-pub const HXMF_SKETCH_CODEC_LZ4: u32 = 1u32
 pub const HXMF_MANIFEST_MAX_BYTES: u64 = 65536u64
 
 @derive(Copy, std.Eq, std.Show)
@@ -233,7 +232,7 @@ pub fn hxmf_manifest_validate(m: HxmfV2Manifest, exp: HxmfExpectedKey) fails { H
         }
         a += 1u64
     }
-    if m.sketch_codec != HXMF_SKETCH_CODEC_RAW && m.sketch_codec != HXMF_SKETCH_CODEC_LZ4 {
+    if m.sketch_codec != HXMF_SKETCH_CODEC_RAW {
         fail HxmfCacheError.InvalidSketchCodec { codec: m.sketch_codec }
     }
     if m.hdr_bytes.len() != 168u64 {

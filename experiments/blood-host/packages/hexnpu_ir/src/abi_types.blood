@@ -129,12 +129,10 @@ pub const HEX2_WORK_KV_OFF: u64 = 9437184u64       // 9 MiB
 
 // Mailbox field offsets inside HEX2_WORK_MBOX_OFF
 pub const MBOX_OFF_GO_SEQ: u64 = 0u64
-pub const MBOX_OFF_STOP: u64 = 4u64
 pub const MBOX_OFF_CPU_EVT: u64 = 8u64
 pub const MBOX_OFF_DONE_SEQ: u64 = 128u64
 pub const MBOX_OFF_STATUS: u64 = 132u64
 pub const MBOX_OFF_DSP_EVT: u64 = 136u64
-pub const MBOX_OFF_SERVING: u64 = 140u64
 
 // Step descriptor field offsets inside HEX2_WORK_STEP_OFF
 pub const STEP_OFF_T_TOTAL: u64 = 80u64

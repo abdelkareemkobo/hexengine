@@ -35,16 +35,6 @@ pub linear struct CompiledVocab {
     pub gguf_src: Vec<GgufVocabSource>,
 }
 
-pub fn compiled_vocab_empty(hdr: hexnpu_ir.Hex2Header) -> CompiledVocab {
-    CompiledVocab {
-        hdr: hdr.clone(),
-        b8: Vec.new(),
-        s8: Vec.new(),
-        emb: Vec.new(),
-        gguf_src: Vec.new_linear(),
-    }
-}
-
 pub fn compiled_vocab_close(move v: CompiledVocab) needs { std.os.Libc } {
     let CompiledVocab { hdr: _, b8: _, s8: _, emb: _, gguf_src } = v
     gguf_src.drain_with { move s =>
@@ -159,19 +149,6 @@ pub struct CompileOptions {
     pub need_exact_vocab: bool,
     pub use_cache: bool,
     pub mixed_prec: bool,
-    pub sketch_lz4: bool,
-}
-
-pub fn default_compile_options(ctx_len: u32, req_cpu_r: u32) -> CompileOptions {
-    CompileOptions {
-        ctx_len: ctx_len,
-        req_cpu_r: req_cpu_r,
-        kv_fmt: hexnpu_ir.KvFmt.Q8_0,
-        need_exact_vocab: false,
-        use_cache: true,
-        mixed_prec: false,
-        sketch_lz4: false,
-    }
 }
 
 pub linear struct CompiledGgufNpu {
@@ -1337,15 +1314,6 @@ pub fn cdsp_init_session_from_mapped_arenas(
 // ============================================================================
 // Direct `.gguf -> NPU` Compiler Entrypoint (ZERO Python, ZERO `.hex2` cache!)
 // ============================================================================
-pub fn compile_gguf_to_npu(
-    gguf_path: str,
-    profile: hexnpu_ir.ChipProfile,
-    ctx_len: u32,
-    req_cpu_r: u32,
-) -> CompiledGgufNpu needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    compile_gguf_to_npu_opts(gguf_path, profile, default_compile_options(ctx_len, req_cpu_r))?
-}
-
 pub fn compile_gguf_to_npu_opts(
     gguf_path: str,
     profile: hexnpu_ir.ChipProfile,

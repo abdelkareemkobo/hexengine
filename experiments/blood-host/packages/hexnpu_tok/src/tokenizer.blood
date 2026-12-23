@@ -634,12 +634,6 @@ pub fn tokenizer_token_raw_bytes(tok: BpeTokenizer, id: u32, skip_special: bool,
     bpe_str_to_raw_bytes(tok.cp_to_byte, tok.vocab[idx], mut out)
 }
 
-pub fn tokenizer_decode_token(tok: BpeTokenizer, id: u32, skip_special: bool) -> str {
-    let out = std.bytes.Bytes.new()
-    tokenizer_token_raw_bytes(tok, id, skip_special, mut out)
-    bytes_to_str_lossy(out)
-}
-
 pub fn tokenizer_decode(tok: BpeTokenizer, ids: [u32], skip_special: bool) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64

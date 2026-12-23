@@ -168,7 +168,6 @@ priv fn hxmf_save_bundle(
     mixed_saved_bytes: u64,
     sk: SketchLm,
     cs: BloodCostream,
-    use_lz4_sketch: bool,
 ) -> (bool, u32, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, FastrpcShim } {
     let parent = try { std.path.parent(cache_dir)? } catch { std.NotFound { .. } => return (false, 0u32, 0u64, 0u64) }
     try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return (false, 0u32, 0u64, 0u64) }
@@ -199,17 +198,10 @@ priv fn hxmf_save_bundle(
 
     let sk_raw = sketch_lm_serialize_raw(sk)
     let sk_raw_bytes = sk_raw.len()
-    let (sk_codec, sk_disk_bytes, sk_chk, sk_ok): (u32, u64, u64, bool) = if use_lz4_sketch {
-        let compressed = lz4.compress_frame(sk_raw.view_of())
-        let c_len = compressed.len()
-        let chk = hxmf_hash_slice_parallel(compressed.view_of())
-        let ok_s = try { std.sys.Fs.write("${tmp_dir}/sketch.lz4", compressed)?; true } catch { std.sys.IoError { .. } => false }
-        (hexnpu_ir.HXMF_SKETCH_CODEC_LZ4, c_len, chk, ok_s)
-    } else {
-        let chk = hxmf_hash_slice_parallel(sk_raw.view_of())
-        let ok_s = try { std.sys.Fs.write("${tmp_dir}/sketch.bin", sk_raw)?; true } catch { std.sys.IoError { .. } => false }
-        (hexnpu_ir.HXMF_SKETCH_CODEC_RAW, sk_raw_bytes, chk, ok_s)
-    }
+    let sk_chk = hxmf_hash_slice_parallel(sk_raw.view_of())
+    let sk_ok = try { std.sys.Fs.write("${tmp_dir}/sketch.bin", sk_raw)?; true } catch { std.sys.IoError { .. } => false }
+    let sk_codec = hexnpu_ir.HXMF_SKETCH_CODEC_RAW
+    let sk_disk_bytes = sk_raw_bytes
     if !sk_ok {
         cleanup_dir_best_effort(tmp_dir)
         return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
@@ -342,11 +334,7 @@ priv fn hxmf_try_load_cached(
         if st_a.kind != std.sys.FileKind.File || st_a.len != man.arena_sizes[a] { return .None }
         a += 1u64
     }
-    let sk_path = if man.sketch_codec == hexnpu_ir.HXMF_SKETCH_CODEC_LZ4 {
-        "${cache_dir}/sketch.lz4"
-    } else {
-        "${cache_dir}/sketch.bin"
-    }
+    let sk_path = "${cache_dir}/sketch.bin"
     if want_sketch {
         let st_s = try { std.sys.Fs.stat(sk_path)? } catch { std.sys.IoError { .. } => return .None }
         if st_s.kind != std.sys.FileKind.File || st_s.len != man.sketch_disk_bytes || st_s.len == 0u64 { return .None }
@@ -510,21 +498,7 @@ priv fn hxmf_try_load_cached(
             let _ = close_readmap_checked(move map)
             return .None
         }
-        let sk_raw_opt: Option<Vec<u8>> = if man.sketch_codec == hexnpu_ir.HXMF_SKETCH_CODEC_LZ4 {
-            match try { lz4.decompress_frame(disk_bytes.view_of(), man.sketch_raw_bytes)? } {
-                .Ok(dec) => .Some(dec)
-                .Err(_) => .None
-            }
-        } else {
-            .Some(disk_bytes)
-        }
-        let .Some(sk_raw) = sk_raw_opt else {
-            let _ = cdsp_session_close(move sess)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
-            return .None
-        }
-        let .Some(sk_dec) = sketch_lm_deserialize_raw(sk_raw.view_of(), dim, vocab_size, k_global) else {
+        let .Some(sk_dec) = sketch_lm_deserialize_raw(disk_bytes.view_of(), dim, vocab_size, k_global) else {
             let _ = cdsp_session_close(move sess)
             let GgufVocabSource { map, .. } = vsrc
             let _ = close_readmap_checked(move map)
@@ -662,7 +636,7 @@ pub fn load_or_compile_gguf_bundle(
     let (saved, sk_codec, sk_disk, sk_raw): (bool, u32, u64, u64) = match cache_info {
         .Some((cdir, key, exp)) => hxmf_save_bundle(
             cdir, key, exp, sess, vocab.hdr, fit, ir_proof, cpu_r, pf_full, rope_neox,
-            mixed_tensors, mixed_saved_bytes, sk, cs, opts.sketch_lz4,
+            mixed_tensors, mixed_saved_bytes, sk, cs,
         )
         .None => (false, 0u32, 0u64, 0u64)
     }

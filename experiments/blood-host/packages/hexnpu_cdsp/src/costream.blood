@@ -94,11 +94,6 @@ pub struct BloodCostream {
 }
 
 @inline
-pub fn wtype_uses_q8_k(wtype: u32) -> bool {
-    wtype == hexnpu_ir.GGML_T_Q4_K || wtype == hexnpu_ir.GGML_T_Q6_K
-}
-
-@inline
 pub fn wtype_act_kind(wtype: u32) -> u32 {
     if wtype == hexnpu_ir.GGML_T_Q4_K || wtype == hexnpu_ir.GGML_T_Q6_K { return 2u32 } // Q8_K
     if wtype == hexnpu_ir.GGML_T_Q4_1 { return 1u32 }                        // Q8_1

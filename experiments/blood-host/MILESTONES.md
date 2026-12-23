@@ -24,7 +24,7 @@
 | **Llama-3.2-1B** Direct `.gguf` M4c Zero-Copy Vocab + `HxmfV2` + `Q4_0` KV + LTO (`n=64`) | `1,197 MiB` RSS (M2) / `468.7 ms` cold | Warm HxmfV2 raw: **`94.1 ms`** (`113.5 ms` LZ4); Max RSS: **`262.3 MiB` (`0.26 GiB`)**; `M=1`: **`217.8 tok/s`** (`0.707 ms` LM); `Q4_0` KV: `17→9 MiB` (`216.0 tok/s`); EAGLE-3: **`280.5 tok/s`** (`56 °C`) | **`4.56×` lower RSS vs M2**, **`0/64` Oracle mismatches**, raw sketch beats LZ4 (`19.0` vs `33.3 ms`, `0.9%` compress ratio) |
 | **Qwen3-8B `Q4_K_M`** Direct `.gguf` M4c Zero-Copy Vocab + `HxmfV2` + `Q4_0` KV + `--hxmf-mixed` + LTO (`auto R=3584`, `n=32`) | `4,677 MiB` RSS (M3) / `1,504 ms` cold | Warm HxmfV2 (18C parallel): **`356.5 ms`** (`4.22×` faster, arenas `195 ms`, costream `45 ms`); Warm Max RSS: **`1,936–2,028 MiB` (`1.89–1.98 GiB`)**; Cold RSS: **`2.81 GiB`**; LTO `M=1`: **`33.85–34.52 tok/s`** (`+9.4%` vs `30.94` std, `1.33 ms` LM); `Q4_0` KV: `76→40 MiB` (`33.57 tok/s`); `--hxmf-mixed`: `-161.5 MiB` DSP (`13→12` arenas, **`16/16` bit-exact** w/ `Q8_0` KV, **`0/32` Oracle mismatches**); `--hxmf-mixed --kv q4`: **`35.32 tok/s`** (`26.97 ms` DSP); `Suffix64 K=7` Code: **`46.72 tok/s`** (`1.98 GiB` RSS) | **Crushed `<= 3.0 GiB` RSS target by `1.1 GiB` (`-2.26 GiB` vs M3, `4.64×` vs C!)**, `0/32` Oracle mismatches; honest `M=1` ceiling is `~35.3–37.2 tok/s` (`3.12 GB / 116 GB/s = 26.9 ms` DSP floor on 4.6 bpw HVX; `>= 42 tok/s` needs M5a lower-bpw DSP `weight.n:2x`/`weight.c`) |
 | **Host C code** | `13,303` LOC + `1,196` Py compiler | `191` LOC shim + `231` LOC ISA leaves (`hex2_format.h` deleted) | `0` lint, `hwkb audit --strict` clean |
-| **Verification proofs** | `3,085` LOC C unit tests | **`48 / 48` `pkg/verify` proofs** across 5 workspace packages + C11 `-Werror` smoke | Pure `caps: []` `hexnpu_ir` (incl. `Q4_0` KV & `HxmfV2Manifest` `bind.Pack`) & `hexnpu_tok`, BFS+`verify.breaks` KV rollback, `SimClock` 6s idle + 429 + cancel, M4c on-demand sketch + LZ4 + `Q6_K→Q4_0` cosine + `costream.bin` round-trip |
+| **Verification proofs** | `3,085` LOC C unit tests | **`47 / 47` `pkg/verify` proofs** across 4 pure-Blood packages (`0` lint, `0` dead defs) | Pure `caps: []` `hexnpu_ir` (incl. `Q4_0` KV & hardened `HxmfV2Manifest` v2 `bind.Pack`) & `hexnpu_tok`, BFS+`verify.breaks` KV rollback, `SimClock` 6s idle + 429 + cancel, M4c on-demand sketch + raw cache + `Q6_K→Q4_0` cosine + `"HCS1"` `costream.bin` round-trip |
 
 ---
 
@@ -88,7 +88,10 @@
 - [x] **`SafeOracle`-Verified Per-Layer Mixed-Precision (`--hxmf-mixed`) + `--opt 3 --lto thin`:**
   - Down-packs 32 middle-layer `Q6_K` `ffn_down` & `attn_v` tensors to `HEX2_W4G32_Q4_0` (`-32.1%` per tensor, **`-161.5 MiB`** off `Qwen3-8B` DSP stream, `13 → 12` arenas) while protecting layer `0`, layer `N-1`, and Q/K/O/gate/up.
   - **Result:** **`16/16` bit-exact tokens** vs unmixed `Q4_K_M` (`0/32` Oracle mismatches); paired with `--kv q4` + `--opt 3 --lto thin` (`+9.4%` over std release on 8B) hits **`35.32 tok/s` `M=1`** (`26.97 ms` DSP, new `M=1` record; honest physical ceiling for `4.6 bpw` HVX is `~35–37 tok/s`, leaving `>= 42 tok/s` `M=1` to M5a lower-bpw HMX `weight.n:2x`/`weight.c`).
-- [x] **M4c Gate passed:** `48/48` `pkg/verify` proofs PASS, `0` lint across all 5 packages, `hwkb audit --strict` clean (`0` issues), `capi_smoke` `-Werror` PASS, `host/` untouched (`0` diff), `power-saver` restored.
+- [x] **M4c Audit Hardening & Pure-Blood Repo Cleanup (4-Package Workspace):**
+  - Closed all 5 P0 + 7 P1 M4c audit items (`fshim_rpcmem_alloc` bounds + every `arena_sizes[a]` validated; atomic `.old` backup swap on cache publish; `"HCS1"` `costream.bin` magic + trailer checksum + Pass-2 error tracking; parallel 4 MiB-chunk checksums on every arena/sketch/costream + `arena_0[0..168]` header verification; strict GGUF shape/EOF bounds + preallocated `RerankChunk` `0`-alloc rerank).
+  - Dropped `packages/hexnpu_cabi`, legacy `.hex2` host runner, unused `lz4` dep (`--sketch-lz4`), duplicate git-tracked Qualcomm SDK headers (`c_src/fastrpc/` staged locally + gitignored like `libcdsprpc.so`), and all 15 dead definitions (`blood lint --dead --entry hexnpu_serve.main packages/` = **`0` dead**); compacted [ARCHITECTURE.md](ARCHITECTURE.md) (`44 KB → 13.8 KB`).
+  - **Final Gate passed:** **`47/47` `pkg/verify` proofs PASS**, `0` lint, `0` dead defs across 4 packages, `hwkb audit --strict` (`0` issues), live v2 full-checksummed warm `HxmfV2`: `Llama-1B` **`93.4 ms`** (`301.5 MiB` RSS, `53 °C`), `Qwen3-8B` **`426.3 ms`** (`33.77 tok/s`, **`1.98 GiB` RSS**, **`0/32` Oracle mismatches**, `67 °C`), `host/` untouched (`0` diff), `power-saver` restored.
 
 ### ⬜ M4b & M4d — Remaining GPU & Continuous Batching Multipliers (One at a Time, Paired)
 - **M4b — Pure-Blood Adreno X2-90 GPU Offload (`pkg/gpu` + `abi.Wgsl` + `dp4acc` + `21 MiB` GMEM `1,281 GB/s`) + Sparse MoE + `ThermalWrap`:**
@@ -109,7 +112,7 @@
   - `pkg/ui` live `19.2 MHz` QTimer SoC Studio (`studio/`) visualizing NPU/HMX/HVX/DMA/CPU/GPU/thermals live.
 
 ### ⬜ M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`
-- Tag `v0.3-c` in git history as the archived C reference ruler and promote the 5-package pure-Blood workspace to repo root as `HexEngine v0.4`.
+- Tag `v0.3-c` in git history as the archived C reference ruler and promote the 4-package pure-Blood workspace to repo root as `HexEngine v0.4`.
 
 ---
 

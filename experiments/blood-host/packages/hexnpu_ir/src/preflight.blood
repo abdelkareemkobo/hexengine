@@ -92,20 +92,6 @@ pub struct ModelSpec {
     pub vocab_bytes: u64,
 }
 
-pub fn model_spec_from_hex2(hdr: Hex2Header) -> ModelSpec {
-    ModelSpec {
-        n_layers: hdr.n_layers,
-        dim: hdr.dim,
-        ffn_dim: hdr.ffn_dim,
-        n_kv_heads: hdr.n_kv_heads,
-        head_dim: hdr.head_dim,
-        vocab_size: hdr.vocab_size,
-        sram_bytes: hdr.sram_bytes,
-        tiles_bytes: hdr.tiles_bytes,
-        vocab_bytes: hdr.vocab_bytes,
-    }
-}
-
 @derive(Copy, std.Eq, std.Show)
 pub enum FitFailure {
     VtcmOverflow { peak: u64, limit: u64 },

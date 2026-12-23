@@ -156,36 +156,12 @@ pub service TelemetrySink {
     fn emit(ev: TokenEvent)
 }
 
-// Unified linear asset bundle supporting BOTH zero-copy `MappedHex2` AND pure-Blood `CompiledVocab`!
-pub linear struct VocabBacking {
-    pub mf_list: Vec<MappedHex2>,
-    pub compiled: CompiledVocab,
-}
-
+// Linear asset bundle holding pure-Blood `CompiledVocab` (zero-copy mmap_ro GGUF + optional exact INT8)!
 pub linear struct LmHeadAssets {
-    pub vocab: VocabBacking,
+    pub vocab: CompiledVocab,
     pub sk: SketchLm,
     pub ex: ExactLmScratch,
     pub emb_tmp: Vec<f32>,
-}
-
-pub fn lm_assets_from_hex2(move mf: MappedHex2, move sk: SketchLm, move ex: ExactLmScratch) -> LmHeadAssets {
-    let hdr = mf.hdr.clone()
-    let dim = hdr.dim.to_u64()
-    let emb_tmp: Vec<f32> = Vec.with_capacity(dim)
-    let i: u64 = 0u64
-    while i < dim { emb_tmp.push(0.0f32); i += 1u64 }
-    let list: Vec<MappedHex2> = Vec.new_linear()
-    list.push_linear(move mf)
-    LmHeadAssets {
-        vocab: VocabBacking {
-            mf_list: list,
-            compiled: compiled_vocab_empty(hdr),
-        },
-        sk: sk,
-        ex: ex,
-        emb_tmp: emb_tmp,
-    }
 }
 
 pub fn lm_assets_from_compiled(move vocab: CompiledVocab, move sk: SketchLm, move ex: ExactLmScratch) -> LmHeadAssets {
@@ -194,37 +170,17 @@ pub fn lm_assets_from_compiled(move vocab: CompiledVocab, move sk: SketchLm, mov
     let i: u64 = 0u64
     while i < dim { emb_tmp.push(0.0f32); i += 1u64 }
     LmHeadAssets {
-        vocab: VocabBacking {
-            mf_list: Vec.new_linear(),
-            compiled: vocab,
-        },
+        vocab: vocab,
         sk: sk,
         ex: ex,
         emb_tmp: emb_tmp,
     }
 }
 
-pub fn vocab_b8(v: VocabBacking) -> [u8] {
-    let mv = v.mf_list.view_linear()
-    if mv.len() > 0u64 { hex2_vocab_b8_bytes(mv[0]) } else { v.compiled.b8.view_of() }
-}
-
-pub fn vocab_s8(v: VocabBacking) -> [u8] {
-    let mv = v.mf_list.view_linear()
-    if mv.len() > 0u64 { hex2_vocab_s8_bytes(mv[0]) } else { v.compiled.s8.view_of() }
-}
-
-pub fn vocab_emb(v: VocabBacking) -> [u8] {
-    let mv = v.mf_list.view_linear()
-    if mv.len() > 0u64 { hex2_vocab_emb_bytes(mv[0]) } else { v.compiled.emb.view_of() }
-}
-
 pub fn drop_lm_assets_shared(move s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>) needs { std.os.Libc } {
     std.sync.Shared.release_mutex_with(move s) { move a =>
         let LmHeadAssets { vocab, sk: _, ex: _, emb_tmp: _ } = a
-        let VocabBacking { mf_list, compiled } = vocab
-        mf_list.drain_with { move mf => let _ = mapped_hex2_close(move mf) }
-        compiled_vocab_close(move compiled)
+        compiled_vocab_close(move vocab)
     }
 }
 
@@ -238,15 +194,8 @@ pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAsse
     defer drop_lm_assets_shared(move assets_s)
     fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let dim = a.vocab.compiled.hdr.dim.to_u64()
-            let mv = a.vocab.mf_list.view_linear()
-            if mv.len() > 0u64 {
-                let vocab_size = a.vocab.compiled.hdr.vocab_size
-                let emb = hex2_vocab_emb_bytes(mv[0])
-                hex2_read_emb_slice(emb, dim, vocab_size, tok, mut a.emb_tmp)?
-            } else {
-                compiled_vocab_read_emb(a.vocab.compiled, tok, mut a.emb_tmp)?
-            }
+            let dim = a.vocab.hdr.dim.to_u64()
+            compiled_vocab_read_emb(a.vocab, tok, mut a.emb_tmp)?
             if dst.len() < dim { fail NpuError.InvalidHex2 { code: -4i32 } }
             let i: u64 = 0u64
             while i < dim { dst[i] = a.emb_tmp[i]; i += 1u64 }
@@ -351,15 +300,6 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
 pub linear struct CoStreamSession {
     pub sess: CdspSession,
     pub cm: CostreamMain,
-}
-
-pub fn costream_session_new(move sess: CdspSession, move cm: CostreamMain) -> CoStreamSession {
-    CoStreamSession { sess: sess, cm: cm }
-}
-
-pub fn costream_session_into_parts(move pair: CoStreamSession) -> (CdspSession, CostreamMain) {
-    let CoStreamSession { sess, cm } = pair
-    (sess, cm)
 }
 
 priv fn costream_session_decode(
@@ -622,12 +562,7 @@ pub layer Sketch2BitLmHead(
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let mv = a.vocab.mf_list.view_linear()
-            let nc = if mv.len() > 0u64 {
-                sketch_lm_topk_zerocopy(mut a.sk, hex2_vocab_b8_bytes(mv[0]), hidden)
-            } else {
-                compiled_vocab_sketch_topk(a.vocab.compiled, mut a.sk, hidden)
-            }
+            let nc = compiled_vocab_sketch_topk(a.vocab, mut a.sk, hidden)
             SamplerService.pick_and_accept(a.sk.top_pairs.view_of()[0u64..nc])?
         }
     }
@@ -639,11 +574,11 @@ pub layer ExactInt8LmHead(
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = vocab_b8(a.vocab)
-            let s8 = vocab_s8(a.vocab)
-            let dim = a.vocab.compiled.hdr.dim.to_u64()
-            let vocab_size = a.vocab.compiled.hdr.vocab_size.to_u64()
-            let vocab_rows = a.vocab.compiled.hdr.vocab_rows.to_u64()
+            let b8 = a.vocab.b8.view_of()
+            let s8 = a.vocab.s8.view_of()
+            let dim = a.vocab.hdr.dim.to_u64()
+            let vocab_size = a.vocab.hdr.vocab_size.to_u64()
+            let vocab_rows = a.vocab.hdr.vocab_rows.to_u64()
             exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
         }
         SamplerService.accept_only(tok)
@@ -662,11 +597,11 @@ pub layer OracleGateLayer(
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let fast_tok = LmHeadService.select_next(hidden)?
         let exact_tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            let b8 = vocab_b8(a.vocab)
-            let s8 = vocab_s8(a.vocab)
-            let dim = a.vocab.compiled.hdr.dim.to_u64()
-            let vocab_size = a.vocab.compiled.hdr.vocab_size.to_u64()
-            let vocab_rows = a.vocab.compiled.hdr.vocab_rows.to_u64()
+            let b8 = a.vocab.b8.view_of()
+            let s8 = a.vocab.s8.view_of()
+            let dim = a.vocab.hdr.dim.to_u64()
+            let vocab_size = a.vocab.hdr.vocab_size.to_u64()
+            let vocab_rows = a.vocab.hdr.vocab_rows.to_u64()
             exact_lm_argmax_scratch(mut a.ex, b8, s8, hidden, dim, vocab_size, vocab_rows)
         }
         let chosen = if exact_tok != fast_tok {
@@ -1214,141 +1149,5 @@ pub layer GrammarMaskSamplerLayer(
 
     fn replace_last_accepted(tok: u32) {
         SamplerService.replace_last_accepted(tok)
-    }
-}
-
-// Unified One-Shot GGUF Generation Entrypoint (shared by `hexnpu_cabi` & CLI!)
-pub fn run_one_shot_gguf_gen(
-    path: str,
-    prompt_str: str,
-    n_gen: u32,
-    req_cpu_r: u32,
-) -> Result<str, NpuError> needs { std.os.Libc, FastrpcShim, ArmOryonIsa, std.tasks.Tasks } {
-    let guard = match try { process_cdsp_acquire()? } {
-        .Ok(g) => g
-        .Err(e) => return .Err(e)
-    }
-
-    let tok = match try { tokenizer_load_gguf(path)? } {
-        .Ok(t) => t
-        .Err(_) => {
-            process_cdsp_release(move guard)
-            return .Err(NpuError.GgufFailed { code: -5i32 })
-        }
-    }
-    let prompt_ids = hexnpu_tok.tokenizer_encode(tok, prompt_str, tok.add_bos)
-    if prompt_ids.len() == 0u64 {
-        process_cdsp_release(move guard)
-        return .Err(NpuError.InvalidHex2 { code: -22i32 })
-    }
-
-    let compiled = match try { compile_gguf_to_npu(path, hexnpu_ir.snapdragon_x2_elite_profile(), 1024u32, req_cpu_r)? } {
-        .Ok(c) => c
-        .Err(e) => {
-            process_cdsp_release(move guard)
-            return .Err(e)
-        }
-    }
-    let CompiledGgufNpu { sess, vocab, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _, mixed_tensors: _, mixed_saved_bytes: _ } = compiled
-    let n_layers = vocab.hdr.n_layers.to_u64()
-    let dim = vocab.hdr.dim.to_u64()
-    let ffn_dim = vocab.hdr.ffn_dim.to_u64()
-    let sk = compiled_vocab_build_sketch(vocab, 256u64)
-    let ex_scratch = exact_lm_scratch_new(128u64, 32u64)
-    let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
-    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
-    let cs_src = std.tasks.CancelSource.new()
-    let ctok = cs_src.token()
-    let stop_ids = tok.stop_ids.view_of()
-
-    let gen_res: Result<Vec<u32>, NpuError> = if cpu_r > 0u32 {
-        match try { costream_load_gguf_mmap(path, n_layers, dim, ffn_dim, cpu_r.to_u64())? } {
-            .Ok(cs) => {
-                let BloodCostream { shared: sh, main: cm } = cs
-                let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
-                let (pool, ctrl) = soc_pool_create(n_helpers)
-                let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cm })
-                let r = scope {
-                    let workers = Vec.new_linear()
-                    let wi: u64 = 0u64
-                    while wi < n_helpers {
-                        let w_id = wi
-                        let t = fork { soc_worker_loop(w_id, sh, ctrl, cs_src) }
-                        workers.push_linear(move t)
-                        wi += 1u64
-                    }
-                    let inner = try {
-                        provide {
-                            LiveHex2Embed(std.sync.Shared.share(assets_s)),
-                            LiveCoStreamBackend(cs_sess_m, sh, ctrl, pf_full),
-                            PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                            Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
-                            NoopTelemetry,
-                        } {
-                            try { generate_stream_with_stops(prompt_ids, dim, n_gen, stop_ids, ctok)? } catch {
-                                NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
-                                NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
-                                NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
-                                NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
-                                NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
-                                NpuError.ServeFailed => fail NpuError.ServeFailed
-                                NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
-                                NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
-                                SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
-                                SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
-                            }
-                        }
-                    }
-                    soc_wave_shutdown(ctrl)
-                    workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
-                    inner
-                }
-                let CoStreamSession { sess: s_out, cm: _ } = std.sync.Mutex.into_inner(move cs_sess_m)
-                soc_pool_shutdown_and_close(move pool, move ctrl)
-                let _ = cdsp_session_close(move s_out)
-                r
-            }
-            .Err(e) => {
-                let _ = cdsp_session_close(move sess)
-                .Err(e)
-            }
-        }
-    } else {
-        let sess_m = std.sync.Mutex.new(move sess)
-        let r = try {
-            provide {
-                LiveHex2Embed(std.sync.Shared.share(assets_s)),
-                LivePureNpuBackend(sess_m),
-                PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
-                NoopTelemetry,
-            } {
-                try { generate_stream_with_stops(prompt_ids, dim, n_gen, stop_ids, ctok)? } catch {
-                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
-                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
-                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
-                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
-                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
-                    NpuError.ServeFailed => fail NpuError.ServeFailed
-                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
-                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
-                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
-                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
-                }
-            }
-        }
-        let s_out = std.sync.Mutex.into_inner(move sess_m)
-        let _ = cdsp_session_close(move s_out)
-        r
-    }
-
-    std.tasks.CancelSource.close(move cs_src)
-    std.sync.Shared.release_mutex(move samp_s)
-    drop_lm_assets_shared(move assets_s)
-    process_cdsp_release(move guard)
-
-    match gen_res {
-        .Ok(toks) => .Ok(hexnpu_tok.tokenizer_decode(tok, toks, true))
-        .Err(e) => .Err(e)
     }
 }

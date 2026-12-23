@@ -667,74 +667,7 @@ test "verify: MockNpu typed effect runs forward without Hexagon silicon" {
 // --- 7. Pure `needs {}` Pre-Flight Model Safety Estimator Proofs ---
 
 
-// --- 8. Pure `verify_npu_ir` + `verify.breaks` Mutation Proofs (VTCM, Sync, Arena/DMA OOB) ---
-
-@derive(Copy, std.Eq, std.Hash, std.Show)
-pub struct IrCheckState {
-    verified: bool,
-    accepted: bool,
-}
-
-@derive(Copy, std.Eq, std.Show)
-pub enum IrCheckAction {
-    RunVerifier,
-}
-
-@derive(Copy)
-pub struct IrCheckModel {
-    bug_vtcm_overflow: bool,
-    bug_unbalanced_sync: bool,
-    bug_oob_dma: bool,
-    bug_oob_arena: bool,
-}
-
-impl verify.Named<IrCheckAction> for IrCheckModel {
-    fn action_name(_m: IrCheckModel, _a: IrCheckAction) -> str { "RunVerifier" }
-}
-
-impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
-    fn init(_m: IrCheckModel, mut out: Vec<IrCheckState>) {
-        out.push(IrCheckState { verified: false, accepted: false })
-    }
-
-    fn actions(_m: IrCheckModel, s: IrCheckState, mut out: Vec<IrCheckAction>) {
-        if !s.verified { out.push(IrCheckAction.RunVerifier) }
-    }
-
-    fn step(m: IrCheckModel, s: IrCheckState, _a: IrCheckAction) -> Option<IrCheckState> {
-        if s.verified { return .None }
-        let caps = hexnpu_ir.snapdragon_x2_elite_caps()
-        let arenas: Vec<u64> = [4194304u64, 4194304u64]
-        let sram: u64 = if m.bug_vtcm_overflow { 5500000u64 } else { 262144u64 }
-        let mm_arena: u32 = if m.bug_oob_arena { 5u32 } else { 0u32 }
-        let mm_off: u64 = if m.bug_oob_dma { 4190000u64 } else { 4096u64 }
-
-        let ops: Vec<hexnpu_ir.NpuOp> = Vec.new()
-        ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 2048u32, gamma_off: 0u32, beta_off: 0u32 })
-        ops.push(hexnpu_ir.NpuOp.CpuExport { layer: 0u16, flags: hexnpu_ir.HEX2_SLOT_XNORM, n: 2048u32 })
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: 0u16, fmt: 0u16, flags: 0u16, n: 6656u32, k: 2048u32,
-            arena: mm_arena, w_off: mm_off, tile_bytes: 2048u32, aux0: 0u32, aux1: 0u32,
-        })
-        ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: 0u16, flags: 0u16, n: 6656u32 })
-        if !m.bug_unbalanced_sync {
-            ops.push(hexnpu_ir.NpuOp.CpuAdd { layer: 0u16, flags: hexnpu_ir.HEX2_SLOT_X << 4u16, n: 2048u32 })
-        }
-        ops.push(hexnpu_ir.NpuOp.Halt { layer: 0u16 })
-
-        let ok = hexnpu_ir.verify_npu_ir(ops, caps, arenas, sram, 2048u32, 8192u32).is_ok()
-        .Some(IrCheckState { verified: true, accepted: ok })
-    }
-
-    fn check(_m: IrCheckModel, s: IrCheckState, mut broken: Vec<verify.FailureId>) {
-        if s.verified && !s.accepted {
-            broken.push(verify.FailureId.invariant("RunVerifier", verify.FailureKind.Custom("ir_verifier_rejected_program")))
-        }
-    }
-}
-
-
-// --- 9. Composable Service/Layer Stack + OracleGateLayer + Channel<TokenEvent> + CancelToken + ActiveCdspSlot ---
+// --- 8. Composable Service/Layer Stack + OracleGateLayer + Channel<TokenEvent> + CancelToken + ActiveCdspSlot ---
 
 test "verify: ActiveCdspSlot enforces single live CDSP session and linear release" {
     let slot = cdsp_slot_new()
@@ -2091,7 +2024,7 @@ priv fn m4c_lcg_next(seed: u64) -> u64 {
     seed * 6364136223846793005u64 + 1442695040888963407u64
 }
 
-test "verify: M4c zero-copy on-demand GGUF 2-bit FWHT sketch + exact FP32 rerank + LZ4 round-trip" {
+test "verify: M4c zero-copy on-demand GGUF 2-bit FWHT sketch + exact FP32 rerank + raw cache round-trip" {
     provide { std.tasks.PoolTasks } {
         let dim: u64 = 256u64
         let vocab: u64 = 96u64
@@ -2122,15 +2055,9 @@ test "verify: M4c zero-copy on-demand GGUF 2-bit FWHT sketch + exact FP32 rerank
         let sk = sketch_lm_build_from_gguf(raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, dim, vocab, 32u64)
         assert sk.meta.magic == 0x534B4332u32
 
-        // Test LZ4 frame serialization round-trip!
+        // Test raw sketch cache serialization round-trip!
         let ser = sketch_lm_serialize_raw(sk)
-        let comp = lz4.compress_frame(ser.view_of())
-        let decomp: Vec<u8> = match try { lz4.decompress_frame(comp.view_of(), ser.len())? } {
-            .Ok(d) => d
-            .Err(_) => { assert false; [] }
-        }
-        assert decomp.len() == ser.len()
-        let .Some(sk2) = sketch_lm_deserialize_raw(decomp.view_of(), dim, vocab, 32u64) else { assert false; return }
+        let .Some(sk2) = sketch_lm_deserialize_raw(ser.view_of(), dim, vocab, 32u64) else { assert false; return }
         assert sk2.codes.len() == sk.codes.len()
         assert sk2.alpha.len() == sk.alpha.len()
 
