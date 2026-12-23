@@ -64,7 +64,28 @@ typedef enum {
     /* Unquantized row-major weights (e.g. exact MoE router gates [E x dim]) */
     HEX2_W_FP32     = 6,
     HEX2_W_FP16     = 7,
+    /* Native Hexagon v81 HMX 64-row tile formats:
+     *   HEX2_W4_HMX_N2X (1024-B aligned, tile_bytes = 32*K + 1024):
+     *     [0 .. 32*K - 1]           : weight.n:2x [K/32][1024 B] (lo32 low nibble, hi32 high nibble)
+     *     [32*K .. 32*K + 127]      : FP16 w_scale[64] (128 B)
+     *     [32*K + 128 .. 32*K + 383]: INT32 w_sum[64] (256 B)
+     *     [32*K + 384 .. 32*K + 1023]: 640 B zero pad
+     *   HEX2_W2_HMX_SC (128-B aligned, tile_bytes = 16*K + 384):
+     *     [0 .. 8*K - 1]            : weight.sc lo32 [K/32][256 B] (codes {0:+2, 1:+1, 2:-2, 3:-1})
+     *     [8*K .. 16*K - 1]         : weight.sc hi32 [K/32][256 B]
+     *     [16*K .. 16*K + 127]      : FP16 w_scale[64] (128 B)
+     *     [16*K + 128 .. 16*K + 383]: INT32 w_sum[64] (256 B) */
+    HEX2_W4_HMX_N2X = 8,
+    HEX2_W2_HMX_SC  = 9,
 } hex2_wfmt_t;
+
+static inline uint32_t hex2_is_native_hmx_fmt(uint32_t fmt) {
+    return fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC;
+}
+
+static inline uint32_t hex2_tile_rows(uint32_t fmt) {
+    return hex2_is_native_hmx_fmt(fmt) ? 64U : HEX2_TILE_ROWS;
+}
 
 typedef enum {
     HEX2_OP_HALT        = 0,
@@ -94,6 +115,7 @@ typedef enum {
 #define HEX2_MM_ADD_TO_DST  (1U << 8)  /* dst += W x (residual add) */
 #define HEX2_MM_BIAS        (1U << 9)  /* + FP32 bias[n] at SEG_SRAM offset aux0 */
 #define HEX2_MM_HALF_RES    (1U << 10) /* scale matmul (+ bias) output by 0.5f before store/add (Macaron FF) */
+#define HEX2_MM_FWHT128     (1U << 11) /* deterministic randomized FWHT-128 on activations before quant (K % 128 == 0) */
 
 /* SWIGLU flags[3:0] activation mode */
 #define HEX2_SWIGLU_MODE(f) ((f) & 0xFU)

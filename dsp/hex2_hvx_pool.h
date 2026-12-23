@@ -8,6 +8,7 @@
 
 #define HEX2_HVX_WORKERS 8U
 #define HEX2_GEMV_MAX_ITEMS 64U  /* split-K work items per chunk */
+#define HEX2_ABLK_PER_ROW 1U     /* per-row whole-K symmetric int8 (native HMX N2X / SC GEMV) */
 
 typedef enum {
     HEX2_JOB_NONE    = 0,
@@ -36,6 +37,8 @@ typedef enum {
     HEX2_JOB_ROUTER_TOPK = 21,
     HEX2_JOB_REL_POS_ATTN = 22,   /* Track C ASR: Transformer-XL relative-position bidirectional MHSA */
     HEX2_JOB_CROSS_KV_WRITE = 23, /* Track C ASR: quantize K/V rows into VTCM KV staging buffer */
+    HEX2_JOB_PF_QUANT_U8_SM = 24, /* Prefill native HMX: FP32/FP16 tiles -> optional FWHT-128 -> U8 spatial-major */
+    HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC 3-plane digits -> FP32 or FP16 tiles */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -106,6 +109,18 @@ typedef struct {
     uint8_t       *att_vt;      /* [att_nb][hd / 32][att_lt][2048 B] (weight tiles: k = position, n = dim) */
     uint8_t       *att_s;       /* [att_nb][rep * M_pad / 32][att_lt][2048 B] scores -> probabilities */
     uint32_t       att_kh0, att_nb, att_lt, kv_len;
+
+    /* Native HMX bit-pipeline (HEX2_W4_HMX_N2X / HEX2_W2_HMX_SC) + FWHT-128 */
+    uint32_t       bits_fwht;       /* != 0: apply deterministic randomized FWHT-128 before quant */
+    uint32_t       bits_src_fp16;   /* PF_QUANT_U8_SM: 1 = read FP16 HMX tiles (bits_a_fp16), 0 = FP32 (src0) */
+    uint32_t       bits_src_stride; /* PF_QUANT_U8_SM: full source width (elements) */
+    uint32_t       bits_k0;         /* PF_QUANT_U8_SM: starting K column offset (multiple of 32) */
+    const uint8_t *bits_a_fp16;     /* PF_QUANT_U8_SM: FP16 HMX activation tiles */
+    float         *bits_a_scale;    /* [M] cached DDR: per-row U8 activation scale */
+    uint32_t       bits_shift;      /* PF_BITS_OUT: N2X two-plane shift (0 for SC) */
+    uint32_t       bits_round_shift;/* PF_BITS_OUT: N2X truncation bias compensation (1 for N2X) */
+    uint32_t       bits_out_fp16;   /* PF_BITS_OUT: 1 = write FP16 HMX tiles (bits_dst_fp16), 0 = FP32 (dst) */
+    uint8_t       *bits_dst_fp16;   /* PF_BITS_OUT: FP16 HMX destination tiles (pf_g / pf_u) */
 
     /* Attention */
     uint32_t        n_heads, n_kv, hd, neox, qk_norm, no_rope, non_causal, group, kv_fmt;
