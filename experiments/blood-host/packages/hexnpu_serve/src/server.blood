@@ -59,6 +59,7 @@ pub linear struct SseGenFlight {
     pub has_next_tok: bool,
     pub queued_toks: Vec<u32>,
     pub queued_pos: u64,
+    pub stop_after_queue: bool,
     pub done: bool,
     pub sent_header_ev: bool,
     pub pending_utf8: Vec<u8>,
@@ -72,10 +73,41 @@ pub linear struct SseGenFlight {
 priv fn sse_flight_close(move fl: SseGenFlight) {
     let SseGenFlight {
         flight_id: _, request_id: _, conn_id: _, protocol: _, model_name: _, prompt_len: _, max_tokens: _,
-        step_idx: _, next_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, done: _, sent_header_ev: _,
-        pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
+        step_idx: _, next_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, stop_after_queue: _,
+        done: _, sent_header_ev: _, pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
     grammar_list.drain_with { move gs => hexnpu_tok.grammar_session_close(move gs) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SseQueueAction {
+    DrainQueued,
+    StopNow,
+    StepNpu,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SseStopFlags {
+    pub gram_term: bool,
+    pub stop_after_queue: bool,
+}
+
+// Pure post-emit transition for `server_advance_flight`:
+//   1. Stop immediately if `step_idx >= max_tokens`
+//   2. Drain any verified `queued_toks` BEFORE checking `gram_term || stop_after_queue`
+//      so trailing forced-grammar closing tokens are NEVER dropped!
+//   3. Stop immediately without re-stepping the NPU once queue is empty & `gram_term || stop_after_queue`!
+pub fn sse_queue_next_action(
+    step_idx: u32,
+    max_tokens: u32,
+    queued_pos: u64,
+    queued_len: u64,
+    flags: SseStopFlags,
+) -> SseQueueAction {
+    if step_idx >= max_tokens { return SseQueueAction.StopNow }
+    if queued_pos < queued_len { return SseQueueAction.DrainQueued }
+    if flags.gram_term || flags.stop_after_queue { return SseQueueAction.StopNow }
+    SseQueueAction.StepNpu
 }
 
 pub linear struct ServerRuntime {
@@ -445,6 +477,7 @@ priv fn server_begin_flight(
         has_next_tok: has_first,
         queued_toks: Vec.new(),
         queued_pos: 0u64,
+        stop_after_queue: false,
         done: !has_first,
         sent_header_ev: false,
         pending_utf8: Vec.with_capacity(8u64),
@@ -489,19 +522,23 @@ priv fn server_advance_flight(
     fl.emitted_ids.push(cur_tok)
     fl.step_idx += 1u32
 
-    if gram_term || fl.step_idx >= fl.max_tokens {
-        fl.done = true
-        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
-        let full_piece = if tail.len() > 0u64 { "${piece}${tail}" } else { piece }
-        return (full_piece, true)
-    }
-
-    // Fast path: if a previous StepBatch(M) already verified continuation tokens, emit immediately!
-    if fl.queued_pos < fl.queued_toks.len() {
-        fl.next_tok = fl.queued_toks[fl.queued_pos]
-        fl.queued_pos += 1u64
-        fl.has_next_tok = true
-        return (piece, false)
+    match sse_queue_next_action(
+        fl.step_idx, fl.max_tokens, fl.queued_pos, fl.queued_toks.len(),
+        SseStopFlags { gram_term: gram_term, stop_after_queue: fl.stop_after_queue },
+    ) {
+        SseQueueAction.DrainQueued => {
+            fl.next_tok = fl.queued_toks[fl.queued_pos]
+            fl.queued_pos += 1u64
+            fl.has_next_tok = true
+            return (piece, false)
+        }
+        SseQueueAction.StopNow => {
+            fl.done = true
+            let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
+            let full_piece = if tail.len() > 0u64 { "${piece}${tail}" } else { piece }
+            return (full_piece, true)
+        }
+        SseQueueAction.StepNpu => ()
     }
 
     let eng = match try { rt.active_eng.pop_linear()? } {
@@ -620,6 +657,7 @@ priv fn server_advance_flight(
                         }
                         fl.queued_toks.clear()
                         fl.queued_pos = 0u64
+                        fl.stop_after_queue = vr.stop != hexnpu_ir.SpecStopKind.None
                         if vr.emitted.len() > 0u64 {
                             fl.next_tok = vr.emitted[0]
                             fl.has_next_tok = true

@@ -130,4 +130,24 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     assert anth_json.contains("\"content\":[{\"type\":\"text\",\"text\":")
     let (av, ap) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(anth_json))
     assert av && ap == anth_json.len()
+
+    // 7. Final Audit P0-1: `sse_queue_next_action` drains trailing forced-grammar / StopToken queued tokens
+    //    and stops immediately without re-stepping the NPU once the queue empties!
+    // Case A: `gram_term == true` while 2 queued closing tokens remain -> MUST DrainQueued first, then StopNow!
+    let f_gram = SseStopFlags { gram_term: true, stop_after_queue: false }
+    assert sse_queue_next_action(3u32, 16u32, 0u64, 2u64, f_gram) == SseQueueAction.DrainQueued
+    assert sse_queue_next_action(4u32, 16u32, 1u64, 2u64, f_gram) == SseQueueAction.DrainQueued
+    assert sse_queue_next_action(5u32, 16u32, 2u64, 2u64, f_gram) == SseQueueAction.StopNow
+
+    // Case B: `vr.stop == StopToken/MaxSeq` (`stop_after_queue == true`) drains remaining queued tokens then StopNow (never StepNpu)!
+    let f_stop = SseStopFlags { gram_term: false, stop_after_queue: true }
+    assert sse_queue_next_action(2u32, 16u32, 0u64, 1u64, f_stop) == SseQueueAction.DrainQueued
+    assert sse_queue_next_action(3u32, 16u32, 1u64, 1u64, f_stop) == SseQueueAction.StopNow
+
+    // Case C: `step_idx >= max_tokens` stops immediately even if extra queued tokens exist!
+    let f_none = SseStopFlags { gram_term: false, stop_after_queue: false }
+    assert sse_queue_next_action(16u32, 16u32, 0u64, 2u64, f_none) == SseQueueAction.StopNow
+
+    // Case D: Normal empty queue with no stop continues to StepNpu!
+    assert sse_queue_next_action(3u32, 16u32, 0u64, 0u64, f_none) == SseQueueAction.StepNpu
 }

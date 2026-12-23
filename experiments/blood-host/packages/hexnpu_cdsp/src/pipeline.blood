@@ -1053,6 +1053,7 @@ pub fn generate_stream_spec(
         let k = draft.len()
         let m = 1u64 + k
 
+        let step_in_tok0 = cur_tok
         EmbedService.read_embed(cur_tok, mut tmp_emb)?
         let d: u64 = 0u64
         while d < dim { batch_in[d] = tmp_emb[d]; d += 1u64 }
@@ -1065,7 +1066,7 @@ pub fn generate_stream_spec(
         }
 
         let tv0 = std.perf.now_ns()
-        let do_tap = use_e3 && k > 0u64
+        let do_tap = use_e3
         let step_flags = if do_tap { hexnpu_ir.HEX2_STEP_TAP_HIDDEN } else { 0u32 }
         let sm = if m == 1u64 && !do_tap {
             ComputeBackend.decode_step(batch_in[0u64..dim], cur_pos, mut batch_out[0u64..dim])?
@@ -1139,7 +1140,12 @@ pub fn generate_stream_spec(
         if vres.stop != hexnpu_ir.SpecStopKind.None { break }
 
         if do_tap && gen_toks.len() < n_gen.to_u64() && cur_pos < max_seq {
-            eagle3_accept_hidden(mut opt_eagle3[0], vres.emitted, batch_taps, vres.n_accepted)?
+            if opt_eagle3[0].has_pending_propose {
+                eagle3_accept_hidden(mut opt_eagle3[0], vres.emitted, batch_taps, vres.n_accepted)?
+            } else {
+                // Final Audit P1-1: Forced-grammar or M=1 step while EAGLE-3 is active -> advance KV & stage tap!
+                eagle3_sync_unproposed_step(mut opt_eagle3[0], step_in_tok0, vres.emitted, batch_taps, vres.n_accepted)?
+            }
         }
     }
 

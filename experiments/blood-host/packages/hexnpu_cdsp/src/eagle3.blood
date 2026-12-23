@@ -808,3 +808,35 @@ pub fn eagle3_accept_hidden(
     e3.has_staged_g = true
     e3.has_pending_propose = false
 }
+
+// Final Audit P1-1: Sync EAGLE-3 KV cache when a `StepBatch(M)` ran WITHOUT `eagle3_propose`
+// (e.g. forced-grammar multi-token skipping or M=1 fallback while EAGLE-3 is active)!
+// Commits `(input_tok0, staged_g)` at `e3.kv_len`, advances on committed `emitted_toks[0..n_accepted]`,
+// and stages `h_3x_verify[n_accepted]` so EAGLE-3 stays 100% position-synced!
+pub fn eagle3_sync_unproposed_step(
+    mut e3: Eagle3Drafter,
+    input_tok0: u32,
+    emitted_toks: [u32],
+    h_3x_verify: [f32],
+    n_accepted: u64,
+) needs { EmbedService, std.tasks.Tasks } fails { NpuError } {
+    let cols = e3.w_fc.cols
+    let dim = e3.info.hidden_size
+    let base_pos = e3.kv_len
+    if e3.has_staged_g && base_pos < e3.info.max_seq {
+        let d: u64 = 0u64
+        while d < dim { e3.buf_g[d] = e3.staged_g[d]; d += 1u64 }
+        EmbedService.read_embed(input_tok0, mut e3.buf_e)?
+        let _ = eagle3_step_one(mut e3, base_pos, false)
+        base_pos += 1u64
+    }
+    e3.kv_len = base_pos
+    if n_accepted > 0u64 {
+        eagle3_prefill(mut e3, emitted_toks, h_3x_verify, n_accepted, base_pos)?
+    }
+    let last_row = h_3x_verify[n_accepted * cols..(n_accepted + 1u64) * cols]
+    eagle3_fuse_into_staged_g(mut e3, last_row)
+    e3.kv_len = base_pos + n_accepted
+    e3.has_staged_g = true
+    e3.has_pending_propose = false
+}
