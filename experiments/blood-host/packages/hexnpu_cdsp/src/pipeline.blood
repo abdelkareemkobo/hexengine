@@ -219,47 +219,67 @@ pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAsse
     }
 }
 
+// Profiling and regular inference use the same chunk boundaries and output slices.
+priv fn prefill_chunks(
+    input: [f32], count: u32, mut output: [f32], dim: u64, cap: u32,
+    run: ([f32], u32, u32) -> Result<(StepMetrics, u64, u64), NpuError>,
+) -> StepMetrics needs { FastrpcShim } fails { NpuError } {
+    let needed = count.to_u64() * dim
+    if input.len() < needed || output.len() < needed || cap == 0 { fail NpuError.StepFailed(-5) }
+    let total: u64 = 0
+    let pos: u32 = 0
+    while pos < count {
+        let m = std.num.min(count - pos, cap)
+        let start = pos.to_u64() * dim
+        let end = start + m.to_u64() * dim
+        let (step, addr, n) = match run(input[start..end], m, pos) {
+            .Ok(row) => row
+            .Err(e) => fail e
+        }
+        cdsp_read_out_checked(addr, mut output[start..end], n)?
+        total += step.dsp_us
+        pos += m
+    }
+    StepMetrics { dsp_us: total }
+}
+
+priv fn prefill_capacity(dim: u64, pf_cap: u32) -> u32 {
+    let rows = (hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4)
+    std.num.min(rows.to_u32(), pf_cap)
+}
+
+priv fn pure_chunk(
+    session: Mutex<CdspSession>, chunk: [f32], m: u32, pos: u32, flags: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    session.with_try { mut s => cdsp_step_sync_addr(mut s, chunk, m, pos, flags)? }
+}
+
+priv fn pure_prefill(
+    session: Mutex<CdspSession>, input: [f32], count: u32, mut output: [f32], flags: u32,
+) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let (dim, pf_cap) = session.with { s => (s.dim, s.pf_cap) }
+    let cap = prefill_capacity(dim, pf_cap)
+    let effective = if cap > 0 { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
+    prefill_chunks(input, count, mut output, dim, std.num.max(1, cap)) { chunk, m, pos =>
+        try { pure_chunk(session, chunk, m, pos, effective)? }
+    }?
+}
+
+priv fn pure_decode(
+    session: Mutex<CdspSession>, input: [f32], pos: u32, mut output: [f32], flags: u32,
+) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let (step, addr, n) = pure_chunk(session, input, 1, pos, flags)?
+    cdsp_read_out_checked(addr, mut output, n)?
+    step
+}
+
 pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (dim, pf_cap) = sess_m.with { s => (s.dim, s.pf_cap) }
-        let need = n_prompt.to_u64() * dim
-        if in_h.len() < need || out_h.len() < need { fail NpuError.StepFailed { code: -5i32 } }
-        let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-        let use_pf = pf_cap > 0u32 && max_buf_m > 0u32
-        let chunk_cap: u32 = if use_pf {
-            if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-        } else {
-            1u32
-        }
-        let flags: u32 = if use_pf { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }
-        let tot_us: u64 = 0u64
-        let done: u32 = 0u32
-        let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-        let zi: u64 = 0u64
-        while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
-        while done < n_prompt {
-            let rem = n_prompt - done
-            let m = if rem < chunk_cap { rem } else { chunk_cap }
-            let off = done.to_u64() * dim
-            let len = m.to_u64() * dim
-            let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
-                cdsp_step_sync_addr(mut s, in_h[off..off + len], m, done, flags)?
-            }
-            fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
-            let k: u64 = 0u64
-            while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
-            tot_us += sm.dsp_us
-            done += m
-        }
-        StepMetrics { dsp_us: tot_us }
+        pure_prefill(sess_m, in_h, n_prompt, mut out_h, 0)?
     }
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
-            cdsp_step_sync_addr(mut s, in_h, 1u32, pos, 0u32)?
-        }
-        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
-        sm
+        pure_decode(sess_m, in_h, pos, mut out_h, 0)?
     }
 
     fn forward_batch(
@@ -307,15 +327,43 @@ pub linear struct CoStreamSession {
 }
 
 priv fn costream_session_decode(
-    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
-    sh: CostreamShared,
-    ctrl: SoCWaveControl,
-    in_h: [f32],
-    pos: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cs_sess_m.with_try { mut pair =>
-        costream_decode_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, in_h, pos)?
+    session: Mutex<CoStreamSession>, sh: CostreamShared, ctrl: SoCWaveControl,
+    input: [f32], pos: u32, mut output: [f32], flags: u32,
+) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let (step, addr, n) = session.with_try { mut pair =>
+        costream_decode_step_wave_addr_flags(mut pair.sess, sh, mut pair.cm, ctrl, input, pos, flags)?
     }
+    cdsp_read_out_checked(addr, mut output, n)?
+    step
+}
+
+priv fn costream_chunk(
+    session: Mutex<CoStreamSession>, sh: CostreamShared, ctrl: SoCWaveControl,
+    chunk: [f32], m: u32, pos: u32, flags: u32, full: bool, rows: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    session.with_try { mut pair =>
+        if full {
+            cdsp_step_sync_addr(mut pair.sess, chunk, m, pos, flags | hexnpu_ir.HEX2_STEP_PREFILL)?
+        } else if rows >= 2 {
+            let effective = if m >= 2 { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
+            costream_batch_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, chunk, m, pos, effective, [0, 0, 0], 0)?
+        } else {
+            costream_decode_step_wave_addr_flags(mut pair.sess, sh, mut pair.cm, ctrl, chunk, pos, flags)?
+        }
+    }
+}
+
+priv fn costream_prefill(
+    session: Mutex<CoStreamSession>, sh: CostreamShared, ctrl: SoCWaveControl, pf_full: bool,
+    input: [f32], count: u32, mut output: [f32], flags: u32,
+) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let pf_cap = session.with { pair => pair.sess.pf_cap }
+    let rows = prefill_capacity(sh.dim, pf_cap)
+    let full = pf_full && rows > 0
+    let cap = if full { rows } else { std.num.clamp(rows, 1, CS_MAX_BATCH.to_u32()) }
+    prefill_chunks(input, count, mut output, sh.dim, cap) { chunk, m, pos =>
+        try { costream_chunk(session, sh, ctrl, chunk, m, pos, flags, full, rows)? }
+    }?
 }
 
 priv fn costream_session_batch(
@@ -341,83 +389,11 @@ pub layer LiveCoStreamBackend(
     pf_full: bool,
 ): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let dim = sh.dim
-        let need = n_prompt.to_u64() * dim
-        if in_h.len() < need || out_h.len() < need { fail NpuError.StepFailed { code: -5i32 } }
-        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
-        let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-        if pf_full && pf_cap > 0u32 && max_buf_m > 0u32 {
-            let chunk_cap = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-            let tot_us: u64 = 0u64
-            let done: u32 = 0u32
-            let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-            let zi: u64 = 0u64
-            while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
-            while done < n_prompt {
-                let rem = n_prompt - done
-                let m = if rem < chunk_cap { rem } else { chunk_cap }
-                let off = done.to_u64() * dim
-                let len = m.to_u64() * dim
-                let (sm, work_addr, n_f32) = cs_sess_m.with_try { mut pair =>
-                    cdsp_step_sync_addr(mut pair.sess, in_h[off..off + len], m, done, hexnpu_ir.HEX2_STEP_PREFILL)?
-                }
-                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
-                let k: u64 = 0u64
-                while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
-                tot_us += sm.dsp_us
-                done += m
-            }
-            return StepMetrics { dsp_us: tot_us }
-        }
-        // M4a Batched HMX + Single-Weight-Read Oryon Co-Stream prefill when `!pf_full` (e.g. Qwen3-8B)!
-        if pf_cap >= 2u32 && max_buf_m >= 2u32 {
-            let cs_cap = CS_MAX_BATCH.to_u32()
-            let lim0 = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-            let chunk_cap = if lim0 < cs_cap { lim0 } else { cs_cap }
-            let tot_us: u64 = 0u64
-            let done: u32 = 0u32
-            let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-            let zi: u64 = 0u64
-            while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
-            while done < n_prompt {
-                let rem = n_prompt - done
-                let m = if rem < chunk_cap { rem } else { chunk_cap }
-                let off = done.to_u64() * dim
-                let len = m.to_u64() * dim
-                let flags = if m >= 2u32 { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }
-                let (sm, work_addr, n_f32) = costream_session_batch(
-                    cs_sess_m, sh, ctrl, in_h[off..off + len], m, done, flags, [0u32, 0u32, 0u32], 0u32,
-                )?
-                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
-                let k: u64 = 0u64
-                while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
-                tot_us += sm.dsp_us
-                done += m
-            }
-            return StepMetrics { dsp_us: tot_us }
-        }
-        let tot_us: u64 = 0u64
-        let tmp_out: Vec<f32> = Vec.with_capacity(dim)
-        let di: u64 = 0u64
-        while di < dim { tmp_out.push(0.0f32); di += 1u64 }
-        let p: u32 = 0u32
-        while p < n_prompt {
-            let p_u = p.to_u64()
-            let tok_in = in_h[p_u * dim..(p_u + 1u64) * dim]
-            let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, tok_in, p)?
-            fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_out, n_f32)
-            let d: u64 = 0u64
-            while d < dim { out_h[p_u * dim + d] = tmp_out[d]; d += 1u64 }
-            tot_us += sm.dsp_us
-            p += 1u32
-        }
-        StepMetrics { dsp_us: tot_us }
+        costream_prefill(cs_sess_m, sh, ctrl, pf_full, in_h, n_prompt, mut out_h, 0)?
     }
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (sm, work_addr, n_f32) = costream_session_decode(cs_sess_m, sh, ctrl, in_h, pos)?
-        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
-        sm
+        costream_session_decode(cs_sess_m, sh, ctrl, in_h, pos, mut out_h, 0)?
     }
 
     fn forward_batch(
@@ -586,12 +562,46 @@ pub layer TelemetryStatsWrap(stats_m: view std.sync.Mutex<StreamStats>): Telemet
 // --- 6. Hardware-Free, Branch-Free Streaming Generation Core! ---
 // ZERO `if cpu_r`, ZERO `if use_sketch`, ZERO `if verify_sketch`, ZERO CDSP/file deps!
 priv fn id_in_stops(stops: [u32], id: u32) -> bool {
-    let i: u64 = 0u64
-    while i < stops.len() {
-        if stops[i] == id { return true }
-        i += 1u64
-    }
+    for stop in stops { if stop == id { return true } }
     false
+}
+
+// Reserve one row for the current token and one output for the verifier's bonus.
+pub fn draft_limit(spec_k: u64, rows: u64, remaining: u64, context: u64) -> u64 {
+    let capacity = std.num.min(rows, std.num.min(remaining, context))
+    if capacity <= 1 { return 0 }
+    std.num.min(if spec_k == 0 { hexnpu_ir.SPEC_DEFAULT_K } else { spec_k }, capacity - 1)
+}
+
+// Stop sampling after the first mismatch or EOS. The verifier expects K + 1
+// rows, but rejected rows must never advance grammar, history or RNG state.
+pub fn record_target(mut targets: Vec<u32>, draft: [u32], stops: [u32], id: u32) -> bool {
+    let row = targets.len()
+    targets.push(id)
+    if (row < draft.len() && id != draft[row]) || id_in_stops(stops, id) {
+        while targets.len() <= draft.len() { targets.push(0) }
+        return false
+    }
+    true
+}
+
+pub fn commit_draft(
+    draft: [u32], targets: [u32], stops: [u32], pos: u32, remaining: u32, max_seq: u32,
+    forced: bool, mut stats: hexnpu_ir.SpecStats,
+) -> hexnpu_ir.SpecVerifyResult fails { NpuError } {
+    let result = hexnpu_ir.spec_verify_greedy(draft, targets, stops, pos, remaining, max_seq, mut stats) catch {
+        hexnpu_ir.SpecError.EmptyDraft | hexnpu_ir.SpecError.InvalidDraftProb | hexnpu_ir.SpecError.InvalidRowCount { .. } => fail NpuError.StepFailed(-45)
+    }
+    if forced { stats.forced_grammar_tokens += result.n_accepted }
+    result
+}
+
+priv fn embed_prompt(prompt: [u32], dim: u64) -> Vec<f32> needs { EmbedService } fails { NpuError } {
+    let input = Vec.filled<f32>(prompt.len() * dim, 0.0)
+    for i in 0..prompt.len() {
+        EmbedService.read_embed(prompt[i], mut input[i * dim..(i + 1) * dim])?
+    }
+    input
 }
 
 pub fn generate_stream_with_stops(
@@ -608,32 +618,14 @@ pub fn generate_stream_with_stops(
         return gen_toks
     }
 
-    let in_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
-    let out_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
-    let i: u64 = 0u64
-    while i < n_prompt * dim { in_h.push(0.0f32); out_h.push(0.0f32); i += 1u64 }
-
-    let tmp_emb: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { tmp_emb.push(0.0f32); i += 1u64 }
-
-    let p: u64 = 0u64
-    while p < n_prompt {
-        EmbedService.read_embed(prompt[p], mut tmp_emb)?
-        let d: u64 = 0u64
-        while d < dim { in_h[p * dim + d] = tmp_emb[d]; d += 1u64 }
-        p += 1u64
-    }
-
+    let in_h = embed_prompt(prompt, dim)?
+    let out_h = Vec.filled<f32>(n_prompt * dim, 0.0)
     let t_pf0 = std.perf.now_ns()
     let pf_m = ComputeBackend.prefill(in_h, n_prompt.to_u32(), mut out_h)?
     let pf_ns = std.perf.now_ns() - t_pf0
     TelemetrySink.emit(TokenEvent.PrefillDone { n_prompt: n_prompt.to_u32(), pf_ns: pf_ns, dsp_us: pf_m.dsp_us })
 
-    let h_cur: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { h_cur.push(out_h[(n_prompt - 1u64) * dim + i]); i += 1u64 }
-
+    let h_cur = out_h[(n_prompt - 1) * dim..]
     let t_lm0 = std.perf.now_ns()
     let next_tok = LmHeadService.select_next(h_cur)?
     let lm0_ns = std.perf.now_ns() - t_lm0
@@ -644,10 +636,8 @@ pub fn generate_stream_with_stops(
     gen_toks.push(next_tok)
     TelemetrySink.emit(TokenEvent.Token { step: 0u32, id: next_tok, dsp_us: 0u64, wall_ns: 0u64, lm_ns: lm0_ns })
 
-    let step_in: Vec<f32> = Vec.with_capacity(dim)
-    let step_out: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { step_in.push(0.0f32); step_out.push(0.0f32); i += 1u64 }
+    let step_in = Vec.filled<f32>(dim, 0.0)
+    let step_out = Vec.filled<f32>(dim, 0.0)
 
     let g: u32 = 1u32
     while g < n_gen {
@@ -719,21 +709,8 @@ pub fn generate_stream_spec(
     let use_e3 = mode == hexnpu_ir.SpecMode.Eagle3 && opt_eagle3.len() > 0u64
     let tap_layers: [u32; 3] = if use_e3 { opt_eagle3[0].info.tap_layers } else { [0u32, 0u32, 0u32] }
 
-    let in_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
-    let out_h: Vec<f32> = Vec.with_capacity(n_prompt * dim)
-    let i: u64 = 0u64
-    while i < n_prompt * dim { in_h.push(0.0f32); out_h.push(0.0f32); i += 1u64 }
-    let tmp_emb: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { tmp_emb.push(0.0f32); i += 1u64 }
-    let p: u64 = 0u64
-    while p < n_prompt {
-        EmbedService.read_embed(prompt[p], mut tmp_emb)?
-        let d: u64 = 0u64
-        while d < dim { in_h[p * dim + d] = tmp_emb[d]; d += 1u64 }
-        p += 1u64
-    }
-
+    let in_h = embed_prompt(prompt, dim)?
+    let out_h = Vec.filled<f32>(n_prompt * dim, 0.0)
     let t_pf0 = std.perf.now_ns()
     let pf_dsp_us: u64 = 0u64
     // P1-3: Bound EAGLE-3 batch size by `HEX2_WORK_TAP_BYTES / (3 * dim * 4)`!
@@ -787,9 +764,7 @@ pub fn generate_stream_spec(
     let pf_ns = std.perf.now_ns() - t_pf0
     TelemetrySink.emit(TokenEvent.PrefillDone { n_prompt: n_prompt.to_u32(), pf_ns: pf_ns, dsp_us: pf_dsp_us })
 
-    let h_cur: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { h_cur.push(out_h[(n_prompt - 1u64) * dim + i]); i += 1u64 }
+    let h_cur = out_h[(n_prompt - 1) * dim..]
     let t_lm0 = std.perf.now_ns()
     let cur_tok = LmHeadService.select_next(h_cur)?
     let lm_ns = std.perf.now_ns() - t_lm0
@@ -804,21 +779,15 @@ pub fn generate_stream_spec(
     TelemetrySink.emit(TokenEvent.Token { step: 0u32, id: cur_tok, dsp_us: 0u64, wall_ns: 0u64, lm_ns: lm_ns })
 
     let history: Vec<u32> = Vec.with_capacity(n_prompt + n_gen.to_u64() + 16u64)
-    p = 0u64
-    while p < n_prompt { history.push(prompt[p]); p += 1u64 }
+    for id in prompt { history.push(id) }
     history.push(cur_tok)
 
     let max_m_raw = ComputeBackend.max_verify_m().to_u64()
     let max_m = if use_e3 && max_tap_m < max_m_raw { max_tap_m } else { max_m_raw }
     let max_buf_m = if max_m > 1u64 { max_m } else { 1u64 }
-    let batch_in: Vec<f32> = Vec.with_capacity(max_buf_m * dim)
-    let batch_out: Vec<f32> = Vec.with_capacity(max_buf_m * dim)
-    let batch_taps: Vec<f32> = Vec.with_capacity(if use_e3 { max_buf_m * 3u64 * dim } else { 1u64 })
-    i = 0u64
-    while i < max_buf_m * dim { batch_in.push(0.0f32); batch_out.push(0.0f32); i += 1u64 }
-    let n_tap_f = if use_e3 { max_buf_m * 3u64 * dim } else { 1u64 }
-    i = 0u64
-    while i < n_tap_f { batch_taps.push(0.0f32); i += 1u64 }
+    let batch_in = Vec.filled<f32>(max_buf_m * dim, 0.0)
+    let batch_out = Vec.filled<f32>(max_buf_m * dim, 0.0)
+    let batch_taps = Vec.filled<f32>(if use_e3 { max_buf_m * 3 * dim } else { 1 }, 0.0)
 
     let sfx_cfg = hexnpu_ir.default_suffix64_config()
     let cur_pos = n_prompt.to_u32()
@@ -826,9 +795,10 @@ pub fn generate_stream_spec(
     let verify_ns: u64 = 0u64
     let verify_dsp_us: u64 = 0u64
 
+    let cancelled = false
     while gen_toks.len() < n_gen.to_u64() && cur_pos < max_seq {
         if cancel.is_cancelled() {
-            TelemetrySink.emit(TokenEvent.Cancelled { emitted_tokens: gen_toks.len().to_u32() })
+            cancelled = true
             break
         }
         if opt_grammar.len() > 0u64 {
@@ -838,19 +808,7 @@ pub fn generate_stream_spec(
         }
         let rem_gen = n_gen.to_u64() - gen_toks.len()
         let rem_seq = (max_seq - cur_pos).to_u64()
-        let max_k_raw = if max_buf_m > 1u64 { max_buf_m - 1u64 } else { 0u64 }
-        let eff_k = if spec_k > 0u64 { spec_k } else { hexnpu_ir.SPEC_DEFAULT_K }
-        let max_k = if eff_k < max_k_raw { eff_k } else { max_k_raw }
-        if rem_gen > 1u64 {
-            if rem_gen - 1u64 < max_k { max_k = rem_gen - 1u64 }
-        } else {
-            max_k = 0u64
-        }
-        if rem_seq > 1u64 {
-            if rem_seq - 1u64 < max_k { max_k = rem_seq - 1u64 }
-        } else {
-            max_k = 0u64
-        }
+        let max_k = draft_limit(spec_k, max_buf_m, rem_gen, rem_seq)
 
         // Priority 1: Forced-Grammar Multi-Token `StepBatch(k)` Skipping (deterministic JSON Schema keys/punctuation!)
         let td0 = std.perf.now_ns()
@@ -880,15 +838,9 @@ pub fn generate_stream_spec(
         let m = 1u64 + k
 
         let step_in_tok0 = cur_tok
-        EmbedService.read_embed(cur_tok, mut tmp_emb)?
-        let d: u64 = 0u64
-        while d < dim { batch_in[d] = tmp_emb[d]; d += 1u64 }
-        let j: u64 = 0u64
-        while j < k {
-            EmbedService.read_embed(draft[j], mut tmp_emb)?
-            d = 0u64
-            while d < dim { batch_in[(j + 1u64) * dim + d] = tmp_emb[d]; d += 1u64 }
-            j += 1u64
+        EmbedService.read_embed(cur_tok, mut batch_in[0..dim])?
+        for j in 0..k {
+            EmbedService.read_embed(draft[j], mut batch_in[(j + 1) * dim..(j + 2) * dim])?
         }
 
         let tv0 = std.perf.now_ns()
@@ -917,32 +869,13 @@ pub fn generate_stream_spec(
         let r: u64 = 0u64
         while r < m {
             let t_r = LmHeadService.select_next(batch_out[r * dim..(r + 1u64) * dim])?
-            target_toks.push(t_r)
-            if r < k && t_r != draft[r] {
-                let fill = r + 1u64
-                while fill < m { target_toks.push(0u32); fill += 1u64 }
-                break
-            }
-            if id_in_stops(stop_ids, t_r) {
-                let fill = r + 1u64
-                while fill < m { target_toks.push(0u32); fill += 1u64 }
-                break
-            }
-            r += 1u64
+            if !record_target(mut target_toks, draft, stop_ids, t_r) { break }
+            r += 1
         }
         let tl1 = std.perf.now_ns()
         lm_ns += (tl1 - tl0)
 
-        let vres = try {
-            hexnpu_ir.spec_verify_greedy(
-                draft, target_toks, stop_ids, cur_pos, rem_gen.to_u32(), max_seq, mut stats,
-            )?
-        } catch {
-            hexnpu_ir.SpecError.EmptyDraft | hexnpu_ir.SpecError.InvalidDraftProb | hexnpu_ir.SpecError.InvalidRowCount { .. } => fail NpuError.StepFailed { code: -45i32 }
-        }
-        if forced_used {
-            stats.forced_grammar_tokens += vres.n_accepted
-        }
+        let vres = commit_draft(draft, target_toks, stop_ids, cur_pos, rem_gen.to_u32(), max_seq, forced_used, mut stats)?
 
         let n_emit = vres.emitted.len()
         let ei: u64 = 0u64
@@ -975,7 +908,8 @@ pub fn generate_stream_spec(
         }
     }
 
-    TelemetrySink.emit(TokenEvent.Finished { total_tokens: gen_toks.len().to_u32() })
+    let total = gen_toks.len().to_u32()
+    TelemetrySink.emit(if cancelled { TokenEvent.Cancelled(total) } else { TokenEvent.Finished(total) })
     SpecRunSummary {
         tokens: gen_toks,
         stats: stats,
@@ -1014,7 +948,13 @@ pub layer GrammarMaskSamplerLayer(
         let filtered = std.sync.Shared.with_mutex(gs_s) { gs =>
             hexnpu_tok.grammar_mask_candidates(gs, cands)
         }
-        let chosen = SamplerService.pick_and_accept(filtered)?
+        // A grammar singleton is deterministic, even with temperature enabled.
+        let chosen = if filtered.len() == 1 && !std.f32.is_nan(filtered[0].logit) {
+            SamplerService.accept_only(filtered[0].id)
+            filtered[0].id
+        } else {
+            SamplerService.pick_and_accept(filtered)?
+        }
         std.sync.Shared.with_mutex(gs_s) { mut gs =>
             let _ = hexnpu_tok.grammar_session_accept(mut gs, chosen)
         }
@@ -1028,7 +968,5 @@ pub layer GrammarMaskSamplerLayer(
         }
     }
 
-    fn replace_last_accepted(tok: u32) {
-        SamplerService.replace_last_accepted(tok)
-    }
+    ..
 }

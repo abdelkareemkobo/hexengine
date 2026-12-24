@@ -1,0 +1,211 @@
+namespace hexnpu_serve
+
+// Raw token boundaries can fall inside a code point. Share the pending
+// bytes between pulls and flush them only at the end of this flight.
+priv fn flight_piece(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlight) -> str {
+    let id = fl.next_tok
+    let raw = std.bytes.Bytes.new()
+    hexnpu_tok.tokenizer_token_raw_bytes(tok, id, !agent_marker(tok, id), mut raw)
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    fl.emitted_ids.push(id)
+    fl.last_emitted_tok = id
+    fl.step_idx += 1
+    hexnpu_tok.utf8_stream_push_bytes(mut fl.pending_utf8, bytes)
+}
+
+priv fn flight_end(mut fl: SseGenFlight, piece: str) -> str {
+    fl.done = true
+    let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
+    if tail.is_empty() { piece.clone() } else { "$piece$tail" }
+}
+
+priv fn flight_chunk(mut fl: SseGenFlight, piece: str, done: bool) -> str {
+    let usage = chat_usage(fl.prompt_len, fl.step_idx)
+    let deltas = fl.output.decode(piece, done)
+    match fl.protocol {
+        .OpenAi => fl.output.openai_sse(fl.model_name, deltas, usage, done, fl.sampler.records)
+        .Anthropic => fl.output.anthropic_sse(fl.model_name, deltas, usage, done)
+    }
+}
+
+priv fn openai_chunk(model: str, delta: str, finish: str, include_usage: bool, logs: str) -> str {
+    let usage = if include_usage { ",\"usage\":null" } else { "" }
+    "data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":${finish}${logs}}]${usage}}\n\n"
+}
+
+pub fn ChatOutput.openai_sse(
+    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, done: bool, records: [TokenLogprob],
+) -> str {
+    let out = ""
+    if !state.started {
+        out.push(openai_chunk(model, "{\"role\":\"assistant\"}", "null", state.include_usage, ""))
+        state.started = true
+    }
+    let spans = state.parser.take_content_spans()
+    let next_span: u64 = 0
+    for d in deltas {
+        let delta = match d {
+            .Content(s) => "{\"content\":${std.json.encode(s)}}"
+            .Reasoning(s) => "{\"reasoning_content\":${std.json.encode(s)}}"
+            .ToolCall { id, name, arguments } => {
+                let call = std.json.encode(openai_call(id, name, arguments, .Some(state.calls)))
+                state.calls += 1
+                "{\"tool_calls\":[$call]}"
+            }
+        }
+        let logs: Option<ContentLogprobs> = if state.logprobs && d is .Content(_) {
+            if next_span < spans.len() {
+                let range = spans[next_span]
+                next_span += 1
+                content_logs(mut state, records, usage.completion_tokens, [range], done)
+            } else {
+                content_logs(mut state, records, usage.completion_tokens, [], done)
+            }
+        } else { .None }
+        let fields = if logs is .Some(value) { ",\"logprobs\":${std.json.encode(value)}" } else { "" }
+        out.push(openai_chunk(model, delta, "null", state.include_usage, fields))
+    }
+    if done {
+        let reason = if state.calls > 0 { "\"tool_calls\"" } else { "\"stop\"" }
+        out.push(openai_chunk(model, "{}", reason, state.include_usage, ""))
+        if state.include_usage {
+            out.push("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":${std.json.encode(usage)}}\n\n")
+        }
+        out.push("data: [DONE]\n\n")
+    }
+    out
+}
+
+priv fn ChatOutput.end_block(mut state: ChatOutput, mut out: str) {
+    if state.block.is_empty() { return }
+    out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":${state.index}}\n\n")
+    state.block = ""
+    state.index += 1
+}
+
+priv fn ChatOutput.start_block(mut state: ChatOutput, kind: str, block: str, mut out: str) {
+    if state.block == kind { return }
+    state.end_block(mut out)
+    out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":${state.index},\"content_block\":$block}\n\n")
+    state.block = kind.clone()
+}
+
+pub fn ChatOutput.anthropic_sse(
+    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, done: bool,
+) -> str {
+    let out = ""
+    if !state.started {
+        state.started = true
+        out.push("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${usage.prompt_tokens},\"output_tokens\":0}}}\n\n")
+    }
+    for d in deltas {
+        let delta = match d {
+            .Content(s) => {
+                state.start_block("text", "{\"type\":\"text\",\"text\":\"\"}", mut out)
+                "{\"type\":\"text_delta\",\"text\":${std.json.encode(s)}}"
+            }
+            .Reasoning(s) => {
+                state.start_block("thinking", "{\"type\":\"thinking\",\"thinking\":\"\"}", mut out)
+                "{\"type\":\"thinking_delta\",\"thinking\":${std.json.encode(s)}}"
+            }
+            .ToolCall { id, name, arguments } => {
+                state.start_block("tool_use", std.json.encode(anthropic_tool(id, name, "{}")), mut out)
+                state.calls += 1
+                "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(anthropic_input(arguments))}}"
+            }
+        }
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":${state.index},\"delta\":$delta}\n\n")
+        if state.block == "tool_use" { state.end_block(mut out) }
+    }
+    if done {
+        state.end_block(mut out)
+        let reason = if state.calls > 0 { "tool_use" } else { "end_turn" }
+        out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${usage.completion_tokens}}}\n\n")
+        out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct TokenScore {
+    priv token: str,
+    priv bytes: Vec<u8>,
+    priv logprob: f64,
+}
+
+@derive(std.Json)
+pub struct TokenLogprob {
+    priv token: str,
+    priv bytes: Vec<u8>,
+    priv logprob: f64,
+    priv top_logprobs: Vec<TokenScore>,
+}
+
+priv fn token_score(tok: hexnpu_tok.BpeTokenizer, id: u32, logprob: f64, skip_special: bool) -> TokenScore {
+    let raw = std.bytes.Bytes.new()
+    hexnpu_tok.tokenizer_token_raw_bytes(tok, id, skip_special, mut raw)
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    TokenScore {
+        token: hexnpu_tok.slice_to_str_lossy(bytes), bytes: bytes,
+        logprob: if std.f64.is_finite(logprob) { logprob } else { -9999.0 },
+    }
+}
+
+pub fn token_logprob(tok: hexnpu_tok.BpeTokenizer, logits: [f32], id: u32, top_n: u32) -> TokenLogprob {
+    let (selected, top) = hexnpu_tok.selected_logprobs(logits, id, top_n)
+    let alternatives: Vec<TokenScore> = Vec.with_capacity(top.len())
+    for pair in top {
+        if std.f64.is_finite(pair.1) { alternatives.push(token_score(tok, pair.0, pair.1, false)) }
+    }
+    let TokenScore { token, bytes, logprob } = token_score(tok, id, selected, !agent_marker(tok, id))
+    TokenLogprob { token: token, bytes: bytes, logprob: logprob, top_logprobs: alternatives }
+}
+
+// A pick may be ahead of the committed output during speculative decoding.
+// Match decoded UTF-8 byte ranges (matching `utf8_stream_push_bytes`, including
+// `\u{FFFD}` replacements and split multi-byte characters), omitting tags,
+// reasoning, tools and EOS. Never assign a probability to a fragment of a
+// token that crosses a tag boundary.
+priv fn content_logs(
+    mut state: ChatOutput, records: [TokenLogprob], emitted: u32, spans: [(u64, u64)], done: bool,
+) -> Option<ContentLogprobs> {
+    if !state.logprobs { return .None }
+    let end = std.num.min(emitted.to_u64(), records.len())
+    let entries: Vec<TokenLogprob> = []
+    let literal = state.schema && !state.force_tool
+    let span: u64 = 0
+    while state.logged < end {
+        let start = state.byte_offset
+        if !literal {
+            while span < spans.len() && start >= spans[span].1 { span += 1 }
+            if span == spans.len() { break }
+        }
+        let decoded_len = hexnpu_tok.utf8_stream_push_bytes(mut state.log_utf8_pending, records[state.logged].bytes).len()
+        if done && state.logged + 1u64 == end {
+            decoded_len += hexnpu_tok.utf8_stream_flush(mut state.log_utf8_pending).len()
+        }
+        let after = start + decoded_len
+        let has_raw = records[state.logged].bytes.len() > 0u64
+        let in_span = if literal {
+            has_raw
+        } else if start < after {
+            start >= spans[span].0 && after <= spans[span].1
+        } else {
+            has_raw && start >= spans[span].0 && start < spans[span].1
+        }
+        if in_span {
+            entries.push(records[state.logged].clone())
+        }
+        state.byte_offset = after
+        state.logged += 1
+    }
+    .Some(ContentLogprobs { content: entries })
+}
+
+// Some Qwen vocabularies classify the entire marker as a special token.
+priv fn agent_marker(tok: hexnpu_tok.BpeTokenizer, id: u32) -> bool {
+    let i = id.to_u64()
+    if i >= tok.vocab.len() { return false }
+    let s = tok.vocab[i]
+    s == "<think>" || s == "</think>" || s == "<tool_call>" || s == "</tool_call>"
+}

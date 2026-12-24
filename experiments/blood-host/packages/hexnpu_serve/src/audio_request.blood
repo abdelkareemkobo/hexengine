@@ -1,0 +1,317 @@
+namespace hexnpu_serve
+
+// --- OpenAI-Compatible Audio Transcription (`POST /v1/audio/transcriptions`) Parsers & Encoders ---
+
+pub struct ParsedTranscriptionReq {
+    pub wav_bytes: Vec<u8>,
+    pub language: str,
+    pub model: str,
+    pub response_format: str,
+    pub transcript_style: str,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn trim_bytes_to_str(src: [u8]) -> str {
+    let lo: u64 = 0u64
+    let hi = src.len()
+    while lo < hi && is_ascii_ws(src[lo]) { lo += 1u64 }
+    while hi > lo && is_ascii_ws(src[hi - 1u64]) { hi -= 1u64 }
+    hexnpu_tok.slice_to_str_lossy(src[lo..hi])
+}
+
+priv fn find_subslice_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || start > hay.len() || nlen > hay.len() - start { return .None }
+    let lim = hay.len() - nlen
+    let i = start
+    while i <= lim {
+        let j: u64 = 0u64
+        while j < nlen && hay[i + j] == needle[j] { j += 1u64 }
+        if j == nlen { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_subslice_ci(hay: [u8], needle_lower: [u8], start: u64) -> Option<u64> {
+    let nlen = needle_lower.len()
+    if nlen == 0u64 || start > hay.len() || nlen > hay.len() - start { return .None }
+    let lim = hay.len() - nlen
+    let i = start
+    while i <= lim {
+        let j: u64 = 0u64
+        while j < nlen && ascii_lower_byte(hay[i + j]) == needle_lower[j] { j += 1u64 }
+        if j == nlen { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let raw = std.bytes.of_str(content_type)
+    if find_subslice_ci(raw, std.bytes.of_str("multipart/"), 0u64) is .None {
+        return .None
+    }
+    let .Some(bi) = find_subslice_ci(raw, std.bytes.of_str("boundary="), 0u64) else {
+        return .None
+    }
+    let pos = bi + 9u64
+    while pos < raw.len() && is_ascii_ws(raw[pos]) { pos += 1u64 }
+    if pos >= raw.len() { return .None }
+    if raw[pos] == 34u8 { // quoted "..."
+        let start = pos + 1u64
+        let end = start
+        while end < raw.len() && raw[end] != 34u8 { end += 1u64 }
+        if end == start { return .None }
+        return .Some(hexnpu_tok.slice_to_str_lossy(raw[start..end]))
+    }
+    let end = pos
+    while end < raw.len() && raw[end] != 59u8 && !is_ascii_ws(raw[end]) { end += 1u64 }
+    if end == pos { return .None }
+    .Some(hexnpu_tok.slice_to_str_lossy(raw[pos..end]))
+}
+
+priv fn extract_disposition_name(hdrs: [u8]) -> str {
+    let .Some(di) = find_subslice_ci(hdrs, std.bytes.of_str("content-disposition:"), 0u64) else {
+        return ""
+    }
+    // Scan within the Content-Disposition header line
+    let line_end = di
+    while line_end < hdrs.len() && hdrs[line_end] != 10u8 && hdrs[line_end] != 13u8 { line_end += 1u64 }
+    let line = hdrs[di..line_end]
+    let search_pos: u64 = 0u64
+    while true {
+        let .Some(ni) = find_subslice_ci(line, std.bytes.of_str("name="), search_pos) else {
+            return ""
+        }
+        // Avoid matching `filename=`! Preceding byte must be `;` or whitespace.
+        if ni == 0u64 || line[ni - 1u64] == 59u8 || is_ascii_ws(line[ni - 1u64]) {
+            let p = ni + 5u64
+            if p >= line.len() { return "" }
+            if line[p] == 34u8 {
+                let s = p + 1u64
+                let e = s
+                while e < line.len() && line[e] != 34u8 { e += 1u64 }
+                return hexnpu_tok.slice_to_str_lossy(line[s..e])
+            }
+            let e = p
+            while e < line.len() && line[e] != 59u8 && !is_ascii_ws(line[e]) { e += 1u64 }
+            return hexnpu_tok.slice_to_str_lossy(line[p..e])
+        }
+        search_pos = ni + 5u64
+    }
+    ""
+}
+
+pub fn parse_query_param(query: [u8], key: str) -> Option<str> {
+    let kb = std.bytes.of_str(key)
+    if kb.len() == 0u64 || query.len() == 0u64 { return .None }
+    let pos: u64 = 0u64
+    while pos < query.len() {
+        let amp = pos
+        while amp < query.len() && query[amp] != 38u8 { amp += 1u64 } // '&'
+        let eq = pos
+        while eq < amp && query[eq] != 61u8 { eq += 1u64 } // '='
+        if eq < amp && (eq - pos) == kb.len() {
+            let ok = true
+            let j: u64 = 0u64
+            while j < kb.len() {
+                if query[pos + j] != kb[j] { ok = false; break }
+                j += 1u64
+            }
+            if ok {
+                return .Some(hexnpu_tok.slice_to_str_lossy(query[eq + 1u64..amp]))
+            }
+        }
+        pos = amp + 1u64
+    }
+    .None
+}
+
+priv fn validate_audio_response_format(fmt: str) -> Result<str, str> {
+    let eff = if fmt.len() == 0u64 { "json" } else { fmt.clone() }
+    if eff == "json" || eff == "text" || eff == "verbose_json" {
+        return .Ok(eff)
+    }
+    .Err("Unsupported response_format '${eff}' (expected json, text, or verbose_json)")
+}
+
+// RFC 2046 boundary scanner: matches `delim` (`--<boundary>`) ONLY at line start
+// (`pos == 0` or preceded by `\n` / `\r\n`) AND followed immediately by `\r\n`, `\n`, or `--`.
+priv fn find_multipart_boundary(body: [u8], delim: [u8], start: u64) -> Option<u64> {
+    let search = start
+    while search < body.len() {
+        let .Some(pos) = find_subslice_bytes(body, delim, search) else {
+            return .None
+        }
+        let at_line_start = pos == 0u64 || body[pos - 1u64] == 10u8
+        let after = pos + delim.len()
+        let is_crlf = after + 2u64 <= body.len() && body[after] == 13u8 && body[after + 1u64] == 10u8
+        let is_lf = after < body.len() && body[after] == 10u8
+        let is_close = after + 2u64 <= body.len() && body[after] == 45u8 && body[after + 1u64] == 45u8
+        if at_line_start && (is_crlf || is_lf || is_close) {
+            return .Some(pos)
+        }
+        search = pos + 1u64
+    }
+    .None
+}
+
+// Binary-safe `multipart/form-data` extractor for `POST /v1/audio/transcriptions`!
+pub fn parse_multipart_transcription(body: [u8], boundary: str) -> Result<ParsedTranscriptionReq, str> {
+    if boundary.len() == 0u64 { return .Err("Empty multipart boundary") }
+    let delim_s = "--${boundary}"
+    let delim = std.bytes.of_str(delim_s)
+    let .Some(first_pos) = find_multipart_boundary(body, delim, 0u64) else {
+        return .Err("Multipart boundary not found in request body")
+    }
+
+    let wav_bytes: Vec<u8> = Vec.new()
+    let language = ""
+    let model = ""
+    let response_format = ""
+    let transcript_style = ""
+
+    let cur = first_pos + delim.len()
+    while cur < body.len() {
+        // Closing boundary `--<boundary>--`
+        if cur + 2u64 <= body.len() && body[cur] == 45u8 && body[cur + 1u64] == 45u8 {
+            break
+        }
+        // Skip CRLF or LF immediately after boundary
+        if cur + 2u64 <= body.len() && body[cur] == 13u8 && body[cur + 1u64] == 10u8 {
+            cur += 2u64
+        } else if cur < body.len() && body[cur] == 10u8 {
+            cur += 1u64
+        } else {
+            break
+        }
+
+        let .Some(next_b) = find_multipart_boundary(body, delim, cur) else { break }
+        // Trim the single CRLF/LF preceding `--<boundary>`
+        let part_end = if next_b >= cur + 2u64 && body[next_b - 2u64] == 13u8 && body[next_b - 1u64] == 10u8 {
+            next_b - 2u64
+        } else if next_b >= cur + 1u64 && body[next_b - 1u64] == 10u8 {
+            next_b - 1u64
+        } else {
+            next_b
+        }
+
+        let part = body[cur..part_end]
+        let (hdr_end, sep_len): (u64, u64) = match find_subslice_bytes(part, [13u8, 10u8, 13u8, 10u8], 0u64) {
+            .Some(off) => (off, 4u64)
+            .None => match find_subslice_bytes(part, [10u8, 10u8], 0u64) {
+                .Some(off2) => (off2, 2u64)
+                .None => (0u64, 0u64)
+            }
+        }
+        if sep_len > 0u64 {
+            let hdrs = part[0u64..hdr_end]
+            let payload = part[hdr_end + sep_len..part.len()]
+            let fname = extract_disposition_name(hdrs)
+            if fname == "file" {
+                wav_bytes = Vec.with_capacity(payload.len())
+                let bi: u64 = 0u64
+                while bi < payload.len() { wav_bytes.push(payload[bi]); bi += 1u64 }
+            } else if fname == "language" {
+                language = trim_bytes_to_str(payload)
+            } else if fname == "model" {
+                model = trim_bytes_to_str(payload)
+            } else if fname == "response_format" {
+                response_format = trim_bytes_to_str(payload)
+            } else if fname == "transcript_style" || fname == "style" {
+                transcript_style = trim_bytes_to_str(payload)
+            }
+        }
+        cur = next_b + delim.len()
+    }
+
+    if wav_bytes.len() == 0u64 {
+        return .Err("Missing required 'file' audio field in multipart/form-data")
+    }
+    let eff_fmt = match validate_audio_response_format(response_format) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let eff_style = if transcript_style.len() == 0u64 { "verbatim" } else { transcript_style }
+    .Ok(ParsedTranscriptionReq {
+        wav_bytes: wav_bytes,
+        language: language,
+        model: model,
+        response_format: eff_fmt,
+        transcript_style: eff_style,
+    })
+}
+
+// Parse EITHER `multipart/form-data; boundary=...` OR raw `audio/wav` / `application/octet-stream` with query params!
+pub fn parse_audio_transcription_request(
+    content_type: str,
+    query: [u8],
+    body: [u8],
+) -> Result<ParsedTranscriptionReq, str> {
+    if extract_multipart_boundary(content_type) is .Some(boundary) {
+        return parse_multipart_transcription(body, boundary)
+    }
+    if body.len() == 0u64 {
+        return .Err("Missing audio payload: upload WAV as multipart 'file' or raw audio/wav body")
+    }
+    let wav_bytes: Vec<u8> = Vec.with_capacity(body.len())
+    let i: u64 = 0u64
+    while i < body.len() { wav_bytes.push(body[i]); i += 1u64 }
+    let language = parse_query_param(query, "language") ?? ""
+    let model = parse_query_param(query, "model") ?? ""
+    let raw_fmt = parse_query_param(query, "response_format") ?? ""
+    let eff_fmt = match validate_audio_response_format(raw_fmt) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let raw_style = match parse_query_param(query, "transcript_style") {
+        .Some(s) => s
+        .None => parse_query_param(query, "style") ?? ""
+    }
+    let eff_style = if raw_style.len() == 0u64 { "verbatim" } else { raw_style }
+    .Ok(ParsedTranscriptionReq {
+        wav_bytes: wav_bytes,
+        language: language,
+        model: model,
+        response_format: eff_fmt,
+        transcript_style: eff_style,
+    })
+}
+
+@derive(std.Json)
+priv struct Transcription {
+    text: str,
+}
+
+@derive(std.Json)
+priv struct VerboseTranscription {
+    task: str = "transcribe",
+    language: str,
+    duration: f64,
+    text: str,
+    style: str,
+    tokens: u32,
+    encode_ms: f64,
+    decode_ms: f64,
+}
+
+priv fn transcription_reply(fmt: str, res: hexnpu_cdsp.AsrResult) -> http.Response {
+    if fmt == "text" {
+        return http.Response.text(200u16, res.text.clone()).with_content_type("text/plain; charset=utf-8")
+    }
+    if fmt == "verbose_json" {
+        return http.Response.json(200u16, VerboseTranscription {
+            language: res.language.clone(), duration: res.audio_s, text: res.text.clone(),
+            style: res.style.clone(), tokens: res.n_tokens, encode_ms: res.enc_wall_ms, decode_ms: res.dec_wall_ms,
+        })
+    }
+    http.Response.json(200u16, Transcription { text: res.text.clone() })
+}

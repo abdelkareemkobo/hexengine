@@ -210,6 +210,7 @@ test "verify: composable OracleGateLayer + TelemetryStatsWrap + Channel<TokenEve
         assert !st.cancelled
         // 1 PrefillDone + 5 Token + 1 Finished = 7 events!
         assert evs.len() == 7u64
+        assert evs[6] == TokenEvent.Finished(5)
 
         // 2. Pre-cancelled CancelToken stops cleanly after prefill token and emits TokenEvent.Cancelled!
         let samp_s2 = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
@@ -259,6 +260,7 @@ test "verify: composable OracleGateLayer + TelemetryStatsWrap + Channel<TokenEve
         assert st2.n_decode_steps == 0u32
         // 1 PrefillDone + 1 Token + 1 Cancelled = 3 events!
         assert evs2.len() == 3u64
+        assert evs2[2] == TokenEvent.Cancelled(1)
     }
 }
 
@@ -553,4 +555,103 @@ test "verify: M4a EAGLE-3 tap_layers & d2t direct/delta decoding" {
     assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [8u32, 8u32, 13u32]) is .Err(_)
     // GQA model where q_dim != hidden_size (e.g. hidden=1024, q_dim=16*128=2048) is valid (P0-4)!
     assert eagle3_validate_compat(1024u64, 28u32, 1024u64, 1024u64, 3072u64, 16u64, 8u64, 128u64, [2u32, 14u32, 25u32]) is .Ok(_)
+}
+
+priv fn spec_events(cancelled: bool, limit: u32, stops: [u32]) -> Vec<TokenEvent> needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<TokenEvent>(32)
+    let sink = Mutex.new(ch.sink())
+    let source = std.tasks.CancelSource.new()
+    if cancelled { source.cancel() }
+    let eagle: Vec<Eagle3Drafter> = []
+    let grammar: Vec<Shared<Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+    let result = try {
+        provide {
+            MockEmbed(16), MockComputeBackend(16),
+            PureSamplerLayer(Shared.new_mutex(sampler_new(default_greedy_params()))),
+            MockLmHead(5), ChannelTelemetry(sink),
+        } {
+            try {
+                generate_stream_spec([10, 20], 16, limit, 128, stops, .Suffix64, 4, mut eagle, grammar, source.token())?
+            } catch {
+                SamplerError.EmptyInput | SamplerError.NanLogit { .. } => fail NpuError.StepFailed(-40)
+                _ => ?
+            }
+        }
+    }
+    release_grammar_vec(move grammar)
+    std.tasks.CancelSource.close(move source)
+    let sender = Mutex.into_inner(move sink)
+    std.sync.Sink.close(sender)
+    std.sync.Sink.release(move sender)
+    let events = std.sync.Channel.into_vec(move ch)
+    assert result.is_ok()
+    events
+}
+
+test "spec cancellation emits exactly one terminal event after the prefill token" {
+    provide { std.tasks.PoolTasks } {
+        let events = spec_events(true, 8, [])
+        assert events.len() == 3
+        assert events[0] is .PrefillDone { n_prompt: 2, .. }
+        assert events[1] is .Token { step: 0, .. }
+        assert events[2] == TokenEvent.Cancelled(1)
+    }
+}
+
+test "spec completion emits one Finished for zero budget, EOS and normal generation" {
+    provide { std.tasks.PoolTasks } {
+        let empty = spec_events(false, 0, [])
+        assert empty.len() == 1 && empty[0] == TokenEvent.Finished(0)
+        let events = spec_events(false, 8, [])
+        assert events.len() == 10 && events[9] == TokenEvent.Finished(8)
+        let .Token { id, .. } = events[1] else { assert false; return }
+        let stopped = spec_events(false, 8, [id])
+        assert stopped.len() == 2 && stopped[1] == TokenEvent.Finished(0)
+    }
+}
+
+test "grammar singleton updates history without consuming a random draw" {
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "{", "}", "bad"], [], [0], .Raw)
+    let vocab = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    let grammar = try { hexnpu_tok.grammar_session_json_schema(vocab, r#"{"type":"object","properties":{},"additionalProperties":false}"#)? }
+    hexnpu_tok.grammar_vocab_close(move vocab)
+    let .Ok(gs) = grammar else { assert false; return }
+    let params = SamplerParams { temp: 0.8, repeat_penalty: 1.2, repeat_last_n: 8, ..default_greedy_params() }
+    let sampler = Shared.new_mutex(sampler_new(params))
+    let pick = try {
+        provide { PureSamplerLayer(sampler.share()), GrammarMaskSamplerLayer(Shared.new_mutex(move gs)) } {
+            SamplerService.pick_and_accept([
+                hexnpu_ir.LogitPair { id: 1, logit: 1.0 },
+                hexnpu_ir.LogitPair { id: 3, logit: 9.0 },
+            ])?
+        }
+    }
+    let baseline = sampler_new(params)
+    Shared.with_mutex(sampler) { s =>
+        assert s.ring_len == 1 && s.ring[0] == 1
+        assert s.rng_s == baseline.rng_s
+    }
+    Shared.release_mutex(move sampler)
+    assert pick is .Ok(1)
+}
+
+test "draft depth and KV rollback stop at rejected rows without additional picks" {
+    assert draft_limit(0, 64, 64, 64) == hexnpu_ir.SPEC_DEFAULT_K
+    assert draft_limit(8, 4, 5, 6) == 3
+    assert draft_limit(8, 9, 1, 5) == 0
+    assert draft_limit(8, 9, 7, 0) == 0
+    assert draft_limit(8, 9, 7, 4) == 3
+    let stats = hexnpu_ir.spec_stats_new()
+    let draft: Vec<u32> = [10, 20, 30]
+    let targets: Vec<u32> = []
+    assert record_target(mut targets, draft, [0], 10)
+    assert !record_target(mut targets, draft, [0], 21)
+    let r = commit_draft(draft, targets, [0], 5, 4, 128, false, mut stats)?
+    assert r.n_accepted == 1 && r.new_kv_len == 7
+    assert r.emitted == [10, 21]
+    targets.clear()
+    assert !record_target(mut targets, draft, [0], 0)
+    let eos = commit_draft(draft, targets, [0], 5, 4, 128, false, mut stats)?
+    assert eos.emitted.is_empty() && eos.stop == .StopToken
+    assert eos.new_kv_len == 6 && stats.accepted_tokens == 1
 }

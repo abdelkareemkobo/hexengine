@@ -1,0 +1,473 @@
+namespace hexnpu_serve
+
+pub linear struct ServerRuntime {
+    priv cohere: CoherePaths,
+    pub has_llm: bool,
+    pub gguf_path: str,
+    pub asr_gguf_path: str,
+    pub asr_use_hmx: bool,
+    pub cache_root: str,
+    pub model_dirs: Vec<str>,
+    pub model_name: str,
+    pub max_ctx_len: u32,
+    pub max_cc: u16,
+    pub slot_cap: u32,
+    pub scheduler: BatchScheduler,
+    pub slot_kv_tokens: Vec<Vec<u32>>,
+    pub batched_steps: u64,
+    pub batched_rows: u64,
+    pub compile_opts: hexnpu_cdsp.CompileOptions,
+    pub idle_timeout_ms: u64,
+    pub spec_mode: hexnpu_ir.SpecMode,
+    pub spec_k: u64,
+    pub tok: hexnpu_tok.BpeTokenizer,
+    pub gv_list: Vec<hexnpu_tok.GrammarVocab>,
+    pub slot: hexnpu_cdsp.CdspSlot,
+    pub active_eng: Vec<hexnpu_cdsp.ActiveServerEngine>,
+    pub active_asr: Vec<hexnpu_cdsp.ActiveAsrEngine>,
+    pub active_flight: Vec<SseGenFlight>,
+    pub last_activity_ms: u64,
+    pub idle_releases: u64,
+    pub idle_resumes: u64,
+    pub prefix_trie: trie.RadixMap<u32>,
+    pub active_kv_tokens: Vec<u32>,
+    pub prefix_hits: u64,
+    pub reused_tokens: u64,
+    pub next_flight_id: u64,
+}
+
+pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
+    let ServerRuntime {
+        cohere: _, has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _,
+        max_cc: _, slot_cap: _, scheduler: _, slot_kv_tokens: _, batched_steps: _, batched_rows: _,
+        compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
+        tok: _, gv_list, slot, active_eng, active_asr, active_flight,
+        last_activity_ms: _, idle_releases: _, idle_resumes: _,
+        prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
+    } = rt
+    active_flight.drain_with { move fl => sse_flight_close(move fl) }
+    active_eng.drain_with { move eng => hexnpu_cdsp.active_engine_close(slot, move eng) }
+    active_asr.drain_with { move aeng => hexnpu_cdsp.active_asr_close(slot, move aeng) }
+    gv_list.drain_with { move gv => hexnpu_tok.grammar_vocab_close(move gv) }
+}
+
+pub fn compute_slot_cap(max_seq: u32, cc: u16) -> u32 {
+    if cc <= 1u16 { return max_seq }
+    let raw = max_seq / cc.to_u32()
+    let aligned = (raw / 128u32) * 128u32
+    if aligned >= 128u32 { aligned } else { raw }
+}
+
+// --- Prefix KV Helpers (`pkg/trie` RadixMap) ---
+
+pub fn encode_token_prefix_key(ids: [u32]) -> Vec<u8> {
+    let key = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for id in ids { key.push_u32_le(id) }
+    std.bytes.Bytes.into_vec(move key)
+}
+
+// Only the active sequence owns valid KV. The bounded trie indexes
+// potential prefixes, which still have to match those resident tokens.
+priv fn remember_prefix(mut prefixes: trie.RadixMap<u32>, ids: [u32]) {
+    if prefixes.len() >= 256 { prefixes = trie.RadixMap.new() }
+    prefixes.insert(encode_token_prefix_key(ids), ids.len().to_u32())
+}
+
+// Leave the last token for prefill, even on an exact match, to get logits.
+priv fn resident_prefix(active: [u32], prompt: [u32], limit: u64) -> u64 {
+    let common: u64 = 0
+    while common < limit && common < active.len() && common + 1 < prompt.len() && active[common] == prompt[common] {
+        common += 1
+    }
+    common
+}
+
+pub fn compute_reusable_prefix(
+    prefix_trie: trie.RadixMap<u32>,
+    active_kv: [u32],
+    prompt_ids: [u32],
+) -> u64 {
+    if prompt_ids.len() <= 1u64 || active_kv.len() == 0u64 { return 0u64 }
+    let key = encode_token_prefix_key(prompt_ids)
+    let trie_hit = match prefix_trie.longest_prefix(key) {
+        .Some((matched_bytes, _)) => matched_bytes / 4u64
+        .None => 0u64
+    }
+    resident_prefix(active_kv, prompt_ids, trie_hit)
+}
+
+// --- Engine Ensure Active (Transparent 6s Idle Resume & Strict 1-CDSP-Session Exclusion!) ---
+
+priv fn server_resolve_asr_model(req_model: str, default_path: str, paths: CoherePaths) -> str needs { std.sys.Fs } {
+    match req_model {
+        "cohere-v2" | "cohere-transcribe-2.0" => paths.v2.clone()
+        "cohere-nano" | "cohere-transcribe-2.0-nano" => paths.nano.clone()
+        "cohere-asr" | "cohere-transcribe" => default_cohere_asr_gguf(paths)
+        _ => {
+            if !default_path.is_empty() { return default_path.clone() }
+            if std.sys.Fs.exists(paths.v2) ?? false { return paths.v2.clone() }
+            if std.sys.Fs.exists(paths.nano) ?? false { return paths.nano.clone() }
+            default_cohere_asr_gguf(paths)
+        }
+    }
+}
+
+priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+    rt.last_activity_ms = now_ms
+    if !rt.has_llm { fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -90i32 } }
+    if rt.active_eng.len() > 0u64 { return }
+
+    // Strict 1-CDSP-session mutual exclusion: tear down resident ASR engine BEFORE opening LLM!
+    if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
+        hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+        server_log("[hexnpu-server] Released resident ASR engine before opening LLM CDSP session\n")
+    }
+
+    let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts)?
+    rt.active_eng.push_linear(move eng)
+    rt.active_kv_tokens.clear()
+    if rt.idle_releases > 0u64 {
+        rt.idle_resumes += 1u64
+        server_log("[hexnpu-server] Resumed CDSP session from idle (resume #${rt.idle_resumes})\n")
+    }
+}
+
+priv fn server_ensure_asr_active(
+    mut rt: ServerRuntime,
+    req_model: str,
+    now_ms: u64,
+) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+    rt.last_activity_ms = now_ms
+    let target_path = server_resolve_asr_model(req_model, rt.asr_gguf_path, rt.cohere)
+    if rt.active_asr.len() > 0u64 {
+        let same_model = rt.active_asr.view_linear()[0].gguf_path == target_path
+        if same_model { return }
+        if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
+            hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+        }
+    }
+
+    // Strict 1-CDSP-session mutual exclusion: tear down resident LLM engine BEFORE opening ASR!
+    if try { rt.active_eng.pop_linear()? } is .Ok(old_eng) {
+        hexnpu_cdsp.active_engine_close(rt.slot, move old_eng)
+        rt.active_kv_tokens.clear()
+        rt.prefix_trie = trie.RadixMap.new()
+        server_log("[hexnpu-server] Released resident LLM engine before opening ASR CDSP session\n")
+    }
+
+    let asr_eng = hexnpu_cdsp.active_asr_open(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_use_hmx)?
+    rt.asr_gguf_path = target_path
+    rt.active_asr.push_linear(move asr_eng)
+    if rt.idle_releases > 0u64 {
+        rt.idle_resumes += 1u64
+        server_log("[hexnpu-server] Resumed ASR CDSP session from idle (resume #${rt.idle_resumes})\n")
+    }
+}
+
+priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.CdspHw } {
+    std.sync.Shared.release_mutex_with(move s) { move rt => server_runtime_close(move rt) }
+}
+
+priv fn ends_with_gguf_ci(s: str) -> bool {
+    std.text.ascii_lower_str(s).ends_with(".gguf")
+}
+
+priv fn model_display_name(gguf_path: str) -> str {
+    let parts = gguf_path.split("/")
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { gguf_path.clone() }
+    if ends_with_gguf_ci(base) { base[0..base.len() - 5u64].clone() } else { base }
+}
+
+pub fn validate_loadable_chat_model_name(name: str) -> Result<str, str> {
+    if name.is_empty() || name.contains("/") || name.contains("\\") ||
+        name.contains("..") || name.contains("\0") {
+        return .Err("Invalid model filename")
+    }
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("eagle3") || low.contains("dspark") {
+        return .Err("Model '${name}' is a speculative draft head, not a standalone chat model")
+    }
+    if low.contains("inkling") || low.contains("q2k") || low.contains("q2_k") ||
+        low.contains("moe") || low.contains("mixtral") || low.contains("a3b") {
+        return .Err("Model '${name}' is a Q2_K Sparse MoE (planned for Adreno GPU MoE execution; not yet live-loadable for chat)")
+    }
+    if low.contains("cohere-transcribe") || low.contains("transcribe") ||
+        low.contains("parakeet") || low.contains("whisper") || low.contains("asr") {
+        return .Err("Model '${name}' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+    }
+    if low.contains("embedding") || low.contains("colbert") {
+        return .Err("Model '${name}' is an embedding model — use POST /v1/embeddings")
+    }
+    if low.contains("silero-vad") || low.contains("vad") {
+        return .Err("Model '${name}' is a voice activity detector, not a standalone chat model")
+    }
+    let candidate = if ends_with_gguf_ci(name) { name.clone() } else { "${name}.gguf" }
+    .Ok(candidate)
+}
+
+// Validate basename BEFORE calling `Fs.exists`, then search `model_dirs` in priority order.
+pub fn resolve_selectable_model_in_dirs(model_dirs: [str], req_name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(candidate) = validate_loadable_chat_model_name(req_name) else {
+        return .None
+    }
+    for dir in model_dirs {
+        let full = std.path.join(dir, candidate)
+        if std.sys.Fs.exists(full) ?? false {
+            return .Some(full)
+        }
+    }
+    // Fallback: match discovered chat-selectable GGUFs by ID (handles `.GGUF` uppercase or 1-level subdirs)
+    let stem = model_display_name(candidate)
+    let discovered = discover_models_in_dirs(model_dirs)
+    for m in discovered {
+        if is_chat_selectable_model(m) && std.text.eq_ignore_ascii_case(m.id, stem) {
+            return .Some(m.path.clone())
+        }
+    }
+    .None
+}
+
+priv fn server_switch_model(
+    mut rt: ServerRuntime,
+    file_name: str,
+    now_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } {
+    let candidate = validate_loadable_chat_model_name(file_name)?
+    let .Some(full_path) = resolve_selectable_model_in_dirs(rt.model_dirs, candidate) else {
+        return .Err("Model file not found on disk")
+    }
+    let new_tok = match try { hexnpu_cdsp.load_gguf_tokenizer(full_path)? } {
+        .Ok(t) => t
+        .Err(_) => return .Err("Failed to read GGUF tokenizer")
+    }
+    let new_gv = hexnpu_tok.grammar_vocab_from_tokenizer(new_tok)
+
+    // Tear down active CDSP engine (LLM or ASR) cleanly BEFORE opening the new model (strictly 1 CDSP session!)
+    if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
+        hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+    }
+    if try { rt.active_eng.pop_linear()? } is .Ok(old_eng) {
+        hexnpu_cdsp.active_engine_close(rt.slot, move old_eng)
+    }
+    rt.active_kv_tokens.clear()
+    rt.prefix_trie = trie.RadixMap.new()
+
+    // Auto-step ctx_len down from configured max_ctx_len (e.g. 32K -> 16K -> 8K -> 4K) if a larger
+    // model like Qwen3-8B needs tighter KV to fit Hexagon v81's 3.75 GiB unsigned PD VA ceiling!
+    let base_ctx = if rt.max_ctx_len > 0u32 { rt.max_ctx_len } else { rt.compile_opts.ctx_len }
+    let try_ctxs: Vec<u32> = [base_ctx, 16384u32, 8192u32, 4096u32, 2048u32]
+    let loaded_eng: Vec<hexnpu_cdsp.ActiveServerEngine> = Vec.new_linear()
+    let chosen_opts = hexnpu_cdsp.CompileOptions { ctx_len: base_ctx, req_cpu_r: 0u32, cpu_r_explicit: false, ..rt.compile_opts }
+    let ci: u64 = 0u64
+    while ci < try_ctxs.len() {
+        let c = try_ctxs[ci]
+        if ci == 0u64 || c < base_ctx {
+            let cand_opts = hexnpu_cdsp.CompileOptions {
+                ctx_len: c,
+                req_cpu_r: 0u32,
+                cpu_r_explicit: false,
+                ..rt.compile_opts
+            }
+            if try { hexnpu_cdsp.active_engine_open(rt.slot, full_path, rt.cache_root, cand_opts)? } is .Ok(e) {
+                loaded_eng.push_linear(move e)
+                chosen_opts = cand_opts
+                break
+            }
+        }
+        ci += 1u64
+    }
+    let new_eng = match try { loaded_eng.pop_linear()? } {
+        .Ok(e) => e
+        .Err(_) => {
+            loaded_eng.drain_with { move e => hexnpu_cdsp.active_engine_close(rt.slot, move e) }
+            hexnpu_tok.grammar_vocab_close(move new_gv)
+            return .Err("Model does not fit Hexagon v81 CDSP (check arch/quants/ctx)")
+        }
+    }
+    loaded_eng.drain_with { move e => hexnpu_cdsp.active_engine_close(rt.slot, move e) }
+    rt.active_eng.push_linear(move new_eng)
+    while try { rt.gv_list.pop_linear()? } is .Ok(old_gv) {
+        hexnpu_tok.grammar_vocab_close(move old_gv)
+    }
+    rt.gv_list.push_linear(move new_gv)
+    rt.tok = new_tok
+    rt.has_llm = true
+    let disp = model_display_name(full_path)
+    rt.gguf_path = full_path
+    rt.compile_opts = chosen_opts
+    rt.model_name = disp.clone()
+    rt.last_activity_ms = now_ms
+    server_log("[hexnpu-server] Switched active model -> ${disp} (ctx=${chosen_opts.ctx_len})\n")
+    .Ok(disp)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CdspIdleState {
+    Inactive,
+    BusyInFlight,
+    IdleActive,
+}
+
+// Pure idle-release predicate (tested in virtual time with `SimClock` + `Tasks.Deterministic`!)
+// Uses a 3-state enum so invalid combinations (e.g. Inactive + InFlight) are unrepresentable!
+pub fn should_release_idle_cdsp(
+    state: CdspIdleState,
+    last_activity_ms: u64,
+    now_ms: u64,
+    idle_timeout_ms: u64,
+) -> bool {
+    state == CdspIdleState.IdleActive && now_ms >= last_activity_ms && (now_ms - last_activity_ms) >= idle_timeout_ms
+}
+
+priv fn drop_ticker_state(
+    move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
+    move wake_h: http.ServerHandle,
+) needs { hexnpu_cdsp.CdspHw } {
+    wake_h.release()
+    drop_server_runtime_shared(move rt_s)
+}
+
+// Continuous-Batching Wave + 6-Second Idle CDSP Release Ticker (`http.Ticker`)!
+pub layer IdleReleaseTicker(
+    move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
+    move wake_h: http.ServerHandle,
+): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+    defer drop_ticker_state(move rt_s, move wake_h)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let (woke_batch, released) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            if rt.max_cc > 1u16 && rt.active_flight.len() > 0u64 {
+                let did_step = server_step_multi_seq_wave(mut rt, now_ms)
+                return (did_step, false)
+            }
+            let has_active = rt.active_eng.len() > 0u64 || rt.active_asr.len() > 0u64
+            let st = if !has_active {
+                CdspIdleState.Inactive
+            } else if rt.active_flight.len() > 0u64 {
+                CdspIdleState.BusyInFlight
+            } else {
+                CdspIdleState.IdleActive
+            }
+            if should_release_idle_cdsp(st, rt.last_activity_ms, now_ms, rt.idle_timeout_ms) {
+                let did_rel = false
+                if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
+                    hexnpu_cdsp.active_engine_close(rt.slot, move eng)
+                    rt.active_kv_tokens.clear()
+                    let si: u64 = 0u64
+                    while si < rt.slot_kv_tokens.len() { rt.slot_kv_tokens[si].clear(); si += 1u64 }
+                    rt.prefix_trie = trie.RadixMap.new()
+                    did_rel = true
+                }
+                if try { rt.active_asr.pop_linear()? } is .Ok(aeng) {
+                    hexnpu_cdsp.active_asr_close(rt.slot, move aeng)
+                    did_rel = true
+                }
+                if did_rel {
+                    rt.idle_releases += 1u64
+                    return (false, true)
+                }
+            }
+            (false, false)
+        }
+        if woke_batch {
+            wake_h.wake()
+        }
+        if released {
+            server_log("[hexnpu-server] Idle >=6s -> released Hexagon CDSP & ActiveCdspSlot (0 W idle)\n")
+        }
+        http.TickAction.Continue
+    }
+}
+
+priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
+    hexnpu_tok.BpeTokenizer {
+        arch: "",
+        template: hexnpu_tok.ChatTemplate.Raw,
+        vocab: Vec.new(),
+        token_type: Vec.new(),
+        token_to_id: Map.new(),
+        merge_rank: Map.new(),
+        special_tokens: Vec.new(),
+        special_ids: Vec.new(),
+        stop_ids: Vec.new(),
+        bos_id: 0u32,
+        eos_id: 0u32,
+        add_bos: false,
+        byte_to_cp: Vec.new(),
+        cp_to_byte: Vec.new(),
+    }
+}
+
+// Construct resident state separately from opening a session or binding a socket.
+priv fn prepare_runtime(
+    gguf_path: str, asr_gguf_path: str, asr_use_hmx: bool, compile_opts: hexnpu_cdsp.CompileOptions,
+    idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16,
+) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+    let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
+    let sched = match try { BatchScheduler.new(eff_cc)? } {
+        .Ok(s) => s
+        .Err(_) => fail hexnpu_cdsp.NpuError.InitFailed { code: -22i32 }
+    }
+    let slot_kv: Vec<Vec<u32>> = Vec.with_capacity(eff_cc.to_u64())
+    let ski: u64 = 0u64
+    while ski < eff_cc.to_u64() { slot_kv.push(Vec.new()); ski += 1u64 }
+    let start_as_asr = gguf_path.len() == 0u64 || hexnpu_cdsp.gguf_is_asr_arch(gguf_path)
+    let eff_asr_path = if asr_gguf_path.len() > 0u64 {
+        asr_gguf_path.clone()
+    } else if start_as_asr && gguf_path.len() > 0u64 {
+        gguf_path.clone()
+    } else {
+        ""
+    }
+    let (tok, gv_list, model_name, has_llm): (hexnpu_tok.BpeTokenizer, Vec<hexnpu_tok.GrammarVocab>, str, bool) = if start_as_asr {
+        let gvl: Vec<hexnpu_tok.GrammarVocab> = Vec.new_linear()
+        let mname = if eff_asr_path.len() > 0u64 { model_display_name(eff_asr_path) } else { "cohere-asr" }
+        (empty_bpe_tokenizer(), gvl, mname, false)
+    } else {
+        let t = match try { hexnpu_cdsp.load_gguf_tokenizer(gguf_path)? } {
+            .Ok(tk) => tk
+            .Err(_) => fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
+        }
+        let gvl: Vec<hexnpu_tok.GrammarVocab> = Vec.new_linear()
+        gvl.push_linear(hexnpu_tok.grammar_vocab_from_tokenizer(t))
+        (t, gvl, model_display_name(gguf_path), true)
+    }
+    let now_ms = std.sys.Clock.now() / 1000000u64
+
+    let cache_root = hexnpu_cdsp.resolve_hxmf_cache_root()
+    let model_dirs = default_model_roots([])
+    ServerRuntime {
+        cohere: cohere_paths(),
+        has_llm: has_llm,
+        gguf_path: if has_llm { gguf_path.clone() } else { "" },
+        asr_gguf_path: eff_asr_path,
+        asr_use_hmx: asr_use_hmx,
+        cache_root: cache_root,
+        model_dirs: model_dirs,
+        model_name: model_name,
+        max_ctx_len: compile_opts.ctx_len,
+        max_cc: eff_cc,
+        slot_cap: compute_slot_cap(compile_opts.ctx_len, eff_cc),
+        scheduler: sched,
+        slot_kv_tokens: slot_kv,
+        batched_steps: 0u64,
+        batched_rows: 0u64,
+        compile_opts: compile_opts,
+        idle_timeout_ms: idle_ms,
+        spec_mode: spec_mode,
+        spec_k: spec_k,
+        tok: tok,
+        gv_list: gv_list,
+        slot: hexnpu_cdsp.cdsp_slot_new(),
+        active_eng: Vec.new_linear(),
+        active_asr: Vec.new_linear(),
+        active_flight: Vec.new_linear(),
+        last_activity_ms: now_ms,
+        idle_releases: 0u64,
+        idle_resumes: 0u64,
+        prefix_trie: trie.RadixMap.new(),
+        active_kv_tokens: Vec.new(),
+        prefix_hits: 0u64,
+        reused_tokens: 0u64,
+        next_flight_id: 0u64,
+    }
+}

@@ -1,0 +1,411 @@
+namespace hexnpu_serve
+
+// Keep values with historical fallback rules as text until validation. An
+// omitted --n, --ctx or --costream is distinct from an explicit default.
+@derive(cli.Command)
+priv struct RunArgs {
+    emit_abi: bool,
+    bench_dyn: bool,
+    bench_cc: bool,
+    bench_slru_moe: bool,
+    test_moe: bool,
+    serve: bool,
+    diagnose: bool,
+    ops: bool,
+    weight_audit: bool,
+    exact_lm: bool,
+    verify_sketch: bool,
+    no_cache: bool,
+    hxmf_mixed: bool,
+    hxmf_hmx: bool,
+    hxmf_sc: bool,
+    hxmf_sc_full: bool,
+    muse_30b: bool,
+    json_prompt: bool,
+    @cli.Command(last_wins: true, default: "hmx") asr_engine: str,
+    @cli.Command(last_wins: true, default: "") wav: str,
+    @cli.Command(last_wins: true, default: "") lang: str,
+    @cli.Command(last_wins: true, default: "verbatim") style: str,
+    @cli.Command(last_wins: true, default: "") asr_model: str,
+    @cli.Command(last_wins: true, default: "") quant_policy: str,
+    @cli.Command(last_wins: true, default: "") safetensors: str,
+    @cli.Command(last_wins: true, default: "") hex2_cache: str,
+    @cli.Command(last_wins: true, default: "") hex2_out: str,
+    @cli.Command(last_wins: true, default: "0") layers: str,
+    @cli.Command(last_wins: true, default: "0") temp: str,
+    @cli.Command(last_wins: true, default: "") prompt: str,
+    @cli.Command(last_wins: true, default: "") json_schema: str,
+    @cli.Command(last_wins: true, default: "0") spec_k: str,
+    @cli.Command(last_wins: true) eagle3: Option<str>,
+    @cli.Command(last_wins: true) costream: Option<str>,
+    spec: Vec<str>,
+    n: Vec<str>,
+    ctx: Vec<str>,
+    port: Vec<str>,
+    idle_ms: Vec<str>,
+    backend: Vec<str>,
+    kv: Vec<str>,
+    cc: Vec<str>,
+    @cli.Command(positional: true) models: Vec<str>,
+}
+
+@derive(cli.Command)
+priv struct PullArgs {
+    @cli.Command(positional: true) repo: str,
+    @cli.Command(positional: true) filename: str,
+    @cli.Command(last_wins: true) dir: Option<str>,
+}
+
+@derive(cli.Command)
+priv struct EmbedArgs {
+    @cli.Command(positional: true) model: str,
+    @cli.Command(positional: true, allow_hyphen_values: true) texts: Vec<str>,
+    @cli.Command(last_wins: true, default: "mean") pooling: str,
+}
+
+@derive(cli.Command)
+priv struct BatchArgs {
+    @cli.Command(positional: true) path: str,
+    @cli.Command(default: "1") cc: str,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RunMode {
+    Generate, Serve, Diagnose, Asr, TestMoe, BenchSlruMoe, BenchCc, BenchDyn, EmitAbi,
+}
+
+priv struct RunOptions {
+    args: RunArgs,
+    mode: RunMode,
+    backend: TargetBackend,
+    model: str,
+    explicit_model: bool,
+    spec: hexnpu_cdsp.SpecRunConfig,
+    kv: hexnpu_ir.KvFmt,
+    ctx: u32,
+    explicit_ctx: bool,
+    tokens: u32,
+    explicit_tokens: bool,
+    port: u16,
+    idle_ms: u64,
+    cc: u16,
+    cpu_r: u32,
+}
+
+priv fn home_path(relative: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", relative)
+}
+
+priv fn local_model(name: str) -> str needs { std.sys.Env } {
+    std.path.join(home_path("hexagon/models"), name)
+}
+
+// Resolve HOME before entering HTTP worker tasks. Only model existence is
+// checked per request, so newly installed models are still discovered.
+priv struct CoherePaths {
+    v2: str,
+    nano: str,
+    q4: str,
+    q8: str,
+}
+
+priv fn cohere_paths() -> CoherePaths needs { std.sys.Env } {
+    CoherePaths {
+        v2: home_path(".local/share/hex/models/cohere-transcribe-2.0-Q8_0.gguf"),
+        nano: home_path(".local/share/hex/models/cohere-transcribe-2.0-nano-Q8_0.gguf"),
+        q4: local_model("cohere-transcribe-arabic-07-2026-Q4_0.gguf"),
+        q8: home_path(".local/share/hex/models/custom/910de5c9c57f9fd8.gguf"),
+    }
+}
+
+priv fn default_cohere_asr_gguf(paths: CoherePaths) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(paths.q4) ?? false { paths.q4.clone() } else { paths.q8.clone() }
+}
+
+priv fn resolve_model_shortcut(arg: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match arg {
+        "cohere-v2" => cohere_paths().v2
+        "cohere-nano" => cohere_paths().nano
+        "cohere-asr" => default_cohere_asr_gguf(cohere_paths())
+        "gguf-1b" => local_model("Llama-3.2-1B-Instruct-Q4_0.gguf")
+        "gguf-8b" => local_model("Qwen3-8B-Q4_K_M.gguf")
+        _ => arg.clone()
+    }
+}
+
+priv fn resolve_cli_model_path(arg: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if arg.is_empty() || (std.sys.Fs.exists(arg) ?? false) { return arg.clone() }
+    let models = discover_local_models([])
+    if resolve_model_alias_or_path(arg, models) is .Some(found) { return found }
+    resolve_model_shortcut(arg)
+}
+
+priv const CODE_PROMPT: str = "Complete the following Python module cleanly following the exact same pattern:\n\ndef parse_hex_u8(buf: bytes, off: int) -> int:\n    return buf[off] & 0xFF\n\ndef parse_hex_u16(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8)\n\ndef parse_hex_u32(buf: bytes, off: int) -> int:\n    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8) | ((buf[off + 2] & 0xFF) << 16) | ((buf[off + 3] & 0xFF) << 24)\n\ndef parse_hex_u64(buf: bytes, off: int) -> int:\n    return "
+priv const JSON_PROMPT: str = "Return ONLY a valid JSON object matching the schema with fields country, capital, population for France:\n"
+priv const DEFAULT_JSON_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"country\":{\"type\":\"string\"},\"capital\":{\"type\":\"string\"},\"population\":{\"type\":\"integer\"}},\"required\":[\"country\",\"capital\",\"population\"],\"additionalProperties\":false}"
+
+// Consult the derive's arity before rewriting shortcuts. In particular the
+// value of --prompt may itself be "serve", "gguf-8b", or "backend=gpu".
+priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
+    let spec = cli.describe<RunArgs>("hexnpu")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        let key = match word {
+            "emit-abi" | "bench-dyn" | "test-moe" | "bench-cc" | "bench-slru-moe" |
+            "serve" | "exact-lm" | "verify-sketch" | "muse-30b" => "--$word"
+            "costream" => "--costream=1536"
+            "prompt=code" => "--prompt=$CODE_PROMPT"
+            "prompt=json" => { out.push("--json-prompt"); "--prompt=$JSON_PROMPT" }
+            "asr" | "--asr" => "--wav"
+            "--asr-hmx" => "--asr-engine=hmx"
+            "--asr-hvx" | "--asr-q8" => "--asr-engine=hvx"
+            // Preserve explicit GGUF operands in positional order, even
+            // when they look like a flag or resolve to a directory.
+            "gguf" if i < args.len() => { out.push("gguf=${args[i]}"); i += 1; continue }
+            "diagnose" => {
+                if i < args.len() {
+                    let next = args[i]
+                    if !next.starts_with("-") && next != "gguf" && next != "asr" && !next.contains("=") {
+                        out.push("gguf=$next")
+                        i += 1
+                    }
+                }
+                "--diagnose"
+            }
+            _ if word.starts_with("-") => word.clone()
+            _ if word.contains("=") => {
+                let split = word.find("=") ?? 0
+                match word[..split] {
+                    "spec" | "spec-k" | "kv" | "backend" | "layers" | "n" | "costream" => "--$word"
+                    _ => continue
+                }
+            }
+            _ => { out.push(word.clone()); continue }
+        }
+        let end = key.find("=") ?? key.len()
+        let name: view str = key[..end]
+        if spec.find_option(cli.ROOT_CMD, name).is_none() { continue }
+        if name == "--eagle3" && (end < key.len() || i < args.len()) { out.push("--spec=eagle3") }
+        if cli.next_value_words_bytes(spec, key) == 0 {
+            out.push(key)
+            continue
+        }
+        let value = if i < args.len() { args[i].clone() } else { "" }
+        if value.is_empty() {
+            match word {
+                "--cc" if i == args.len() => return .Err("--cc requires a concurrency value")
+                "--quant-policy" => return .Err("--quant-policy requires a policy spec (e.g. hmx_mixed, sc_up, asr_hmx, hmx:e1:d4:sc_deep=ffn_up)")
+                "--asr-model" => return .Err("--asr-model requires a GGUF path or shortcut (cohere-v2|cohere-nano|cohere-asr)")
+                "--style" => return .Err("--style requires verbatim or clean")
+                "--lang" => return .Err("--lang requires a language code argument (e.g. --lang en or --lang ar)")
+                "asr" | "--asr" => return .Err("$word requires a WAV file path argument (usage: hexnpu asr <audio.wav> [--lang <code>])")
+                _ if i == args.len() => continue
+                _ => ()
+            }
+        }
+        out.push("$key=$value")
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn run_mode(a: RunArgs) -> RunMode {
+    if a.emit_abi { return .EmitAbi }
+    if a.bench_dyn { return .BenchDyn }
+    if a.diagnose || a.ops || a.weight_audit { return .Diagnose }
+    if !a.wav.is_empty() { return .Asr }
+    if a.test_moe { return .TestMoe }
+    if a.bench_slru_moe { return .BenchSlruMoe }
+    if a.bench_cc { return .BenchCc }
+    if a.serve { return .Serve }
+    .Generate
+}
+
+priv fn bounded_arg(values: [str], fallback: u64, lo: u64, hi: u64) -> Option<u64> {
+    for i in 0..values.len() {
+        let n = parse_u64_default(values[values.len() - i - 1], fallback)
+        if n >= lo && n <= hi { return .Some(n) }
+    }
+    .None
+}
+
+// Keep the user's spelling in legacy option errors.
+priv fn switch_name(argv: [str], key: str, value: str) -> str {
+    let legacy = "$key=$value"
+    for word in argv { if word == legacy { return key.clone() } }
+    "--$key"
+}
+
+priv fn backend_arg(argv: [str], values: [str], gpu: bool) -> Result<TargetBackend, str> {
+    let backend = if gpu { TargetBackend.Gpu } else { TargetBackend.Npu }
+    for value in values {
+        backend = match value {
+            "auto" => TargetBackend.Auto
+            "gpu" | "adreno" => TargetBackend.Gpu
+            "npu" | "cdsp" => TargetBackend.Npu
+            _ => {
+                let flag = switch_name(argv, "backend", value)
+                return .Err("unsupported $flag '$value' (expected auto, gpu, or npu)")
+            }
+        }
+    }
+    .Ok(backend)
+}
+
+priv fn kv_arg(argv: [str], values: [str]) -> Result<hexnpu_ir.KvFmt, str> {
+    let kv = hexnpu_ir.KvFmt.Q8_0
+    for value in values {
+        kv = match value {
+            "q4" | "q4_0" => hexnpu_ir.KvFmt.Q4_0
+            "q8" | "q8_0" => hexnpu_ir.KvFmt.Q8_0
+            _ => {
+                let flag = switch_name(argv, "kv", value)
+                return .Err("unsupported $flag format '$value' (expected q4 or q8)")
+            }
+        }
+    }
+    .Ok(kv)
+}
+
+priv fn spec_options(a: RunArgs) -> hexnpu_cdsp.SpecRunConfig needs { std.sys.Env } {
+    let mode = hexnpu_ir.SpecMode.None
+    for value in a.spec {
+        match value {
+            "suffix" | "suffix64" => mode = .Suffix64
+            "eagle3" => mode = .Eagle3
+            "none" => mode = .None
+            _ => ()
+        }
+    }
+    hexnpu_cdsp.SpecRunConfig {
+        mode, spec_k: parse_u64_default(a.spec_k, 0),
+        eagle3_path: a.eagle3.clone() ?? local_model("Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf"),
+        json_schema: if a.json_prompt && a.json_schema.is_empty() { DEFAULT_JSON_SCHEMA } else { a.json_schema.clone() },
+    }
+}
+
+priv fn model_args(mut a: RunArgs) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let target = resolve_model_shortcut("gguf-1b")
+    let explicit = false
+    if a.muse_30b {
+        if a.safetensors.is_empty() { a.safetensors = local_model("Muse-Glimmer-1.5-30B") }
+        if a.hex2_cache.is_empty() { a.hex2_cache = home_path(".cache/hexengine/v2_models/muse_glimmer_30b_q4_0.hex2") }
+    }
+    for model in a.models {
+        if model.starts_with("gguf=") {
+            target = resolve_cli_model_path(model[5..].clone())
+            explicit = true
+            continue
+        }
+        let resolved = if model == "gguf-1b" || model == "gguf-8b" {
+            resolve_model_shortcut(model)
+        } else {
+            resolve_cli_model_path(model)
+        }
+        let dir = match try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? } {
+            .Ok(st) => st.kind == .Dir
+            .Err(_) => false
+        }
+        if dir { a.safetensors = resolved } else { target = resolved; explicit = true }
+    }
+    if !a.asr_model.is_empty() { a.asr_model = resolve_cli_model_path(a.asr_model) }
+    (target, explicit)
+}
+
+priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, std.sys.Env } {
+    let words = normalize_run(args)?
+    let a = cli.parse<RunArgs>(words) catch { e => return .Err(e.message) }
+    if a.style != "verbatim" && a.style != "clean" {
+        return .Err("unsupported --style '${a.style}' (expected verbatim or clean)")
+    }
+    let cc: u16 = 0
+    for value in a.cc { cc = concurrency_arg(value)? }
+    if cc != 0 && !a.serve && !a.bench_cc {
+        return .Err("Use --cc N with --serve or bench-cc (or plan-batch <trace.json> --cc N).")
+    }
+    let mode = run_mode(a)
+    if cc == 0 {
+        cc = match mode { .Serve => 1, .BenchCc => 4, _ => 0 }
+    }
+    let kv = kv_arg(args, a.kv)?
+    let (model, explicit_model) = model_args(mut a)
+    let backend = backend_arg(args, a.backend, !a.safetensors.is_empty() || !a.hex2_cache.is_empty())?
+    let ctx = bounded_arg(a.ctx, 1024, 256, 49152)
+    let tokens = bounded_arg(a.n, 64, 1, 4096)
+    let cpu_r = if a.costream is .Some(v) { parse_u64_default(v, 0).to_u32() } else { 0u32 }
+    .Ok(RunOptions {
+        mode, backend, model, explicit_model, spec: spec_options(a), kv,
+        ctx: (ctx ?? 1024).to_u32(), explicit_ctx: ctx.is_some(),
+        tokens: (tokens ?? 64).to_u32(), explicit_tokens: tokens.is_some(),
+        port: (bounded_arg(a.port, 8089, 1, 65535) ?? 8089).to_u16(),
+        idle_ms: bounded_arg(a.idle_ms, 6000, 500, std.u64.MAX) ?? 6000,
+        cc, cpu_r, args: a,
+    })
+}
+
+priv enum Command {
+    List(Vec<str>),
+    Pull(PullArgs),
+    Embed(EmbedArgs),
+    PlanMoe(str),
+    PlanSafetensors(str),
+    PlanBatch(str, u16),
+    Run(RunOptions),
+}
+
+// Offline commands have their own operand rules. Do not resolve a model or
+// initialize an inference backend when planning, listing or downloading.
+priv fn parse_plan(args: Vec<str>) -> Result<Command, str> {
+    if args[0] == "plan-safetensors" {
+        if args.len() != 2 { return .Err("Usage: hexnpu plan-safetensors <file|index|directory>") }
+        return .Ok(.PlanSafetensors(args[1].clone()))
+    }
+    let plan = cli.parse<BatchArgs>(args.slice(1, args.len())) catch {
+        cli.Usage { .. } => return .Err("Usage: hexnpu plan-batch <trace.json> [--cc N]")
+    }
+    .Ok(.PlanBatch(plan.path, concurrency_arg(plan.cc)?))
+}
+
+priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, std.sys.Env } {
+    if args.is_empty() { return .Ok(.Run(parse_run([])?)) }
+    match args[0] {
+        "plan-safetensors" | "plan-batch" => parse_plan(args)
+        "plan-moe" => {
+            if args.len() < 2 { return .Err("Usage: hexnpu_blood plan-moe <model.gguf|alias>") }
+            .Ok(.PlanMoe(args[1].clone()))
+        }
+        "list" => .Ok(.List(args.slice(1, args.len())))
+        "pull" => {
+            if args.len() < 3 { return .Err("Usage: hexnpu_blood pull <owner/repo> <filename.gguf> [--dir <dest>]") }
+            let pull = cli.parse<PullArgs>(args.slice(1, args.len())) catch {
+                e => {
+                    if e.kind is .Error { err } {
+                        match err {
+                            .MissingValue { .. } => return .Err("--dir requires a destination directory")
+                            .UnexpectedArgument { token, .. } => return .Err("unexpected argument '$token' in pull")
+                            .UnknownFlag { flag, .. } => return .Err("unexpected argument '$flag' in pull")
+                            _ => ()
+                        }
+                    }
+                    return .Err("Usage: hexnpu_blood pull <owner/repo> <filename.gguf> [--dir <dest>]")
+                }
+            }
+            if pull.dir is .Some(dir) && dir.is_empty() { return .Err("--dir requires a destination directory") }
+            .Ok(.Pull(pull))
+        }
+        "embed" => {
+            let usage = "Usage: hexnpu_blood embed <model.gguf|alias> <text1> [text2] [--pooling mean|last]"
+            if args[args.len() - 1] == "--pooling" { return .Err("--pooling requires a value (mean or last)") }
+            let embed = cli.parse<EmbedArgs>(args.slice(1, args.len())) catch { cli.Usage { .. } => return .Err(usage) }
+            if embed.model.is_empty() || embed.texts.is_empty() { return .Err(usage) }
+            if embed.pooling != "mean" && embed.pooling != "last" && embed.pooling != "last_token" {
+                return .Err("unsupported --pooling '${embed.pooling}' (expected mean or last)")
+            }
+            .Ok(.Embed(embed))
+        }
+        _ => .Ok(.Run(parse_run(args)?))
+    }
+}

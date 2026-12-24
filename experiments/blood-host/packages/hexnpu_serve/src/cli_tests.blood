@@ -1,0 +1,186 @@
+namespace hexnpu_serve
+
+test "derived CLI distinguishes options from positional model paths" {
+    let spec = cli.describe<RunArgs>("hexnpu")
+    assert cli.next_value_words_bytes(spec, "--cc") == 1
+    assert cli.next_value_words_bytes(spec, "--serve") == 0
+    let args = cli.parse<RunArgs>(["--serve", "demo.gguf", "--cc", "3", "--n=32", "--no-cache", "--spec-k=2"])?
+    assert args.models == ["demo.gguf"]
+    assert args.serve && args.no_cache && args.cc == ["3"] && args.n == ["32"] && args.spec_k == "2"
+}
+
+test "serve uses derived flags, shortcuts, and legacy values" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let .Ok(opts) = parse_run(["serve", "gguf-8b", "--cc", "2", "--spec", "suffix64", "n=15", "costream=2304", "prompt=json"]) else { assert false; return }
+        assert opts.mode == .Serve && opts.cc == 2 && opts.tokens == 15
+        assert opts.cpu_r == 2304 && opts.model.ends_with("Qwen3-8B-Q4_K_M.gguf")
+        assert opts.spec.mode == .Suffix64 && opts.args.prompt == JSON_PROMPT
+        assert opts.spec.json_schema == DEFAULT_JSON_SCHEMA
+    }
+}
+
+test "CLI verbs and flag spellings choose the same execution modes" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let cases: Vec<(str, RunMode)> = [
+            ("serve", .Serve), ("--serve", .Serve), ("test-moe", .TestMoe),
+            ("bench-slru-moe", .BenchSlruMoe), ("--bench-slru-moe", .BenchSlruMoe),
+            ("bench-cc", .BenchCc), ("--bench-cc", .BenchCc), ("bench-dyn", .BenchDyn),
+            ("emit-abi", .EmitAbi), ("diagnose", .Diagnose), ("--ops", .Diagnose),
+            ("--weight-audit", .Diagnose), ("gguf-1b", .Generate),
+        ]
+        for item in cases {
+            let .Ok(.Run(opts)) = parse_command([item.0.clone()]) else { assert false; return }
+            assert opts.mode == item.1
+        }
+        assert parse_run(["serve"]) is .Ok(server) && server.cc == 1
+        assert parse_run(["bench-cc"]) is .Ok(bench) && bench.cc == 4
+        let .Ok(.Run(cc)) = parse_command(["bench-cc", "--cc", "8", "gguf", "test.gguf"]) else { assert false; return }
+        assert cc.mode == .BenchCc && cc.cc == 8 && cc.model == "test.gguf"
+        let .Ok(.Run(diag)) = parse_command(["diagnose", "m.gguf", "--ops", "--weight-audit"]) else { assert false; return }
+        assert diag.args.ops && diag.model == "m.gguf" && diagnostic_steps(diag) == 4
+        let .Ok(d) = parse_run(["--ops", "--n", "40"]) else { assert false; return }
+        assert diagnostic_steps(d) == 16
+    }
+}
+
+test "CLI planning, discovery, pull and embedding have separate operand rules" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_command(["list"]) is .Ok(.List(dirs)) && dirs.is_empty()
+        assert parse_command(["list", "serve", "gguf"]) is .Ok(.List(dirs)) && dirs == ["serve", "gguf"]
+        assert parse_command(["plan-moe", "alias"]) is .Ok(.PlanMoe("alias"))
+        assert parse_command(["plan-safetensors", "model"]) is .Ok(.PlanSafetensors("model"))
+        assert parse_command(["plan-batch", "trace"]) is .Ok(.PlanBatch("trace", 1))
+        assert parse_command(["plan-batch", "--cc", "4", "trace"]) is .Ok(.PlanBatch("trace", 4))
+        assert parse_command(["plan-batch", "trace", "--cc", "8"]) is .Ok(.PlanBatch("trace", 8))
+        let .Ok(.Pull(p)) = parse_command(["pull", "org/model", "file.gguf", "--dir", "/models"]) else { assert false; return }
+        assert p.repo == "org/model" && p.filename == "file.gguf" && p.dir is .Some("/models")
+        let .Ok(.Embed(e)) = parse_command(["embed", "--pooling", "last_token", "a", "serve", "n=9"]) else { assert false; return }
+        assert e.model == "a" && e.texts == ["serve", "n=9"] && e.pooling == "last_token"
+        assert parse_command(["embed", "m", "a"]) is .Ok(.Embed(e)) && e.pooling == "mean"
+        assert parse_command(["embed", "m", "a", "--pooling", "last"]) is .Ok(.Embed(e)) && e.pooling == "last"
+    }
+}
+
+test "CLI implicit defaults differ from explicit zero co-stream and token limits" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/user")
+        let .Ok(.Run(d)) = parse_command([]) else { assert false; return }
+        assert d.mode == .Generate && d.backend == .Npu && d.kv == .Q8_0
+        assert d.model == "/user/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf" && !d.explicit_model
+        assert d.tokens == 64 && !d.explicit_tokens && d.ctx == 1024 && !d.explicit_ctx
+        assert d.cpu_r == 0 && !d.args.costream.is_some()
+        assert d.spec.mode == .None && d.spec.spec_k == 0 && d.spec.json_schema.is_empty()
+        assert d.spec.eagle3_path == "/user/hexagon/models/Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf"
+        assert d.port == 8089 && d.idle_ms == 6000 && d.cc == 0
+        assert d.args.style == "verbatim" && d.args.asr_engine == "hmx" && d.args.prompt == ""
+        let .Ok(c) = compile_options(d) else { assert false; return }
+        assert !c.cpu_r_explicit && !c.need_exact_vocab && c.use_cache && c.policy == .Standard
+        let .Ok(e) = parse_run(["--costream", "0", "--ctx", "1024", "n=64", "exact-lm", "--no-cache"]) else { assert false; return }
+        let .Ok(ec) = compile_options(e) else { assert false; return }
+        assert ec.cpu_r_explicit && ec.req_cpu_r == 0 && e.explicit_ctx && e.explicit_tokens
+        assert ec.need_exact_vocab && !ec.use_cache && lm_mode(e.args) == .Exact
+    }
+}
+
+test "CLI preserves co-stream spellings, bounded numeric fallbacks, and backend aliases" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let rows: Vec<u32> = [0, 1024, 1280, 1408, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3584, 4096]
+        for r in rows {
+            let word = if r == 1536 { "costream" } else { "costream=$r" }
+            let .Ok(a) = parse_run([word]) else { assert false; return }
+            let .Ok(b) = parse_run(["--costream", "$r"]) else { assert false; return }
+            assert a.cpu_r == r && b.cpu_r == r && a.args.costream.is_some()
+        }
+        let .Ok(a) = parse_run(["serve", "--port", "9001", "--idle-ms", "500", "--ctx", "49152", "n=4096", "--cc", "65535"]) else { assert false; return }
+        assert a.port == 9001 && a.idle_ms == 500 && a.ctx == 49152 && a.tokens == 4096 && a.cc == 65535
+        let .Ok(b) = parse_run(["--port", "65536", "--idle-ms", "499", "--ctx", "255", "n=4097"]) else { assert false; return }
+        assert b.port == 8089 && b.idle_ms == 6000 && !b.explicit_ctx && !b.explicit_tokens
+        let .Ok(c) = parse_run(["backend=adreno", "kv=q4_0", "spec=suffix", "spec-k=3", "layers=7", "verify-sketch"]) else { assert false; return }
+        assert c.backend == .Gpu && c.kv == .Q4_0 && c.spec.mode == .Suffix64
+        assert c.spec.spec_k == 3 && c.args.layers == "7" && lm_mode(c.args) == .SketchVerified
+        let .Ok(d) = parse_run(["--backend", "cdsp", "--kv", "q8", "--spec", "none", "--hxmf-mixed", "--hxmf-hmx"]) else { assert false; return }
+        assert d.backend == .Npu && d.kv == .Q8_0 && d.spec.mode == .None && hxmf_policy(d.args) == .HmxA1Mixed
+        let .Ok(e) = parse_run(["--backend", "auto", "--kv", "q4", "--hxmf-sc", "--hxmf-sc-full"]) else { assert false; return }
+        assert e.backend == .Auto && e.kv == .Q4_0 && hxmf_policy(e.args) == .HmxScFull
+    }
+}
+
+test "CLI model and ASR shortcuts resolve against HOME without hardware" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/user")
+        let .Ok(asr) = parse_run(["asr", "file.wav", "--lang", "ar", "--style", "clean", "--asr-q8", "--asr-model", "cohere-v2"]) else { assert false; return }
+        assert asr.mode == .Asr && asr.args.lang == "ar" && asr.args.wav == "file.wav"
+        assert asr.args.style == "clean" && asr.args.asr_engine == "hvx"
+        assert asr.args.asr_model == "/user/.local/share/hex/models/cohere-transcribe-2.0-Q8_0.gguf"
+        let .Ok(nano) = parse_run(["--asr", "input.wav", "cohere-nano", "--asr-hvx", "--asr-hmx"]) else { assert false; return }
+        assert nano.mode == .Asr && nano.args.asr_engine == "hmx" && nano.model == cohere_paths().nano
+        let .Ok(cohere) = parse_run(["diagnose", "cohere-asr", "--wav", "a.wav"]) else { assert false; return }
+        assert cohere.mode == .Diagnose && cohere.model.ends_with("custom/910de5c9c57f9fd8.gguf")
+        std.sys.Fs.make_dir_all("/user/hexagon/models")?
+        let q4 = "/user/hexagon/models/cohere-transcribe-arabic-07-2026-Q4_0.gguf"
+        std.sys.write_text(q4, "")?
+        assert default_cohere_asr_gguf(cohere_paths()) == q4
+        let .Ok(muse) = parse_run(["muse-30b"]) else { assert false; return }
+        assert muse.args.safetensors == "/user/hexagon/models/Muse-Glimmer-1.5-30B" && muse.backend == .Gpu
+        assert muse.args.hex2_cache == "/user/.cache/hexengine/v2_models/muse_glimmer_30b_q4_0.hex2"
+        let .Ok(dir) = parse_run(["/user/hexagon/models", "backend=npu"]) else { assert false; return }
+        assert dir.args.safetensors == "/user/hexagon/models" && dir.backend == .Npu
+        let .Ok(explicit) = parse_run(["gguf", "/user/hexagon/models"]) else { assert false; return }
+        assert explicit.model == "/user/hexagon/models" && explicit.backend == .Npu
+        let .Ok(literal) = parse_run(["gguf", "--serve"]) else { assert false; return }
+        assert literal.model == "--serve" && literal.mode == .Generate
+    }
+}
+
+test "CLI option payloads are opaque, with last explicit speculation mode winning" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let .Ok(a) = parse_run(["--prompt", "serve", "--eagle3", "draft", "spec=none"]) else { assert false; return }
+        assert a.mode == .Generate && a.args.prompt == "serve"
+        assert a.spec.mode == .None && a.spec.eagle3_path == "draft"
+        let .Ok(b) = parse_run(["--prompt", "backend=gpu", "--spec", "suffix", "--eagle3", "path"]) else { assert false; return }
+        assert b.args.prompt == "backend=gpu" && b.backend == .Npu && b.spec.mode == .Eagle3
+        let .Ok(c) = parse_run(["prompt=code", "--json-schema", "{}", "prompt=json"]) else { assert false; return }
+        assert c.args.prompt == JSON_PROMPT && c.spec.json_schema == "{}"
+        let .Ok(code) = parse_run(["prompt=code"]) else { assert false; return }
+        assert code.args.prompt == CODE_PROMPT && code.spec.json_schema == ""
+    }
+}
+
+test "CLI usage errors return one before backend dispatch" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null } {
+        let invalid: Vec<Vec<str>> = [
+            ["pull"], ["pull", "o/m", "m", "--dir"], ["pull", "o/m", "m", "extra"], ["plan-moe"],
+            ["plan-safetensors"], ["plan-batch", "f", "--cc", "0"], ["embed", "m"],
+            ["embed", "m", "text", "--pooling", "bad"], ["asr"], ["--lang"], ["--style", "bad"],
+            ["--quant-policy"], ["--asr-model"], ["--cc"], ["--cc", "2"], ["serve", "--cc", "65536"],
+            ["serve", "--cc", "abc"], ["--kv", "bad"], ["kv=bad"], ["--backend", "bad"], ["backend=bad"],
+        ]
+        for argv in invalid {
+            let .Err(message) = parse_command(argv) else { assert false; return }
+            assert cli_error(message) == 1 && !message.is_empty()
+        }
+        assert parse_command(["embed", "m", "a", "--pooling"]) is .Err("--pooling requires a value (mean or last)")
+        assert parse_command(["pull", "o/m", "m", "--dir"]) is .Err("--dir requires a destination directory")
+        assert parse_command(["pull", "o/m", "m", "extra"]) is .Err("unexpected argument 'extra' in pull")
+        assert parse_command(["pull", "o/m", "m", "--bad"]) is .Err("unexpected argument '--bad' in pull")
+        assert parse_command(["kv=bad"]) is .Err("unsupported kv format 'bad' (expected q4 or q8)")
+        assert parse_command(["--kv", "bad"]) is .Err("unsupported --kv format 'bad' (expected q4 or q8)")
+        assert parse_command(["backend=bad"]) is .Err("unsupported backend 'bad' (expected auto, gpu, or npu)")
+        assert parse_command(["serve", "--cc", ""]) is .Err("--cc requires an integer in 1..65535")
+        let .Ok(bad) = parse_run(["--quant-policy", "invalid"]) else { assert false; return }
+        assert compile_options(bad).is_err()
+    }
+}
+
+test "CLI preserves all eight GPU and NPU exit codes" {
+    provide { std.sys.Stdio.Null } {
+        let errors: Vec<hexnpu_cdsp.NpuError> = [
+            .OpenFailed(-1), .AllocFailed(4096), .MapFailed(-3), .InitFailed(-4),
+            .ServeFailed, .StepFailed(-6), .InvalidHex2(-7), .GgufFailed(-8),
+        ]
+        for i in 0..errors.len() {
+            assert backend_error(errors[i], true) == i + 1
+            assert backend_error(errors[i], false) == i + 1
+        }
+    }
+}

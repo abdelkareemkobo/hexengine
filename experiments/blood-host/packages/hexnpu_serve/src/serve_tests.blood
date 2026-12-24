@@ -64,26 +64,9 @@ test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume,
     }
 }
 
-@derive(std.Json)
-priv struct OpenAiMessage {
-    pub role: str,
-    pub content: str,
-}
-
-@derive(std.Json)
-priv struct OpenAiChoice {
-    pub index: u32,
-    pub message: OpenAiMessage,
-    pub finish_reason: str,
-}
-
-@derive(std.Json)
-priv struct OpenAiChatReply {
-    pub id: str,
-    pub object: str,
-    pub model: str,
-    pub choices: Vec<OpenAiChoice>,
-    pub usage: OpenAiUsage,
+priv fn response_text(response: http.Response) -> str {
+    assert response.status == 200
+    std.bytes.to_str(response.body.as_bytes()) ?? ""
 }
 
 test "verify: M3/M4.0 server request validation, flight ownership, trie prefix KV, and @derive(std.Json)" {
@@ -137,30 +120,19 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     assert compute_reusable_prefix(tr, turn1, [999u32, 1u32, 2u32]) == 0u64
 
     // 5. `@derive(std.Json)` OpenAI response serialization
-    let rep = OpenAiChatReply {
-        id: "hex-1",
-        object: "chat.completion",
-        model: "llama-3.2-1b-hexnpu",
-        choices: [OpenAiChoice {
-            index: 0u32,
-            message: OpenAiMessage { role: "assistant", content: "Paris" },
-            finish_reason: "stop",
-        }],
-        usage: OpenAiUsage { prompt_tokens: 6u32, completion_tokens: 1u32, total_tokens: 7u32 },
-    }
-    let encoded = std.json.encode(rep)
+    let encoded = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [.Content("Paris")], chat_usage(6, 1), .None))
     assert encoded.contains("\"chat.completion\"") && encoded.contains("\"Paris\"")
 
     // 6. P0-1: Wire-exact OpenAI tool-call (`"type":"function"`) & Anthropic Messages (`"type":"message"`, `"type":"text"`)!
     let tool_call = hexnpu_tok.AgentDelta.ToolCall { id: "call_0", name: "get_weather", arguments: "{\"city\":\"Cairo\"}" }
-    let tool_json = openai_reply("llama-3.2-1b-hexnpu", [tool_call], chat_usage(10u32, 8u32), "")
+    let tool_json = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [tool_call], chat_usage(10u32, 8u32), .None))
     assert tool_json.contains("\"type\":\"function\"")
     assert !tool_json.contains("\"kind\":")
     assert tool_json.contains("\"get_weather\"")
     let (tv, tp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(tool_json))
     assert tv && tp == tool_json.len()
 
-    let anth_json = anthropic_reply("qwen3-8b-hexnpu", [.Content("Hello \"world\"")], chat_usage(12u32, 4u32))
+    let anth_json = std.json.encode(anthropic_reply("qwen3-8b-hexnpu", [.Content("Hello \"world\"")], chat_usage(12u32, 4u32)))
     assert anth_json.contains("\"type\":\"message\"")
     assert anth_json.contains("\"type\":\"text\"")
     assert anth_json.contains("\"content\":[{\"type\":\"text\",\"text\":")
@@ -263,15 +235,21 @@ test "verify: POST /v1/audio/transcriptions multipart WAV extraction, raw audio,
         cpu_c: 52i32,
         peak_cpu_c: 54i32,
     }
-    let (ct_j, body_j) = encode_transcription_reply("json", sample_res)
+    let response_j = transcription_reply("json", sample_res)
+    let ct_j = response_j.content_type
+    let body_j = response_text(response_j)
     assert ct_j == "application/json" && body_j.contains("\"text\":")
     let (jv, jp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(body_j))
     assert jv && jp == body_j.len()
 
-    let (ct_t, body_t) = encode_transcription_reply("text", sample_res)
+    let response_t = transcription_reply("text", sample_res)
+    let ct_t = response_t.content_type
+    let body_t = response_text(response_t)
     assert ct_t == "text/plain; charset=utf-8" && body_t == "Hello \"world\""
 
-    let (ct_v, body_v) = encode_transcription_reply("verbose_json", sample_res)
+    let response_v = transcription_reply("verbose_json", sample_res)
+    let ct_v = response_v.content_type
+    let body_v = response_text(response_v)
     assert ct_v == "application/json" && body_v.contains("\"task\":\"transcribe\"") && body_v.contains("\"language\":\"en\"")
     let (vv, vp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(body_v))
     assert vv && vp == body_v.len()
@@ -337,9 +315,9 @@ test "agent protocol: non-stream messages preserve reasoning, prose, ordered cal
     let .Ok(req) = parse_chat_request(body, .OpenAi) else { assert false; return }
     let state = ChatOutput.new(req)
     let usage = chat_usage(17, 34)
-    let openai = state.reply(.OpenAi, "model", AGENT_TURN, usage, [])
+    let openai = response_text(chat_reply(mut state, .OpenAi, "model", AGENT_TURN, usage, []))
     let other_state = ChatOutput.new(req)
-    let anth = other_state.reply(.Anthropic, "model", AGENT_TURN, usage, [])
+    let anth = response_text(chat_reply(mut other_state, .Anthropic, "model", AGENT_TURN, usage, []))
     let valid = try {
         let raw = std.bytes.of_str(openai)
         let root = std.json.Cursor.new(raw)
@@ -441,7 +419,7 @@ test "agent protocol: exact token logprobs align with content across tags and qu
     let records: Vec<TokenLogprob> = []
     for i in 0..vocab.len() { records.push(token_logprob(tok, logits, i.to_u32(), req.top_logprobs)) }
     let state = ChatOutput.new(req)
-    let reply = state.reply(.OpenAi, "m", "<think>private</think>yes!", chat_usage(5, 6), records)
+    let reply = response_text(chat_reply(mut state, .OpenAi, "m", "<think>private</think>yes!", chat_usage(5, 6), records))
     let valid = try {
         let raw = std.bytes.of_str(reply)
         let choice = std.json.Cursor.new(raw).field("choices")?.index(0)?
@@ -493,7 +471,7 @@ test "agent protocol: a tool input string cannot inject Anthropic message fields
     let body = std.bytes.of_str("{\"messages\":[{\"content\":\"hi\"}]}")
     let .Ok(req) = parse_chat_request(body, .Anthropic) else { assert false; return }
     let state = ChatOutput.new(req)
-    let reply = state.reply(.Anthropic, "m", "<tool_call>{\"name\":\"x\",\"arguments\":\"{},\\\"extra\\\":1\"}</tool_call>", chat_usage(3, 4), [])
+    let reply = response_text(chat_reply(mut state, .Anthropic, "m", "<tool_call>{\"name\":\"x\",\"arguments\":\"{},\\\"extra\\\":1\"}</tool_call>", chat_usage(3, 4), []))
     assert try { std.json.Value.parse(reply)? } is .Ok(_)
     assert reply.contains("\"input\":{\"arguments\":\"{},\\\"extra\\\":1\"}")
 }
@@ -501,7 +479,7 @@ test "agent protocol: a tool input string cannot inject Anthropic message fields
 test "agent protocol: flight sampler uses the prompt tail, accepted picks and grammar masks" {
     let body = std.bytes.of_str("{\"messages\":[{\"content\":\"hi\"}],\"repeat_last_n\":1,\"presence_penalty\":1.0}")
     let .Ok(req) = parse_chat_request(body, .OpenAi) else { assert false; return }
-    let sampler = FlightSampler.new(req, .OpenAi, [2, 1])
+    let sampler = hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs, [2, 1])
     let logits: Vec<f32> = [0.0, 3.0, 2.5]
     assert sampler.choose(logits, []) is .Some(2)
     assert sampler.choose(logits, []) is .Some(1)
@@ -523,22 +501,22 @@ test "agent protocol: full vocabulary projection scores GGUF and packed INT8 row
         for i in 0..3 {
             for _ in 0..16 { bytes.push_u32_le(i.to_f32().to_bits()) }
         }
-        let scores = gguf_vocab_logits(bytes, 4, hexnpu_ir.GGML_T_F32, 64, hidden, 3)
+        let scores = hexnpu_cdsp.gguf_vocab_logits(bytes, 4, hexnpu_ir.GGML_T_F32, 64, hidden, 3)
         assert scores.len() == 3 && scores[0] == 0.0 && scores[1] == 16.0 && scores[2] == 32.0
-        assert gguf_vocab_logits(bytes, 4, hexnpu_ir.GGML_T_F32, 64, hidden, 4).is_empty()
-        assert gguf_vocab_logits(bytes, 4, hexnpu_ir.GGML_T_F32, 16, hidden, 3).is_empty()
+        assert hexnpu_cdsp.gguf_vocab_logits(bytes, 4, hexnpu_ir.GGML_T_F32, 64, hidden, 4).is_empty()
+        assert hexnpu_cdsp.gguf_vocab_logits(bytes, 4, hexnpu_ir.GGML_T_F32, 16, hidden, 3).is_empty()
         let packed = Vec.filled(256, 1u8)
-        let int8 = int8_vocab_logits(packed, [1.0, 0.5], hidden, 2)
+        let int8 = hexnpu_cdsp.int8_vocab_logits(packed, [1.0, 0.5], hidden, 2)
         assert int8.len() == 2 && int8[0] == 16.0 && int8[1] == 8.0
-        assert int8_vocab_logits(packed, [1.0], hidden, 2).is_empty()
+        assert hexnpu_cdsp.int8_vocab_logits(packed, [1.0], hidden, 2).is_empty()
     }
 }
 
 test "agent protocol: request seed survives a forced grammar token and advances once per draw" {
     let body = std.bytes.of_str("{\"messages\":[{\"content\":\"hi\"}],\"temperature\":1,\"seed\":0,\"top_k\":0}")
     let .Ok(req) = parse_chat_request(body, .Anthropic) else { assert false; return }
-    let a = FlightSampler.new(req, .Anthropic, [])
-    let b = FlightSampler.new(req, .Anthropic, [])
+    let a = hexnpu_cdsp.RequestSampler.new(req.sampling, false, [])
+    let b = hexnpu_cdsp.RequestSampler.new(req.sampling, false, [])
     let forced: Vec<hexnpu_ir.LogitPair> = [hexnpu_ir.LogitPair { id: 1, logit: 0.0 }]
     assert a.choose([], forced) is .Some(1)
     let logits = Vec.filled(512, 0.0f32)
@@ -704,7 +682,7 @@ test "verify: ChatOutput.log_fields keeps exact byte offsets across invalid UTF-
 
     let state = ChatOutput.new(req)
     let text = "<think>\u{FFFD}</think>hi🐦ok"
-    let reply = state.reply(.OpenAi, "m", text, chat_usage(3, 7), records)
+    let reply = response_text(chat_reply(mut state, .OpenAi, "m", text, chat_usage(3, 7), records))
     let valid = try {
         let raw = std.bytes.of_str(reply)
         let entries = std.json.Cursor.new(raw).field("choices")?.index(0)?.field("logprobs")?.field("content")?
@@ -726,6 +704,10 @@ priv fn put_shard(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.write(path, b.into_vec())?
 }
 
+priv fn test_plan(args: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    offline_plan(parse_plan(args)?)
+}
+
 test "offline plan-safetensors reads a single mapping, a directory and a cross-shard hybrid index" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/tiny")?
@@ -733,9 +715,9 @@ test "offline plan-safetensors reads a single mapping, a directory and a cross-s
         let expert = "model.layers.1.mlp.experts.0.up_proj.weight"
         let ple = "model.layers.1.ple.weight"
         put_shard("/tiny/model.safetensors", linear)?
-        let .Ok(one) = offline_plan(["plan-safetensors", "/tiny/model.safetensors"]) else { assert false; return }
+        let .Ok(one) = test_plan(["plan-safetensors", "/tiny/model.safetensors"]) else { assert false; return }
         assert one.contains("Qwen3.5") && one.contains("planned_bytes=2")
-        let .Ok(dir) = offline_plan(["plan-safetensors", "/tiny"]) else { assert false; return }
+        let .Ok(dir) = test_plan(["plan-safetensors", "/tiny"]) else { assert false; return }
         assert dir == one
         put_shard("/tiny/e.safetensors", expert)?
         put_shard("/tiny/p.safetensors", ple)?
@@ -743,20 +725,20 @@ test "offline plan-safetensors reads a single mapping, a directory and a cross-s
             \"$linear\":\"model.safetensors\",\"$expert\":\"e.safetensors\",\"$ple\":\"p.safetensors\"}}"
         let idx = "/tiny/model.safetensors.index.json"
         std.sys.write_text(idx, json)?
-        let .Ok(plan) = offline_plan(["plan-safetensors", idx.clone()]) else { assert false; return }
+        let .Ok(plan) = test_plan(["plan-safetensors", idx.clone()]) else { assert false; return }
         assert plan.contains("Qwen4MoE") && plan.contains("tensors=3")
         assert plan.contains("shared_bytes=4") && plan.contains("expert_bytes=2") && plan.contains("savings_bytes=0")
-        let .Ok(all) = offline_plan(["plan-safetensors", "/tiny"]) else { assert false; return }
+        let .Ok(all) = test_plan(["plan-safetensors", "/tiny"]) else { assert false; return }
         assert plan == all
         std.sys.write_text(idx, json.replace(":6", ":8"))?
-        assert offline_plan(["plan-safetensors", idx.clone()]).is_err()
+        assert test_plan(["plan-safetensors", idx.clone()]).is_err()
         std.sys.write_text(idx, json.replace("e.safetensors", "model.safetensors"))?
-        assert offline_plan(["plan-safetensors", idx.clone()]).is_err()
+        assert test_plan(["plan-safetensors", idx.clone()]).is_err()
         std.sys.write_text(idx, json)?
         put_shard("/tiny/e.safetensors", "unexpected")?
-        assert offline_plan(["plan-safetensors", idx.clone()]).is_err()
-        assert offline_plan(["plan-safetensors", "/missing"]).is_err()
-        assert offline_plan(["plan-safetensors"]).is_err()
+        assert test_plan(["plan-safetensors", idx.clone()]).is_err()
+        assert test_plan(["plan-safetensors", "/missing"]).is_err()
+        assert test_plan(["plan-safetensors"]).is_err()
     }
 }
 
@@ -768,20 +750,20 @@ test "offline plan-batch --cc replays shared prefixes and refills slots between 
           {\"prompt\":[1,2,3,4],\"decode\":[]},
           {\"prompt\":[1,2,3,4,5],\"decode\":[6,7]}]}"
         std.sys.write_text("/trace.json", json)?
-        let .Ok(plan) = offline_plan(["plan-batch", "/trace.json", "--cc", "2"]) else { assert false; return }
+        let .Ok(plan) = test_plan(["plan-batch", "/trace.json", "--cc", "2"]) else { assert false; return }
         let r = std.json.decode<BatchReport>(plan)?
         assert r.requests == 4 && r.max_concurrency == 2 && r.peak_batch == 2
         assert r.decode_rows == 6 && r.decode_steps == 3 && r.reused_tokens == 8 && r.prefill_tokens == 9
-        let .Ok(wide) = offline_plan(["plan-batch", "--cc", "4", "/trace.json"]) else { assert false; return }
+        let .Ok(wide) = test_plan(["plan-batch", "--cc", "4", "/trace.json"]) else { assert false; return }
         assert std.json.decode<BatchReport>(wide)?.peak_batch == 3
-        let .Ok(serial) = offline_plan(["plan-batch", "/trace.json"]) else { assert false; return }
+        let .Ok(serial) = test_plan(["plan-batch", "/trace.json"]) else { assert false; return }
         assert std.json.decode<BatchReport>(serial)?.decode_steps == 6
         for bad in ["", "x", "0", "65536", "-1", "18446744073709551616"] {
-            assert offline_plan(["plan-batch", "/trace.json", "--cc", bad.clone()]).is_err()
+            assert test_plan(["plan-batch", "/trace.json", "--cc", bad.clone()]).is_err()
         }
-        assert offline_plan(["plan-batch", "/trace.json", "--cc"]).is_err()
+        assert test_plan(["plan-batch", "/trace.json", "--cc"]).is_err()
         std.sys.write_text("/trace.json", json.replace("[1,2,3,4]", "[]"))?
-        assert offline_plan(["plan-batch", "/trace.json"]).is_err()
+        assert test_plan(["plan-batch", "/trace.json"]).is_err()
     }
 }
 
@@ -801,4 +783,135 @@ test "offline plan-safetensors validates read-only mappings of a local model or 
         assert p.savings_bytes() + p.total_bytes().to_i64() == p.fp16_bytes.to_i64()
         std.sys.Stdio.write_out("${p.tensors} tensors, ${p.source_bytes} source bytes, ${p.total_bytes()} planned bytes\n")?
     }
+}
+
+test "typed replies preserve nulls, omitted fields and empty content" {
+    let text = r#"{"messages":[{"content":"hello"}]}"#
+    let .Ok(req) = parse_chat_request(text, .OpenAi) else { assert false; return }
+    let state = ChatOutput.new(req)
+    let reply = chat_reply(mut state, .OpenAi, "m", "", chat_usage(2, 0), [])
+    assert reply.content_type == "application/json"
+    let body = response_text(reply)
+    assert body == r#"{"id":"hex-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":0,"total_tokens":2}}"#
+    let call = hexnpu_tok.AgentDelta.ToolCall { id: "call_0", name: "tool", arguments: "{}" }
+    let tools = std.json.encode(openai_reply("m", [call], chat_usage(2, 1), .None))
+    assert tools.contains(r#""content":null,"tool_calls":[{"id":"call_0","type":"function""#)
+    assert !tools.contains("reasoning_content") && !tools.contains("logprobs")
+    let empty = std.json.encode(anthropic_reply("m", [], chat_usage(2, 0)))
+    assert empty.contains(r#""content":[{"type":"text","text":""}],"stop_reason":"end_turn","stop_sequence":null"#)
+    assert !empty.contains("input\":") && !empty.contains("thinking")
+}
+
+test "prefix rollover retains a verified match only for the resident tokens" {
+    let prefixes: trie.RadixMap<u32> = trie.RadixMap.new()
+    for i in 0u32..256u32 { remember_prefix(mut prefixes, [i, 2]) }
+    assert prefixes.len() == 256
+    remember_prefix(mut prefixes, [999, 2])
+    assert prefixes.len() == 1
+    assert compute_reusable_prefix(prefixes, [7, 2], [7, 2, 3]) == 0
+    assert compute_reusable_prefix(prefixes, [999, 1], [999, 2, 3]) == 1
+    assert compute_reusable_prefix(prefixes, [999, 2], [999, 2, 3]) == 2
+}
+
+// A ready flight has a single buffered token, so pull and close can exercise
+// real connection ownership without loading a model or advancing a device.
+priv fn ready_flight(req: ParsedChatReq, slot: RequestSlot, conn: http.ConnId, protocol: ApiProtocol) -> SseGenFlight {
+    SseGenFlight {
+        flight_id: slot.request_id, request_id: slot.request_id, conn_id: conn, protocol, model_name: "m",
+        kv_slot: slot.index.to_u32(), kv_base: 0, kv_cap: 512, kv_pos: 1, batch_slot: slot,
+        prompt_len: 1, max_tokens: 1, step_idx: 0, next_tok: 1, last_emitted_tok: 1, has_next_tok: true,
+        queued_toks: [], queued_pos: 0, stop_after_queue: false, done: false, output: ChatOutput.new(req),
+        pending_utf8: [], emitted_ids: [], grammar_list: Vec.new_linear(),
+        sampler: FlightSampler { state: hexnpu_cdsp.RequestSampler.new(req.sampling, false, []), top_n: 0, records: [] },
+        step_in: [], step_out: [],
+    }
+}
+
+priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    let api = http.TestServer.new()?
+    let health = api.get("/health")
+    assert health.status == 200 && health.content_type() is .Some("application/json")
+    let h = std.json.decode_bytes<HealthReply>(health.body)?
+    assert !h.cdsp_active && h.active_flights == 2 && h.max_cc == 2
+    let models = api.get("/v1/models")
+    assert models.status == 200 && models.body_text()? == r#"{"object":"list","data":[]}"#
+    assert api.get("/unknown").status == 404
+    let bad: Vec<str> = ["/v1/chat/completions", "/v1/messages", "/v1/models/load", "/v1/embeddings"]
+    for path in bad { assert api.call(http.TestReq.post(path).body_json("{}")).status == 400 }
+    let chat = r#"{"messages":[{"content":"hello"}],"stream":true}"#
+    assert api.call(http.TestReq.post("/v1/chat/completions").body_json(chat)).status == 429
+    assert api.call(http.TestReq.post("/v1/messages").body_json(chat)).status == 429
+    assert api.call(http.TestReq.post("/v1/models/load").body_json(r#"{"model":"another.gguf"}"#)).status == 429
+    let audio = http.TestReq.post("/v1/audio/transcriptions").header("Content-Type", "audio/wav").body_text("RIFF....WAVE")
+    assert api.call(audio).status == 429
+}
+
+test "pkg/http routes, busy responses and closing one of two real exchange flights" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.CdspHw } {
+        let .Ok(options) = parse_run(["serve", "--cc", "2"]) else { assert false; return }
+        let .Ok(compile) = compile_options(options) else { assert false; return }
+        let conn = http.ConnId { slot: 8, gen: 5 }
+        let other = http.ConnId { slot: 8, gen: 6 }
+        let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hello"}]}"#, .OpenAi) else { assert false; return }
+        let rt = prepare_runtime("", "", true, compile, 6000, .None, 0, 2)?
+        rt.tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "hello"], [], [0], .Raw)
+        let .Ok(first) = try { rt.scheduler.admit(11)? } else {
+            server_runtime_close(move rt)
+            assert false
+            return
+        }
+        let .Ok(second) = try { rt.scheduler.admit(12)? } else {
+            server_runtime_close(move rt)
+            assert false
+            return
+        }
+        rt.active_flight.push_linear(ready_flight(req, first, conn, .OpenAi))
+        rt.active_flight.push_linear(ready_flight(req, second, other, .Anthropic))
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt)) } {
+            check_exchange_routes()?
+            let api = http.TestServer.new()?
+            http.Exchange.on_close(http.RequestMeta { request_id: 11, conn_id: other }, .PeerClosed)
+            assert std.json.decode_bytes<HealthReply>(api.get("/health").body)?.active_flights == 2
+            http.Exchange.on_close(http.RequestMeta { request_id: 11, conn_id: conn }, .PeerClosed)
+            assert std.json.decode_bytes<HealthReply>(api.get("/health").body)?.active_flights == 1
+            let msg = http.TestReq.post("/v1/messages").body_json(r#"{"messages":[{"content":"hello"}]}"#)
+            assert api.call(msg).status == 429
+            let out = std.bytes.Bytes.new()
+            let meta = http.RequestMeta { request_id: 12, conn_id: other }
+            assert http.Exchange.pull(meta, http.FlightId.new(12), mut out) is .Done
+            let events = out.to_str()?
+            assert events.contains("hello") && events.contains("event: message_stop") && !events.contains("[DONE]")
+            assert std.json.decode_bytes<HealthReply>(api.get("/health").body)?.active_flights == 0
+        }
+    }
+}
+
+test "batched streams keep split UTF-8 bytes per flight and match isolated output" {
+    let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}],"stream":true}"#, .OpenAi) else { assert false; return }
+    // The BPE spellings for bytes C3 A9 split the UTF-8 encoding of é.
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "\u{C3}", "\u{A9}", "hi"], [], [0], .Raw)
+    let scheduler = BatchScheduler.new(2)?
+    let first = scheduler.admit(1)?
+    let second = scheduler.admit(2)?
+    let a = ready_flight(req, first, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
+    let b = ready_flight(req, second, http.ConnId { slot: 2, gen: 1 }, .OpenAi)
+    a.max_tokens = 2
+    b.next_tok = 3
+    let (lead, done, ready) = server_emit_ready_token_cc(tok, mut a)
+    let wire = flight_chunk(mut a, lead, done)
+    let (_, finished, emitted) = server_emit_ready_token_cc(tok, mut a)
+    let (other, other_done, _) = server_emit_ready_token_cc(tok, mut b)
+    let sibling = flight_chunk(mut b, other, other_done)
+    a.next_tok = 2
+    a.has_next_tok = true
+    let (end, last, _) = server_emit_ready_token_cc(tok, mut a)
+    wire.push(flight_chunk(mut a, end, last))
+    sse_flight_close(move a)
+    sse_flight_close(move b)
+    assert ready && !done && lead.is_empty() && !finished && !emitted
+    assert other_done && other == "hi" && sibling.ends_with("data: [DONE]\n\n")
+    assert last && end == "é"
+    let isolated = ChatOutput.new(req)
+    let deltas = isolated.decode("é", true)
+    assert wire == isolated.openai_sse("m", deltas, chat_usage(1, 2), true, [])
 }
