@@ -110,7 +110,7 @@ Exploits HMX's flat `M=4..64` compute wall with exact KV position commit/rollbac
    - Blood already verified compiling cleanly to `elf32-hexagon` VLIW hardware loops (`--target wasm32-unknown-unknown --emit ir` -> `hexagon-clang -mv81 -mhvx -O3`). Sharing `vm_core.blood` across Host+DSP deletes `host/hex2_ref_vm.c`, enforces linear `VtcmLease`/`DmaInFlight` (`DMA64_BYPASS_CACHES=1`), and unlocks native HMX `weight.n:2x` (`row-sc + FWHT + <0.1%` outliers) + `weight.f8` + `weight.c` to break the `~35 tok/s` HVX ceiling (`>= 42–50 tok/s` `M=1` on 8B).
    - Guided by Unsloth Dynamic 2.0/3.0's KLD sensitivity findings (see Section 7), **invert** `--hxmf-mixed` in M5a: pack robust `ffn_gate`/`ffn_up` (2/3 of FFN bytes) into `weight.n:2x`/`weight.c`, protect sensitive `o_proj`/`ffn_down`/`attn_v` in `weight.f8`, map Unsloth `UD-*` GGUF tensor tiers directly, and upgrade `SafeOracle` to KLD + top-1 flip evaluation on chat/code calibration.
 4. **M5b — Zero-C `/dev/fastrpc-cdsp` (`pkg/fastrpc-blood`), Native Multimodal & SoC Studio:**
-   - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s. Add `pkg/image` VLMs and upgrade `experiments/blood-studio` into a live `19.2 MHz` QTimer Tri-Unit SoC Studio.
+   - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s. Add `pkg/image` VLMs and evolve the standalone `hexengine-studio` client into a live `19.2 MHz` QTimer Tri-Unit SoC Studio.
 5. **M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`:**
    - Tag `v0.3-c` in git history and promote the pure-Blood workspace to repo root.
 

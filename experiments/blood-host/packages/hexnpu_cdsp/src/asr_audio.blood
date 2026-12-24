@@ -74,6 +74,7 @@ priv fn asr_decode_flac(bytes: [u8], sample_limit: u64) -> (Vec<f32>, u32) fails
         flac.Error.OutputTooLarge => fail .InvalidHex2(-74)
         _ => fail .InvalidHex2(-72)
     }
+    if pcm.len() < stride { fail .InvalidHex2(-72) }
     // The codec returns signed, interleaved 16- or 24-bit mono/stereo PCM.
     // The stereo sum fits exactly in f32 even at negative full scale.
     let scale = if width == 2 { 32768.0f32 } else { 8388608.0f32 }
