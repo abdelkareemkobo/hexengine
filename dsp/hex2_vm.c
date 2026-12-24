@@ -6,7 +6,7 @@
  *   - weights stream through a ring of VTCM slots with DMA64 (bypass on); the producer walks the
  *     program ahead of execution, so the next matmul's chunks (and the next layer's KV staging)
  *     download while RMSNorm / quantization / attention / SwiGLU run;
- *   - the 8 HVX workers (hex2_hvx_pool.c) compute each chunk with the exact grouped-format GEMV;
+ *   - the HVX workers (hex2_hvx_pool.c) compute each chunk with the exact grouped-format GEMV;
  *   - CPU_EXPORT / CPU_ADD exchange FP32 vectors with the host's co-streaming threads through the
  *     cached workspace (HVX copies + dccleana / dcinva, flags in the mailbox), never through the
  *     weight DMA queue, whose in-order chain would delay them behind the prefetched weight chunks.
@@ -62,12 +62,13 @@ typedef struct {
 } hex2_chunk_t;
 
 /* Split-K factor for a chunk of nt tiles with nsb superblocks each: minimize HVX rounds per tile of work */
-static uint32_t pick_ksplit(uint32_t nt, uint32_t nsb) {
-    if (nt >= HEX2_HVX_WORKERS) return 1U;
+static uint32_t pick_ksplit(uint32_t nt, uint32_t nsb, uint32_t n_workers) {
+    if (nt >= n_workers) return 1U;
+    if (nsb && nt * nsb <= n_workers) return nsb; /* All superblocks fit in one round. */
     uint32_t best = 1U;
     float best_cost = 1e30f;
-    for (uint32_t ks = 1U; ks <= HEX2_HVX_WORKERS && ks <= nsb && nt * ks <= HEX2_GEMV_MAX_ITEMS; ++ks) {
-        const float cost = (float)((nt * ks + HEX2_HVX_WORKERS - 1U) / HEX2_HVX_WORKERS) / (float)ks;
+    for (uint32_t ks = 1U; ks <= n_workers && ks <= nsb && nt * ks <= HEX2_GEMV_MAX_ITEMS; ++ks) {
+        const float cost = (float)((nt * ks + n_workers - 1U) / n_workers) / (float)ks;
         if (cost < best_cost - 1e-6f) { best_cost = cost; best = ks; }
     }
     return best;
@@ -381,6 +382,17 @@ static uint32_t layout_bytes(const hex2_header_t *hdr, uint32_t sram_pin_bytes, 
     return b;
 }
 
+/* Split evenly, rounding to whole worker groups when a group fits the slot. */
+static uint32_t pick_chunk_tiles(uint32_t ntiles, uint32_t tpc, uint32_t n_workers) {
+    if (tpc >= n_workers) tpc -= tpc % n_workers;
+    if (ntiles <= tpc) return ntiles;
+    if (tpc == 0U) tpc = 1U;
+    const uint32_t nc = (ntiles + tpc - 1U) / tpc;
+    uint32_t per = (ntiles + nc - 1U) / nc;
+    if (per >= n_workers) per = (per + n_workers - 1U) / n_workers * n_workers;
+    return per > tpc ? tpc : per;
+}
+
 /* Split every matmul (and static router weight) into chunks that fit one ring slot.
  * e_bytes > 0 (prefill): a chunk's FP16 expansion (32 x K x 2 bytes per tile) or native HMX digit
  * tiles (mt64 * 8192/12288 bytes per 64-row tile) must also fit e_bytes. */
@@ -391,6 +403,7 @@ static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_
     hex2_chunk_t *chunks = NULL;
     uint32_t *inst_chunk0 = NULL;
     const uint32_t mt64 = (pf_mp + 63U) / 64U;
+    const uint32_t n_workers = ctx->hvx_pool.n_workers;
     for (int pass = 0; pass < 2; ++pass) {
         uint32_t c = 0U;
         for (uint32_t pc = 0U; pc < n_inst; ++pc) {
@@ -435,15 +448,9 @@ static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_
                     : (HEX2_TILE_ROWS * ins->k * 2U);
                 const uint32_t te = e_bytes / tile_e;
                 if (te < tpc) tpc = te;
-            } else if (tpc >= HEX2_HVX_WORKERS) {
-                tpc &= ~(HEX2_HVX_WORKERS - 1U);
             }
             if (tpc == 0U) return -1;
-            const uint32_t nc = (ntiles + tpc - 1U) / tpc;
-            /* even split, rounded up to the worker count */
-            uint32_t per = (ntiles + nc - 1U) / nc;
-            if (!use_e && per >= HEX2_HVX_WORKERS) per = (per + HEX2_HVX_WORKERS - 1U) & ~(HEX2_HVX_WORKERS - 1U);
-            if (per > tpc) per = tpc;
+            const uint32_t per = pick_chunk_tiles(ntiles, tpc, use_e ? 1U : n_workers);
             for (uint32_t t0 = 0U; t0 < ntiles; t0 += per, ++c) {
                 if (!pass) continue;
                 const uint32_t nt = (ntiles - t0 < per) ? (ntiles - t0) : per;
@@ -454,7 +461,7 @@ static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_
                 ch->ntiles = nt;
                 ch->ksplit = is_native
                     ? 1U
-                    : pick_ksplit(nt, ins->k / ((ins->fmt == HEX2_W4G32_Q4_K || ins->fmt == HEX2_W6G16_Q6_K) ? 256U : 64U));
+                    : pick_ksplit(nt, ins->k / ((ins->fmt == HEX2_W4G32_Q4_K || ins->fmt == HEX2_W6G16_Q6_K) ? 256U : 64U), n_workers);
             }
         }
         if (!pass) {
@@ -755,7 +762,13 @@ AEEResult hex2_init_session(
     unsigned int id = 0U;
     int with_hmx = 0;
     for (int attempt = 0; attempt < 3 && !id; ++attempt) {
-        if (HAP_compute_res_attr_init(&attr) != 0) { ctx_cleanup(ctx); return AEE_EFAILED; }
+#if __HEXAGON_ARCH__ >= 81
+        const int rc = HAP_compute_res_attr_init(&attr);
+#else
+        /* The SDK wrapper references compute_resource_attr_init_v2, absent on v79. */
+        const int rc = compute_resource_attr_init(&attr);
+#endif
+        if (rc != 0) { ctx_cleanup(ctx); return AEE_EFAILED; }
         HAP_compute_res_attr_set_serialize(&attr, 0);
         HAP_compute_res_attr_set_cache_mode(&attr, 1);
         if (attempt == 0) {
@@ -970,6 +983,10 @@ AEEResult hex2_init_session(
     for (uint32_t s = 0U; s < HEX2_RING_SLOTS; ++s) ctx->ring[s] = v + off + s * ctx->slot_bytes;
     ctx->m_cap = m_cap;
 
+    if (hex2_hvx_pool_init(&ctx->hvx_pool) != 0) {
+        ctx_cleanup(ctx);
+        return AEE_EFAILED;
+    }
     if (build_chunks(ctx, prog, hdr->n_instructions, ctx->slot_bytes, 0U, 0U, 0U, &ctx->chunks, &ctx->inst_chunk0, &ctx->n_chunks) != 0) {
         ctx_cleanup(ctx);
         return AEE_ENOMEMORY;
@@ -1070,13 +1087,14 @@ AEEResult hex2_init_session(
     }
 
     /* Attention work split: G q heads per item, minimizing rounds x G for M = 1 */
+    const uint32_t n_workers = ctx->hvx_pool.n_workers;
     {
         const uint32_t rep = hdr->n_heads / hdr->n_kv_heads, nv = hdr->head_dim / 32U;
         uint32_t best_g = 1U, best_cost = 0xFFFFFFFFU;
         for (uint32_t g = 1U; g <= 4U; g <<= 1) {
             if (rep % g || g * nv > 8U) continue;
             const uint32_t items = hdr->n_kv_heads * (rep / g);
-            const uint32_t cost = ((items + HEX2_HVX_WORKERS - 1U) / HEX2_HVX_WORKERS) * g;
+            const uint32_t cost = ((items + n_workers - 1U) / n_workers) * g;
             if (cost <= best_cost) { best_cost = cost; best_g = g; }
         }
         ctx->attn_group = best_g;
@@ -1087,16 +1105,12 @@ AEEResult hex2_init_session(
         for (uint32_t g = 1U; g <= 4U; g <<= 1) {
             if (rep % g || g * nv > 8U) continue;
             const uint32_t items = ctx->cross_kv_heads * (rep / g);
-            const uint32_t cost = ((items + HEX2_HVX_WORKERS - 1U) / HEX2_HVX_WORKERS) * g;
+            const uint32_t cost = ((items + n_workers - 1U) / n_workers) * g;
             if (cost <= best_cost) { best_cost = cost; best_g = g; }
         }
         ctx->cross_attn_group = best_g;
     }
 
-    if (hex2_hvx_pool_init(&ctx->hvx_pool) != 0) {
-        ctx_cleanup(ctx);
-        return AEE_EFAILED;
-    }
     *max_tokens = m_cap | (ctx->kv_rows == hdr->max_seq ? 0x100U : 0U) | (HEX2_RING_SLOTS << 12) | ((ctx->slot_bytes >> 16) << 16);
     *prefill_caps = ctx->pf.mp | (ctx->pf.kv_staged ? 0x100U : 0U) | ((ctx->pf.e_bytes >> 16) << 16) |
                     (with_hmx ? 0x200U : 0U) | (ctx->pf_role && !ctx->pf.mp ? 0x400U : 0U);
@@ -1429,17 +1443,6 @@ static void moe_dyn_wait(moe_dyn_t *d, uint32_t seq) {
     }
 }
 
-static uint32_t moe_pick_per(uint32_t slot_bytes, uint32_t ntiles, uint32_t tb) {
-    uint32_t tpc = slot_bytes / tb;
-    if (tpc >= HEX2_HVX_WORKERS) tpc &= ~(HEX2_HVX_WORKERS - 1U);
-    if (tpc == 0U) tpc = 1U;
-    const uint32_t nc = (ntiles + tpc - 1U) / tpc;
-    uint32_t per = (ntiles + nc - 1U) / nc;
-    if (per >= HEX2_HVX_WORKERS) per = (per + HEX2_HVX_WORKERS - 1U) & ~(HEX2_HVX_WORKERS - 1U);
-    if (per > tpc) per = tpc;
-    return per;
-}
-
 /* Regime 1 on-DSP resident MoE FFN: groups M tokens by unique active expert, dynamically streams
  * gate/up/down weight tiles via DMA64 through the VTCM ring (static prefetch fenced at pc), and
  * accumulates weighted outputs into dst. Preserves slot[src] (e.g. SLOT_XNORM) intact. */
@@ -1526,10 +1529,10 @@ static void run_expert_ffn(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
     dyn.n_groups = n_groups;
     dyn.gu_ntiles = gu_ntiles;
     dyn.gu_tb = ins->tile_bytes;
-    dyn.gu_per = moe_pick_per(ctx->slot_bytes, gu_ntiles, ins->tile_bytes);
+    dyn.gu_per = pick_chunk_tiles(gu_ntiles, ctx->slot_bytes / ins->tile_bytes, pool->n_workers);
     dyn.dn_ntiles = dn_ntiles;
     dyn.dn_tb = ins->aux0;
-    dyn.dn_per = moe_pick_per(ctx->slot_bytes, dn_ntiles, ins->aux0);
+    dyn.dn_per = pick_chunk_tiles(dn_ntiles, ctx->slot_bytes / ins->aux0, pool->n_workers);
 
     moe_dyn_pump(&dyn);
 
@@ -1571,7 +1574,7 @@ static void run_expert_ffn(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
                 pool->half_res = 0U;
                 pool->tiles = s->ring[rslot];
                 pool->bias = NULL;
-                pool->ksplit = pick_ksplit(nt, dim / gu_sbk);
+                pool->ksplit = pick_ksplit(nt, dim / gu_sbk, pool->n_workers);
                 pool->part = ctx->gemv_part;
                 pool->src_tok = ctx->moe_tok_idx;
                 pool->dst_tok = NULL;
@@ -1651,7 +1654,7 @@ static void run_expert_ffn(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
                 pool->half_res = 0U;
                 pool->tiles = s->ring[rslot];
                 pool->bias = NULL;
-                pool->ksplit = pick_ksplit(nt, ffn_e / dn_sbk);
+                pool->ksplit = pick_ksplit(nt, ffn_e / dn_sbk, pool->n_workers);
                 pool->part = ctx->gemv_part;
                 pool->src_tok = NULL;
                 pool->dst_tok = ctx->moe_tok_idx;
@@ -1692,7 +1695,7 @@ static void run_expert_ffn(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
 static int hmx_lock_acquire(hex2_ctx_t *ctx) {
     ctx->hmx_use_lock4 = 0;
     ctx->hmx_busy = NULL;
-#ifdef HAP_COMPUTE_RES_HMX_LOCK4
+#if __HEXAGON_ARCH__ >= 81 && defined(HAP_COMPUTE_RES_HMX_LOCK4)
     unsigned int caps = 0U;
     if (HAP_compute_res_query_capability(HAP_COMPUTE_RES_PREEMPTION_CAPABILITY, &caps) == 0 &&
         (caps & HAP_COMPUTE_RES_HMX_LOCK4) != 0U) {
@@ -1709,7 +1712,7 @@ static int hmx_lock_acquire(hex2_ctx_t *ctx) {
 
 static void hmx_lock_release(hex2_ctx_t *ctx) {
     if (!ctx->hmx_locked) return;
-#ifdef HAP_COMPUTE_RES_HMX_LOCK4
+#if __HEXAGON_ARCH__ >= 81 && defined(HAP_COMPUTE_RES_HMX_LOCK4)
     if (ctx->hmx_use_lock4) {
         if (ctx->hmx_busy) __atomic_store_n(ctx->hmx_busy, 0U, __ATOMIC_RELEASE);
         (void)HAP_compute_res_hmx_unlock4(ctx->vtcm_id, ctx->hmx_busy);
@@ -1964,7 +1967,7 @@ static inline void hmx_bits_panel_dispatch(uint32_t fmt, const uint8_t *__restri
  *   HVX(chunk q-1): reads pf_e[(q-1) & 1] + w_scale/w_sum from ring[(q-1) % ring_slots] -> writes dst
  *   DMA(chunk q+1): prefetches into ring[(q+1) % ring_slots] when ring_slots == 3
  *   Single-chunk fast path (q1 - q0 == 1 && ntiles >= 4): splits into 2 halves over pf_e[0..1]
- *   so HMX(half 1) overlaps with 8x HVX(half 0) without releasing ring[rslot] until both complete. */
+ *   so HMX(half 1) overlaps with HVX(half 0) without releasing ring[rslot] until both complete. */
 static void pf_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *ins,
                            const uint8_t *__restrict A_u8, uint32_t role,
                            uint8_t *__restrict dst_fp16, float *__restrict dst_f32,
@@ -2018,7 +2021,7 @@ static void pf_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
         pool->bias = (!out_fp16 && (ins->flags & HEX2_MM_BIAS)) ? (const float *)(sram + ins->aux0) : NULL;
         hex2_hvx_pool_kick(pool, HEX2_JOB_PF_BITS_OUT);
 
-        /* Overlap HMX(half 1) into pf_e[1] with 8x HVX epilogue(half 0) reading pf_e[0]. */
+        /* Overlap HMX(half 1) into pf_e[1] with HVX epilogue(half 0) reading pf_e[0]. */
         const uint64_t th1 = HAP_perf_get_qtimer_count();
         hmx_bits_panel_dispatch(ins->fmt, A_u8, b1, ins->tile_bytes, ctx->pf_e[1], m_pad, nt1, ins->k);
         prof->hmx += HAP_perf_get_qtimer_count() - th1;
@@ -2068,7 +2071,7 @@ static void pf_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
             stream_pump(s);
         }
 
-        /* Kick 8x HVX epilogue for chunk q (reads pf_e[q & 1] and ring[rslot] metadata). */
+        /* Kick HVX epilogue for chunk q (reads pf_e[q & 1] and ring[rslot] metadata). */
         pool->M = s->M;
         pool->K = ins->k;
         pool->fmt = ins->fmt;
@@ -2104,7 +2107,7 @@ static void pf_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *
  * and HMX overlaps with HVX across both 64-row blocks AND weight chunk boundaries while ring[(q-1)%3]
  * is released ONLY after HVX completes the last row block of chunk (q-1) (zero DMA-over-HVX race).
  * Single-chunk short-clip fast path (M_total <= 64 && q1 == q0 + 1 && ntiles >= 4): splits into 2 halves
- * across enc_e[0..1] so HMX(half 1) overlaps with 8x HVX(half 0).
+ * across enc_e[0..1] so HMX(half 1) overlaps with HVX(half 0).
  * Long-clip path (M_total > ctx->enc_t_blk): streams each weight chunk q ONCE from DDR and quantizes
  * enc_t_blk strips inside chunk q so DDR weight traffic stays 1x even for long audio clips. */
 static void enc_matmul_bits(hex2_stream_t *s, uint32_t pc, const hex2_vm_inst_t *ins,
@@ -3206,7 +3209,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
 /* Track C ASR encoder step (HEX2_STEP_ENCODE): runs enc_prog (Conformer or Cohere v2 RoPE
  * Transformer + enc_dec_proj + cross_kv[0..dec_layers-1] population) over [enc_len x enc_dim]
  * FP32 input at HEX2_WORK_IN_OFF. Native HMX (N2X / SC) matmuls run on HMX at 82.71 TOPS
- * overlapped with 8x HVX epilogues and 3-slot DMA64 streaming when enc_hmx_ready && hmx_locked. */
+ * overlapped with HVX epilogues and 3-slot DMA64 streaming when enc_hmx_ready && hmx_locked. */
 static int step_exec_encode(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t_step0) {
     if (!ctx->is_asr || !ctx->enc_prog || !ctx->enc_n_inst) return AEE_EUNSUPPORTED;
     const hex2_header_t *hdr = (const hex2_header_t *)ctx->arena_map[0];

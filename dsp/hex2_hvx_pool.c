@@ -1,5 +1,5 @@
 /*
- * HexEngine v2 - persistent 8x HVX worker pool (-mhvx-length=128B).
+ * HexEngine v2 - persistent HVX worker pool (-mhvx-length=128B).
  *
  * Compiled in its own translation unit so the VM/DMA thread (hex2_vm.c, -fno-vectorize) never
  * executes HVX. Jobs: RMSNorm, per-32 int8 activation quantization, exact grouped-format GEMV
@@ -124,14 +124,14 @@ static inline float hmax_f32_vec(HVX_Vector v) {
     return out;
 }
 
-/* Sense-reversing barrier across the 8 workers */
+/* Sense-reversing barrier across the active workers */
 static volatile uint32_t g_bar_arrived = 0U;
 static volatile uint32_t g_bar_sense = 0U;
 
-static inline void pool_barrier(uint32_t *local_sense) {
+static inline void pool_barrier(const hex2_hvx_pool_t *p, uint32_t *local_sense) {
     uint32_t s = *local_sense ^ 1U;
     *local_sense = s;
-    if (__atomic_add_fetch(&g_bar_arrived, 1U, __ATOMIC_ACQ_REL) == HEX2_HVX_WORKERS) {
+    if (__atomic_add_fetch(&g_bar_arrived, 1U, __ATOMIC_ACQ_REL) == p->n_workers) {
         g_bar_arrived = 0U;
         __atomic_store_n(&g_bar_sense, s, __ATOMIC_RELEASE);
     } else {
@@ -146,8 +146,8 @@ static void worker_rmsnorm(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     const uint32_t n_vecs = dim >> 5;
     const float inv_d = 1.0f / (float)dim;
     const HVX_Vector *vg = (const HVX_Vector *)p->gamma;
-    if (M >= HEX2_HVX_WORKERS) {
-        for (uint32_t r = tid; r < M; r += HEX2_HVX_WORKERS) {
+    if (M >= p->n_workers) {
+        for (uint32_t r = tid; r < M; r += p->n_workers) {
             const HVX_Vector *__restrict vx = (const HVX_Vector *)(p->src0 + (size_t)r * dim);
             HVX_Vector *__restrict vd       = (HVX_Vector *)(p->dst  + (size_t)r * dim);
             HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero();
@@ -169,33 +169,33 @@ static void worker_rmsnorm(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
         const HVX_Vector *__restrict vx = (const HVX_Vector *)(p->src0 + (size_t)r * dim);
         HVX_Vector *__restrict vd       = (HVX_Vector *)(p->dst  + (size_t)r * dim);
         HVX_Vector acc = Q6_V_vzero();
-        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) {
+        for (uint32_t i = tid; i < n_vecs; i += p->n_workers) {
             const HVX_Vector v = vx[i];
             acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(v, v));
         }
         p->partial_ss[tid] = hsum_f32_vec(Q6_Vsf_equals_Vqf32(acc));
-        pool_barrier(sense);
+        pool_barrier(p, sense);
         float ss = 0.0f;
-        for (uint32_t w = 0U; w < HEX2_HVX_WORKERS; ++w) ss += p->partial_ss[w];
+        for (uint32_t w = 0U; w < p->n_workers; ++w) ss += p->partial_ss[w];
         HVX_Vector vinv = splat_f32(1.0f / sqrtf(ss * inv_d + p->eps));
-        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) {
+        for (uint32_t i = tid; i < n_vecs; i += p->n_workers) {
             vd[i] = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(vx[i], vinv), vg[i]);
         }
         /* partial_ss is rewritten for the next row: everyone must have read it first */
-        if (r + 1U < M) pool_barrier(sense);
+        if (r + 1U < M) pool_barrier(p, sense);
     }
 }
 
 /* Exact 2-pass FP32 LayerNorm: y = (x - mean) / sqrt(var + eps) * gamma + beta.
- * Row-parallel (0 barriers) when M >= HEX2_HVX_WORKERS (encoder), vector-parallel otherwise (decoder M=1). */
+ * Row-parallel (0 barriers) when M >= p->n_workers (encoder), vector-parallel otherwise (decoder M=1). */
 static void worker_layernorm(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     const uint32_t M = p->M, dim = p->K;
     const uint32_t n_vecs = dim >> 5;
     const float inv_d = 1.0f / (float)dim;
     const HVX_Vector *vg = (const HVX_Vector *)p->gamma;
     const HVX_Vector *vb = (const HVX_Vector *)p->beta;
-    if (M >= HEX2_HVX_WORKERS) {
-        for (uint32_t r = tid; r < M; r += HEX2_HVX_WORKERS) {
+    if (M >= p->n_workers) {
+        for (uint32_t r = tid; r < M; r += p->n_workers) {
             const HVX_Vector *vx = (const HVX_Vector *)(p->src0 + (size_t)r * dim);
             HVX_Vector *vd       = (HVX_Vector *)(p->dst  + (size_t)r * dim);
             HVX_Vector sum_v = Q6_V_vzero();
@@ -226,29 +226,29 @@ static void worker_layernorm(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) 
         const HVX_Vector *vx = (const HVX_Vector *)(p->src0 + (size_t)r * dim);
         HVX_Vector *vd       = (HVX_Vector *)(p->dst  + (size_t)r * dim);
         HVX_Vector acc = Q6_V_vzero();
-        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) acc = Q6_Vsf_vadd_VsfVsf(acc, vx[i]);
+        for (uint32_t i = tid; i < n_vecs; i += p->n_workers) acc = Q6_Vsf_vadd_VsfVsf(acc, vx[i]);
         p->partial_ss[tid] = hsum_f32_vec(acc);
-        pool_barrier(sense);
+        pool_barrier(p, sense);
         float sum = 0.0f;
-        for (uint32_t w = 0U; w < HEX2_HVX_WORKERS; ++w) sum += p->partial_ss[w];
+        for (uint32_t w = 0U; w < p->n_workers; ++w) sum += p->partial_ss[w];
         const HVX_Vector vmean = splat_f32(sum * inv_d);
-        pool_barrier(sense);
+        pool_barrier(p, sense);
         HVX_Vector vacc = Q6_V_vzero();
-        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) {
+        for (uint32_t i = tid; i < n_vecs; i += p->n_workers) {
             const HVX_Vector d = Q6_Vsf_vsub_VsfVsf(vx[i], vmean);
             vacc = Q6_Vsf_vadd_VsfVsf(vacc, Q6_Vsf_vmpy_VsfVsf(d, d));
         }
         p->partial_ss[tid] = hsum_f32_vec(vacc);
-        pool_barrier(sense);
+        pool_barrier(p, sense);
         float ss = 0.0f;
-        for (uint32_t w = 0U; w < HEX2_HVX_WORKERS; ++w) ss += p->partial_ss[w];
+        for (uint32_t w = 0U; w < p->n_workers; ++w) ss += p->partial_ss[w];
         const HVX_Vector vinv = splat_f32(1.0f / sqrtf(ss * inv_d + p->eps));
-        for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) {
+        for (uint32_t i = tid; i < n_vecs; i += p->n_workers) {
             HVX_Vector y = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(vx[i], vmean), vinv), vg[i]);
             if (vb) y = Q6_Vsf_vadd_VsfVsf(y, vb[i]);
             vd[i] = y;
         }
-        if (r + 1U < M) pool_barrier(sense);
+        if (r + 1U < M) pool_barrier(p, sense);
     }
 }
 
@@ -357,7 +357,7 @@ static void worker_quant(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
                 const HVX_Vector *src = (const HVX_Vector *)(p->src0 + (size_t)m * K);
                 int8_t *dq = p->aq + (size_t)m * st;
                 HVX_Vector vmax = Q6_V_vzero();
-                for (uint32_t b = tid; b < nb; b += HEX2_HVX_WORKERS) {
+                for (uint32_t b = tid; b < nb; b += p->n_workers) {
                     HVX_Vector v0 = src[4U * b + 0U];
                     HVX_Vector v1 = src[4U * b + 1U];
                     HVX_Vector v2 = src[4U * b + 2U];
@@ -368,14 +368,14 @@ static void worker_quant(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
                     vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_Vsf_vmax_VsfVsf(m01, m23));
                 }
                 p->partial_ss[tid] = hmax_f32_vec(vmax);
-                pool_barrier(sense);
+                pool_barrier(p, sense);
                 float amax = p->partial_ss[0];
-                for (uint32_t w = 1U; w < HEX2_HVX_WORKERS; ++w)
+                for (uint32_t w = 1U; w < p->n_workers; ++w)
                     if (p->partial_ss[w] > amax) amax = p->partial_ss[w];
                 const float d = amax / 127.0f;
                 const HVX_Vector vid = splat_f32((d > 0.0f) ? (1.0f / d) : 0.0f);
                 if (tid == 0U) p->as[(size_t)m * (st >> 5)] = d;
-                for (uint32_t b = tid; b < nb; b += HEX2_HVX_WORKERS) {
+                for (uint32_t b = tid; b < nb; b += p->n_workers) {
                     HVX_Vector v0 = src[4U * b + 0U];
                     HVX_Vector v1 = src[4U * b + 1U];
                     HVX_Vector v2 = src[4U * b + 2U];
@@ -395,12 +395,12 @@ static void worker_quant(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
                     *(HVX_Vector *)dv = Q6_Vb_vpack_VhVh_sat(h23, h01);
                     for (uint32_t l = 0U; l < 128U; l += 32U) __asm__ volatile("dcinva(%0)" :: "r"(dv + l) : "memory");
                 }
-                if (m + 1U < M) pool_barrier(sense);
+                if (m + 1U < M) pool_barrier(p, sense);
             }
         } else {
             /* Small non-128-multiple K (K % 32 == 0, !do_fwht) */
             const uint32_t nv32 = K >> 5;
-            for (uint32_t m = tid; m < M; m += HEX2_HVX_WORKERS) {
+            for (uint32_t m = tid; m < M; m += p->n_workers) {
                 const HVX_Vector *src = (const HVX_Vector *)(p->src0 + (size_t)m * K);
                 int8_t *dq = p->aq + (size_t)m * st;
                 HVX_Vector vmax = Q6_V_vzero();
@@ -438,7 +438,7 @@ static void worker_quant(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     }
     const uint32_t nv = (p->ablk == 256U) ? 8U : 4U;
     const uint32_t nb = K / (32U * nv);
-    for (uint32_t i = tid; i < M * nb; i += HEX2_HVX_WORKERS) {
+    for (uint32_t i = tid; i < M * nb; i += p->n_workers) {
         const uint32_t m = i / nb, b = i - m * nb;
         const HVX_Vector *src = (const HVX_Vector *)(p->src0 + (size_t)m * K) + nv * b;
         float *as = p->as + (size_t)m * (st >> 5) + nv * b;
@@ -841,9 +841,9 @@ static __attribute__((noinline)) void gemv_c_64(const uint8_t *__restrict tile_b
 static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     const uint32_t M = p->M, K = p->K, st = p->act_stride, fmt = p->fmt, ks = p->ksplit;
     if (hex2_is_native_hmx_fmt(fmt)) {
-        if (p->ntiles < HEX2_HVX_WORKERS && M >= HEX2_HVX_WORKERS) {
+        if (p->ntiles < p->n_workers && M >= p->n_workers) {
             const uint32_t total = p->ntiles * M;
-            for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+            for (uint32_t it = tid; it < total; it += p->n_workers) {
                 const uint32_t m = it / p->ntiles, ti = it - m * p->ntiles;
                 const uint8_t *tile_b = p->tiles + (size_t)ti * p->tile_bytes;
                 const uint32_t row = p->row0 + 64U * ti;
@@ -859,7 +859,7 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
             }
             return;
         }
-        for (uint32_t ti = tid; ti < p->ntiles; ti += HEX2_HVX_WORKERS) {
+        for (uint32_t ti = tid; ti < p->ntiles; ti += p->n_workers) {
             const uint8_t *tile_b = p->tiles + (size_t)ti * p->tile_bytes;
             const uint32_t row = p->row0 + 64U * ti;
             for (uint32_t m = 0U; m < M; ++m) {
@@ -877,9 +877,9 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
         return;
     }
     if (ks <= 1U) {
-        if (p->ntiles < HEX2_HVX_WORKERS && M >= HEX2_HVX_WORKERS) {
+        if (p->ntiles < p->n_workers && M >= p->n_workers) {
             const uint32_t total = p->ntiles * M;
-            for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+            for (uint32_t it = tid; it < total; it += p->n_workers) {
                 const uint32_t m = it / p->ntiles, ti = it - m * p->ntiles;
                 const HVX_Vector *tile = (const HVX_Vector *)(p->tiles + (size_t)ti * p->tile_bytes);
                 const uint32_t row = p->row0 + HEX2_TILE_ROWS * ti;
@@ -893,7 +893,7 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
             }
             return;
         }
-        for (uint32_t ti = tid; ti < p->ntiles; ti += HEX2_HVX_WORKERS) {
+        for (uint32_t ti = tid; ti < p->ntiles; ti += p->n_workers) {
             const HVX_Vector *tile = (const HVX_Vector *)(p->tiles + (size_t)ti * p->tile_bytes);
             const uint32_t row = p->row0 + HEX2_TILE_ROWS * ti;
             for (uint32_t m = 0U; m < M; ++m) {
@@ -911,7 +911,7 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     const uint32_t sbk = (fmt == HEX2_W4G32_Q4_K || fmt == HEX2_W6G16_Q6_K) ? 256U : 64U;
     const uint32_t nsb = K / sbk, sbv = p->tile_bytes / nsb / 128U;
     const uint32_t items = p->ntiles * ks;
-    for (uint32_t i = tid; i < items; i += HEX2_HVX_WORKERS) {
+    for (uint32_t i = tid; i < items; i += p->n_workers) {
         const uint32_t ti = i / ks, kp = i - ti * ks;
         const uint32_t sb0 = nsb * kp / ks, sb1 = nsb * (kp + 1U) / ks;
         const HVX_Vector *t = (const HVX_Vector *)(p->tiles + (size_t)ti * p->tile_bytes) + sb0 * sbv;
@@ -926,8 +926,8 @@ static void worker_gemv(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
             ((HVX_Vector *)p->part)[(size_t)i * M + m] = dot_fmt(fmt, t, (sb1 - sb0) * sbk, &a);
         }
     }
-    pool_barrier(sense);
-    for (uint32_t ti = tid; ti < p->ntiles; ti += HEX2_HVX_WORKERS) {
+    pool_barrier(p, sense);
+    for (uint32_t ti = tid; ti < p->ntiles; ti += p->n_workers) {
         const uint32_t row = p->row0 + HEX2_TILE_ROWS * ti;
         for (uint32_t m = 0U; m < M; ++m) {
             const HVX_Vector *pt = (const HVX_Vector *)p->part + (size_t)(ti * ks) * M + m;
@@ -1005,8 +1005,8 @@ static void worker_swiglu(hex2_hvx_pool_t *p, uint32_t tid) {
     HVX_Vector *vd       = (HVX_Vector *)p->dst;
     if (mode == HEX2_SWIGLU_SILU) {
         const uint32_t n_vecs = (p->M * p->N) >> 5;
-        const uint32_t i0 = (n_vecs * tid) / HEX2_HVX_WORKERS;
-        const uint32_t i1 = (n_vecs * (tid + 1U)) / HEX2_HVX_WORKERS;
+        const uint32_t i0 = (n_vecs * tid) / p->n_workers;
+        const uint32_t i1 = (n_vecs * (tid + 1U)) / p->n_workers;
         uint32_t i = i0;
         for (; i + 4U <= i1; i += 4U) {
             const HVX_Vector x0 = vg[i + 0U], x1 = vg[i + 1U];
@@ -1025,16 +1025,16 @@ static void worker_swiglu(hex2_hvx_pool_t *p, uint32_t tid) {
     }
     if (mode == HEX2_SWIGLU_RELU) {
         const uint32_t n_vecs = (p->M * p->N) >> 5;
-        const uint32_t i0 = (n_vecs * tid) / HEX2_HVX_WORKERS;
-        const uint32_t i1 = (n_vecs * (tid + 1U)) / HEX2_HVX_WORKERS;
+        const uint32_t i0 = (n_vecs * tid) / p->n_workers;
+        const uint32_t i1 = (n_vecs * (tid + 1U)) / p->n_workers;
         for (uint32_t i = i0; i < i1; ++i) vd[i] = hvx_relu(vg[i]);
         return;
     }
     if (mode == HEX2_SWIGLU_GLU) {
         const uint32_t M = p->M, N = p->N, nv = N >> 5;
-        if (M >= HEX2_HVX_WORKERS) {
-            const uint32_t r0 = (M * tid) / HEX2_HVX_WORKERS;
-            const uint32_t r1 = (M * (tid + 1U)) / HEX2_HVX_WORKERS;
+        if (M >= p->n_workers) {
+            const uint32_t r0 = (M * tid) / p->n_workers;
+            const uint32_t r1 = (M * (tid + 1U)) / p->n_workers;
             for (uint32_t r = r0; r < r1; ++r) {
                 const HVX_Vector *__restrict row = (const HVX_Vector *)(p->src0 + (size_t)r * (2U * N));
                 HVX_Vector *__restrict out = (HVX_Vector *)(p->dst + (size_t)r * N);
@@ -1056,8 +1056,8 @@ static void worker_swiglu(hex2_hvx_pool_t *p, uint32_t tid) {
                 for (; v < nv; ++v) out[v] = VMPY(row[v], hvx_sigmoid(row[v + nv]));
             }
         } else {
-            const uint32_t v0 = (nv * tid) / HEX2_HVX_WORKERS;
-            const uint32_t v1 = (nv * (tid + 1U)) / HEX2_HVX_WORKERS;
+            const uint32_t v0 = (nv * tid) / p->n_workers;
+            const uint32_t v1 = (nv * (tid + 1U)) / p->n_workers;
             for (uint32_t r = 0U; r < M; ++r) {
                 const HVX_Vector *__restrict row = (const HVX_Vector *)(p->src0 + (size_t)r * (2U * N));
                 HVX_Vector *__restrict out = (HVX_Vector *)(p->dst + (size_t)r * N);
@@ -1083,8 +1083,8 @@ static void worker_swiglu(hex2_hvx_pool_t *p, uint32_t tid) {
     }
     const uint32_t n_vecs = (p->M * p->N) >> 5;
     const HVX_Vector *vu = (const HVX_Vector *)p->src1;
-    const uint32_t i0 = (n_vecs * tid) / HEX2_HVX_WORKERS;
-    const uint32_t i1 = (n_vecs * (tid + 1U)) / HEX2_HVX_WORKERS;
+    const uint32_t i0 = (n_vecs * tid) / p->n_workers;
+    const uint32_t i1 = (n_vecs * (tid + 1U)) / p->n_workers;
     if (p->act == HEX2_ACT_GEGLU) {
         for (uint32_t i = i0; i < i1; ++i)
             vd[i] = Q6_Vsf_vmpy_VsfVsf(hvx_gelu(vg[i]), vu[i]);
@@ -1121,8 +1121,8 @@ static void worker_conv_dw(hex2_hvx_pool_t *p, uint32_t tid) {
     const HVX_Vector *__restrict vx = (const HVX_Vector *)p->src0;
     HVX_Vector *__restrict vo = (HVX_Vector *)p->dst;
     const HVX_Vector zero = Q6_V_vzero();
-    if (ck == 9U && nv >= HEX2_HVX_WORKERS) {
-        for (uint32_t v = tid; v < nv; v += HEX2_HVX_WORKERS) {
+    if (ck == 9U && nv >= p->n_workers) {
+        for (uint32_t v = tid; v < nv; v += p->n_workers) {
             const HVX_Vector w0 = vw[0U * nv + v], w1 = vw[1U * nv + v], w2 = vw[2U * nv + v];
             const HVX_Vector w3 = vw[3U * nv + v], w4 = vw[4U * nv + v], w5 = vw[5U * nv + v];
             const HVX_Vector w6 = vw[6U * nv + v], w7 = vw[7U * nv + v], w8 = vw[8U * nv + v];
@@ -1153,7 +1153,7 @@ static void worker_conv_dw(hex2_hvx_pool_t *p, uint32_t tid) {
         return;
     }
     const uint32_t total = T * nv;
-    for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < total; it += p->n_workers) {
         const uint32_t t = it / nv, v = it - t * nv;
         HVX_Vector acc_q = vb ? Q6_Vqf32_vadd_VsfVsf(vb[v], zero) : zero;
         if (t >= pad && t + pad < T) {
@@ -1195,7 +1195,7 @@ static void worker_rel_pos_attn(hex2_hvx_pool_t *p, uint32_t tid) {
     const HVX_Vector *pv_all = (const HVX_Vector *)p->k_gamma;
     const uint32_t total = H * T;
     float sc_buf[32] __attribute__((aligned(128)));
-    for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < total; it += p->n_workers) {
         const uint32_t h = it / T, q = it - h * T;
         const HVX_Vector *qh = (const HVX_Vector *)(p->q_buf + (size_t)q * D + h * hd);
         const HVX_Vector *uh = pu_all + (size_t)h * nv;
@@ -1259,7 +1259,7 @@ static void worker_router_topk(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense
     const uint32_t M = p->M, K = p->K, E = p->router_E, e0 = p->router_e0, ne = p->ntiles;
     const uint32_t nv32 = K >> 5;
     const uint32_t total = M * ne;
-    for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < total; it += p->n_workers) {
         const uint32_t m = it / ne, el = it - m * ne;
         const HVX_Vector *vx = (const HVX_Vector *)(p->src0 + (size_t)m * K);
         HVX_Vector acc = Q6_V_vzero();
@@ -1280,7 +1280,7 @@ static void worker_router_topk(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense
         p->router_logits[(size_t)m * E + e0 + el] = hsum_f32_vec(Q2SF(acc));
     }
     if (!p->router_finalize) return;
-    pool_barrier(sense);
+    pool_barrier(p, sense);
 
     const uint32_t flags = p->router_flags;
     const uint32_t is_sigmoid = (flags & HEX2_RTR_SIGMOID) != 0U;
@@ -1291,7 +1291,7 @@ static void worker_router_topk(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense
     if (k_exp > E) k_exp = E;
     const float rscale = p->router_scale;
 
-    for (uint32_t m = tid; m < M; m += HEX2_HVX_WORKERS) {
+    for (uint32_t m = tid; m < M; m += p->n_workers) {
         float *z = p->router_logits + (size_t)m * E;
         if (!topk_first) {
             if (!is_sigmoid) {
@@ -1376,7 +1376,7 @@ static void worker_export(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t n_vecs = (p->M * p->N) >> 5;
     const HVX_Vector *vs = (const HVX_Vector *)p->src0;
     HVX_Vector *vd = (HVX_Vector *)p->dst;
-    for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) {
+    for (uint32_t i = tid; i < n_vecs; i += p->n_workers) {
         vd[i] = vs[i];
         for (uint32_t l = 0U; l < 128U; l += 32U) __asm__ volatile("dccleana(%0)" :: "r"((uint8_t *)&vd[i] + l) : "memory");
     }
@@ -1388,9 +1388,9 @@ static void worker_add(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t n_vecs = (p->M * p->N) >> 5;
     const HVX_Vector *vs = (const HVX_Vector *)p->src0;
     HVX_Vector *vd = (HVX_Vector *)p->dst;
-    for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS)
+    for (uint32_t i = tid; i < n_vecs; i += p->n_workers)
         for (uint32_t l = 0U; l < 128U; l += 32U) __asm__ volatile("dcinva(%0)" :: "r"((const uint8_t *)&vs[i] + l) : "memory");
-    for (uint32_t i = tid; i < n_vecs; i += HEX2_HVX_WORKERS) vd[i] = Q6_Vsf_vadd_VsfVsf(vd[i], vs[i]);
+    for (uint32_t i = tid; i < n_vecs; i += p->n_workers) vd[i] = Q6_Vsf_vadd_VsfVsf(vd[i], vs[i]);
 }
 
 /* ---------------------------------------------------------------- attention */
@@ -1520,7 +1520,7 @@ static void worker_cross_kv_write(hex2_hvx_pool_t *p, uint32_t tid) {
         if ((kv_dim & 255U) == 0U) {
             const uint32_t n_lines = kv_dim >> 8;
             const uint32_t hpl = 256U / hd;
-            for (uint32_t it = tid; it < p->M * n_lines; it += HEX2_HVX_WORKERS) {
+            for (uint32_t it = tid; it < p->M * n_lines; it += p->n_workers) {
                 const uint32_t r = it / n_lines, line = it - r * n_lines;
                 const uint32_t pos = p->append + r;
                 const uint32_t off = pos * kv_dim + line * 256U;
@@ -1584,7 +1584,7 @@ static void worker_cross_kv_write(hex2_hvx_pool_t *p, uint32_t tid) {
         }
         return;
     }
-    for (uint32_t it = tid; it < p->M * n_kv; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < p->M * n_kv; it += p->n_workers) {
         const uint32_t r = it / n_kv, kh = it - r * n_kv;
         const uint32_t pos = p->append + r;
         const uint32_t off = pos * kv_dim + kh * hd;
@@ -1891,7 +1891,7 @@ static __attribute__((noinline)) void bidir_attn_##NAME(const hex2_hvx_pool_t *p
     HVX_Vector acc_mem[(QT) * (NV)] __attribute__((aligned(128))); \
     HVX_Vector sv_mem[QT] __attribute__((aligned(128))); \
     HVX_Vector pv_mem[QT] __attribute__((aligned(128))); \
-    for (uint32_t it = tid; it < total_qb; it += HEX2_HVX_WORKERS) { \
+    for (uint32_t it = tid; it < total_qb; it += p->n_workers) { \
         const uint32_t h = it / n_qb, qb = it - h * n_qb; \
         const uint32_t q0 = qb * (QT); \
         const uint32_t q_live = (T - q0 < (QT)) ? (T - q0) : (QT); \
@@ -2054,7 +2054,7 @@ static __attribute__((noinline)) void bidir_attn_hf_##NAME(const hex2_hvx_pool_t
     HVX_Vector acc_mem[(QT) * (NV)] __attribute__((aligned(128))); \
     HVX_Vector sv_mem[QT] __attribute__((aligned(128))); \
     HVX_Vector pv_mem[QT] __attribute__((aligned(128))); \
-    for (uint32_t it = tid; it < total_qb; it += HEX2_HVX_WORKERS) { \
+    for (uint32_t it = tid; it < total_qb; it += p->n_workers) { \
         const uint32_t h = it / n_qb, qb = it - h * n_qb; \
         const uint32_t q0 = qb * (QT); \
         const uint32_t q_live = (T - q0 < (QT)) ? (T - q0) : (QT); \
@@ -2124,7 +2124,7 @@ static void worker_bidir_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense)
         HVX_Vector *k_vtcm = (HVX_Vector *)p->att_kt;
         HVX_Vector *v_vtcm = (HVX_Vector *)p->att_vt;
         const uint32_t do_prep = (p->qk_norm || !p->no_rope) ? 1U : 0U;
-        for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+        for (uint32_t it = tid; it < total; it += p->n_workers) {
             const uint32_t h = it / T, t = it - h * T;
             float *qx = p->q_buf + (size_t)t * D + h * hd;
             float *kx = p->k_buf + (size_t)t * D + h * hd;
@@ -2160,14 +2160,14 @@ static void worker_bidir_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense)
         if (T_pad32 > T) {
             const uint32_t pad_cnt = T_pad32 - T;
             const uint32_t pad_total = H * pad_cnt;
-            for (uint32_t it = tid; it < pad_total; it += HEX2_HVX_WORKERS) {
+            for (uint32_t it = tid; it < pad_total; it += p->n_workers) {
                 const uint32_t h = it / pad_cnt, pt = T + (it - h * pad_cnt);
                 HVX_Vector *kd = k_vtcm + ((size_t)h * T_pad32 + pt) * nv_hf;
                 for (uint32_t vh = 0U; vh < nv_hf; ++vh) kd[vh] = zero;
             }
         }
         const uint32_t total_vp = H * n_vp;
-        for (uint32_t it = tid; it < total_vp; it += HEX2_HVX_WORKERS) {
+        for (uint32_t it = tid; it < total_vp; it += p->n_workers) {
             const uint32_t h = it / n_vp, pr = it - h * n_vp;
             const uint32_t t0 = pr << 1, t1 = t0 + 1U;
             const HVX_Vector *va = (const HVX_Vector *)(p->v_buf + (size_t)t0 * D + h * hd);
@@ -2176,7 +2176,7 @@ static void worker_bidir_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense)
             for (uint32_t v = 0U; v < nv; ++v)
                 vd[v] = Q6_Vhf_vcvt_VsfVsf(va[v], vb ? vb[v] : zero);
         }
-        pool_barrier(sense);
+        pool_barrier(p, sense);
         switch (nv) {
             case 2U: bidir_attn_hf_nv2_qt4(p, tid); return;
             case 3U: bidir_attn_hf_nv3_qt4(p, tid); return;
@@ -2186,7 +2186,7 @@ static void worker_bidir_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense)
     }
 
     if (p->qk_norm || !p->no_rope) {
-        for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+        for (uint32_t it = tid; it < total; it += p->n_workers) {
             const uint32_t h = it / T, t = it - h * T;
             const HVX_Vector *C = (const HVX_Vector *)(p->rope_c + (size_t)t * hd);
             const HVX_Vector *S = (const HVX_Vector *)(p->rope_s + (size_t)t * hd);
@@ -2215,7 +2215,7 @@ static void worker_bidir_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense)
                     break;
             }
         }
-        pool_barrier(sense);
+        pool_barrier(p, sense);
     }
 
     switch (nv) {
@@ -2230,7 +2230,7 @@ static void worker_bidir_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense)
     const HVX_Vector vscale = splat_f32(1.0f / sqrtf((float)hd));
     const HVX_Vector zero = Q6_V_vzero();
     const HVX_Vector neg_inf = splat_f32(-1.0e30f);
-    for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < total; it += p->n_workers) {
         const uint32_t h = it / T, q = it - h * T;
         const HVX_Vector *qh = (const HVX_Vector *)(p->q_buf + (size_t)q * D + h * hd);
         HVX_Vector qv[8], acc[8];
@@ -2300,7 +2300,7 @@ static void attn_prep(hex2_hvx_pool_t *p, uint32_t tid) {
             const uint32_t n_lines = kv_dim >> 8;
             const uint32_t hpl = 256U / hd; /* KV heads per 128B Q4_0 vector: 4 (hd=64) or 2 (hd=128) */
             const uint32_t n_items = n_heads + n_lines;
-            for (uint32_t it = tid; it < p->M * n_items; it += HEX2_HVX_WORKERS) {
+            for (uint32_t it = tid; it < p->M * n_items; it += p->n_workers) {
                 const uint32_t r = it / n_items, item = it - r * n_items;
                 const HVX_Vector *C = (const HVX_Vector *)(p->rope_c + (size_t)r * hd);
                 const HVX_Vector *S = (const HVX_Vector *)(p->rope_s + (size_t)r * hd);
@@ -2337,7 +2337,7 @@ static void attn_prep(hex2_hvx_pool_t *p, uint32_t tid) {
         } else {
             /* Odd multiple of 128 elements (e.g. kv_dim=128 or 384): 64B-strided rows share 128B vectors.
              * Parallelize all Q heads across workers and serialize KV 64B half-vector stores on tid 0. */
-            for (uint32_t it = tid; it < p->M * n_heads; it += HEX2_HVX_WORKERS) {
+            for (uint32_t it = tid; it < p->M * n_heads; it += p->n_workers) {
                 const uint32_t r = it / n_heads, h = it - r * n_heads;
                 const HVX_Vector *C = (const HVX_Vector *)(p->rope_c + (size_t)r * hd);
                 const HVX_Vector *S = (const HVX_Vector *)(p->rope_s + (size_t)r * hd);
@@ -2395,7 +2395,7 @@ static void attn_prep(hex2_hvx_pool_t *p, uint32_t tid) {
         const uint32_t pos = p->multi_seq ? (p->multi_seq_staged ? (p->seq_base[r] + p->seq_pos[r]) : r) : (p->append + r);
         const HVX_Vector *C = (const HVX_Vector *)(p->rope_c + (size_t)r * hd);
         const HVX_Vector *S = (const HVX_Vector *)(p->rope_s + (size_t)r * hd);
-        for (uint32_t h = tid; h < n_heads + n_kv; h += HEX2_HVX_WORKERS) {
+        for (uint32_t h = tid; h < n_heads + n_kv; h += p->n_workers) {
             const int is_q = h < n_heads;
             const uint32_t kh = h - n_heads;
             float *x = is_q ? (p->q_buf + (size_t)r * q_dim + h * hd) : (p->k_buf + (size_t)r * kv_dim + kh * hd);
@@ -2539,7 +2539,7 @@ static __attribute__((noinline)) void worker_attn_loop(hex2_hvx_pool_t *p, uint3
     const uint32_t G = p->group, NV = p->hd >> 5;
     const uint32_t rep = p->n_heads / p->n_kv, ngr = rep / G;
     const uint32_t per_tok = p->n_kv * ngr;
-    for (uint32_t it = tid; it < p->M * per_tok; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < p->M * per_tok; it += p->n_workers) {
         const uint32_t r = it / per_tok, rem = it - r * per_tok;
         const uint32_t kh = rem / ngr, h0 = kh * rep + (rem - kh * ngr) * G;
         switch (G * 8U + NV) {
@@ -2556,7 +2556,7 @@ static __attribute__((noinline)) void worker_attn_loop(hex2_hvx_pool_t *p, uint3
 static void worker_attn(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     if (p->kind == HEX2_JOB_ATTN) {
         attn_prep(p, tid);
-        pool_barrier(sense);
+        pool_barrier(p, sense);
     }
     if (p->kv_fmt == HEX2_KV_Q4_0) worker_attn_loop(p, tid, HEX2_KV_Q4_0);
     else worker_attn_loop(p, tid, HEX2_KV_Q8_0);
@@ -2589,11 +2589,11 @@ static inline __attribute__((always_inline)) void wtranspose32(HVX_Vector *x, HV
 
 static void worker_pf_att_prep(hex2_hvx_pool_t *p, uint32_t tid, uint32_t *sense) {
     attn_prep(p, tid);
-    pool_barrier(sense);
+    pool_barrier(p, sense);
     const uint32_t hd = p->hd, nv = hd >> 5, q_dim = p->n_heads * hd, M = p->M, mpad = (M + 31U) & ~31U;
     const uint32_t rep = p->n_heads / p->n_kv, mqt = rep * mpad / 32U, pairs = mpad / 2U;
     const HVX_Vector sc = splat_f32(1.0f / sqrtf((float)hd));
-    for (uint32_t it = tid; it < p->n_heads * pairs; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < p->n_heads * pairs; it += p->n_workers) {
         const uint32_t h = it / pairs, r0 = 2U * (it - h * pairs), r1 = r0 + 1U;
         const uint32_t kh = h / rep, g = h - kh * rep, mt = g * (mpad / 32U) + r0 / 32U;
         HVX_Vector *dst = (HVX_Vector *)(p->att_qt + ((size_t)kh * mqt + mt) * nv * HEX2_HMX_TILE_BYTES) + ((r0 & 31U) >> 1);
@@ -2612,7 +2612,7 @@ static inline __attribute__((always_inline))
 void pf_att_kv_impl(hex2_hvx_pool_t *p, uint32_t tid, const uint32_t KV_FMT) {
     const uint32_t hd = p->hd, nv = hd >> 5, kv_dim = p->n_kv * hd, lt = p->att_lt, len = p->tile_rows;
     HVX_Vector x[32], t[32];
-    for (uint32_t it = tid; it < p->att_nb * lt; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < p->att_nb * lt; it += p->n_workers) {
         const uint32_t b = it / lt, j = it - b * lt, kh = p->att_kh0 + b;
         for (uint32_t half = 0U; half < nv / 2U; ++half) {
             const uint32_t base = p->append * kv_dim + kh * hd + half * 64U;
@@ -2653,7 +2653,7 @@ static void worker_pf_att_softmax(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t M = p->M, mpad = (M + 31U) & ~31U, rep = p->n_heads / p->n_kv, mqt = rep * mpad / 32U, lt = p->att_lt;
     const HVX_Vector lane = *(const HVX_Vector *)g_lane_idx;
     const HVX_Vector neg = splat_f32(-1.0e30f);
-    for (uint32_t it = tid; it < p->att_nb * mqt * 16U; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < p->att_nb * mqt * 16U; it += p->n_workers) {
         const uint32_t b = it / (mqt * 16U), rem = it - b * mqt * 16U, mt = rem >> 4, pv = rem & 15U;
         const uint32_t r0 = (32U * mt + 2U * pv) % mpad;
         const int32_t lim0 = (r0 < M) ? (int32_t)(p->pos0 + r0 + 1U) - (int32_t)p->tile_start : 0;
@@ -2728,7 +2728,7 @@ static void worker_pf_att_softmax(hex2_hvx_pool_t *p, uint32_t tid) {
 static void worker_pf_att_accum(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t rt = (p->M + 31U) / 32U, nv = p->hd / 32U, rep = p->n_heads / p->n_kv;
     const uint32_t last = p->tile_start + p->tile_rows == p->kv_len;
-    for (uint32_t it = tid; it < p->att_nb * rep * rt * 16U; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < p->att_nb * rep * rt * 16U; it += p->n_workers) {
         const uint32_t mt = it / 16U, pv = it % 16U, r = mt % rt * 32U + 2U * pv;
         if (r >= p->M) continue;
         const uint32_t h = p->att_kh0 * rep + mt / rt;
@@ -2761,7 +2761,7 @@ static void worker_pf_att_accum(hex2_hvx_pool_t *p, uint32_t tid) {
 static void worker_pf_norm(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t M = p->M, K = p->K, nv = K >> 5, mpad = (M + 31U) & ~31U;
     const HVX_Vector *vg = (const HVX_Vector *)p->gamma;
-    for (uint32_t pr = tid; pr < mpad / 2U; pr += HEX2_HVX_WORKERS) {
+    for (uint32_t pr = tid; pr < mpad / 2U; pr += p->n_workers) {
         const uint32_t r0 = 2U * pr, r1 = r0 + 1U;
         const HVX_Vector *x0 = (const HVX_Vector *)(p->src0 + (size_t)r0 * K);
         const HVX_Vector *x1 = (const HVX_Vector *)(p->src0 + (size_t)r1 * K);
@@ -2983,8 +2983,8 @@ static void worker_pf_deq(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t sbk = (fmt == HEX2_W4G32_Q4_K || fmt == HEX2_W6G16_Q6_K) ? 256U : 64U;
     const uint32_t nsb = K / sbk;
     const uint32_t items = p->ntiles * nsb;
-    const uint32_t i0 = items * tid / HEX2_HVX_WORKERS;
-    const uint32_t i1 = items * (tid + 1U) / HEX2_HVX_WORKERS;
+    const uint32_t i0 = items * tid / p->n_workers;
+    const uint32_t i1 = items * (tid + 1U) / p->n_workers;
     const uint32_t cnt = i1 - i0;
     if (!cnt) return;
     const HVX_Vector *src = (const HVX_Vector *)p->tiles;
@@ -3002,7 +3002,7 @@ static void worker_pf_deq(hex2_hvx_pool_t *p, uint32_t tid) {
 /* Output tiles [M_pad/32][N/32] -> FP32 rows (+ bias, += dst) */
 static void worker_pf_out(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t M = p->M, NT = p->N >> 5, MT = (M + 31U) >> 5, st = p->dst_stride;
-    for (uint32_t it = tid; it < MT * NT; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < MT * NT; it += p->n_workers) {
         const uint32_t mt = it / NT, nt = it - mt * NT;
         const HVX_Vector *c = (const HVX_Vector *)(p->c_in + (size_t)it * HEX2_HMX_TILE_BYTES);
         const HVX_Vector b = p->bias ? *(const HVX_Vector *)(p->bias + 32U * nt) : Q6_V_vzero();
@@ -3054,7 +3054,7 @@ static inline HVX_Vector hvx_silu_mul_qf16(HVX_Vector gh, HVX_Vector uh) {
 static void worker_pf_swiglu(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t mpad = (p->M + 31U) & ~31U, NT = p->N >> 5;
     const HVX_Vector abs_h = Q6_Vh_vsplat_R(0x7FFF);
-    for (uint32_t pr = tid; pr < mpad / 2U; pr += HEX2_HVX_WORKERS) {
+    for (uint32_t pr = tid; pr < mpad / 2U; pr += p->n_workers) {
         const uint32_t mt = pr >> 4, pv = pr & 15U;
         HVX_Vector *__restrict__ g = (HVX_Vector *)((uint8_t *)p->g_io + (size_t)mt * NT * HEX2_HMX_TILE_BYTES) + pv;
         const HVX_Vector *__restrict__ u = (const HVX_Vector *)((const uint8_t *)p->u_in + (size_t)mt * NT * HEX2_HMX_TILE_BYTES) + pv;
@@ -3274,7 +3274,7 @@ static void worker_pf_quant_u8_sm(hex2_hvx_pool_t *p, uint32_t tid) {
                 m32_tbl[4U * b + 3U] = (uint32_t)(w1 >> 32);
             }
             HVX_Vector row_buf[128] __attribute__((aligned(128)));
-            for (uint32_t q = tid; q < n_quads; q += HEX2_HVX_WORKERS) {
+            for (uint32_t q = tid; q < n_quads; q += p->n_workers) {
                 const uint32_t r0 = q << 2;
                 const uint32_t mt64 = r0 >> 6;
                 const uint32_t quad = (r0 & 63U) >> 2;
@@ -3297,7 +3297,7 @@ static void worker_pf_quant_u8_sm(hex2_hvx_pool_t *p, uint32_t tid) {
                 }
             }
         } else {
-            for (uint32_t q = tid; q < n_quads; q += HEX2_HVX_WORKERS) {
+            for (uint32_t q = tid; q < n_quads; q += p->n_workers) {
                 const uint32_t r0 = q << 2;
                 const uint32_t mt64 = r0 >> 6;
                 const uint32_t quad = (r0 & 63U) >> 2;
@@ -3334,7 +3334,7 @@ static void worker_pf_quant_u8_sm(hex2_hvx_pool_t *p, uint32_t tid) {
     const HVX_Vector c_1   = Q6_V_vsplat_R(1);
     const HVX_Vector c_255 = Q6_V_vsplat_R(255);
 
-    for (uint32_t q = tid; q < n_quads; q += HEX2_HVX_WORKERS) {
+    for (uint32_t q = tid; q < n_quads; q += p->n_workers) {
         const uint32_t r0 = q << 2;
         const uint32_t mt64 = r0 >> 6;
         const uint32_t quad = (r0 & 63U) >> 2;
@@ -3601,10 +3601,10 @@ static void worker_pf_bits_out(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t *as_u32 = (const uint32_t *)p->bits_a_scale;
     const HVX_Vector *digits = (const HVX_Vector *)p->c_in;
 
-    const uint32_t col_par = (n32_cnt >= HEX2_HVX_WORKERS) && ((n32_cnt & 7U) == 0U || n32_cnt >= 32U);
+    const uint32_t col_par = (n32_cnt >= p->n_workers) && (n32_cnt >= 32U || n32_cnt % p->n_workers == 0U);
     const uint32_t total = col_par ? n32_cnt : (n32_cnt * row_quads);
 
-    for (uint32_t it = tid; it < total; it += HEX2_HVX_WORKERS) {
+    for (uint32_t it = tid; it < total; it += p->n_workers) {
         const uint32_t c  = col_par ? it : (it / row_quads);
         const uint32_t q0 = col_par ? 0U : (it - c * row_quads);
         const uint32_t q1 = col_par ? row_quads : (q0 + 1U);
@@ -3724,8 +3724,8 @@ typedef struct {
     uint32_t tid;
 } worker_arg_t;
 
-static char g_worker_stacks[HEX2_HVX_WORKERS][40960] __attribute__((aligned(128)));
-static worker_arg_t g_worker_args[HEX2_HVX_WORKERS];
+static char g_worker_stacks[HEX2_HVX_MAX_WORKERS][40960] __attribute__((aligned(128)));
+static worker_arg_t g_worker_args[HEX2_HVX_MAX_WORKERS];
 
 static void hvx_worker_entry(void *arg) {
     worker_arg_t *wa = (worker_arg_t *)arg;
@@ -3785,7 +3785,7 @@ static void hvx_worker_entry(void *arg) {
             default: break;
         }
 
-        if (__atomic_add_fetch(&p->done_cnt, 1U, __ATOMIC_ACQ_REL) == HEX2_HVX_WORKERS) {
+        if (__atomic_add_fetch(&p->done_cnt, 1U, __ATOMIC_ACQ_REL) == p->n_workers) {
             __atomic_store_n(&p->running, 0U, __ATOMIC_RELEASE);
         }
     }
@@ -3795,9 +3795,12 @@ static void hvx_worker_entry(void *arg) {
 
 int hex2_hvx_pool_init(hex2_hvx_pool_t *p) {
     memset(p, 0, sizeof(*p));
+    /* QuRT encodes the number of 128-byte HVX units in bits 15:8. */
+    const uint32_t units = ((uint32_t)qurt_hvx_get_units() >> 8) & 0xFFU;
+    p->n_workers = units > HEX2_HVX_MAX_WORKERS ? HEX2_HVX_MAX_WORKERS : (units ? units : 1U);
     g_bar_arrived = 0U;
     g_bar_sense = 0U;
-    for (uint32_t i = 0U; i < HEX2_HVX_WORKERS; ++i) {
+    for (uint32_t i = 0U; i < p->n_workers; ++i) {
         g_worker_args[i].pool = p;
         g_worker_args[i].tid = i;
         qurt_thread_attr_t attr;
@@ -3818,7 +3821,7 @@ void hex2_hvx_pool_destroy(hex2_hvx_pool_t *p) {
     if (!p->started) return;
     p->kind = HEX2_JOB_QUIT;
     __atomic_add_fetch(&p->epoch, 1U, __ATOMIC_ACQ_REL);
-    qurt_futex_wake((void *)&p->epoch, (int)HEX2_HVX_WORKERS);
+    qurt_futex_wake((void *)&p->epoch, (int)p->n_workers);
     for (int i = 0; i < p->started; ++i) {
         int st = 0;
         qurt_thread_join((qurt_thread_t)p->tids[i], &st);
@@ -3832,6 +3835,6 @@ void hex2_hvx_pool_kick(hex2_hvx_pool_t *p, uint32_t kind) {
     __atomic_store_n(&p->running, 1U, __ATOMIC_RELEASE);
     __atomic_add_fetch(&p->epoch, 1U, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&p->sleeping_cnt, __ATOMIC_ACQUIRE) > 0U) {
-        qurt_futex_wake((void *)&p->epoch, (int)HEX2_HVX_WORKERS);
+        qurt_futex_wake((void *)&p->epoch, (int)p->n_workers);
     }
 }
