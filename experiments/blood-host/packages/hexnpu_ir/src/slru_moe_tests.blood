@@ -1,0 +1,121 @@
+namespace hexnpu_ir
+
+priv fn small_pool() -> ExpertPool fails { SlabError } {
+    let catalog: Vec<ExpertSpan> = []
+    for i in 0..24 { catalog.push(ExpertSpan { offset: (23 - i) * 64, bytes: 60 }) }
+    ExpertPool.new(SlabBudget { max_slabs: 5, max_bytes: 255, slab_bytes: 64, protected_slabs: 2 }, 12, move catalog)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn route_decode(mut p: ExpertPool, ids: [u32]) fails { SlabError } {
+    p.plan([ExpertRoute { layer_id: 0, top_k: ids }], .Decode)?
+    assert p.stats().pinned_bytes <= 192 && !p.finish_wave(true)
+}
+
+test "SLRU decode working set survives one-off and repeated prefill sweeps" {
+    let p = small_pool()?
+    assert p.stats().hit_rate_pct() == 0.0
+    route_decode(mut p, [0u32, 1])?
+    route_decode(mut p, [0u32, 1])?
+    assert p.stats().promotions == 2 && p.stats().hit_rate_pct() == 50.0
+    let cold: [u32; 10] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    p.plan([ExpertRoute { layer_id: 0, top_k: cold }], .Prefill)?
+    for i in 0..10 {
+        assert p.reads().len() == 1 && p.reads()[0].expert_id.to_u64() == 11 - i
+        assert p.stats().pinned_bytes == 64 && p.deferred() == 9 - i
+        assert p.finish_wave(true) == (i < 9)
+    }
+    assert p.stats().evictions == 9 && p.stats().pinned_bytes == 0
+    p.plan([ExpertRoute { layer_id: 0, top_k: cold }], .Prefill)?
+    assert p.ready().len() == 1 && p.reads().is_empty() && p.deferred() == 9
+    while p.finish_wave(true) {}
+    assert p.stats().promotions == 2
+    p.plan([ExpertRoute { layer_id: 0, top_k: [0u32, 1] }], .Decode)?
+    assert p.ready().len() == 2 && p.reads().is_empty()
+    assert !p.finish_wave(true)
+}
+
+test "SLRU pins late hits before eviction and demotes protected LRU on decode" {
+    let p = small_pool()?
+    route_decode(mut p, [0u32, 1, 2])?
+    route_decode(mut p, [0u32, 1])?
+    route_decode(mut p, [0u32, 2])?
+    assert p.stats().promotions == 3
+    p.plan([ExpertRoute { layer_id: 0, top_k: [3u32, 1] }], .Prefill)?
+    assert p.ready().len() == 1 && p.ready()[0].expert_id == 1
+    assert p.reads().is_empty() && p.deferred() == 1
+    let slot = p.ready()[0].slab
+    assert p.finish_wave(true) && p.reads()[0].slab == slot
+    assert !p.finish_wave(true)
+    p.plan([ExpertRoute { layer_id: 0, top_k: [0u32, 2, 1] }], .Decode)?
+    assert p.ready().len() == 2 && p.reads()[0].expert_id == 1
+    assert p.stats().pinned_bytes == 192 && !p.finish_wave(true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mixed_routes(mut p: ExpertPool) fails { SlabError } {
+    let a: [u32; 3] = [2, 2, 9]
+    let b: [u32; 1] = [2]
+    let routes: [ExpertRoute; 3] = [
+        ExpertRoute { layer_id: 0, top_k: a }, ExpertRoute { layer_id: 1, top_k: b },
+        ExpertRoute { layer_id: 0, top_k: b },
+    ]
+    p.plan(routes, .Prefill)?
+}
+
+test "SLRU route-only dedup, sorted NVMe queue, busy and failed DMA retry" {
+    let p = small_pool()?
+    mixed_routes(mut p)?
+    assert p.stats().misses == 3 && p.stats().hits == 0 && p.stats().pinned_bytes == 192
+    assert p.reads()[0].layer_id == 1 && p.reads()[1].expert_id == 9
+    assert p.reads()[2].layer_id == 0 && p.reads()[2].expert_id == 2
+    assert p.reads()[0].source.offset < p.reads()[1].source.offset
+    assert try { mixed_routes(mut p)? } is .Err(.Busy)
+    assert !p.finish_wave(false) && p.stats().pinned_bytes == 0
+    mixed_routes(mut p)?
+    assert p.ready().is_empty() && p.reads().len() == 3
+    assert !p.finish_wave(true)
+    mixed_routes(mut p)?
+    assert p.ready().len() == 3 && p.stats().hits == 3 && p.stats().evictions == 0
+    assert !p.finish_wave(true)
+}
+
+test "SLRU rejects impossible budgets, overflow and invalid routes before mutation" {
+    let cfg = SlabBudget { max_slabs: 1, max_bytes: 1024, slab_bytes: 64, protected_slabs: 1 }
+    assert try { ExpertPool.new(cfg, 1, [ExpertSpan { offset: 0, bytes: 64 }])? } is .Err(.InvalidBudget)
+    let ok = SlabBudget { protected_slabs: 0, ..cfg }
+    assert try { ExpertPool.new(ok, 1, [ExpertSpan { offset: 0, bytes: 65 }])? } is .Err(.InvalidExtent)
+    assert try { ExpertPool.new(ok, 1, [ExpertSpan { offset: std.u64.MAX, bytes: 1 }])? } is .Err(.InvalidExtent)
+    let p = small_pool()?
+    assert try { route_decode(mut p, [1u32, 12])? } is .Err(.InvalidRoute)
+    assert try { p.plan([ExpertRoute { layer_id: 2, top_k: [0u32] }], .Prefill)? } is .Err(.InvalidRoute)
+    assert p.stats().misses == 0 && p.stats().pinned_bytes == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_shards(mut p: ExpertPool, ids: [u32]) fails { SlabError } {
+    let row = ExpertRoute { layer_id: 0, top_k: ids }
+    p.plan([row, row], .Prefill)?
+    let seen: u64 = 0
+    loop {
+        assert p.stats().pinned_bytes <= 4 * 128
+        for r in p.reads() {
+            assert r.slab < 4 && r.source.shard.to_u64() == seen / 32 && r.source.offset == (seen % 32) * 128
+            seen += 1
+        }
+        if !p.finish_wave(true) { break }
+    }
+    assert seen == 64 && p.stats().misses == 64 && p.stats().evictions == 60
+}
+
+test "SLRU orders two shards independently across sixteen bounded read waves" {
+    let spans: Vec<ExpertSpan> = []
+    let ids: Vec<u32> = []
+    for i in 0..64 {
+        spans.push(ExpertSpan { shard: (i % 2).to_u32(), offset: (31 - i / 2) * 128, bytes: 96 })
+        ids.push(i.to_u32())
+    }
+    let budget = SlabBudget { max_slabs: 4, max_bytes: 1024, slab_bytes: 128, protected_slabs: 2 }
+    let pool = ExpertPool.new(budget, 64, move spans)?
+    stream_shards(mut pool, ids)?
+}

@@ -1,0 +1,63 @@
+namespace hexnpu_tok
+
+test "agent stream: byte splits never leak tag prefixes or JSON" {
+    let p = AgentStreamParser.new()
+    let input = "a<think>b</think>c<tool_call>{\"name\":\"go\",\"arguments\":{\"n\":42}}</tool_call>d"
+    let got: Vec<AgentDelta> = []
+    for i in 0..input.len() {
+        let part = p.feed(input[i..i + 1])
+        for d in part { got.push(d.clone()) }
+    }
+    assert p.finish().is_empty()
+    assert got.len() == 5
+    assert got[0] == .Content("a")
+    assert got[1] == .Reasoning("b")
+    assert got[2] == .Content("c")
+    assert got[3] == .ToolCall { id: "call_0", name: "go", arguments: "{\"n\":42}" }
+    assert got[4] == .Content("d")
+}
+
+test "agent stream: quoted delimiters, nested objects and string arguments across calls" {
+    let p = AgentStreamParser.new()
+    let args = "{\"rows\":[{\"s\":\"} \\\"quoted\\\" </tool_call> 🐦\"}]}"
+    let input = "<tool_call>{\"name\":\"read\",\"arguments\":$args}</tool_call><tool_call>{\"arguments\":\"{\\\"k\\\":1}\",\"name\":\"write\"}</tool_call>"
+    for split in 0..=input.len() {
+        if !input.is_char_boundary(split) { continue }
+        let a = p.feed(input[0..split])
+        let b = p.feed(input[split..input.len()])
+        for d in b { a.push(d.clone()) }
+        assert p.finish().is_empty()
+        assert a.len() == 2
+        assert a[0] == .ToolCall { id: "call_0", name: "read", arguments: args.clone() }
+        assert a[1] == .ToolCall { id: "call_1", name: "write", arguments: "{\"k\":1}" }
+        p = AgentStreamParser.new()
+    }
+}
+
+test "agent stream: comparisons, literal prefixes and unfinished thoughts are lossless" {
+    let p = AgentStreamParser.new()
+    assert p.feed("مرحبا 1 <")[0] == .Content("مرحبا 1 ")
+    assert p.feed(" 2 <<thing> <to")[0] == .Content("< 2 <<thing> ")
+    assert p.feed("ol_x> <")[0] == .Content("<tool_x> ")
+    assert p.finish()[0] == .Content("<")
+    assert p.feed("<think>β < 3</thi")[0] == .Reasoning("β < 3")
+    assert p.finish()[0] == .Reasoning("</thi")
+    assert p.finish().is_empty()
+    assert p.feed("<think>still thinking")[0] == .Reasoning("still thinking")
+    assert p.finish().is_empty()
+}
+
+test "agent stream: malformed and truncated calls stay content and consume no IDs" {
+    let p = AgentStreamParser.new()
+    let bad: Vec<str> = ["{oops", "{}", "{\"name\":\"f\",\"arguments\":[]}", "{\"name\":\"f\",\"arguments\":{}}{}"]
+    for body in bad {
+        let s = "<tool_call>$body</tool_call>"
+        let result = p.feed(s)
+        assert result.len() == 1 && result[0] == .Content(s)
+    }
+    let valid = p.feed("<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>")
+    assert valid[0] == .ToolCall { id: "call_0", name: "f", arguments: "{}" }
+    assert p.feed("<tool_call>{}</tool_").is_empty()
+    assert p.finish()[0] == .Content("<tool_call>{}</tool_")
+    assert p.finish().is_empty()
+}

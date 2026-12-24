@@ -24,25 +24,24 @@ priv fn latency(t: Turn) -> str {
     if ttft(t) is .Some(ms) { "$ms ms" } else { "—" }
 }
 
-priv fn eyebrow(mut v: ui.View<Msg>, key: str, title: str) {
-    label(mut v, key, title, 11.0, ui.FACE_SEMIBOLD, FAINT)
-}
-
 priv fn plot(mut v: ui.View<Msg>, samples: Vec<f32>, width: f32) {
+    if samples.len() < 2 {
+        label(mut v, "rate-note", "Rate history appears while streaming", 12.0, ui.FACE_REGULAR, MUTED)
+        return
+    }
     let maximum: f32 = 0.0
     for value in samples { if value > maximum { maximum = value } }
     v.canvas("rate-plot", ui.Size { w: width, h: 42.0 }) { mut ctx, _time =>
         for row in 0..3 {
             let y = 3.0 + 18.0 * row.to_f32()
-            segment(mut ctx, 0.0, y, width, y, 1.0, BORDER)
+            segment(mut ctx, 0.0, y, width, y, 1.0, HAIRLINE)
         }
-        if samples.len() < 2 { return }
         let step = (width - 4.0) / (samples.len() - 1).to_f32()
         let prev = 39.0 - spark_height(samples[0], maximum, 34.0)
         for i in 1..samples.len() {
             let x = 2.0 + step * i.to_f32()
             let y = 39.0 - spark_height(samples[i], maximum, 34.0)
-            segment(mut ctx, x - step, prev, x, y, 2.0, EMERALD)
+            segment(mut ctx, x - step, prev, x, y, 2.0, COOL)
             prev = y
         }
     }
@@ -59,9 +58,9 @@ priv fn kv_row(mut v: ui.View<Msg>, key: str, title: str, value: str, ink: u32) 
 priv fn thermal_bar(mut v: ui.View<Msg>, key: str, value: Option<u64>, width: f32) {
     let ink = if value is .Some(mc) {
         match classify(mc) {
-            .Normal => EMERALD
-            .Warm => AMBER
-            .Hot => RED
+            .Normal => COOL
+            .Warm => WARM
+            .Hot => HOT
         }
     } else { MUTED }
     let target = if value is .Some(mc) {
@@ -71,111 +70,183 @@ priv fn thermal_bar(mut v: ui.View<Msg>, key: str, value: Option<u64>, width: f3
     let frac = v.spring("bar-$key", target, ui.motion.SETTLE)
     v.col(key, ui.Box { gap: 5.0 }) { mut v =>
         kv_row(mut v, "row", key, degrees(value), ink)
-        let track = surface(mut v, RAISED, 3.0)
+        let track = surface(mut v, CARD, 2.0)
         v.row("track", ui.Box { h: .Fixed { pt: 5.0 }, style: track }) { mut v =>
             if value.is_some() {
                 let length = std.num.max(4.0, width * frac)
-                let fill = surface(mut v, ink, 3.0)
+                let fill = surface(mut v, ink, 2.0)
                 v.rect("level", ui.Box { w: .Fixed { pt: length }, h: .Fill, style: fill })
             }
         }
     }
 }
 
-// Clickable Disk Model Switcher card (lists every .gguf on /home/kobo/hexagon/models/)
-priv fn model_picker(s: Console, mut v: ui.View<Msg>, card: ui.Box) {
-    v.col("models", card) { mut v =>
-        v.row("m-hdr", ui.Box { align: .Center }) { mut v =>
-            eyebrow(mut v, "eyebrow", "MODELS ON DISK")
-            v.space()
-            label(mut v, "cnt", "${s.models.len()} GGUF", 11.0, ui.FACE_MONO, FAINT)
+priv fn compact_temp(value: Option<u64>) -> str {
+    if value is .Some(n) { "${(n+500)/1000}°C" } else { "—" }
+}
+
+priv fn model_tag(card: DiskModelCard) -> str {
+    let name = std.text.ascii_lower_str(card.id)
+    if !card.backend_hint.is_empty() { return shorten(std.text.ascii_upper_str(card.backend_hint), 6) }
+    if !card.quant.is_empty() { return shorten(card.quant, 6) }
+    for part in name.replace(".gguf", "").split("-") {
+        if part.starts_with("q") && part.len() > 1 && part.byte(1) >= '0' && part.byte(1) <= '9' {
+            return shorten(std.text.ascii_upper_str(part), 6)
         }
-        if s.models.is_empty() {
-            let active = if s.health is .Some(h) { shorten(h.model, 26) } else { "Connecting…" }
-            label(mut v, "fallback", active, 12.5, ui.FACE_MONO, MUTED)
-        } else {
-            for i in 0..s.models.len() {
-                let m = s.models[i]
-                let is_active = m.owned_by == "active"
-                let is_loading = s.switching == m.id
-                let style = v.style(ui.Style {
-                    bg: .Some(color(if is_active { EMERALD_BG } else { RAISED })),
-                    hover_bg: .Some(color(if is_active { 0x15382e } else { HOVER })),
-                    border_w: 1.0,
-                    border: .Some(color(if is_active { EMERALD_BD } else { BORDER })),
-                    color: .Some(color(if is_active { EMERALD } else if is_loading { AMBER } else { TEXT_SOFT })),
-                    font: ui.Font.sized(12.5, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
-                    radius: 8.0,
-                    pad: ui.Insets.xy(11.0, 7.0),
-                    animate: true,
-                    transition: .Curve(ui.motion.SWIFT.enter),
-                })
-                let prefix = if is_active { "● " } else if is_loading { "◌ " } else { "○ " }
-                let caption = "${prefix}${short_model_label(m.id)}"
-                v.button_styled("model-$i", caption, style, .SelectModel(m.id.clone()))
+    }
+    if name.ends_with(".gguf") { "GGUF" } else { "" }
+}
+
+priv fn row_name(id: str, tag: str) -> str {
+    let name = short_model_label(id)
+    let parts: Vec<str> = []
+    for part in name.split("-") {
+        if std.text.ascii_upper_str(part) != std.text.ascii_upper_str(tag) { parts.push(part.clone()) }
+    }
+    if parts.is_empty() { name } else { std.text.join(parts, "-") }
+}
+
+priv fn model_row(s: Console, mut v: ui.View<Msg>, card: DiskModelCard) {
+    let active = card.id == s.selected_model
+    let loading = active && s.switching
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { 0x1e1c1a } else { RAIL })), hover_bg: .Some(color(HOVER)),
+        pressed_bg: .Some(color(PRESSED)), radius: 3.0, transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    let tag = model_tag(card)
+    let name = row_name(card.id, tag)
+    v.row(card.id, ui.Box { style, min_h: 40.0, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(.SelectModel(card.id.clone()))
+        v.describe(0, card.id)
+        rule(mut v, "marker", true, if active { TINT_INK } else { RAIL }, 2.0)
+        let text = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        v.text_box("name", name, .Fill, .Hug, text)
+        if loading { activity(mut v) }
+        else { mono(mut v, "tag", tag, 11.0, if active { SECONDARY } else { MUTED }) }
+        v.spacer("edge", .Fixed { pt: 2.0 }, .Hug)
+    }
+}
+
+priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
+    let style = v.style(ui.Style { bg: .Some(color(RAIL)), fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter) })
+    let width = if single { ui.Sizing.Fill } else { ui.Sizing.fixed(259.0) }
+    v.col("rail", ui.Box { w: width, h: .Fill, style }) { mut v =>
+        v.col("brand", ui.Box { gap: 24.0, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
+            v.row("lockup", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                drop_mark(mut v)
+                label(mut v, "name", "HEXENGINE", 16.0, ui.FACE_BOLD, HEAD)
+                badge(mut v, "stamp", "BLOOD", CRIMSON, WHITE, 10.5)
+                v.space()
+                if single { connection(s, mut v); link(mut v, "back", "×", .ClosePanel) }
             }
+            v.button_box("new", "+ new session", .Fill, .Fixed { pt: 40.0 }, v.style(ui.Style {
+                font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Left), pad: ui.Insets.xy(14.0, 8.0), ..button_style(false, 13.0)
+            }), .Clear)
+        }
+        rule(mut v, "divider", false, HAIRLINE, 1.0)
+        v.row("caption", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 16.0) }) { mut v =>
+            kicker(mut v, "title", "CHAT MODELS")
+            v.space()
+            mono(mut v, "count", "${s.models.len()}", 11.5, MUTED)
+        }
+        v.scroll("models", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            if s.models.is_empty() {
+                label(mut v, "empty", if s.checking { "Discovering models…" } else { "No chat models found" }, 12.0, ui.FACE_REGULAR, MUTED)
+                link(mut v, "refresh", "Refresh", .Refresh)
+            }
+            for card in s.models { model_row(s, mut v, card) }
+        }
+        rule(mut v, "footer-rule", false, HAIRLINE, 1.0)
+        let strip = v.style(ui.Style {
+            bg: .Some(color(RAIL)), hover_bg: .Some(color(HOVER)),
+            color: .Some(color(SECONDARY)), hover_color: .Some(color(HEAD)), font: ui.Font.sized(11.5, ui.FACE_MONO),
+        })
+        let data = s.sensors
+        let text = "NPU ${compact_temp(npu(data))} · CPU ${compact_temp(data.cpu)} · GPU ${compact_temp(data.gpu)}"
+        v.button_box("soc", text, .Fill, .Fixed { pt: 52.0 }, strip, .Inspector)
+    }
+}
+
+priv fn setting(mut v: ui.View<Msg>, key: str, value: str, temp: bool) {
+    v.row(key, ui.Box { align: .Center }) { mut v =>
+        label(mut v, "title", key, 12.5, ui.FACE_REGULAR, SECONDARY)
+        v.space()
+        v.col("value", ui.Box { w: .Fixed { pt: 76.0 } }) { mut v =>
+            let style = field_style(mut v)
+            v.field("input", key, value, ui.FieldSpec { style },
+                { move text => if temp { Msg.Temp(move text) } else { Msg.Limit(move text) } })
+            rule(mut v, "edge", false, INPUT_EDGE, 1.0)
         }
     }
 }
 
-priv fn rail(s: Console, mut v: ui.View<Msg>, width: f32, small: bool) {
-    let pad: f32 = if small { 12.0 } else { 15.0 }
-    let inner = width - 2.0 * pad
-    let style = card_style(mut v, 12.0)
-    let card = ui.Box { style, gap: 9.0, pad: ui.Insets.all(pad) }
-    v.scroll("rail", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 12.0 }) { mut v =>
-        // 1. Live Disk Model Switcher
-        model_picker(s, mut v, card)
+priv fn field_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        border: .Some(color(FIELD_RULE)), pressed_border: .Some(color(SECONDARY)), hover_border: .Some(color(HOVER_RULE)),
+        caret_ink: .Some(color(INK)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(color(INK)), pad: ui.Insets.xy(10.0, 6.0), ..framed(CARD, 4.0)
+    })
+}
 
-        // 2. Throughput Hero Card
-        v.col("throughput", card) { mut v =>
-            eyebrow(mut v, "eyebrow", if s.busy { "LIVE THROUGHPUT" } else { "THROUGHPUT" })
+priv fn inspector(s: Console, mut v: ui.View<Msg>, width: f32, single: bool) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(RAIL)), fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SETTLE.enter),
+    })
+    let inner = width - 32.0
+    v.col("drawer", ui.Box { w: .Fixed { pt: width }, h: .Fill, style, pad: ui.Insets.xy(16.0, 8.0), gap: 12.0 }) { mut v =>
+        v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            kicker(mut v, "heading", "TELEMETRY")
+            if single { connection(s, mut v) }
+            v.space()
+            link(mut v, "hide", "Close ×", .Inspector)
+        }
+        if single && !s.notice.is_empty() { error_banner(s, mut v) }
+        v.scroll("details", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
             let (rate, delay) = if s.turns.is_empty() { ("—", "—") } else {
-                let t = s.turns[s.turns.len() - 1]
+                let t = s.turns[s.turns.len()-1]
                 (rate_text(t), latency(t))
             }
             v.row("speed", ui.Box { align: .Baseline, gap: 6.0 }) { mut v =>
-                label(mut v, "rate", rate, 30.0, ui.FACE_BOLD, TEXT)
-                label(mut v, "unit", "tok/s", 12.5, ui.FACE_MEDIUM, MUTED)
+                label(mut v, "rate", rate, 26.0, ui.FACE_BOLD, HEAD)
+                mono(mut v, "unit", "tok/s", 12.0, MUTED)
                 v.space()
-                label(mut v, "ttft", "TTFT $delay", 11.5, ui.FACE_MONO, MUTED)
+                mono(mut v, "ttft", "TTFT $delay", 12.0, SECONDARY)
             }
             plot(mut v, s.rates, inner)
-            let kv = if s.health is .Some(h) { "${h.prefix_hits} hits · ${h.reused_tokens} tok" } else { "—" }
-            kv_row(mut v, "prefix-kv", "Prefix KV", kv, EMERALD)
-        }
-
-        // 3. Hexagon v81 NPU Card
-        v.col("npu", card) { mut v =>
-            v.row("npu-hdr", ui.Box { align: .Center }) { mut v =>
-                eyebrow(mut v, "eyebrow", "HEXAGON v81 NPU")
+            if s.health is .Some(h) {
+                if h.kv_tokens is .Some(tokens) { kv_row(mut v, "kv", "KV tokens", "$tokens", INK) }
+                kv_row(mut v, "prefix", "Prefix KV", "${h.prefix_hits} hits · ${h.reused_tokens} tok", INK)
+            } else { kv_row(mut v, "kv", "KV tokens", "—", MUTED) }
+            rule(mut v, "r1", false, HAIRLINE, 1.0)
+            kicker(mut v, "hardware", "SILICON")
+            thermal_bar(mut v, "NPU", npu(s.sensors), inner)
+            thermal_bar(mut v, "CPU", s.sensors.cpu, inner)
+            thermal_bar(mut v, "GPU", s.sensors.gpu, inner)
+            kv_row(mut v, "units", "HVX / HMX", "${degrees(s.sensors.hvx)} · ${degrees(s.sensors.hmx)}", INK)
+            kv_row(mut v, "clocks", "DDR / GPU", "${frequency(s.sensors.ddr_mhz)} · ${frequency(s.sensors.gpu_mhz)}", INK)
+            if s.sensors.ram is .Some(m) { kv_row(mut v, "ram", "RAM used / free", "${gib(m.used)} / ${gib(m.available)}", INK) }
+            rule(mut v, "r2", false, HAIRLINE, 1.0)
+            kicker(mut v, "sampling", "SAMPLING")
+            setting(mut v, "temperature", s.temp, true)
+            setting(mut v, "max_tokens", s.limit, false)
+            v.row("options", ui.Box { gap: 8.0 }) { mut v =>
+                toggle(mut v, "stream", if s.stream { "Stream" } else { "Buffered" }, s.stream, .Stream)
+                toggle(mut v, "schema", "JSON object", s.schema, .Schema)
+            }
+            rule(mut v, "r3", false, HAIRLINE, 1.0)
+            v.row("server", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                kicker(mut v, "heading", "SERVER")
+                if !single { connection(s, mut v) }
                 v.space()
-                let idle = if s.health is .Some(h) { "${h.idle_releases}/${h.idle_resumes} idle" } else { "—" }
-                label(mut v, "idle-cnt", idle, 11.0, ui.FACE_MONO, FAINT)
+                link(mut v, "poll", "Reconnect", .Poll)
             }
-            thermal_bar(mut v, "HVX", s.sensors.hvx, inner)
-            thermal_bar(mut v, "HMX", s.sensors.hmx, inner)
-        }
-
-        // 4. Snapdragon X2 Elite SoC Card
-        v.col("soc", card) { mut v =>
-            eyebrow(mut v, "eyebrow", "SNAPDRAGON X2 ELITE")
-            kv_row(mut v, "cpu", "CPU / GPU", "${degrees(s.sensors.cpu)}  ·  ${degrees(s.sensors.gpu)}", TEXT_SOFT)
-            kv_row(mut v, "clocks", "DDR / GPU", "${frequency(s.sensors.ddr_mhz)}  ·  ${frequency(s.sensors.gpu_mhz)}", TEXT_SOFT)
-            let mem = if s.sensors.ram is .Some(m) { "${gib(m.used)} / ${gib(m.available)} free" } else { "—" }
-            kv_row(mut v, "ram", "Memory", mem, TEXT_SOFT)
-        }
-
-        // 5. Compact CDSP Lifecycle Log
-        v.col("log", card) { mut v =>
-            eyebrow(mut v, "eyebrow", "LIFECYCLE")
-            if s.events.is_empty() {
-                label(mut v, "empty", "Waiting for server…", 12.0, ui.FACE_REGULAR, FAINT)
+            v.col("address", ui.Box {}) { mut v =>
+                let field = field_style(mut v)
+                v.field("endpoint", "Server URL", s.endpoint_draft, ui.FieldSpec { style: field }, { move value => Msg.Endpoint(move value) })
+                v.on_key(.Enter, ui.Mods {}, .Poll)
+                rule(mut v, "edge", false, INPUT_EDGE, 1.0)
             }
-            for i in 0..s.events.len() {
-                let row = s.events.len() - 1 - i
-                label(mut v, "event-$i", s.events[row], 11.5, ui.FACE_MONO, if i == 0 { TEXT_SOFT } else { FAINT })
-            }
+            for i in 0..s.events.len() { label(mut v, "event-$i", s.events[i], 12.0, ui.FACE_REGULAR, MUTED) }
         }
     }
 }

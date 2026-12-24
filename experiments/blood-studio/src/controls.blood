@@ -1,24 +1,31 @@
 namespace studio
 
-// Refined obsidian-carbon operator palette (OpenCode-inspired dark surface hierarchy + crisp emerald accent)
-priv const BACKDROP: u32 = 0x09090b
-priv const SURFACE: u32 = 0x111114
-priv const RAISED: u32 = 0x17171c
-priv const HOVER: u32 = 0x222229
-priv const BORDER: u32 = 0x24242d
-priv const BORDER_HI: u32 = 0x343442
-priv const TEXT: u32 = 0xf4f4f5
-priv const TEXT_SOFT: u32 = 0xd4d4d8
-priv const MUTED: u32 = 0x8e8e98
-priv const FAINT: u32 = 0x5c5c66
-priv const EMERALD: u32 = 0x34d399
-priv const EMERALD_BG: u32 = 0x0f2922
-priv const EMERALD_BD: u32 = 0x1c4a3c
-priv const EMERALD_BTN: u32 = 0x10b981
-priv const EMERALD_BTN_HOV: u32 = 0x34d399
-priv const AMBER: u32 = 0xfbbf24
-priv const RED: u32 = 0xf87171
-priv const RED_BG: u32 = 0x2b1619
+priv const GROUND: u32 = 0x090909
+priv const RAIL: u32 = 0x111110
+priv const PANEL: u32 = 0x141312
+priv const CARD: u32 = 0x191816
+priv const HOVER: u32 = 0x211f1c
+priv const PRESSED: u32 = 0x24211e
+priv const HAIRLINE: u32 = 0x23211e
+priv const RULE: u32 = 0x383531
+priv const HEAD: u32 = 0xf2f2f2
+priv const INK: u32 = 0xe3e1dd
+priv const SECONDARY: u32 = 0xa2a2a2
+priv const MUTED: u32 = 0x8a8a8a
+priv const QUIET: u32 = 0x858585
+priv const CRIMSON: u32 = 0xdc1f3a
+priv const WHITE: u32 = 0xffffff
+priv const CTA_HOVER: u32 = 0xb91c34
+priv const CTA_DOWN: u32 = 0x9e172c
+priv const TINT: u32 = 0x261317
+priv const TINT_INK: u32 = 0xf28b99
+priv const TINT_RULE: u32 = 0x6e2230
+priv const INPUT_EDGE: u32 = 0x6e6962
+priv const FIELD_RULE: u32 = 0x3f3b36
+priv const HOVER_RULE: u32 = 0x4a4640
+priv const COOL: u32 = 0x39e58c
+priv const WARM: u32 = 0xe8a838
+priv const HOT: u32 = 0xff4258
 
 priv fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
@@ -26,268 +33,216 @@ priv fn surface(mut v: ui.View<Msg>, bg: u32, radius: f32) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(color(bg)), radius })
 }
 
-priv fn card_style(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(color(SURFACE)),
-        border_w: 1.0,
-        border: .Some(color(BORDER)),
-        radius,
-        animate: true,
-        transition: .Curve(ui.motion.SETTLE.enter),
-    })
+priv fn framed(bg: u32, radius: f32) -> ui.Style {
+    ui.Style { bg: .Some(color(bg)), border_w: 1.0, border: .Some(color(HAIRLINE)), radius }
 }
 
-priv fn type_style(mut v: ui.View<Msg>, size: f32, face: u8, ink: u32) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
+priv fn rule(mut v: ui.View<Msg>, key: str, vertical: bool, ink: u32, width: f32) {
+    let style = surface(mut v, ink, 0.0)
+    let weight = ui.Sizing.fixed(width)
+    v.rect(key, ui.Box { style, w: if vertical { weight } else { .Fill }, h: if vertical { .Fill } else { weight } })
 }
 
 priv fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, face: u8, ink: u32) {
-    let style = type_style(mut v, size, face, ink)
+    let style = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
     v.text(key, value, style)
 }
 
-// Centered button using `button_styled` with balanced padding and smooth spring transitions
-priv fn pill_btn(mut v: ui.View<Msg>, key: str, title: str, primary: bool, move msg: Msg) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(if primary { EMERALD_BTN } else { RAISED })),
-        hover_bg: .Some(color(if primary { EMERALD_BTN_HOV } else { HOVER })),
-        pressed_bg: .Some(color(if primary { 0x059669 } else { BORDER_HI })),
-        border_w: if primary { 0.0 } else { 1.0 },
-        border: if primary { .None } else { .Some(color(BORDER)) },
-        color: .Some(color(if primary { BACKDROP } else { TEXT_SOFT })),
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
-        radius: 8.0,
-        pad: ui.Insets.xy(14.0, 8.0),
-        animate: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
-    })
-    v.button_styled(key, title, style, move msg)
+priv fn mono(mut v: ui.View<Msg>, key: str, value: str, size: f32, ink: u32) {
+    label(mut v, key, value, size, ui.FACE_MONO, ink)
 }
 
-priv fn toggle_pill(mut v: ui.View<Msg>, key: str, title: str, active: bool, move msg: Msg) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(if active { EMERALD_BG } else { RAISED })),
-        hover_bg: .Some(color(if active { 0x15382e } else { HOVER })),
-        border_w: 1.0,
-        border: .Some(color(if active { EMERALD_BD } else { BORDER })),
-        color: .Some(color(if active { EMERALD } else { MUTED })),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        radius: 7.0,
-        pad: ui.Insets.xy(10.0, 6.0),
-        animate: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
-    })
-    v.button_styled(key, title, style, move msg)
-}
-
-priv fn field_style(mut v: ui.View<Msg>, size: f32, face: u8) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(color(BACKDROP)),
-        border_w: 1.0,
-        border: .Some(color(BORDER)),
-        pressed_border: .Some(color(EMERALD)),
-        caret_ink: .Some(color(EMERALD)),
-        font: ui.Font.sized(size, face),
-        color: .Some(color(TEXT)),
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 8.0),
-    })
-}
-
-priv fn badge(mut v: ui.View<Msg>, key: str, value: str, ink: u32, bg: u32, bd: u32) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(bg)),
-        border_w: 1.0,
-        border: .Some(color(bd)),
-        radius: 999.0,
-        animate: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
-    })
-    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(10.0, 4.0), style }) { mut v =>
-        label(mut v, "value", value, 11.5, ui.FACE_SEMIBOLD, ink)
-    }
+priv fn kicker(mut v: ui.View<Msg>, key: str, value: str) {
+    label(mut v, key, value, 11.0, ui.FACE_BOLD, MUTED)
 }
 
 priv fn shorten(value: str, limit: u64) -> str {
-    if value.len() <= limit { return value.clone() }
-    let stop = value.floor_char_boundary(limit)
-    "${value[0..stop]}…"
+    let stop: u64 = 0
+    for _ in 0..limit {
+        if stop == value.len() { break }
+        stop += std.text.decode_char(value, stop).len
+    }
+    if stop == value.len() { value.clone() } else { "${value[0..stop]}…" }
+}
+
+priv fn badge(mut v: ui.View<Msg>, key: str, value: str, bg: u32, ink: u32, size: f32) {
+    let style = surface(mut v, bg, 4.0)
+    v.row(key, ui.Box { w: .Hug, style, pad: ui.Insets.xy(6.0, 3.0) }) { mut v =>
+        label(mut v, "ink", value, size, ui.FACE_BOLD, ink)
+    }
+}
+
+priv fn button_style(primary: bool, size: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(color(if primary { CRIMSON } else { CARD })),
+        hover_bg: .Some(color(if primary { CTA_HOVER } else { HOVER })),
+        pressed_bg: .Some(color(if primary { CTA_DOWN } else { PRESSED })),
+        border_w: if primary { 0.0 } else { 1.0 },
+        border: .Some(color(RULE)), hover_border: .Some(color(HOVER_RULE)),
+        pressed_border: .Some(color(HOVER_RULE)), color: .Some(color(if primary { WHITE } else { INK })),
+        font: ui.Font.sized(size, if primary { ui.FACE_BOLD } else { ui.FACE_MEDIUM }),
+        radius: 5.0, pad: ui.Insets.xy(10.0, 7.0),
+        transition: .Curve(ui.motion.SWIFT.enter),
+    }
+}
+
+priv fn toggle(mut v: ui.View<Msg>, key: str, title: str, active: bool, move msg: Msg) {
+    let base = button_style(false, 12.0)
+    let style = if active { ui.Style {
+        bg: .Some(color(TINT)), color: .Some(color(TINT_INK)), border: .Some(color(TINT_RULE)),
+        ..base
+    } } else { base }
+    v.button_styled(key, title, v.style(style), move msg)
+    v.describe_switch(active)
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    v.button_styled(key, title, v.style(button_style(false, 12.0)), move msg)
+}
+
+priv fn link(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(HOVER)),
+        color: .Some(color(SECONDARY)), hover_color: .Some(color(HEAD)),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(6.0, 6.0), radius: 3.0,
+    })
+    v.button_styled(key, title, style, move msg)
 }
 
 priv fn segment(mut ctx: ui.canvas.Ctx, x: f32, y: f32, x2: f32, y2: f32, width: f32, ink: u32) {
-    ctx.line(ui.canvas.Pt { x, y }, ui.canvas.Pt { x: x2, y: y2 },
-        ui.canvas.StrokeStyle { width, ink: color(ink) })
+    ctx.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x2, y2), ui.canvas.StrokeStyle { width, ink: color(ink) })
 }
 
-priv fn mark(mut v: ui.View<Msg>, scale: f32, active: bool) {
-    v.canvas("hex", ui.Size { w: 24.0 * scale, h: 26.0 * scale }) { mut ctx, _time =>
-        let x: Vec<f32> = [12.0, 21.5, 21.5, 12.0, 2.5, 2.5, 12.0]
-        let y: Vec<f32> = [2.0, 7.5, 18.5, 24.0, 18.5, 7.5, 2.0]
-        let outer = ui.canvas.StrokeStyle {
-            width: 1.8 * scale,
-            ink: color(EMERALD),
-            drift: if active { .Breathe { period_ns: 1600000000, low: 0.45 } } else { .Still },
-        }
-        let inner = ui.canvas.StrokeStyle { width: 1.4 * scale, ink: color(EMERALD) }
-        for i in 0..6 {
-            ctx.line(ui.canvas.Pt { x: x[i]*scale, y: y[i]*scale },
-                ui.canvas.Pt { x: x[i+1]*scale, y: y[i+1]*scale }, outer)
-            if i % 2 == 1 {
-                ctx.line(ui.canvas.Pt { x: x[i]*scale, y: y[i]*scale },
-                    ui.canvas.Pt { x: 12.0*scale, y: 13.0*scale }, inner)
+priv fn drop_mark(mut v: ui.View<Msg>) {
+    v.canvas("drop", ui.Size { w: 16.0, h: 20.0 }) { mut ctx, _time =>
+        let ink = color(SECONDARY)
+        ctx.tri_solid(ui.canvas.Pt.new(8.0, 0.5), ui.canvas.Pt.new(1.9, 9.8), ui.canvas.Pt.new(14.1, 9.8), ink, 0)
+        ctx.arc(ui.canvas.Pt.new(8.0, 12.5), 3.5, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 7.0, ink })
+    }
+}
+
+priv fn status_dot(mut v: ui.View<Msg>, connected: bool) {
+    let dot = surface(mut v, if connected { COOL } else { QUIET }, 4.0)
+    v.rect("status", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
+}
+
+priv fn activity(mut v: ui.View<Msg>) {
+    v.canvas("activity", ui.Size { w: 12.0, h: 12.0 }) { mut ctx, _time =>
+        ctx.arc(ui.canvas.Pt.new(6.0, 6.0), 4.5, 0.0, 4.0,
+            ui.canvas.StrokeStyle { width: 1.8, ink: color(WARM), drift: .Spin { rad_per_s: 6.0 } })
+    }
+}
+
+priv fn header(s: Console, mut v: ui.View<Msg>, width: f32) {
+    v.row("header", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        let style = v.style(ui.Style { hover_bg: .Some(color(HOVER)), radius: 3.0 })
+        v.row("rail-toggle", ui.Box { style, w: .Hug, pad: ui.Insets.all(8.0) }) { mut v =>
+            v.on_click(.Sidebar)
+            v.describe(0, "Toggle model sidebar")
+            v.canvas("icon", ui.Size { w: 16.0, h: 14.0 }) { mut ctx, _time =>
+                let xs: Vec<f32> = [0.75, 5.75, 15.25]
+                for x in xs { segment(mut ctx, x, 1.0, x, 13.0, 1.3, SECONDARY) }
+                let ys: Vec<f32> = [1.0, 13.0]
+                for y in ys { segment(mut ctx, 0.75, y, 15.25, y, 1.3, SECONDARY) }
             }
         }
-    }
-}
-
-// Smooth GPU-driven spinning arc indicator (Paint-only Drift.Spin, zero draw rebuilds)
-priv fn spinner(mut v: ui.View<Msg>, key: str, ink: u32) {
-    v.canvas(key, ui.Size { w: 14.0, h: 14.0 }) { mut ctx, _time =>
-        let center = ui.canvas.Pt { x: 7.0, y: 7.0 }
-        ctx.arc(center, 4.8, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 1.5, ink: color(BORDER_HI) })
-        ctx.arc(center, 4.8, 0.0, 2.1, ui.canvas.StrokeStyle {
-            width: 1.9,
-            ink: color(ink),
-            drift: .Spin { rad_per_s: 7.0 },
-        })
-    }
-}
-
-// Subtle shimmering activity line along the top edge of the composer while streaming or loading
-priv fn stream_shimmer(mut v: ui.View<Msg>, key: str, width: f32, ink: u32) {
-    v.canvas(key, ui.Size { w: width, h: 3.0 }) { mut ctx, _time =>
-        let p0 = ui.canvas.Pt { x: 0.0, y: 1.5 }
-        let p1 = ui.canvas.Pt { x: width, y: 1.5 }
-        ctx.line(p0, p1, ui.canvas.StrokeStyle { width: 1.0, ink: color(BORDER) })
-        ctx.line(p0, p1, ui.canvas.StrokeStyle {
-            width: 2.2,
-            ink: color(ink),
-            s0: 0.0,
-            s1: 0.34,
-            tail_feather_px: 22.0,
-            drift: .Slide { period_ns: 1250000000 },
-        })
-    }
-}
-
-// Single-row compact operator top bar (clean, quiet, zero visual clutter)
-priv fn header(s: Console, mut v: ui.View<Msg>, small: bool) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(SURFACE)),
-        border_w: 1.0,
-        border: .Some(color(BORDER)),
-        radius: 0.0,
-    })
-    let pad: f32 = if small { 14.0 } else { 20.0 }
-    let npu_hot = s.busy || (s.health is .Some(h) && h.cdsp_active)
-    v.row("header", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(pad, 10.0), style }) { mut v =>
-        mark(mut v, 0.95, npu_hot)
-        label(mut v, "title", "HexEngine", 15.5, ui.FACE_BOLD, TEXT)
-        badge(mut v, "ver", "v0.4", MUTED, RAISED, BORDER)
-        if !s.switching.is_empty() {
-            v.row("load-ind", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                spinner(mut v, "load-spin", AMBER)
-                badge(mut v, "power", "Loading ${short_model_label(s.switching)}…", AMBER, 0x261f12, 0x4a3b18)
-            }
+        if width > 540.0 { kicker(mut v, "session", "SESSION") }
+        if s.switching {
+            activity(mut v)
+            label(mut v, "loading", "Loading", 12.0, ui.FACE_REGULAR, WARM)
+        } else if !s.follow {
+            action(mut v, "latest", "Latest ↓", .Latest)
         } else if s.busy {
-            v.row("gen-ind", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                spinner(mut v, "gen-spin", EMERALD)
-                badge(mut v, "power", "NPU ACTIVE", EMERALD, EMERALD_BG, EMERALD_BD)
-            }
-        } else if s.health is .Some(h) {
-            if h.cdsp_active { badge(mut v, "power", "● NPU ACTIVE", EMERALD, EMERALD_BG, EMERALD_BD) }
-            else { badge(mut v, "power", "○ IDLE · 0 W", MUTED, RAISED, BORDER) }
-        } else {
-            badge(mut v, "power", "● OFFLINE", RED, RED_BG, 0x4c2227)
+            activity(mut v)
+            label(mut v, "busy", if s.stream { "Streaming" } else { "Working" }, 12.0, ui.FACE_REGULAR, WARM)
+        } else if width > 340.0 {
+            let title = if s.turns.is_empty() { "new session" } else { shorten(s.turns[0].prompt.replace("\n", " "), if width > 750.0 { 56 } else if width > 630.0 { 42 } else if width > 410.0 { 22 } else { 15 }) }
+            if has_arabic(title) {
+                directional_row(mut v, "name", title, rtl(title), 12.5, SECONDARY, ui.FACE_REGULAR, .Hug, true)
+            } else { label(mut v, "name", title, 12.5, ui.FACE_REGULAR, SECONDARY) }
         }
         v.space()
-        if !small {
-            let fstyle = field_style(mut v, 12.0, ui.FACE_MONO)
-            v.field("endpoint", "Server", s.endpoint, ui.FieldSpec { w: .Fixed { pt: 185.0 }, style: fstyle },
-                { move value => Msg.Endpoint(move value) })
-            v.on_key(.Enter, ui.Mods {}, .Poll)
-        }
-        let btn_txt = if !s.polling { "Connect" } else if s.health.is_none() { "Reconnect" } else { "Refresh" }
-        pill_btn(mut v, "poll", btn_txt, false, .Poll)
-        toggle_pill(mut v, "rail-toggle", if s.show_rail { "SoC Panel" } else { "SoC Panel · Off" }, s.show_rail, .ToggleRail)
+        connection(s, mut v)
+        toggle(mut v, "telemetry", "Telemetry", s.show_inspector, .Inspector)
     }
 }
 
-priv fn preset_chip(mut v: ui.View<Msg>, key: str, title: str, p: Preset) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(RAISED)),
-        hover_bg: .Some(color(HOVER)),
-        pressed_bg: .Some(color(BORDER_HI)),
-        border_w: 1.0,
-        border: .Some(color(BORDER)),
-        color: .Some(color(MUTED)),
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
-        radius: 999.0,
-        pad: ui.Insets.xy(10.0, 5.0),
-        animate: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
-    })
-    v.button_styled(key, title, style, .Preset(p))
+priv fn error_banner(s: Console, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { border: .Some(color(HOT)), fade_enter: true, enter_dy: 4.0, ..framed(PANEL, 4.0) })
+    v.row("error", ui.Box { max_w: 800.0, style, gap: 8.0, align: .Center, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.col("message", ui.Box {}) { mut v =>
+            label(mut v, "detail", shorten(s.notice, 150), 12.5, ui.FACE_REGULAR, HOT)
+        }
+        action(mut v, "retry", "Retry", .Retry)
+        link(mut v, "dismiss", "Dismiss", .Dismiss)
+    }
 }
 
-// OpenCode-style centered sleek bottom composer card with subtle streaming shimmer
-priv fn composer(s: Console, mut v: ui.View<Msg>, small: bool, shimmer_w: f32) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(SURFACE)),
-        border_w: 1.0,
-        border: .Some(color(if s.busy { EMERALD_BD } else { BORDER_HI })),
-        radius: 14.0,
-        animate: true,
-        transition: .Curve(ui.motion.SETTLE.enter),
-    })
-    v.col("composer", ui.Box { style, max_w: 780.0, gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
-        if s.busy || !s.switching.is_empty() {
-            stream_shimmer(mut v, "shimmer", shimmer_w, if s.busy { EMERALD } else { AMBER })
-        }
-        v.row("entry", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            let field = field_style(mut v, 14.5, ui.FACE_REGULAR)
-            v.field("prompt", "Ask HexEngine on Hexagon v81…", s.prompt,
-                ui.FieldSpec { style: field, h: .Fixed { pt: 42.0 } },
-                { move value => Msg.Prompt(move value) })
-            v.on_key(.Enter, ui.Mods {}, .Send)
-            if s.busy {
-                v.row("busy-pill", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    spinner(mut v, "send-spin", EMERALD)
-                    badge(mut v, "busy", "Streaming", EMERALD, EMERALD_BG, EMERALD_BD)
-                }
-            } else if !s.switching.is_empty() {
-                badge(mut v, "switching", "Switching…", AMBER, 0x261f12, 0x4a3b18)
+priv fn connection(s: Console, mut v: ui.View<Msg>) {
+    status_dot(mut v, s.connected)
+    let text = if s.connected { "Online" } else if s.checking { "Checking" } else { "Offline" }
+    label(mut v, "connection", text, 12.0, ui.FACE_REGULAR, SECONDARY)
+}
+
+priv fn server_banner(s: Console, mut v: ui.View<Msg>, width: f32) {
+    if (s.connected && !s.no_chat) || s.checking { return }
+    let style = v.style(framed(PANEL, 5.0))
+    v.row("server-status", ui.Box { max_w: 800.0, style, gap: 8.0, align: .Center, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.col("message", ui.Box { gap: 3.0 }) { mut v =>
+            if s.connected {
+                label(mut v, "empty", "No chat models available on this server.", 12.5, ui.FACE_REGULAR, INK)
+            } else if width < 490.0 {
+                label(mut v, "offline", "Server offline (${s.endpoint})", 12.5, ui.FACE_MEDIUM, INK)
+                label(mut v, "help", "Run hexnpu --serve", 12.5, ui.FACE_REGULAR, SECONDARY)
             } else {
-                pill_btn(mut v, "send", "Send ↵", true, .Send)
+                label(mut v, "offline", "Server offline (${s.endpoint}) · Run hexnpu --serve", 12.5, ui.FACE_REGULAR, INK)
             }
         }
-        v.row("toolbar", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            preset_chip(mut v, "prose", "Prose", .Prose)
-            preset_chip(mut v, "code", "Code", .Code)
-            preset_chip(mut v, "json", "JSON", .Json)
-            preset_chip(mut v, "arabic", "Arabic", .Arabic)
+        action(mut v, "reconnect", "Reconnect", .Poll)
+    }
+}
+
+priv fn model_chip(s: Console, mut v: ui.View<Msg>, width: f32) {
+    let model = if s.switching { s.selected_model.clone() } else { current_model(s) }
+    let cap: u64 = if width < 390.0 { 11 } else if width < 520.0 { 15 } else { 28 }
+    let style = v.style(ui.Style {
+        border: .Some(color(RULE)), hover_border: .Some(color(HOVER_RULE)),
+        hover_bg: .Some(color(HOVER)), ..framed(CARD, 5.0)
+    })
+    v.row("model", ui.Box { w: .Hug, align: .Center, gap: 7.0, style, pad: ui.Insets.xy(9.0, 7.0) }) { mut v =>
+        v.on_click(.Sidebar)
+        v.describe(0, model)
+        let dot = surface(mut v, if s.connected && !s.no_chat { CRIMSON } else { QUIET }, 3.0)
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+        mono(mut v, "id", shorten(short_model_label(model), cap), 12.0, INK)
+    }
+}
+
+priv fn composer(s: Console, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style {
+        border: .Some(color(if s.draft.focused { HOVER_RULE } else { FIELD_RULE })),
+        hover_border: .Some(color(HOVER_RULE)), transition: .Curve(ui.motion.SETTLE.enter), ..framed(PANEL, 6.0)
+    })
+    v.col("composer", ui.Box { style, max_w: 800.0, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        editor(s, mut v, std.num.min(width, 800.0) - 32.0)
+        rule(mut v, "input-edge", false, INPUT_EDGE, 1.0)
+        v.row("bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            model_chip(s, mut v, width)
+            let backend = backend_badge(s)
+            if !backend.is_empty() { badge(mut v, "backend", backend, CARD, SECONDARY, 11.0) }
+            if s.schema { toggle(mut v, "schema", "JSON ×", true, .Schema) }
             v.space()
-            let fspec = ui.FieldSpec { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 28.0 }, style: field_style(mut v, 12.0, ui.FACE_MONO) }
-            if !small {
-                label(mut v, "max-lbl", "Max", 11.5, ui.FACE_MEDIUM, FAINT)
-                v.field("limit", "Max", s.limit, fspec, { move value => Msg.Limit(move value) })
-                label(mut v, "tmp-lbl", "Temp", 11.5, ui.FACE_MEDIUM, FAINT)
-                v.field("temp", "Temp", s.temp, fspec, { move value => Msg.Temp(move value) })
+            let send = v.style(ui.Style { pad: ui.Insets.xy(18.0, 8.0), ..button_style(true, 13.0) })
+            if s.busy { v.button_styled("stop", "Stop", send, .Stop) }
+            else if s.switching { activity(mut v) }
+            else if can_send(s) { v.button_styled("send", "Send", send, .Send) }
+            else {
+                let dim = surface(mut v, PRESSED, 5.0)
+                v.row("disabled", ui.Box { w: .Hug, style: dim, pad: ui.Insets.xy(18.0, 8.0) }) { mut v =>
+                    label(mut v, "text", "Send", 13.0, ui.FACE_BOLD, SECONDARY)
+                }
+                v.describe(ui.DISABLED, "Send")
             }
-            toggle_pill(mut v, "stream", if s.stream { "Stream" } else { "Buffered" }, s.stream, .Stream)
-            toggle_pill(mut v, "schema", if s.schema { "JSON Schema" } else { "Schema" }, s.schema, .Schema)
-            if !s.busy && !s.turns.is_empty() {
-                toggle_pill(mut v, "clear", "Clear", false, .Clear)
-            }
-        }
-        if !s.notice.is_empty() {
-            let nstyle = v.style(ui.Style {
-                color: .Some(color(AMBER)),
-                font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
-                fade_enter: true,
-                enter_dy: 4.0,
-            })
-            v.text("notice", s.notice, nstyle)
         }
     }
 }

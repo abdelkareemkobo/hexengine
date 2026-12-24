@@ -1659,13 +1659,14 @@ pub fn costream_reset_barriers(sh: CostreamShared) {
 
 // Run ONE M=1 decode step driving the reusable unbounded `SoCWorkerPool` wave with strict end-of-wave barrier!
 @overflow(wrap)
-pub fn costream_decode_step_wave_addr(
+pub fn costream_decode_step_wave_addr_flags(
     mut sess: CdspSession,
     sh: CostreamShared,
     mut cm: CostreamMain,
     ctrl: SoCWaveControl,
     in_h: [f32],
     pos: u32,
+    extra_flags: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let n_layers = sh.n_layers
     let dim = sh.dim
@@ -1694,7 +1695,7 @@ pub fn costream_decode_step_wave_addr(
     // If `cdsp_step_post` fails, abort wave with stage=99 and wait for all helpers before returning error!
     costream_reset_barriers(sh)
     let _ = soc_wave_wake_step(ctrl)
-    if try { cdsp_step_post(mut sess, in_h, 1u32, pos, 0u32)? } is .Err(e) {
+    if try { cdsp_step_post(mut sess, in_h, 1u32, pos, extra_flags)? } is .Err(e) {
         if n_layers > 0u64 {
             syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
         }
@@ -1892,6 +1893,17 @@ priv fn quant_and_publish_act_batch(
         k = 0u64
         while k < tot_nb { s_a[k].store(std.f32.to_bits(s[k]), std.sync.Ordering.Relaxed); k += 1u64 }
     }
+}
+
+pub fn costream_decode_step_wave_addr(
+    mut sess: CdspSession,
+    sh: CostreamShared,
+    mut cm: CostreamMain,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    pos: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    costream_decode_step_wave_addr_flags(mut sess, sh, mut cm, ctrl, in_h, pos, 0u32)?
 }
 
 // Run ONE batched (`M = 1..8`) NPU+CPU co-stream step (HMX prefill / StepBatch(M) verify!)

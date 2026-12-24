@@ -1,0 +1,271 @@
+namespace studio
+
+priv fn thought_text(t: Turn, split: SplitAnswer) -> str {
+    if t.reasoning.is_empty() { return split.thinking.clone() }
+    if split.thinking.is_empty() { return t.reasoning.trim() }
+    "${t.reasoning.trim()}\n${split.thinking}"
+}
+
+priv fn seconds_text(t: Turn) -> str {
+    let .Some(ms) = ttft(t) else { return "—" }
+    let hundredths = (ms+5)/10
+    let pad = if hundredths%100 < 10 { "0" } else { "" }
+    "${hundredths/100}.$pad${hundredths%100}s"
+}
+
+// The Linux host shapes each text run in one direction. Give Arabic its
+// own font and keep embedded identifiers and JSON punctuation in LTR runs.
+priv const ARABIC_FONT: str = "Noto Sans Arabic UI"
+
+priv fn arabic(c: u32) -> bool { c >= 0x0600 && c <= 0x06ff }
+
+priv fn rtl(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) { continue }
+        return arabic(c)
+    }
+    false
+}
+
+priv fn has_arabic(text: str) -> bool {
+    for c in text.chars() { if arabic(c) { return true } }
+    false
+}
+
+priv fn directional_runs(text: str, right: bool) -> Vec<str> {
+    let runs: Vec<str> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let previous = right
+    while pos < text.len() {
+        let c = std.text.decode_char(text, pos)
+        let is_ar = if right { c.c >= 128 || !std.text.is_ascii_alnum(c.c.to_u8()) } else { arabic(c.c) }
+        if is_ar != previous {
+            if pos > start { runs.push(text[start..pos].clone()) }
+            start = pos
+            previous = is_ar
+        }
+        pos += c.len
+    }
+    if start < text.len() { runs.push(text[start..text.len()].clone()) }
+    move runs
+}
+
+priv fn directional_row(mut v: ui.View<Msg>, key: str, text: str, right: bool,
+    size: f32, ink: u32, face: u8, h: ui.Sizing, compact: bool = false) {
+    let font = ui.Font.aligned(size, ui.FACE_USER, .Right)
+    let style = v.style(ui.Style { color: .Some(color(ink)), font })
+    let runs = directional_runs(text, right)
+    let w = if compact { ui.Sizing.Hug } else { ui.Sizing.Fill }
+    if right && runs.len() == 1 && has_arabic(text) {
+        v.text_box(key, text, w, h, style)
+        return
+    }
+    v.row(key, ui.Box { w, h, align: .Baseline }) { mut v =>
+        if right && !compact { v.space() }
+        for j in 0..runs.len() {
+            let run = runs[if right { runs.len()-1-j } else { j }]
+            if has_arabic(run) { v.text("run-$j", run, style) }
+            else { label(mut v, "run-$j", run, size, face, ink) }
+        }
+    }
+}
+
+priv fn arabic_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: u32, face: u8, width: f32) {
+    let right = rtl(text)
+    let rows = visual_rows(mut v, text, ui.Font.sized(size, ui.FACE_USER), width)
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..rows.len() {
+            let line = text[rows[i].start..rows[i].end]
+            directional_row(mut v, "line-$i", line, right, size, ink, face, .Hug)
+        }
+    }
+}
+
+priv fn prose(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: u32, width: f32, code: bool = false) {
+    let face = if code { ui.FACE_MONO } else { ui.FACE_REGULAR }
+    let normal = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.aligned(size, face, .Left) })
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            if lines[i].is_empty() { v.spacer("break-$i", .Fill, .Fixed { pt: 8.0 }) }
+            else if has_arabic(lines[i]) { arabic_line(mut v, "mixed-$i", lines[i], size, ink, face, width) }
+            else { v.text_box("line-$i", lines[i], .Fill, .Hug, normal) }
+        }
+    }
+}
+
+// Preserve indentation and trailing newlines when copying source.
+priv fn fence(part: str) -> (str, str) {
+    let start = part.find("\n") ?? part.len()
+    if start < part.len() {
+        return (shorten(part[0..start].trim(), 24), part[start+1..part.len()].clone())
+    }
+    ("", part.clone())
+}
+
+priv fn copy_action(mut v: ui.View<Msg>, copied: str, turn: u64, block: u64) {
+    let title = if copied == "$turn/$block" { "Copied" } else { "Copy" }
+    link(mut v, "copy", title, .Copy { turn, block })
+}
+
+priv fn reply_view(mut v: ui.View<Msg>, answer: str, turn: u64, copied: str, width: f32) {
+    let chunks = answer.split("```")
+    for i in 0..chunks.len() {
+        let part = chunks[i]
+        if part.trim().is_empty() { continue }
+        if i % 2 == 0 {
+            prose(mut v, "answer-$i", part.trim(), 15.0, INK, width)
+        } else {
+            let style = v.style(framed(0x121211, 5.0))
+            let (lang, source) = fence(part)
+            v.col_at("code", i, ui.Box { style }) { mut v =>
+                let bar = surface(mut v, CARD, 4.0)
+                v.row("head", ui.Box { style: bar, align: .Center, pad: ui.Insets.xy(12.0, 3.0) }) { mut v =>
+                    mono(mut v, "lang", if lang.is_empty() { "code" } else { lang }, 12.0, SECONDARY)
+                    v.space()
+                    copy_action(mut v, copied, turn, i)
+                }
+                v.col("body", ui.Box { pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+                    let end = source.len() - if source.ends_with("\n") { 1 } else { 0 }
+                    prose(mut v, "source", source[0..end], 13.5, INK, width-28.0, true)
+                }
+            }
+        }
+    }
+}
+
+priv fn turn_view(t: Turn, mut v: ui.View<Msg>, i: u64, active: bool, copied: str, width: f32) {
+    let enter = v.style(ui.Style { fade_enter: true, enter_dy: 10.0, transition: .Curve(ui.motion.GLIDE.enter) })
+    let card = v.style(framed(0x161514, 4.0))
+    let split = split_think(t.answer, active)
+    let thought = thought_text(t, split)
+    v.col_at("turn", i, ui.Box { style: enter, gap: 16.0 }) { mut v =>
+        v.col("user", ui.Box { style: card, gap: 6.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            label(mut v, "who", "You", 12.0, ui.FACE_MEDIUM, SECONDARY)
+            prose(mut v, "question", t.prompt, 15.0, INK, width-32.0)
+        }
+        v.col("assistant", ui.Box { gap: 12.0 }) { mut v =>
+            v.row("from", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "who", "HexEngine", 13.0, ui.FACE_BOLD, HEAD)
+                mono(mut v, "model", shorten(short_model_label(t.model), 28), 12.0, MUTED)
+                if active { activity(mut v) }
+            }
+            if !thought.is_empty() || split.still_thinking {
+                v.row("thought", ui.Box { gap: 10.0 }) { mut v =>
+                    rule(mut v, "rule", true, RULE, 2.0)
+                    v.col("body", ui.Box { gap: 4.0 }) { mut v =>
+                        link(mut v, "toggle", if t.show_think { "thought · hide" } else { "thought · toggle" }, .ToggleThink(i))
+                        if t.show_think {
+                            v.col("expanded", ui.Box { style: enter, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                                prose(mut v, "reasoning", thought, 13.0, MUTED, width-24.0)
+                            }
+                        }
+                    }
+                }
+            }
+            for call in t.calls {
+                let tool = v.style(framed(PANEL, 4.0))
+                v.col_at("tool", call.index, ui.Box { style: tool, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        badge(mut v, "stamp", "tool", TINT, TINT_INK, 11.5)
+                        mono(mut v, "name", call.name, 13.0, INK)
+                    }
+                    if !call.arguments.is_empty() { prose(mut v, "args", shorten(call.arguments, 384), 12.5, SECONDARY, width-24.0, true) }
+                }
+            }
+            if !split.reply.is_empty() { reply_view(mut v, split.reply, i, copied, width) }
+            v.row("footer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if !t.error.is_empty() { label(mut v, "failed", "Interrupted", 12.0, ui.FACE_REGULAR, HOT) }
+                else if t.finish == "stopped" { label(mut v, "stopped", "Stopped", 12.0, ui.FACE_REGULAR, MUTED) }
+                else if t.tokens > 0 {
+                    let suffix = if t.finish == "length" { " · token limit" } else { "" }
+                    let metrics = "${rate_text(t)} tok/s · ${seconds_text(t)} TTFT · NPU ${compact_temp(t.thermal)}$suffix"
+                    let style = v.style(ui.Style { color: .Some(color(QUIET)), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+                    v.text_box("metrics", metrics, .Fill, .Hug, style)
+                } else { v.space() }
+                if !split.reply.is_empty() { copy_action(mut v, copied, i, 0) }
+            }
+        }
+    }
+}
+
+priv fn starters(mut v: ui.View<Msg>) {
+    action(mut v, "hvx", "Write a fast HVX kernel", .Preset(.Kernel))
+    action(mut v, "hmx", "Explain Snapdragon HMX", .Preset(.Hmx))
+    action(mut v, "arabic", "Test Arabic / JSON", .Preset(.Arabic))
+}
+
+priv fn hero(mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, transition: .Curve(ui.motion.GLIDE.enter) })
+    let short = v.height() < 540.0
+    v.col("start", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: if short { 8.0 } else { 16.0 }, style }) { mut v =>
+        if v.height() >= 490.0 {
+            label(mut v, "title", "HEXENGINE", if short || width < 400.0 { 34.0 } else { 52.0 }, ui.FACE_BOLD, HEAD)
+            label(mut v, "highlight", "On-device · Zero Python · Hexagon NPU", 13.0, ui.FACE_MEDIUM, SECONDARY)
+        }
+        if !short { v.spacer("breath", .Hug, .Fixed { pt: 8.0 }) }
+        if width >= 580.0 {
+            v.row("starters", ui.Box { w: .Hug, gap: 8.0 }) { mut v => starters(mut v) }
+        } else {
+            v.col("starters", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v => starters(mut v) }
+        }
+    }
+}
+
+priv fn conversation(s: Console, mut v: ui.View<Msg>, width: f32) {
+    let pad: f32 = if width < 600.0 { 16.0 } else { 32.0 }
+    let inner = width - 2.0 * pad
+    let bottom: f32 = if v.height() < 560.0 { 8.0 } else { 24.0 }
+    v.col("chat", ui.Box {
+        h: .Fill, align: .Center, gap: 8.0,
+        pad: ui.Insets { left: pad, right: pad, top: 8.0, bottom },
+    }) { mut v =>
+        header(s, mut v, inner)
+        if !s.turns.is_empty() { rule(mut v, "header-rule", false, HAIRLINE, 1.0) }
+        if s.turns.is_empty() && !s.notice.is_empty() && v.height() < 580.0 { v.space() }
+        else if s.turns.is_empty() { hero(mut v, inner) }
+        else {
+            v.scroll("history", ui.Box { h: .Fill, max_w: 800.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+                v.space()
+                v.col("turns", ui.Box { gap: 32.0 }) { mut v =>
+                    for i in 0..s.turns.len() {
+                        turn_view(s.turns[i], mut v, i, s.busy && i+1 == s.turns.len(), s.copied, std.num.min(inner, 800.0))
+                    }
+                }
+            }
+        }
+        if !s.notice.is_empty() { error_banner(s, mut v) }
+        server_banner(s, mut v, inner)
+        composer(s, mut v, inner)
+    }
+}
+
+priv fn draw(s: Console, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let compact = width < 760.0
+    let drawer = s.show_inspector
+    let rail = if compact { s.compact_rail && !drawer } else { s.show_sidebar && (!drawer || width >= 1050.0) }
+    let single = width < 700.0 && (drawer || rail)
+    let sidebar_w: f32 = if rail { 260.0 } else { 0.0 }
+    let inspector_w: f32 = if !drawer { 0.0 } else if single { width } else { 300.0 }
+    let style = surface(mut v, GROUND, 0.0)
+    v.row("studio", ui.Box { h: .Fill, style }) { mut v =>
+        if rail {
+            sidebar(s, mut v, single)
+            if !single { rule(mut v, "left", true, HAIRLINE, 1.0) }
+        }
+        if !single { conversation(s, mut v, width - sidebar_w - inspector_w) }
+        if drawer {
+            if !single { rule(mut v, "right", true, HAIRLINE, 1.0) }
+            inspector(s, mut v, if single { width } else { inspector_w - 1.0 }, single)
+        }
+    }
+    // Blood maps physical Control on Linux to the platform primary modifier.
+    let primary = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'n' }, primary, .Clear)
+    v.key(.Char { ch: 'b' }, primary, .Sidebar)
+    v.key(.Char { ch: 'i' }, primary, .Inspector)
+    v.key(.Char { ch: 'l' }, primary, .Focus)
+    v.key(.Escape, ui.Mods {}, if s.busy { .Stop } else { .ClosePanel })
+}

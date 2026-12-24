@@ -288,6 +288,7 @@ priv fn gpu_pack_one_tile(
         hexnpu_ir.TileFmt.WeightF8 => hexnpu_cdsp.pack_tile_q8_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
         hexnpu_ir.TileFmt.HmxN2x => hexnpu_cdsp.pack_tile_q4_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
         hexnpu_ir.TileFmt.HmxSc => hexnpu_cdsp.pack_tile_q4_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
+        hexnpu_ir.TileFmt.HmxC => hexnpu_cdsp.pack_tile_q4_0(raw, base_off, row_stride, 0u64, k_cols, mut out)
     }
 }
 

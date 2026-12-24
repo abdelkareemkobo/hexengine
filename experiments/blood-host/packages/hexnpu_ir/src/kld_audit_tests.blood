@@ -1,0 +1,63 @@
+namespace hexnpu_ir
+
+@budget(max_heap_allocs: 0)
+priv fn audit_pair(mut a: KldAudit, x: [f32], y: [f32]) -> LogitAgreement fails { LogitError } {
+    a.observe(x, y)?
+}
+
+test "KLD identical, shifted and tied logits retain full agreement" {
+    let a = KldAudit {}
+    assert !a.passes(0.08)
+    let x: [f32; 6] = [3.0, 3.0, 2.0, 0.0, 1.0, -7.0]
+    let r = audit_pair(mut a, x, x)?
+    assert r.kld == 0.0 && r.top1 && r.top5 == 1.0
+    assert std.f64.abs(r.cosine - 1.0) < 1.0e-14
+    let y: [f32; 6] = [1003.0, 1003.0, 1002.0, 1000.0, 1001.0, 993.0]
+    assert audit_pair(mut a, x, y)?.kld == 0.0
+    assert a.steps == 2 && a.passes(0.0) && a.top1_pct == 100.0 && a.top5_pct == 100.0
+}
+
+test "KLD matches analytic asymmetric KL including a change outside top five" {
+    let a = KldAudit {}
+    let x: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let y: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, -2.0]
+    let r = audit_pair(mut a, x, y)?
+    let expected = std.f64.ln((5.0 + std.f64.exp(-2.0)) / 6.0) + 2.0 / 6.0
+    assert std.f64.abs(r.kld - expected) < 1.0e-12 && r.cosine == 0.0
+    assert r.top1 && r.top5 == 1.0 && compare_logits(y, x)?.kld < r.kld
+    let z: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let s = audit_pair(mut a, x, z)?
+    assert !s.top1 && s.top5 == 0.8 && a.top5_pct == 90.0 && a.top1_pct == 50.0
+    assert a.max_kld == r.kld && std.f64.abs(a.mean_kld - (r.kld + s.kld) / 2.0) < 1.0e-14
+    assert a.passes(r.kld) && !a.passes(0.08)
+}
+
+test "KLD underflow in quantized tail does not lose log probability" {
+    let a = KldAudit {}
+    let r = audit_pair(mut a, [1000.0f32, -1000.0f32], [-1000.0f32, 1000.0f32])?
+    assert r.kld == 2000.0 && r.cosine < -0.999999 && !r.top1 && r.top5 == 1.0
+    let t = compare_logits([1.0e30f32, 1.0e30f32], [0.0f32, 0.0f32])?
+    assert t.kld == 0.0
+}
+
+test "KLD rejects invalid rows atomically and invalid limits fail closed" {
+    let a = KldAudit {}
+    let _ = audit_pair(mut a, [0.0f32], [1.0f32])?
+    assert try { a.observe([], [])? } is .Err(.InvalidShape)
+    assert try { a.observe([1.0f32], [1.0f32, 2.0f32])? } is .Err(.InvalidShape)
+    assert try { a.observe([0.0f32], [std.f32.from_bits(0x7F800000u32)])? } is .Err(.NonFinite)
+    assert try { a.observe([std.f32.from_bits(0x7FC00000u32)], [0.0f32])? } is .Err(.NonFinite)
+    assert a.steps == 1 && !a.passes(-1.0) && !a.passes(std.f64.from_bits(0x7FF0000000000000u64))
+}
+
+test "KLD includes the final token of a 131072-way vocabulary without scratch allocations" {
+    let n: u64 = 131072
+    let x = Vec.filled(n, 0.0f32)
+    let y = Vec.filled(n, 0.0f32)
+    y[n - 1] = -2.0f32
+    let audit = KldAudit {}
+    let r = audit_pair(mut audit, x, y)?
+    let expected = std.f64.log1p((std.f64.exp(-2.0) - 1.0) / n.to_f64()) + 2.0 / n.to_f64()
+    assert r.top1 && r.top5 == 1.0 && r.kld > 0.0 && std.f64.abs(r.kld - expected) < 1.0e-12
+    assert audit.passes(0.08)
+}

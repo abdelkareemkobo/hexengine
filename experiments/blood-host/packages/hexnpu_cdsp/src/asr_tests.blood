@@ -617,7 +617,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
     while mode < 2u64 {
         let use_silu = mode == 1u64
         let got = Vec.filled<f32>(c_ch * oh_n * ow_n, 0.0f32)
-        provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks, ArmOryonIsa } {
             asr_sub_conv0_relu(in_mel, c0w, c0b, mut got, c_ch, h_in, w_in, oh_n, ow_n, use_silu)
         }
         let oc: u64 = 0u64
@@ -643,7 +643,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
                         kh += 1u64
                     }
                     let want = if use_silu { asr_silu(s) } else if s > 0.0f32 { s } else { 0.0f32 }
-                    assert std.f32.abs(got[(oc * oh_n + oh) * ow_n + ow] - want) < 1.0e-5f32
+                    assert std.f32.abs(got[(oh * ow_n + ow) * c_ch + oc] - want) < 1.0e-5f32
                     ow += 1u64
                 }
                 oh += 1u64
@@ -653,8 +653,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
         mode += 1u64
     }
 
-    // 3. DW+PW (c_ch = 6 -> tests BOTH 4-channel tiled chunk [0..4) AND 2-channel tail [4..6),
-    //    oh2 = 3, ow2 = 7 -> hw_out = 21 -> tests 8-wide SIMD + 4-wide + scalar remainder!)
+    // 3. HWC DW+PW (`c_ch = 6` exercises non-multiple-of-8 SIMD + SME tail; `oh2 = 3, ow2 = 7` -> `hw_out = 21`)
     let dw_h: u64 = 5u64
     let dw_w_dim: u64 = 13u64
     let oh2: u64 = (dw_h - 1u64) / 2u64 + 1u64    // 3
@@ -681,10 +680,10 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
         let use_silu = mode == 1u64
         let tmp_dw = Vec.filled<f32>(c_ch * hw2, 0.0f32)
         let got_pw = Vec.filled<f32>(c_ch * hw2, 0.0f32)
-        provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks, ArmOryonIsa } {
             asr_sub_dw_pw_relu(in_f, dww, dwb, pww, pwb, mut tmp_dw, mut got_pw, c_ch, dw_h, dw_w_dim, oh2, ow2, use_silu)
         }
-        // Reference DW
+        // Reference HWC DW
         let ref_dw = Vec.filled<f32>(c_ch * hw2, 0.0f32)
         let c: u64 = 0u64
         while c < c_ch {
@@ -701,21 +700,21 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
                             while kw < 3u64 {
                                 let iw = (ow * 2u64 + kw).to_i64() - 1i64
                                 if iw >= 0i64 && iw < dw_w_dim.to_i64() {
-                                    s += in_f[c * dw_h * dw_w_dim + ih.to_u64() * dw_w_dim + iw.to_u64()] * dww[c * 9u64 + kh * 3u64 + kw]
+                                    s += in_f[(ih.to_u64() * dw_w_dim + iw.to_u64()) * c_ch + c] * dww[c * 9u64 + kh * 3u64 + kw]
                                 }
                                 kw += 1u64
                             }
                         }
                         kh += 1u64
                     }
-                    ref_dw[c * hw2 + oh * ow2 + ow] = s
+                    ref_dw[(oh * ow2 + ow) * c_ch + c] = s
                     ow += 1u64
                 }
                 oh += 1u64
             }
             c += 1u64
         }
-        // Reference PW + activation
+        // Reference HWC PW + activation
         let oc: u64 = 0u64
         while oc < c_ch {
             let k: u64 = 0u64
@@ -723,11 +722,11 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
                 let s = pwb[oc]
                 let ic: u64 = 0u64
                 while ic < c_ch {
-                    s += ref_dw[ic * hw2 + k] * pww[oc * c_ch + ic]
+                    s += ref_dw[k * c_ch + ic] * pww[oc * c_ch + ic]
                     ic += 1u64
                 }
                 let want = if use_silu { asr_silu(s) } else if s > 0.0f32 { s } else { 0.0f32 }
-                assert std.f32.abs(got_pw[oc * hw2 + k] - want) < 1.0e-5f32
+                assert std.f32.abs(got_pw[k * c_ch + oc] - want) < 1.0e-5f32
                 k += 1u64
             }
             oc += 1u64
@@ -735,7 +734,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
         mode += 1u64
     }
 
-    // 4. 4-row-tiled LinearOut (enc_d = 10 -> 8-row chunk [4+4] + 2-row tail; sub_in = 35 -> 8-wide SIMD + 3 scalar tail)
+    // 4. SME-tiled LinearOut (enc_d = 10; sub_in = 35; tests both multi-token SME and n_tokens=1 SIMD matvec!)
     let h3: u64 = 5u64
     let sub_in: u64 = 35u64
     let enc_d: u64 = 10u64
@@ -756,7 +755,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
     i = 0u64
     while i < enc_d { out_b.push((i.to_f32() - 4.0f32) * 0.07f32); i += 1u64 }
     let out_t = Vec.filled<f32>(enc_d * h3, 0.0f32)
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, ArmOryonIsa } {
         asr_sub_linear_out(w_bytes, 0u64, sub_in * 4u64, hexnpu_ir.GGML_T_F32, out_b, flat, h3, sub_in, enc_d, mut out_t)
     }
     let n: u64 = 0u64
@@ -774,6 +773,16 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
         }
         n += 1u64
     }
+    // Single-token (n_tokens = 1) matvec fast-path parity
+    let out_1 = Vec.filled<f32>(enc_d, 0.0f32)
+    provide { std.tasks.PoolTasks, ArmOryonIsa } {
+        asr_sub_linear_out(w_bytes, 0u64, sub_in * 4u64, hexnpu_ir.GGML_T_F32, out_b, flat.view_of()[0u64..sub_in], 1u64, sub_in, enc_d, mut out_1)
+    }
+    n = 0u64
+    while n < enc_d {
+        assert std.f32.abs(out_1[n] - out_t[n * h3]) < 1.0e-5f32
+        n += 1u64
+    }
 
     // 5. Decoder 4-bit HMX N2X+FWHT128 gating predicate (v2 Nano & 2B dims + --asr-hvx parity guard)
     assert asr_can_pack_hmx_n2x(true, 1024u64, 1024u64, hexnpu_ir.GGML_T_Q8_0)
@@ -786,7 +795,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_rmsnorm_row_check(x: [f32], w: [f32], mut dst: [f32], dim: u64, eps: f32) {
+priv fn zero_alloc_rmsnorm_row_check(x: [f32], w: [f32], mut dst: [f32], dim: u64, eps: f32) needs { ArmOryonIsa } {
     ops_rmsnorm_row(x, 0u64, w, mut dst, 0u64, dim, eps)
 }
 
@@ -803,7 +812,9 @@ test "verify: hexnpu_ops ops_rmsnorm_rows SIMD parity (<1e-5), @budget zero-allo
         i += 1u64
     }
     let out1 = Vec.filled<f32>(dim, 0.0f32)
-    zero_alloc_rmsnorm_row_check(x1, w1, mut out1, dim, eps)
+    provide { ArmOryonIsa } {
+        zero_alloc_rmsnorm_row_check(x1, w1, mut out1, dim, eps)
+    }
     let ss_ref = 0.0f64
     i = 0u64
     while i < dim { ss_ref += x1[i].to_f64() * x1[i].to_f64(); i += 1u64 }
@@ -830,10 +841,10 @@ test "verify: hexnpu_ops ops_rmsnorm_rows SIMD parity (<1e-5), @budget zero-allo
         let out_w = Vec.filled<f32>(n_rows * dim, 0.0f32)
         let out_u = Vec.filled<f32>(n_rows * dim, 0.0f32)
         let empty_w: Vec<f32> = []
-        provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks, ArmOryonIsa } {
             ops_rmsnorm_rows(x, w1, mut out_w, n_rows, dim, eps)
         }
-        provide { std.tasks.Tasks.Deterministic } {
+        provide { std.tasks.Tasks.Deterministic, ArmOryonIsa } {
             ops_rmsnorm_rows(x, empty_w, mut out_u, n_rows, dim, eps)
         }
         let r: u64 = 0u64
@@ -855,13 +866,22 @@ test "verify: hexnpu_ops ops_rmsnorm_rows SIMD parity (<1e-5), @budget zero-allo
         si += 1u64
     }
 
-    // 3. Edge-case safety: zero rows/dim and truncated slices must return cleanly without trapping
+    // 3. Edge-case safety: zero rows/dim, partial weights, and overflowing dims must return cleanly without trapping
     let tiny_in = Vec.filled<f32>(4u64, 1.0f32)
-    let tiny_out = Vec.filled<f32>(4u64, 0.0f32)
-    provide { std.tasks.Tasks.Deterministic } {
+    let tiny_tmp = Vec.filled<f32>(4u64, 0.0f32)
+    let tiny_out = Vec.filled<f32>(4u64, -7.0f32)
+    let partial_w = Vec.filled<f32>(dim - 1u64, 1.0f32)
+    let guard_out = Vec.filled<f32>(dim, -9.0f32)
+    provide { std.tasks.Tasks.Deterministic, ArmOryonIsa } {
         ops_rmsnorm_rows(tiny_in, w1, mut tiny_out, 0u64, dim, eps)
         ops_rmsnorm_rows(tiny_in, w1, mut tiny_out, 2u64, 0u64, eps)
         ops_rmsnorm_rows(tiny_in, w1, mut tiny_out, 2u64, dim, eps)
+        zero_alloc_rmsnorm_row_check(x1, partial_w, mut guard_out, dim, eps)
+        assert guard_out[0] == -9.0f32
+        ops_conv3x3_s2_planes(tiny_in, tiny_in, tiny_in, mut tiny_out, 4u64, 0xFFFFFFFFu64, 0xFFFFFFFFu64, 0xFFFFFFFFu64, 0xFFFFFFFFu64, false)
+        ops_dw_pw_conv_4x8(tiny_in, tiny_in, tiny_in, tiny_in, tiny_in, mut tiny_tmp, mut tiny_out, 0xFFFFFFFFu64, 2u64, 2u64, 1u64, 1u64, false)
+        ops_linear_dequant_tiled([], 0u64, 16u64, hexnpu_ir.GGML_T_F32, [], tiny_in, 0xFFFFFFFFu64, 0xFFFFFFFFu64, 4u64, mut tiny_out)
+        assert tiny_out[0] == -7.0f32
     }
 
     // 4. `ops_linear_dequant_tiled` with F16 weights + empty bias (LLM/ViT projection path)
@@ -884,7 +904,7 @@ test "verify: hexnpu_ops ops_rmsnorm_rows SIMD parity (<1e-5), @budget zero-allo
     }
     let no_bias: Vec<f32> = []
     let out_lin = Vec.filled<f32>(n_out * n_tok, 0.0f32)
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, ArmOryonIsa } {
         ops_linear_dequant_tiled(w_f16, 0u64, k_in * 2u64, hexnpu_ir.GGML_T_F16, no_bias, x_rows, n_tok, k_in, n_out, mut out_lin)
     }
     let n: u64 = 0u64
@@ -898,6 +918,184 @@ test "verify: hexnpu_ops ops_rmsnorm_rows SIMD parity (<1e-5), @budget zero-allo
             t_i += 1u64
         }
         n += 1u64
+    }
+}
+
+test "verify: Oryon 512-bit SME SGEMM (dense + strided ldc), rpres RMSNorm, and multi-tile HWC DW+PW parity (<1e-4)" {
+    provide { std.tasks.PoolTasks, ArmOryonIsa } {
+        // 1. Strided `oryon_sme_sgemm_f32_ldc` (M=37, N=35, K=29 into ldc=48 with sentinel guard columns!)
+        let m: u64 = 37u64
+        let n: u64 = 35u64
+        let k: u64 = 29u64
+        let ldc: u64 = 48u64
+        let a: Vec<f32> = Vec.with_capacity(m * k)
+        let b_t: Vec<f32> = Vec.with_capacity(n * k)
+        let bias: Vec<f32> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < m * k { a.push(std.f64.sin((i + 1u64).to_f64() * 0.19f64).to_f32() * 0.5f32); i += 1u64 }
+        i = 0u64
+        while i < n * k { b_t.push(std.f64.cos((i + 3u64).to_f64() * 0.23f64).to_f32() * 0.4f32); i += 1u64 }
+        i = 0u64
+        while i < n { bias.push((i.to_f32() - 17.0f32) * 0.03f32); i += 1u64 }
+
+        let sentinel = -999.25f32
+        let c_strided = Vec.filled<f32>(m * ldc, sentinel)
+        assert oryon_sme_sgemm_f32_ldc(a, b_t, bias, mut c_strided, m, n, k, ldc, true)
+        let r: u64 = 0u64
+        while r < m {
+            let col: u64 = 0u64
+            while col < ldc {
+                if col < n {
+                    let s = bias[col]
+                    let kk: u64 = 0u64
+                    while kk < k { s += a[r * k + kk] * b_t[col * k + kk]; kk += 1u64 }
+                    let want = if s > 0.0f32 { s } else { 0.0f32 }
+                    assert std.f32.abs(c_strided[r * ldc + col] - want) < 1.0e-4f32
+                } else {
+                    assert c_strided[r * ldc + col] == sentinel
+                }
+                col += 1u64
+            }
+            r += 1u64
+        }
+
+        // Also test `oryon_sme_sgemm_f32_ldc` without bias (`[]`) and no ReLU
+        let empty_b: Vec<f32> = []
+        let c_nb = Vec.filled<f32>(m * ldc, sentinel)
+        assert oryon_sme_sgemm_f32_ldc(a, b_t, empty_b, mut c_nb, m, n, k, ldc, false)
+        r = 0u64
+        while r < m {
+            let col: u64 = 0u64
+            while col < n {
+                let s = 0.0f32
+                let kk: u64 = 0u64
+                while kk < k { s += a[r * k + kk] * b_t[col * k + kk]; kk += 1u64 }
+                assert std.f32.abs(c_nb[r * ldc + col] - s) < 1.0e-4f32
+                col += 1u64
+            }
+            assert c_nb[r * ldc + n] == sentinel
+            r += 1u64
+        }
+
+        // Bounds-check rejections must return false without touching C
+        let tiny: Vec<f32> = [0.0f32]
+        assert !oryon_sme_sgemm_f32(tiny, b_t, bias, mut c_nb, m, n, k, false)
+        assert !oryon_sme_sgemm_f32_ldc(a, b_t, bias, mut c_nb, m, n, k, n - 1u64, false)
+        assert !oryon_rmsnorm_f32_rpres(tiny, bias, mut c_nb, n, 1.0e-5f32)
+
+        // 2. Multi-tile HWC Conv0 -> DW+PW (`c_ch = 32`, `h = 19, w = 21` -> exercises 8-wide DW SIMD + 32x32 SME tiles!)
+        let c_ch: u64 = 32u64
+        let h0: u64 = 19u64
+        let w0: u64 = 21u64
+        let h1: u64 = (h0 - 1u64) / 2u64 + 1u64 // 10
+        let w1: u64 = (w0 - 1u64) / 2u64 + 1u64 // 11
+        let h2: u64 = (h1 - 1u64) / 2u64 + 1u64 // 5
+        let w2: u64 = (w1 - 1u64) / 2u64 + 1u64 // 6
+        let mel: Vec<f32> = Vec.with_capacity(h0 * w0)
+        i = 0u64
+        while i < h0 * w0 { mel.push(std.f64.sin((i + 2u64).to_f64() * 0.17f64).to_f32()); i += 1u64 }
+        let c0w: Vec<f32> = Vec.with_capacity(c_ch * 9u64)
+        let c0b: Vec<f32> = Vec.with_capacity(c_ch)
+        let c2w: Vec<f32> = Vec.with_capacity(c_ch * 9u64)
+        let c2b: Vec<f32> = Vec.with_capacity(c_ch)
+        let c3w: Vec<f32> = Vec.with_capacity(c_ch * c_ch)
+        let c3b: Vec<f32> = Vec.with_capacity(c_ch)
+        i = 0u64
+        while i < c_ch * 9u64 {
+            c0w.push(std.f64.cos((i + 1u64).to_f64() * 0.29f64).to_f32() * 0.3f32)
+            c2w.push(std.f64.sin((i + 5u64).to_f64() * 0.37f64).to_f32() * 0.25f32)
+            i += 1u64
+        }
+        i = 0u64
+        while i < c_ch {
+            c0b.push((i.to_f32() - 15.0f32) * 0.02f32)
+            c2b.push((i.to_f32() - 12.0f32) * 0.01f32)
+            c3b.push((i.to_f32() - 16.0f32) * 0.02f32)
+            i += 1u64
+        }
+        i = 0u64
+        while i < c_ch * c_ch { c3w.push(std.f64.cos((i + 7u64).to_f64() * 0.13f64).to_f32() * 0.15f32); i += 1u64 }
+
+        let b1 = Vec.filled<f32>(h1 * w1 * c_ch, 0.0f32)
+        let dw = Vec.filled<f32>(h2 * w2 * c_ch, 0.0f32)
+        let b2 = Vec.filled<f32>(h2 * w2 * c_ch, 0.0f32)
+        asr_sub_conv0_relu(mel, c0w, c0b, mut b1, c_ch, h0, w0, h1, w1, false)
+        asr_sub_dw_pw_relu(b1, c2w, c2b, c3w, c3b, mut dw, mut b2, c_ch, h1, w1, h2, w2, false)
+
+        // Naive scalar reference for Conv0 -> DW -> PW
+        let ref_b1 = Vec.filled<f32>(h1 * w1 * c_ch, 0.0f32)
+        let oc: u64 = 0u64
+        while oc < c_ch {
+            let oh: u64 = 0u64
+            while oh < h1 {
+                let ow: u64 = 0u64
+                while ow < w1 {
+                    let s = c0b[oc]
+                    let kh: u64 = 0u64
+                    while kh < 3u64 {
+                        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                        if ih >= 0i64 && ih < h0.to_i64() {
+                            let kw: u64 = 0u64
+                            while kw < 3u64 {
+                                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                                if iw >= 0i64 && iw < w0.to_i64() {
+                                    s += mel[ih.to_u64() * w0 + iw.to_u64()] * c0w[oc * 9u64 + kh * 3u64 + kw]
+                                }
+                                kw += 1u64
+                            }
+                        }
+                        kh += 1u64
+                    }
+                    ref_b1[(oh * w1 + ow) * c_ch + oc] = if s > 0.0f32 { s } else { 0.0f32 }
+                    ow += 1u64
+                }
+                oh += 1u64
+            }
+            oc += 1u64
+        }
+        let ref_dw = Vec.filled<f32>(h2 * w2 * c_ch, 0.0f32)
+        let c: u64 = 0u64
+        while c < c_ch {
+            let oh: u64 = 0u64
+            while oh < h2 {
+                let ow: u64 = 0u64
+                while ow < w2 {
+                    let s = c2b[c]
+                    let kh: u64 = 0u64
+                    while kh < 3u64 {
+                        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+                        if ih >= 0i64 && ih < h1.to_i64() {
+                            let kw: u64 = 0u64
+                            while kw < 3u64 {
+                                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                                if iw >= 0i64 && iw < w1.to_i64() {
+                                    s += ref_b1[(ih.to_u64() * w1 + iw.to_u64()) * c_ch + c] * c2w[c * 9u64 + kh * 3u64 + kw]
+                                }
+                                kw += 1u64
+                            }
+                        }
+                        kh += 1u64
+                    }
+                    ref_dw[(oh * w2 + ow) * c_ch + c] = s
+                    ow += 1u64
+                }
+                oh += 1u64
+            }
+            c += 1u64
+        }
+        let p: u64 = 0u64
+        while p < h2 * w2 {
+            oc = 0u64
+            while oc < c_ch {
+                let s = c3b[oc]
+                let ic: u64 = 0u64
+                while ic < c_ch { s += ref_dw[p * c_ch + ic] * c3w[oc * c_ch + ic]; ic += 1u64 }
+                let want = if s > 0.0f32 { s } else { 0.0f32 }
+                assert std.f32.abs(b2[p * c_ch + oc] - want) < 1.0e-4f32
+                oc += 1u64
+            }
+            p += 1u64
+        }
     }
 }
 

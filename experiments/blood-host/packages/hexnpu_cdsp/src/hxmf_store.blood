@@ -31,6 +31,7 @@ pub linear struct LoadedGgufBundle {
     pub mixed_saved_bytes: u64,
     pub hmx_n2x_tensors: u32,
     pub hmx_sc_tensors: u32,
+    pub hmx_c_tensors: u32,
     pub hmx_saved_bytes: u64,
     pub load_ms: f64,
     pub sketch_ms: f64,
@@ -66,7 +67,7 @@ priv fn hxmf_stat_expected_key(
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,
         kv_fmt_flag: hexnpu_ir.kv_fmt_flag(opts.kv_fmt),
-        policy_id: hexnpu_ir.hxmf_policy_id(opts.policy),
+        policy_id: hexnpu_ir.quant_policy_hash_u32(compile_opts_effective_policy(opts)),
         sketch_k_global: k_global,
     }
     let key = hexnpu_ir.hxmf_cache_key(exp)
@@ -572,6 +573,7 @@ priv fn hxmf_try_load_cached(
         hex2_src: Vec.new_linear(),
     }
 
+    let eff_qp = compile_opts_effective_policy(opts)
     .Some(LoadedGgufBundle {
         sess: sess,
         vocab: vocab,
@@ -590,7 +592,8 @@ priv fn hxmf_try_load_cached(
         mixed_tensors: man.mixed_tensors,
         mixed_saved_bytes: man.mixed_saved_bytes,
         hmx_n2x_tensors: man.hmx_n2x_tensors,
-        hmx_sc_tensors: man.hmx_sc_tensors,
+        hmx_sc_tensors: if eff_qp.use_c_2bit { 0u32 } else { man.hmx_sc_tensors },
+        hmx_c_tensors: if eff_qp.use_c_2bit { man.hmx_sc_tensors } else { 0u32 },
         hmx_saved_bytes: man.hmx_saved_bytes,
         load_ms: load_ms,
         sketch_ms: sketch_ms,
@@ -626,7 +629,7 @@ pub fn load_or_compile_gguf_bundle(
     let load_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
     let CompiledGgufNpu {
         sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox,
-        mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors, hmx_saved_bytes,
+        mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes,
     } = compiled
 
     let t_sk0 = std.perf.now_ns()
@@ -654,7 +657,7 @@ pub fn load_or_compile_gguf_bundle(
     let (saved, sk_codec, sk_disk, sk_raw): (bool, u32, u64, u64) = match cache_info {
         .Some((cdir, key, exp)) => hxmf_save_bundle(
             cdir, key, exp, sess, vocab.hdr, fit, ir_proof, cpu_r, pf_full, rope_neox,
-            mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors, hmx_saved_bytes, sk, cs,
+            mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors + hmx_c_tensors, hmx_saved_bytes, sk, cs,
         )
         .None => (false, 0u32, 0u64, 0u64)
     }
@@ -678,6 +681,7 @@ pub fn load_or_compile_gguf_bundle(
         mixed_saved_bytes: mixed_saved_bytes,
         hmx_n2x_tensors: hmx_n2x_tensors,
         hmx_sc_tensors: hmx_sc_tensors,
+        hmx_c_tensors: hmx_c_tensors,
         hmx_saved_bytes: hmx_saved_bytes,
         load_ms: load_ms,
         sketch_ms: sketch_ms,

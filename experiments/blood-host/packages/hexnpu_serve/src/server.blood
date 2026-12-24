@@ -24,19 +24,6 @@ priv struct HealthReply {
     reused_tokens: u64,
 }
 
-@derive(std.Json)
-priv struct ModelCard {
-    id: str,
-    object: str,
-    owned_by: str,
-}
-
-@derive(std.Json)
-priv struct ModelsReply {
-    object: str,
-    data: Vec<ModelCard>,
-}
-
 @derive(Copy, std.Eq, std.Show)
 pub enum ApiProtocol {
     OpenAi,
@@ -61,11 +48,11 @@ pub linear struct SseGenFlight {
     pub queued_pos: u64,
     pub stop_after_queue: bool,
     pub done: bool,
-    pub sent_header_ev: bool,
+    priv output: ChatOutput,
     pub pending_utf8: Vec<u8>,
     pub emitted_ids: Vec<u32>,
     pub grammar_list: Vec<hexnpu_tok.GrammarSession>, // 0 or 1 linear GrammarSession!
-    pub sampler: hexnpu_cdsp.Sampler,
+    priv sampler: FlightSampler,
     pub step_in: Vec<f32>,
     pub step_out: Vec<f32>,
 }
@@ -74,7 +61,7 @@ priv fn sse_flight_close(move fl: SseGenFlight) {
     let SseGenFlight {
         flight_id: _, request_id: _, conn_id: _, protocol: _, model_name: _, prompt_len: _, max_tokens: _,
         step_idx: _, next_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, stop_after_queue: _,
-        done: _, sent_header_ev: _, pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
+        done: _, output: _, pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
     grammar_list.drain_with { move gs => hexnpu_tok.grammar_session_close(move gs) }
 }
@@ -116,6 +103,7 @@ pub linear struct ServerRuntime {
     pub asr_gguf_path: str,
     pub asr_use_hmx: bool,
     pub cache_root: str,
+    pub model_dirs: Vec<str>,
     pub model_name: str,
     pub max_ctx_len: u32,
     pub compile_opts: hexnpu_cdsp.CompileOptions,
@@ -140,7 +128,7 @@ pub linear struct ServerRuntime {
 
 pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
-        has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_name: _, max_ctx_len: _, compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
+        has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _, compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
         tok: _, gv_list, slot, active_eng, active_asr, active_flight,
         last_activity_ms: _, idle_releases: _, idle_resumes: _,
         prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
@@ -194,29 +182,15 @@ priv fn server_log(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
 }
 
-priv fn json_escape_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
-    let raw = std.bytes.of_str(s)
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let b = raw[i]
-        if b == 34u8 { out.push_str("\\\"") }
-        else if b == 92u8 { out.push_str("\\\\") }
-        else if b == 10u8 { out.push_str("\\n") }
-        else if b == 13u8 { out.push_str("\\r") }
-        else if b == 9u8 { out.push_str("\\t") }
-        else if b < 32u8 { out.push_str(" ") }
-        else { out.push_byte(b) }
-        i += 1u64
-    }
-    hexnpu_tok.bytes_to_str_lossy(out)
-}
-
 pub struct ParsedChatReq {
     pub req_model: str,
     pub msgs: Vec<hexnpu_tok.ChatMessage>,
     pub max_tokens: u32,
     pub temp: f32,
+    pub sampling: hexnpu_tok.SamplerConfig,
+    pub logprobs: bool,
+    pub top_logprobs: u32,
+    pub include_usage: bool,
     pub stream: bool,
     pub json_schema: Option<str>,
     pub has_tools: bool,
@@ -251,31 +225,244 @@ pub struct OpenAiChatReply {
     pub usage: OpenAiUsage,
 }
 
-// P0-1: Wire-exact OpenAI tool-call & Anthropic Messages JSON encoders!
-// Emits OpenAI's required `"type":"function"` and Anthropic's `"type":"message"` + `"content":[{"type":"text","text":...}]`!
-pub fn encode_openai_tool_reply(
-    model: str,
-    fn_name: str,
-    fn_args: str,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-) -> str {
-    let total_tokens = prompt_tokens + completion_tokens
-    let m_q = std.json.encode(model)
-    let fn_q = std.json.encode(fn_name)
-    let args_q = std.json.encode(fn_args)
-    "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":${m_q},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":${fn_q},\"arguments\":${args_q}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"total_tokens\":${total_tokens}}}"
+// Both response paths consume the same typed events. Constrained JSON is
+// literal data, even if a string in the object happens to contain a marker.
+pub struct ChatOutput {
+    priv parser: hexnpu_tok.AgentStreamParser,
+    priv schema: bool,
+    priv force_tool: bool,
+    priv include_usage: bool,
+    priv tool_json: str = "",
+    priv logprobs: bool,
+    priv logged: u64 = 0,
+    priv byte_offset: u64 = 0,
+    priv log_utf8_pending: Vec<u8>,
+    priv started: bool = false,
+    priv calls: u64 = 0,
+    priv block: str = "",
+    priv index: u64 = 0,
 }
 
-pub fn encode_anthropic_msg_reply(
-    model: str,
-    text: str,
-    input_tokens: u32,
-    output_tokens: u32,
+pub fn ChatOutput.new(req: ParsedChatReq) -> ChatOutput {
+    ChatOutput {
+        parser: hexnpu_tok.AgentStreamParser.new(req.logprobs),
+        logprobs: req.logprobs,
+        log_utf8_pending: [],
+        schema: req.json_schema.is_some(), force_tool: req.has_tools, include_usage: req.include_usage,
+    }
+}
+
+pub fn ChatOutput.decode(mut state: ChatOutput, piece: str, done: bool) -> Vec<hexnpu_tok.AgentDelta> {
+    if state.force_tool {
+        state.tool_json.push(piece)
+        if !done { return [] }
+        if state.tool_json.trim().starts_with("<") {
+            state.schema = false
+            let text = std.mem.replace(mut state.tool_json, "")
+            let deltas = state.parser.feed(text)
+            deltas.append_move(state.parser.finish())
+            return deltas
+        }
+        let (name, arguments) = extract_tool_call_fields(state.tool_json)
+        if !name.is_empty() { return [.ToolCall { id: "call_0", name: name, arguments: arguments }] }
+        return [.Content(std.mem.replace(mut state.tool_json, ""))]
+    }
+    if state.schema {
+        if piece.is_empty() { return [] }
+        return [.Content(piece.clone())]
+    }
+    let deltas = state.parser.feed(piece)
+    if done { deltas.append_move(state.parser.finish()) }
+    deltas
+}
+
+pub fn chat_usage(prompt: u32, generated: u32) -> OpenAiUsage {
+    OpenAiUsage { prompt_tokens: prompt, completion_tokens: generated, total_tokens: prompt + generated }
+}
+
+priv fn openai_call(id: str, name: str, arguments: str, index: Option<u64>) -> str {
+    let prefix = if index is .Some(i) { "\"index\":$i," } else { "" }
+    "{${prefix}\"id\":${std.json.encode(id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(arguments)}}}"
+}
+
+// Never splice an unvalidated model string into JSON. Anthropic requires
+// object input, including when the model supplied a string argument.
+priv fn anthropic_input(arguments: str) -> str {
+    if try { std.json.Value.parse(arguments)? } is .Ok(value) {
+        if value.is_object() { return arguments.trim() }
+    }
+    "{\"arguments\":${std.json.encode(arguments)}}"
+}
+
+priv fn anthropic_tool(id: str, name: str, input: str) -> str {
+    "{\"type\":\"tool_use\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"input\":$input}"
+}
+
+priv fn openai_reply(model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, logs: str) -> str {
+    let content = ""
+    let reasoning = ""
+    let calls: Vec<str> = []
+    for d in deltas {
+        match d {
+            .Content(s) => content.push(s)
+            .Reasoning(s) => reasoning.push(s)
+            .ToolCall { id, name, arguments } => calls.push(openai_call(id, name, arguments, .None))
+        }
+    }
+    let text = if content.is_empty() && !calls.is_empty() { "null" } else { std.json.encode(content) }
+    let message = "{\"role\":\"assistant\",\"content\":$text"
+    if !reasoning.is_empty() { message.push(",\"reasoning_content\":${std.json.encode(reasoning)}") }
+    if !calls.is_empty() { message.push(",\"tool_calls\":[${std.text.join(calls, ",")}]") }
+    message.push("}")
+    let reason = if calls.is_empty() { "stop" } else { "tool_calls" }
+    "{\"id\":\"hex-1\",\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"message\":$message,\"finish_reason\":\"$reason\"${logs}}],\"usage\":${std.json.encode(usage)}}"
+}
+
+priv fn anthropic_reply(model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage) -> str {
+    let blocks: Vec<str> = []
+    let reason = "end_turn"
+    for d in deltas {
+        match d {
+            .Content(s) => blocks.push("{\"type\":\"text\",\"text\":${std.json.encode(s)}}")
+            .Reasoning(s) => blocks.push("{\"type\":\"thinking\",\"thinking\":${std.json.encode(s)}}")
+            .ToolCall { id, name, arguments } => {
+                blocks.push(anthropic_tool(id, name, anthropic_input(arguments)))
+                reason = "tool_use"
+            }
+        }
+    }
+    if blocks.is_empty() { blocks.push("{\"type\":\"text\",\"text\":\"\"}") }
+    let content = std.text.join(blocks, ",")
+    "{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[$content],\"stop_reason\":\"$reason\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":${usage.prompt_tokens},\"output_tokens\":${usage.completion_tokens}}}"
+}
+
+pub fn ChatOutput.reply(
+    mut state: ChatOutput, protocol: ApiProtocol, model: str, text: str, usage: OpenAiUsage, records: [TokenLogprob],
 ) -> str {
-    let m_q = std.json.encode(model)
-    let t_q = std.json.encode(text)
-    "{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${m_q},\"content\":[{\"type\":\"text\",\"text\":${t_q}}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":${input_tokens},\"output_tokens\":${output_tokens}}}"
+    let deltas = state.decode(text, true)
+    if protocol == .Anthropic {
+        return anthropic_reply(model, deltas, usage)
+    }
+    let spans = state.parser.take_content_spans()
+    let logs = state.log_fields(records, usage.completion_tokens, spans, true)
+    openai_reply(model, deltas, usage, logs)
+}
+
+priv fn openai_chunk(model: str, delta: str, finish: str, include_usage: bool, logs: str) -> str {
+    let usage = if include_usage { ",\"usage\":null" } else { "" }
+    "data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":${finish}${logs}}]${usage}}\n\n"
+}
+
+pub fn ChatOutput.openai_sse(
+    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, done: bool, records: [TokenLogprob],
+) -> str {
+    let out = ""
+    if !state.started {
+        out.push(openai_chunk(model, "{\"role\":\"assistant\"}", "null", state.include_usage, ""))
+        state.started = true
+    }
+    let spans = state.parser.take_content_spans()
+    let next_span: u64 = 0
+    for d in deltas {
+        let delta = match d {
+            .Content(s) => "{\"content\":${std.json.encode(s)}}"
+            .Reasoning(s) => "{\"reasoning_content\":${std.json.encode(s)}}"
+            .ToolCall { id, name, arguments } => {
+                let call = openai_call(id, name, arguments, .Some(state.calls))
+                state.calls += 1
+                "{\"tool_calls\":[$call]}"
+            }
+        }
+        let logs = if state.logprobs && d is .Content(_) {
+            if next_span < spans.len() {
+                let range = spans[next_span]
+                next_span += 1
+                state.log_fields(records, usage.completion_tokens, [range], done)
+            } else {
+                state.log_fields(records, usage.completion_tokens, [], done)
+            }
+        } else { "" }
+        out.push(openai_chunk(model, delta, "null", state.include_usage, logs))
+    }
+    if done {
+        let reason = if state.calls > 0 { "\"tool_calls\"" } else { "\"stop\"" }
+        out.push(openai_chunk(model, "{}", reason, state.include_usage, ""))
+        if state.include_usage {
+            out.push("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":${std.json.encode(usage)}}\n\n")
+        }
+        out.push("data: [DONE]\n\n")
+    }
+    out
+}
+
+priv fn ChatOutput.end_block(mut state: ChatOutput, mut out: str) {
+    if state.block.is_empty() { return }
+    out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":${state.index}}\n\n")
+    state.block = ""
+    state.index += 1
+}
+
+priv fn ChatOutput.start_block(mut state: ChatOutput, kind: str, block: str, mut out: str) {
+    if state.block == kind { return }
+    state.end_block(mut out)
+    out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":${state.index},\"content_block\":$block}\n\n")
+    state.block = kind.clone()
+}
+
+pub fn ChatOutput.anthropic_sse(
+    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, done: bool,
+) -> str {
+    let out = ""
+    if !state.started {
+        state.started = true
+        out.push("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${usage.prompt_tokens},\"output_tokens\":0}}}\n\n")
+    }
+    for d in deltas {
+        let delta = match d {
+            .Content(s) => {
+                state.start_block("text", "{\"type\":\"text\",\"text\":\"\"}", mut out)
+                "{\"type\":\"text_delta\",\"text\":${std.json.encode(s)}}"
+            }
+            .Reasoning(s) => {
+                state.start_block("thinking", "{\"type\":\"thinking\",\"thinking\":\"\"}", mut out)
+                "{\"type\":\"thinking_delta\",\"thinking\":${std.json.encode(s)}}"
+            }
+            .ToolCall { id, name, arguments } => {
+                state.start_block("tool_use", anthropic_tool(id, name, "{}"), mut out)
+                state.calls += 1
+                "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(anthropic_input(arguments))}}"
+            }
+        }
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":${state.index},\"delta\":$delta}\n\n")
+        if state.block == "tool_use" { state.end_block(mut out) }
+    }
+    if done {
+        state.end_block(mut out)
+        let reason = if state.calls > 0 { "tool_use" } else { "end_turn" }
+        out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${usage.completion_tokens}}}\n\n")
+        out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    }
+    out
+}
+
+priv fn sampling_number(root: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let value = root.f64_or(key, fallback) ?? fallback
+    if std.f64.is_finite(value) { value } else { fallback }
+}
+
+priv fn request_sampling(root: std.json.Cursor) -> hexnpu_tok.SamplerConfig {
+    let cfg = hexnpu_tok.SamplerConfig {}
+    cfg.temperature = std.f64.max(0.0, sampling_number(root, "temperature", cfg.temperature))
+    cfg.top_p = std.f64.clamp(sampling_number(root, "top_p", cfg.top_p), 0.0, 1.0)
+    cfg.min_p = std.f64.clamp(sampling_number(root, "min_p", cfg.min_p), 0.0, 1.0)
+    cfg.top_k = std.num.min(root.u64_or("top_k", 0) ?? 0, std.u32.MAX.to_u64()).to_u32()
+    let repeat = sampling_number(root, "repeat_penalty", cfg.repeat_penalty)
+    if repeat > 0.0 { cfg.repeat_penalty = repeat }
+    cfg.repeat_last_n = std.num.min(root.u64_or("repeat_last_n", 64) ?? 64, std.u32.MAX.to_u64()).to_u32()
+    cfg.presence_penalty = sampling_number(root, "presence_penalty", cfg.presence_penalty)
+    cfg.frequency_penalty = sampling_number(root, "frequency_penalty", cfg.frequency_penalty)
+    cfg.seed = root.u64_or("seed", cfg.seed) ?? cfg.seed
+    cfg
 }
 
 pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, hexnpu_ir.SchemaError> {
@@ -289,8 +476,6 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
 
     let msgs: Vec<hexnpu_tok.ChatMessage> = Vec.new()
     let max_tokens: u32 = 512u32
-    let temp: f32 = 0.0f32
-    let stream = false
     let json_schema: Option<str> = .None
     let has_tools = false
 
@@ -318,11 +503,12 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
         max_tokens = if mt > 2048u64 { 2048u32 } else { mt.to_u32() }
     }
 
-    let st = try { root.field("stream")?.as_bool()? } catch { std.json.Bad { .. } => false }
-    stream = st
-
-    let tp = try { root.field("temperature")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
-    if tp > 0.0 { temp = tp.to_f32() }
+    let stream = root.bool_or("stream", false) ?? false
+    let sampling = request_sampling(root)
+    let logprobs = root.bool_or("logprobs", false) ?? false
+    let top_logprobs = std.num.min(20u64, root.u64_or("top_logprobs", 0) ?? 0).to_u32()
+    let include_usage = try { root.field("stream_options")?.field("include_usage")?.as_bool()? }
+        catch { std.json.Bad { .. } => false }
 
     // Parse `messages: [{role, content}, ...]` (supports string OR OpenAI/OpenCode content block arrays!)
     let m_ok = try {
@@ -415,21 +601,18 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
     }
 
     .Ok(ParsedChatReq {
-        req_model: req_model, msgs: msgs, max_tokens: max_tokens, temp: temp,
+        req_model: req_model, msgs: msgs, max_tokens: max_tokens, temp: sampling.temperature.to_f32(),
+        sampling: sampling, logprobs: logprobs, top_logprobs: top_logprobs, include_usage: include_usage,
         stream: stream, json_schema: json_schema, has_tools: has_tools,
     })
 }
 
 // Extract `(tool_name, tool_arguments_json)` from a schema-constrained tool-call payload!
 pub fn extract_tool_call_fields(text: str) -> (str, str) {
-    let raw = std.bytes.of_str(text)
-    let cur = std.json.Cursor.new(raw)
-    let name = try { cur.field("name")?.as_str()? } catch { std.json.Bad { .. } => "tool" }
-    let args = match try { cur.field("arguments")?.raw()? } {
-        .Ok(r) => hexnpu_tok.slice_to_str_lossy(r)
-        .Err(_) => text
+    if hexnpu_tok.parse_agent_tool_call(text, 0) is .Some(.ToolCall { name, arguments, .. }) {
+        return (name, arguments)
     }
-    (name, args)
+    ("", text.clone())
 }
 
 // --- OpenAI-Compatible Audio Transcription (`POST /v1/audio/transcriptions`) Parsers & Encoders ---
@@ -808,6 +991,239 @@ priv fn server_ensure_asr_active(
     }
 }
 
+// The default flight keeps the existing shortlist and forced-token fast paths.
+// Logprobs need the full denominator. Penalties can also promote a token
+// from outside the shortlist, so use the same row scorers as the LM head.
+priv fn vocabulary_logits(
+    eng: hexnpu_cdsp.ActiveServerEngine, hidden: [f32],
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = eng.sk.vocab_size
+    if hidden.len() != eng.sk.dim { return [] }
+    let gv = eng.vocab.gguf_src.view_linear()
+    if gv.len() > 0 {
+        return gguf_vocab_logits(
+            gv[0].map.view_of(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n,
+        )
+    }
+    let hv = eng.vocab.hex2_src.view_linear()
+    if hv.len() > 0 {
+        let bytes = hv[0].map.view_of()
+        let weights = bytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
+        return int8_vocab_logits(weights, eng.sk.s8p, hidden, n)
+    }
+    int8_vocab_logits(eng.vocab.b8, eng.sk.s8p, hidden, n)
+}
+
+pub fn gguf_vocab_logits(
+    bytes: [u8], offset: u64, wtype: u32, stride: u64, hidden: [f32], n: u64,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let dim = hidden.len()
+    let row_size = hexnpu_cdsp.ggml_tensor_row_bytes(wtype, dim)
+    if dim % 16 != 0 || row_size == 0 || stride < row_size || offset > bytes.len() || n > (bytes.len() - offset) / stride {
+        return []
+    }
+    let logits = Vec.filled(n, 0.0f32)
+    let chunk: u64 = 1024
+    std.tasks.par_for_chunks_mut(mut logits, chunk) { part, mut rows =>
+        let tmp = Vec.filled(dim, 0.0f32)
+        for j in 0..rows.len() {
+            rows[j] = hexnpu_cdsp.exact_row_logit_gguf_f32(
+                bytes, offset, wtype, stride, hidden, dim, part * chunk + j, mut tmp,
+            )
+        }
+    }
+    logits
+}
+
+pub fn int8_vocab_logits(
+    weights: [u8], scales: [f32], hidden: [f32], n: u64,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let dim = hidden.len()
+    if dim == 0 || dim % 16 != 0 || n == 0 || scales.len() < n || (n - 1) / 16 >= weights.len() / dim / 16 {
+        return []
+    }
+    let q0 = Vec.filled(dim, 0i8)
+    let q1 = Vec.filled(dim, 0i8)
+    let residual = Vec.filled(dim, 0.0f32)
+    let a0 = hexnpu_cdsp.blood_quant_i8(hidden, mut q0, dim)
+    for i in 0..dim { residual[i] = hidden[i] - a0 * q0[i].to_f32() }
+    let a1 = hexnpu_cdsp.blood_quant_i8(residual, mut q1, dim)
+    let logits = Vec.filled(n, 0.0f32)
+    let chunk: u64 = 1024
+    std.tasks.par_for_chunks_mut(mut logits, chunk) { part, mut rows =>
+        for j in 0..rows.len() {
+            rows[j] = hexnpu_cdsp.exact_row_logit_i8_bytes(
+                weights, scales, q0, q1, a0, a1, dim, part * chunk + j,
+            )
+        }
+    }
+    logits
+}
+
+@derive(std.Json)
+priv struct TokenScore {
+    priv token: str,
+    priv bytes: Vec<u8>,
+    priv logprob: f64,
+}
+
+@derive(std.Json)
+pub struct TokenLogprob {
+    priv token: str,
+    priv bytes: Vec<u8>,
+    priv logprob: f64,
+    priv top_logprobs: Vec<TokenScore>,
+}
+
+priv fn token_score(tok: hexnpu_tok.BpeTokenizer, id: u32, logprob: f64, skip_special: bool) -> TokenScore {
+    let raw = std.bytes.Bytes.new()
+    hexnpu_tok.tokenizer_token_raw_bytes(tok, id, skip_special, mut raw)
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    TokenScore {
+        token: hexnpu_tok.slice_to_str_lossy(bytes), bytes: bytes,
+        logprob: if std.f64.is_finite(logprob) { logprob } else { -9999.0 },
+    }
+}
+
+pub fn token_logprob(tok: hexnpu_tok.BpeTokenizer, logits: [f32], id: u32, top_n: u32) -> TokenLogprob {
+    let (selected, top) = hexnpu_tok.selected_logprobs(logits, id, top_n)
+    let alternatives: Vec<TokenScore> = Vec.with_capacity(top.len())
+    for pair in top {
+        if std.f64.is_finite(pair.1) { alternatives.push(token_score(tok, pair.0, pair.1, false)) }
+    }
+    let TokenScore { token, bytes, logprob } = token_score(tok, id, selected, !agent_marker(tok, id))
+    TokenLogprob { token: token, bytes: bytes, logprob: logprob, top_logprobs: alternatives }
+}
+
+pub struct FlightSampler {
+    priv fast: hexnpu_cdsp.Sampler,
+    priv cfg: hexnpu_tok.SamplerConfig,
+    priv rng: hexnpu_tok.SamplerRng,
+    priv history: Vec<u32>,
+    priv exact: bool,
+    priv logprobs: bool,
+    priv top_n: u32,
+    priv records: Vec<TokenLogprob>,
+}
+
+pub fn FlightSampler.new(req: ParsedChatReq, protocol: ApiProtocol, prompt: [u32]) -> FlightSampler {
+    let cfg = req.sampling
+    let logs = req.logprobs && protocol == .OpenAi
+    let penalties = cfg.repeat_penalty != 1.0 || cfg.presence_penalty != 0.0 || cfg.frequency_penalty != 0.0
+    // With temperature enabled, top_k == 0 means the entire vocabulary.
+    // Reserve the sketch shortcut for unpenalized greedy requests.
+    let exact = logs || penalties || cfg.temperature > 0.0
+    let history: Vec<u32> = []
+    if penalties {
+        let window = std.num.min(prompt.len(), cfg.repeat_last_n.to_u64())
+        for i in prompt.len() - window..prompt.len() { history.push(prompt[i]) }
+    }
+    FlightSampler {
+        fast: hexnpu_cdsp.sampler_new(hexnpu_cdsp.default_greedy_params()),
+        cfg: cfg, rng: hexnpu_tok.SamplerRng.new(cfg.seed), history: history, exact: exact,
+        logprobs: logs, top_n: req.top_logprobs, records: [],
+    }
+}
+
+// A pick may be ahead of the committed output during speculative decoding.
+// Match decoded UTF-8 byte ranges (matching `utf8_stream_push_bytes`, including
+// `\u{FFFD}` replacements and split multi-byte characters), omitting tags,
+// reasoning, tools and EOS. Never assign a probability to a fragment of a
+// token that crosses a tag boundary.
+priv fn ChatOutput.log_fields(
+    mut state: ChatOutput, records: [TokenLogprob], emitted: u32, spans: [(u64, u64)], done: bool,
+) -> str {
+    if !state.logprobs { return "" }
+    let end = std.num.min(emitted.to_u64(), records.len())
+    let entries: Vec<str> = []
+    let literal = state.schema && !state.force_tool
+    let span: u64 = 0
+    while state.logged < end {
+        let start = state.byte_offset
+        if !literal {
+            while span < spans.len() && start >= spans[span].1 { span += 1 }
+            if span == spans.len() { break }
+        }
+        let decoded_len = hexnpu_tok.utf8_stream_push_bytes(mut state.log_utf8_pending, records[state.logged].bytes).len()
+        if done && state.logged + 1u64 == end {
+            decoded_len += hexnpu_tok.utf8_stream_flush(mut state.log_utf8_pending).len()
+        }
+        let after = start + decoded_len
+        let has_raw = records[state.logged].bytes.len() > 0u64
+        let in_span = if literal {
+            has_raw
+        } else if start < after {
+            start >= spans[span].0 && after <= spans[span].1
+        } else {
+            has_raw && start >= spans[span].0 && start < spans[span].1
+        }
+        if in_span {
+            entries.push(std.json.encode(records[state.logged]))
+        }
+        state.byte_offset = after
+        state.logged += 1
+    }
+    ",\"logprobs\":{\"content\":[${std.text.join(entries, ",")}]}"
+}
+
+// A singleton is forced by the grammar and has no effect on the RNG.
+pub fn FlightSampler.choose(
+    mut sampler: FlightSampler, logits: [f32], allowed: [hexnpu_ir.LogitPair],
+) -> Option<u32> {
+    let id = if allowed.len() == 1 {
+        allowed[0].id
+    } else if logits.len() == 0 {
+        return .None
+    } else if allowed.len() == 0 {
+        hexnpu_tok.sample_next_token(logits, sampler.history, sampler.cfg, mut sampler.rng)
+    } else {
+        let masked = Vec.filled(logits.len(), std.f32.NEG_INFINITY)
+        for pair in allowed {
+            let i = pair.id.to_u64()
+            if i < logits.len() { masked[i] = logits[i] }
+        }
+        let pick = hexnpu_tok.sample_next_token(masked, sampler.history, sampler.cfg, mut sampler.rng)
+        let score = masked[pick.to_u64()]
+        if score == std.f32.NEG_INFINITY || std.f32.is_nan(score) { allowed[0].id } else { pick }
+    }
+    sampler.history.push(id)
+    .Some(id)
+}
+
+priv fn server_pick_token(
+    mut eng: hexnpu_cdsp.ActiveServerEngine, hidden: [f32], mut sampler: FlightSampler,
+    mut grammars: Vec<hexnpu_tok.GrammarSession>, tok: hexnpu_tok.BpeTokenizer,
+) -> Option<u32> needs { std.tasks.Tasks } {
+    if !sampler.exact {
+        return hexnpu_cdsp.active_engine_pick_token(mut eng, hidden, mut sampler.fast, mut grammars)
+    }
+
+    // Keep the grammar's unique-token shortcut and its fallback outside
+    // the sketch shortlist. Mask before sampling, score raw model logits.
+    let allowed: Vec<hexnpu_ir.LogitPair> = []
+    if grammars.len() > 0 {
+        let gs = grammars.view_linear()
+        let forced = hexnpu_tok.grammar_propose_forced_tokens(gs[0], 1)
+        if forced.len() == 1 {
+            allowed.push(hexnpu_ir.LogitPair { id: forced[0], logit: 0.0 })
+        } else {
+            let n = hexnpu_cdsp.compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
+            allowed = hexnpu_tok.grammar_mask_candidates(gs[0], eng.sk.top_pairs.view_of()[0..n])
+        }
+        if allowed.is_empty() { return .None }
+    }
+    let logits = if allowed.len() == 1 && !sampler.logprobs { [] } else { vocabulary_logits(eng, hidden) }
+    let .Some(id) = sampler.choose(logits, allowed) else { return .None }
+    if grammars.len() > 0 {
+        let .Ok(gs) = try { grammars.pop_linear()? } else { return .None }
+        let accepted = hexnpu_tok.grammar_session_accept(mut gs, id)
+        grammars.push_linear(move gs)
+        if !accepted { return .None }
+    }
+    if sampler.logprobs { sampler.records.push(token_logprob(tok, logits, id, sampler.top_n)) }
+    .Some(id)
+}
+
 priv fn server_begin_flight(
     mut rt: ServerRuntime,
     req: ParsedChatReq,
@@ -817,11 +1233,9 @@ priv fn server_begin_flight(
     now_ms: u64,
 ) -> SseGenFlight needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
     // Auto-switch model on disk if the client (e.g. OpenCode) requested a specific local `.gguf`!
-    if req.req_model.len() > 0u64 && model_display_name(req.req_model) != rt.model_name {
-        let candidate = if req.req_model.ends_with(".gguf") { req.req_model.clone() } else { "${req.req_model}.gguf" }
-        let full_c = "${MODELS_DIR}/${candidate}"
-        if is_selectable_gguf(candidate) && (std.sys.Fs.exists(full_c) ?? false) {
-            let _ = server_switch_model(mut rt, candidate, now_ms)
+    if req.req_model.len() > 0u64 && !std.text.eq_ignore_ascii_case(model_display_name(req.req_model), rt.model_name) {
+        if resolve_selectable_model_in_dirs(rt.model_dirs, req.req_model) is .Some(_) {
+            let _ = server_switch_model(mut rt, req.req_model, now_ms)
         }
     }
     server_ensure_active(mut rt, now_ms)?
@@ -879,10 +1293,8 @@ priv fn server_begin_flight(
         }
     }
 
-    let sp = hexnpu_cdsp.default_greedy_params()
-    if req.temp > 0.0f32 { sp.temp = req.temp }
-    let samp = hexnpu_cdsp.sampler_new(sp)
-    let (first_tok, has_first) = match hexnpu_cdsp.active_engine_pick_token(mut eng, step_out, mut samp, mut gs_list) {
+    let samp = FlightSampler.new(req, protocol, prompt_ids)
+    let (first_tok, has_first) = match server_pick_token(mut eng, step_out, mut samp, mut gs_list, rt.tok) {
         .Some(tid) => (tid, true)
         .None => (0u32, false)
     }
@@ -905,7 +1317,7 @@ priv fn server_begin_flight(
         queued_pos: 0u64,
         stop_after_queue: false,
         done: !has_first,
-        sent_header_ev: false,
+        output: ChatOutput.new(req),
         pending_utf8: Vec.with_capacity(8u64),
         emitted_ids: Vec.with_capacity(req.max_tokens.to_u64()),
         grammar_list: gs_list,
@@ -913,6 +1325,14 @@ priv fn server_begin_flight(
         step_in: step_in,
         step_out: step_out,
     }
+}
+
+// Some Qwen vocabularies classify the entire marker as a special token.
+priv fn agent_marker(tok: hexnpu_tok.BpeTokenizer, id: u32) -> bool {
+    let i = id.to_u64()
+    if i >= tok.vocab.len() { return false }
+    let s = tok.vocab[i]
+    s == "<think>" || s == "</think>" || s == "<tool_call>" || s == "</tool_call>"
 }
 
 priv fn server_advance_flight(
@@ -942,7 +1362,8 @@ priv fn server_advance_flight(
     }
 
     let raw_tok = std.bytes.Bytes.new()
-    hexnpu_tok.tokenizer_token_raw_bytes(rt.tok, cur_tok, true, mut raw_tok)
+    let skip_special = !agent_marker(rt.tok, cur_tok)
+    hexnpu_tok.tokenizer_token_raw_bytes(rt.tok, cur_tok, skip_special, mut raw_tok)
     let raw_vec = std.bytes.Bytes.into_vec(move raw_tok)
     let piece = hexnpu_tok.utf8_stream_push_bytes(mut fl.pending_utf8, raw_vec)
     fl.emitted_ids.push(cur_tok)
@@ -1001,7 +1422,7 @@ priv fn server_advance_flight(
         let gv = fl.grammar_list.view_linear()
         draft = hexnpu_tok.grammar_propose_forced_tokens(gv[0], max_k)
     }
-    if draft.len() == 0u64 && max_k > 0u64 && rt.spec_mode == hexnpu_ir.SpecMode.Suffix64 && fl.sampler.p.temp <= 0.0f32 {
+    if draft.len() == 0u64 && max_k > 0u64 && rt.spec_mode == hexnpu_ir.SpecMode.Suffix64 && fl.sampler.cfg.temperature <= 0.0 {
         let hist: Vec<u32> = Vec.with_capacity(rt.active_kv_tokens.len() + 1u64)
         let hi: u64 = 0u64
         while hi < rt.active_kv_tokens.len() { hist.push(rt.active_kv_tokens[hi]); hi += 1u64 }
@@ -1047,7 +1468,7 @@ priv fn server_advance_flight(
             let r: u64 = 0u64
             let empty_pick = false
             while r < m {
-                match hexnpu_cdsp.active_engine_pick_token(mut eng, batch_out[r * dim..(r + 1u64) * dim], mut fl.sampler, mut fl.grammar_list) {
+                match server_pick_token(mut eng, batch_out[r * dim..(r + 1u64) * dim], mut fl.sampler, mut fl.grammar_list, rt.tok) {
                     .Some(tr) => {
                         target_toks.push(tr)
                         if (r < k && tr != draft[r]) || hexnpu_tok.tokenizer_is_stop(rt.tok, tr) {
@@ -1151,7 +1572,7 @@ priv fn server_advance_flight(
     }
     if ok {
         rt.active_kv_tokens.push(cur_tok)
-        match hexnpu_cdsp.active_engine_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list) {
+        match server_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list, rt.tok) {
             .Some(nt) => { fl.next_tok = nt; fl.has_next_tok = true }
             .None => { fl.has_next_tok = false; fl.done = true }
         }
@@ -1175,32 +1596,330 @@ priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<Server
     std.sync.Shared.release_mutex_with(move s) { move rt => server_runtime_close(move rt) }
 }
 
-priv const MODELS_DIR: str = "/home/kobo/hexagon/models"
+priv fn ends_with_gguf_ci(s: str) -> bool {
+    std.text.ascii_lower_str(s).ends_with(".gguf")
+}
 
 priv fn model_display_name(gguf_path: str) -> str {
     let parts = gguf_path.split("/")
     let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { gguf_path.clone() }
-    base.strip_suffix(".gguf") catch { std.NotFound {} => base }
+    if ends_with_gguf_ci(base) { base[0..base.len() - 5u64].clone() } else { base }
 }
 
-priv fn is_selectable_gguf(name: str) -> bool {
-    if !name.ends_with(".gguf") { return false }
-    if name.contains("EAGLE3") || name.contains("eagle3") { return false }
-    if name.contains("DSpark") || name.contains("dspark") { return false }
-    if name.contains("transcribe") || name.contains("Q2K") { return false }
-    true
+pub fn validate_loadable_chat_model_name(name: str) -> Result<str, str> {
+    if name.is_empty() || name.contains("/") || name.contains("\\") ||
+        name.contains("..") || name.contains("\0") {
+        return .Err("Invalid model filename")
+    }
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("eagle3") || low.contains("dspark") {
+        return .Err("Model '${name}' is a speculative draft head, not a standalone chat model")
+    }
+    if low.contains("inkling") || low.contains("q2k") || low.contains("q2_k") ||
+        low.contains("moe") || low.contains("mixtral") || low.contains("a3b") {
+        return .Err("Model '${name}' is a Q2_K Sparse MoE (planned for Adreno GPU MoE execution; not yet live-loadable for chat)")
+    }
+    if low.contains("cohere-transcribe") || low.contains("transcribe") ||
+        low.contains("parakeet") || low.contains("whisper") || low.contains("asr") {
+        return .Err("Model '${name}' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+    }
+    if low.contains("embedding") || low.contains("colbert") {
+        return .Err("Model '${name}' is an embedding model — use POST /v1/embeddings")
+    }
+    if low.contains("silero-vad") || low.contains("vad") {
+        return .Err("Model '${name}' is a voice activity detector, not a standalone chat model")
+    }
+    let candidate = if ends_with_gguf_ci(name) { name.clone() } else { "${name}.gguf" }
+    .Ok(candidate)
 }
 
-priv fn list_disk_gguf_models() -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = Vec.new()
-    let entries = try { std.sys.Fs.list(MODELS_DIR)? } catch { std.sys.IoError { .. } => return out }
-    for e in entries {
-        if is_selectable_gguf(e.name) {
-            out.push(e.name.clone())
+// Validate basename BEFORE calling `Fs.exists`, then search `model_dirs` in priority order.
+pub fn resolve_selectable_model_in_dirs(model_dirs: [str], req_name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(candidate) = validate_loadable_chat_model_name(req_name) else {
+        return .None
+    }
+    for dir in model_dirs {
+        let full = std.path.join(dir, candidate)
+        if std.sys.Fs.exists(full) ?? false {
+            return .Some(full)
         }
     }
-    out.sort()
-    out
+    // Fallback: match discovered chat-selectable GGUFs by ID (handles `.GGUF` uppercase or 1-level subdirs)
+    let stem = model_display_name(candidate)
+    let discovered = discover_models_in_dirs(model_dirs)
+    for m in discovered {
+        if is_chat_selectable_model(m) && std.text.eq_ignore_ascii_case(m.id, stem) {
+            return .Some(m.path.clone())
+        }
+    }
+    .None
+}
+
+// --- OpenAI-Compatible Embeddings (`POST /v1/embeddings`) Helpers (Zero CDSP!) ---
+
+pub struct ParsedEmbeddingsReq {
+    pub model: str,
+    pub inputs: Vec<str>,
+    pub use_last_pooling: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum EmbeddingModelTarget {
+    ActiveModel,
+    GgufFile(str),
+}
+
+pub fn resolve_embedding_model_target(
+    req_model: str,
+    cur_has_llm: bool,
+    cur_gguf_path: str,
+    cur_model_name: str,
+    models: [DiscoveredModel],
+) -> Result<EmbeddingModelTarget, (u16, str, str)> {
+    if req_model.is_empty() || (cur_has_llm && std.text.eq_ignore_ascii_case(model_display_name(req_model), cur_model_name)) {
+        if !cur_has_llm {
+            return .Err((400u16, "invalid_request_error", "No LLM/embedding model loaded; pass a local model name in 'model'"))
+        }
+        return .Ok(.ActiveModel)
+    }
+    let .Some(resolved) = resolve_model_alias_or_path(req_model, models) else {
+        return .Err((404u16, "model_not_found", "Unknown embedding model '${req_model}'"))
+    }
+    if !ends_with_gguf_ci(resolved) {
+        return .Err((400u16, "unsupported_model", "Embeddings require a GGUF model; '${req_model}' is not a GGUF file"))
+    }
+    if cur_has_llm && resolved == cur_gguf_path {
+        return .Ok(.ActiveModel)
+    }
+    .Ok(.GgufFile(resolved))
+}
+
+pub fn parse_embeddings_request(body: [u8]) -> Result<ParsedEmbeddingsReq, str> {
+    if body.len() == 0u64 { return .Err("Empty request body") }
+    let check_cur = std.json.Cursor.new(body)
+    let doc_ok = try {
+        let doc = check_cur.next_doc()?
+        doc.is_some() && check_cur.at_end()
+    } catch { std.json.Bad { .. } => false }
+    if !doc_ok { return .Err("Malformed JSON request body") }
+
+    let root = std.json.Cursor.new(body)
+    let model = match try { root.field("model")?.as_str()? } {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let pooling = match try { root.field("pooling")?.as_str()? } {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let use_last = if pooling == "" || pooling == "mean" {
+        false
+    } else if pooling == "last" || pooling == "last_token" {
+        true
+    } else {
+        return .Err("Unsupported pooling '${pooling}' (expected mean or last)")
+    }
+
+    let inputs: Vec<str> = Vec.new()
+    match try { root.field("input")?.as_str()? } {
+        .Ok(single) => inputs.push(single)
+        .Err(_) => {
+            let too_many = false
+            let arr_ok = try {
+                let arr = root.field("input")?
+                while true {
+                    let item = arr.next_elem()?
+                    let .Some(el) = item else { break }
+                    if inputs.len() >= 256u64 {
+                        too_many = true
+                        break
+                    }
+                    inputs.push(el.as_str()?)
+                }
+                true
+            } catch { std.json.Bad { .. } => false }
+            if too_many {
+                return .Err("Too many inputs (maximum 256 per request)")
+            }
+            if !arr_ok || inputs.is_empty() {
+                return .Err("Field 'input' must be a string or non-empty array of strings")
+            }
+        }
+    }
+    .Ok(ParsedEmbeddingsReq { model: model, inputs: inputs, use_last_pooling: use_last })
+}
+
+@derive(Copy)
+priv struct GgufEmbTable {
+    emb_off: u64,
+    emb_rb: u64,
+    elem_type: u32,
+    dim: u64,
+    vocab_size: u64,
+}
+
+priv fn inspect_gguf_emb_table(gbytes: [u8]) -> Result<GgufEmbTable, str> {
+    let info = gguf.inspect(gbytes, gbytes.len())
+    if !info.is_ok() { return .Err("Invalid GGUF file") }
+    let .Some(ti_emb) = gguf.find_tensor(gbytes, info, "token_embd.weight") else {
+        return .Err("GGUF missing token_embd.weight")
+    }
+    if ti_emb.n_dims != 2u32 { return .Err("Unexpected token_embd.weight rank") }
+    let dim = ti_emb.dims[0]
+    let vocab_size = ti_emb.dims[1]
+    let emb_rb = hexnpu_cdsp.ggml_tensor_row_bytes(ti_emb.elem_type, dim)
+    if dim == 0u64 || vocab_size == 0u64 || emb_rb == 0u64 || !hexnpu_cdsp.is_supported_dequant_wtype(ti_emb.elem_type) {
+        return .Err("Unsupported token_embd.weight quantization or shape")
+    }
+    if info.data_offset > gbytes.len() || ti_emb.offset > gbytes.len() - info.data_offset {
+        return .Err("token_embd.weight offset out of bounds")
+    }
+    let emb_off = info.data_offset + ti_emb.offset
+    if vocab_size > (gbytes.len() - emb_off) / emb_rb {
+        return .Err("token_embd.weight exceeds GGUF file size")
+    }
+    .Ok(GgufEmbTable { emb_off, emb_rb, elem_type: ti_emb.elem_type, dim, vocab_size })
+}
+
+priv fn embed_token_ids_with_table(
+    gbytes: [u8],
+    tbl: GgufEmbTable,
+    token_ids: [u32],
+    use_last: bool,
+    mut row: Vec<f32>,
+    mut sums: Vec<f64>,
+) -> Result<Vec<f32>, str> {
+    if token_ids.len() == 0u64 {
+        return .Ok(Vec.filled(tbl.dim, 0.0f32))
+    }
+    let n_toks = if token_ids.len() > 4096u64 { 4096u64 } else { token_ids.len() }
+    if n_toks == 1u64 {
+        let tid = token_ids[0].to_u64()
+        if tid >= tbl.vocab_size { return .Err("Token ID ${tid} exceeds vocab size ${tbl.vocab_size}") }
+        hexnpu_cdsp.dequant_ggml_row_f32(gbytes, tbl.emb_off + tid * tbl.emb_rb, tbl.elem_type, tbl.dim, mut row)
+        return .Ok(pool_mean_l2_norm(row, 1u64, tbl.dim))
+    }
+    if use_last {
+        for i in 0..n_toks {
+            if token_ids[i].to_u64() >= tbl.vocab_size {
+                return .Err("Token ID ${token_ids[i]} exceeds vocab size ${tbl.vocab_size}")
+            }
+        }
+        let last_tid = token_ids[n_toks - 1u64].to_u64()
+        hexnpu_cdsp.dequant_ggml_row_f32(gbytes, tbl.emb_off + last_tid * tbl.emb_rb, tbl.elem_type, tbl.dim, mut row)
+        return .Ok(pool_last_token_l2_norm(row, 1u64, tbl.dim))
+    }
+    for d in 0..tbl.dim { sums[d] = 0.0f64 }
+    for i in 0..n_toks {
+        let tid = token_ids[i].to_u64()
+        if tid >= tbl.vocab_size { return .Err("Token ID ${tid} exceeds vocab size ${tbl.vocab_size}") }
+        hexnpu_cdsp.dequant_ggml_row_f32(gbytes, tbl.emb_off + tid * tbl.emb_rb, tbl.elem_type, tbl.dim, mut row)
+        for d in 0..tbl.dim { sums[d] += row[d].to_f64() }
+    }
+    .Ok(normalize_l2_f64(sums))
+}
+
+priv fn embed_token_ids_from_gguf_bytes(
+    gbytes: [u8],
+    token_ids: [u32],
+    use_last: bool,
+) -> Result<Vec<f32>, str> {
+    let tbl = inspect_gguf_emb_table(gbytes)?
+    let row = Vec.filled(tbl.dim, 0.0f32)
+    let sums = Vec.filled(tbl.dim, 0.0f64)
+    embed_token_ids_with_table(gbytes, tbl, token_ids, use_last, mut row, mut sums)
+}
+
+priv fn embed_texts_with_tok_from_gguf(
+    gguf_path: str,
+    tok: hexnpu_tok.BpeTokenizer,
+    inputs: [str],
+    use_last: bool,
+) -> Result<(Vec<Vec<f32>>, u64), str> needs { std.os.Libc } {
+    let gmap = try { std.os.mmap_ro(gguf_path)? } catch {
+        std.os.Errno { code } => return .Err("Failed to mmap '${gguf_path}' (errno=${code})")
+    }
+    let gbytes = gmap.view_of()
+    let tbl = match inspect_gguf_emb_table(gbytes) {
+        .Ok(t) => t
+        .Err(msg) => {
+            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
+            return .Err(msg)
+        }
+    }
+    let row = Vec.filled(tbl.dim, 0.0f32)
+    let sums = Vec.filled(tbl.dim, 0.0f64)
+    let vectors: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
+    let total_tokens: u64 = 0u64
+    let err_opt: Option<str> = for text in inputs {
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, tok.add_bos)
+        total_tokens += ids.len()
+        match embed_token_ids_with_table(gbytes, tbl, ids, use_last, mut row, mut sums) {
+            .Ok(vec) => vectors.push(vec)
+            .Err(msg) => break .Some(msg)
+        }
+    } else {
+        .None
+    }
+    let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
+    if err_opt is .Some(err_msg) { return .Err(err_msg) }
+    .Ok((vectors, total_tokens))
+}
+
+pub fn embed_texts_from_gguf_file(
+    gguf_path: str,
+    inputs: [str],
+    use_last: bool,
+) -> Result<(Vec<Vec<f32>>, u64), str> needs { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+    let tok = match try { hexnpu_cdsp.tokenizer_load_gguf(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => return .Err("Failed to load GGUF tokenizer from '${gguf_path}'")
+    }
+    embed_texts_with_tok_from_gguf(gguf_path, tok, inputs, use_last)
+}
+
+priv fn embed_texts_from_active_engine(
+    eng: hexnpu_cdsp.ActiveServerEngine,
+    tok: hexnpu_tok.BpeTokenizer,
+    inputs: [str],
+    use_last: bool,
+) -> Result<(Vec<Vec<f32>>, u64), str> {
+    let dim = hexnpu_cdsp.active_engine_dim(eng)
+    if dim == 0u64 { return .Err("Active engine has zero embedding dimension") }
+    let vectors: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
+    let total_tokens: u64 = 0u64
+    let row = Vec.filled(dim, 0.0f32)
+    let sums = Vec.filled(dim, 0.0f64)
+    for text in inputs {
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, tok.add_bos)
+        total_tokens += ids.len()
+        if ids.len() == 0u64 {
+            vectors.push(Vec.filled(dim, 0.0f32))
+            continue
+        }
+        let n_toks = if ids.len() > 4096u64 { 4096u64 } else { ids.len() }
+        if n_toks == 1u64 {
+            if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[0], mut row)? } is .Err(_) {
+                return .Err("Token ID ${ids[0]} out of vocabulary bounds")
+            }
+            vectors.push(pool_mean_l2_norm(row, 1u64, dim))
+        } else if use_last {
+            if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[n_toks - 1u64], mut row)? } is .Err(_) {
+                return .Err("Token ID ${ids[n_toks - 1u64]} out of vocabulary bounds")
+            }
+            vectors.push(pool_last_token_l2_norm(row, 1u64, dim))
+        } else {
+            for d in 0..dim { sums[d] = 0.0f64 }
+            for i in 0..n_toks {
+                if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[i], mut row)? } is .Err(_) {
+                    return .Err("Token ID ${ids[i]} out of vocabulary bounds")
+                }
+                for d in 0..dim { sums[d] += row[d].to_f64() }
+            }
+            vectors.push(normalize_l2_f64(sums))
+        }
+    }
+    .Ok((vectors, total_tokens))
 }
 
 priv fn server_switch_model(
@@ -1208,12 +1927,8 @@ priv fn server_switch_model(
     file_name: str,
     now_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } {
-    if file_name.is_empty() || file_name.contains("/") || file_name.contains("..") || !is_selectable_gguf(file_name) {
-        return .Err("Invalid model filename")
-    }
-    let full_path = "${MODELS_DIR}/${file_name}"
-    let exists = std.sys.Fs.exists(full_path) ?? false
-    if !exists {
+    let candidate = validate_loadable_chat_model_name(file_name)?
+    let .Some(full_path) = resolve_selectable_model_in_dirs(rt.model_dirs, candidate) else {
         return .Err("Model file not found on disk")
     }
     let new_tok = match try { hexnpu_cdsp.load_gguf_tokenizer(full_path)? } {
@@ -1272,9 +1987,9 @@ priv fn server_switch_model(
     rt.gv_list.push_linear(move new_gv)
     rt.tok = new_tok
     rt.has_llm = true
+    let disp = model_display_name(full_path)
     rt.gguf_path = full_path
     rt.compile_opts = chosen_opts
-    let disp = model_display_name(file_name)
     rt.model_name = disp.clone()
     rt.last_activity_ms = now_ms
     server_log("[hexnpu-server] Switched active model -> ${disp} (ctx=${chosen_opts.ctx_len})\n")
@@ -1294,6 +2009,7 @@ pub layer HexEngineHttpExchange(
         b.add(http.Method.Post, "/v1/messages", 4u32)?
         b.add(http.Method.Post, "/v1/models/load", 5u32)?
         b.add(http.Method.Post, "/v1/audio/transcriptions", 6u32)?
+        b.add(http.Method.Post, "/v1/embeddings", 7u32)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -1317,19 +2033,12 @@ pub layer HexEngineHttpExchange(
         }
 
         if rid == 2u32 {
-            let active_name = std.sync.Shared.with_mutex(rt_s) { rt => rt.model_name.clone() }
-            let disk_models = list_disk_gguf_models()
-            let cards: Vec<ModelCard> = Vec.new()
-            if disk_models.len() == 0u64 {
-                cards.push(ModelCard { id: active_name, object: "model", owned_by: "active" })
-            } else {
-                for fname in disk_models {
-                    let is_act = model_display_name(fname) == active_name
-                    cards.push(ModelCard { id: fname.clone(), object: "model", owned_by: if is_act { "active" } else { "disk" } })
-                }
+            let (active_name, model_dirs) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                (rt.model_name.clone(), rt.model_dirs.clone())
             }
-            let reply = ModelsReply { object: "list", data: cards }
-            return http.Outcome.Reply(http.Response.text(200u16, std.json.encode(reply)).with_content_type("application/json"))
+            let models = discover_models_in_dirs(model_dirs)
+            let reply = format_openai_models_json(models, active_name)
+            return http.Outcome.Reply(http.Response.text(200u16, reply).with_content_type("application/json"))
         }
 
         if rid == 5u32 {
@@ -1364,7 +2073,6 @@ pub layer HexEngineHttpExchange(
                 }
             }
             let is_stream = parsed.stream
-            let has_tools = parsed.has_tools
 
             if is_stream {
                 // P0-1: Reject concurrent requests cleanly with typed `SessionError.Busy` (429)!
@@ -1406,45 +2114,15 @@ pub layer HexEngineHttpExchange(
                 }
                 try {
                     let fl = server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)?
-                    let full = std.bytes.Bytes.new()
-                    let n_toks: u32 = 0u32
-                    let prompt_toks = fl.prompt_len
-                    let mn = fl.model_name.clone()
+                    let text = ""
                     while !fl.done {
                         let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
-                        if piece.len() > 0u64 { full.push_str(piece) }
-                        n_toks = fl.step_idx
+                        text.push(piece)
                     }
+                    let usage = chat_usage(fl.prompt_len, fl.step_idx)
+                    let body_s = fl.output.reply(proto, fl.model_name, text, usage, fl.sampler.records)
                     sse_flight_close(move fl)
-                    // P1-2: Refresh activity timestamp after non-streaming generation completes!
                     rt.last_activity_ms = std.sys.Clock.now() / 1000000u64
-                    let text = hexnpu_tok.bytes_to_str_lossy(full)
-                    let body_s = if proto == ApiProtocol.OpenAi {
-                        if has_tools {
-                            let (fn_name, fn_args) = extract_tool_call_fields(text)
-                            encode_openai_tool_reply(mn, fn_name, fn_args, prompt_toks, n_toks)
-                        } else {
-                            let usage = OpenAiUsage {
-                                prompt_tokens: prompt_toks,
-                                completion_tokens: n_toks,
-                                total_tokens: prompt_toks + n_toks,
-                            }
-                            let chs: Vec<OpenAiChoice> = [OpenAiChoice {
-                                index: 0u32,
-                                message: OpenAiMessage { role: "assistant", content: text },
-                                finish_reason: "stop",
-                            }]
-                            std.json.encode(OpenAiChatReply {
-                                id: "hex-1",
-                                object: "chat.completion",
-                                model: mn,
-                                choices: chs,
-                                usage: usage,
-                            })
-                        }
-                    } else {
-                        encode_anthropic_msg_reply(mn, text, prompt_toks, n_toks)
-                    }
                     (200u16, "", "", body_s)
                 } catch {
                     hexnpu_ir.SchemaError.EmptyBody | hexnpu_ir.SchemaError.MalformedJson { .. } | hexnpu_ir.SchemaError.EmptyMessages | hexnpu_ir.SchemaError.InvalidSchema | hexnpu_ir.SchemaError.UnsupportedResponseFormat => (400u16, "invalid_request_error", "Invalid JSON schema in response_format", "")
@@ -1519,6 +2197,63 @@ pub layer HexEngineHttpExchange(
             return http.Outcome.Reply(http.Response.text(200u16, resp_body).with_content_type(resp_ct))
         }
 
+        if rid == 7u32 {
+            let parsed = match parse_embeddings_request(req.body_bytes()) {
+                .Ok(p) => p
+                .Err(msg) => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", msg))
+            }
+            let (cur_has_llm, cur_gguf_path, cur_model_name, model_dirs) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                (rt.has_llm, rt.gguf_path.clone(), rt.model_name.clone(), rt.model_dirs.clone())
+            }
+            let models: Vec<DiscoveredModel> = if parsed.model.is_empty() || (cur_has_llm && std.text.eq_ignore_ascii_case(model_display_name(parsed.model), cur_model_name)) {
+                []
+            } else {
+                discover_models_in_dirs(model_dirs)
+            }
+            match resolve_embedding_model_target(parsed.model, cur_has_llm, cur_gguf_path, cur_model_name, models) {
+                .Err((st_c, err_c, err_msg)) => {
+                    return http.Outcome.Reply(http.Response.error_json(st_c, err_c, err_msg))
+                }
+                .Ok(.GgufFile(resolved)) => {
+                    match embed_texts_from_gguf_file(resolved, parsed.inputs, parsed.use_last_pooling) {
+                        .Ok((vectors, prompt_tokens)) => {
+                            let body = format_openai_embeddings_json(model_display_name(resolved), vectors, prompt_tokens)
+                            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+                        }
+                        .Err(msg) => {
+                            return http.Outcome.Reply(http.Response.error_json(400u16, "embedding_error", msg))
+                        }
+                    }
+                }
+                .Ok(.ActiveModel) => ()
+            }
+            // Fast path: read token_embd rows directly from active engine's CompiledVocab (zero CDSP step!),
+            // or if idle-released, mmap GGUF directly on CPU (still zero CDSP wake-up!).
+            let (use_fallback_mmap, active_res) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                if rt.active_eng.len() > 0u64 {
+                    let ev = rt.active_eng.view_linear()
+                    (false, embed_texts_from_active_engine(ev[0], rt.tok, parsed.inputs, parsed.use_last_pooling))
+                } else {
+                    let no_eng: Result<(Vec<Vec<f32>>, u64), str> = .Err("")
+                    (true, no_eng)
+                }
+            }
+            let emb_res = if use_fallback_mmap {
+                embed_texts_from_gguf_file(cur_gguf_path, parsed.inputs, parsed.use_last_pooling)
+            } else {
+                active_res
+            }
+            match emb_res {
+                .Ok((vectors, prompt_tokens)) => {
+                    let body = format_openai_embeddings_json(cur_model_name, vectors, prompt_tokens)
+                    return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+                }
+                .Err(msg) => {
+                    return http.Outcome.Reply(http.Response.error_json(500u16, "embedding_error", msg))
+                }
+            }
+        }
+
         http.Outcome.Reply(http.Response.error_json(404u16, "not_found", "Unknown route"))
     }
 
@@ -1534,39 +2269,23 @@ pub layer HexEngineHttpExchange(
                 rt.active_flight.push_linear(move fl)
                 return ("", true)
             }
-            let buf = std.bytes.Bytes.new()
-            if fl.protocol == ApiProtocol.Anthropic && !fl.sent_header_ev {
-                fl.sent_header_ev = true
-                buf.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hex_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"${fl.model_name}\",\"content\":[],\"usage\":{\"input_tokens\":${fl.prompt_len},\"output_tokens\":0}}}\n\n")
-                buf.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
-            }
             let (piece, fin) = server_advance_flight(mut rt, mut fl, now_ms)
-            if piece.len() > 0u64 {
-                let esc = json_escape_str(piece)
-                if fl.protocol == ApiProtocol.OpenAi {
-                    buf.push_str("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":\"${fl.model_name}\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"${esc}\"},\"finish_reason\":null}]}\n\n")
-                } else {
-                    buf.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"${esc}\"}}\n\n")
-                }
+            let usage = chat_usage(fl.prompt_len, fl.step_idx)
+            let deltas = fl.output.decode(piece, fin)
+            let s = if fl.protocol == ApiProtocol.OpenAi {
+                fl.output.openai_sse(fl.model_name, deltas, usage, fin, fl.sampler.records)
+            } else {
+                fl.output.anthropic_sse(fl.model_name, deltas, usage, fin)
             }
             if fin {
-                if fl.protocol == ApiProtocol.OpenAi {
-                    let tot = fl.prompt_len + fl.step_idx
-                    buf.push_str("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":\"${fl.model_name}\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${fl.prompt_len},\"completion_tokens\":${fl.step_idx},\"total_tokens\":${tot}}}\n\n")
-                    buf.push_str("data: [DONE]\n\n")
-                } else {
-                    buf.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
-                    buf.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${fl.step_idx}}}\n\n")
-                    buf.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-                }
                 sse_flight_close(move fl)
             } else {
                 rt.active_flight.push_linear(move fl)
             }
-            let s = hexnpu_tok.bytes_to_str_lossy(buf)
             (s, fin)
         }
-        if chunk_str.len() > 0u64 { out.push_str(chunk_str) }
+        // PullStep.More needs bytes, even when waiting for UTF-8 or a closing tag.
+        if !is_done && chunk_str.is_empty() { out.push_str(":\n\n") } else { out.push_str(chunk_str) }
         if is_done { http.PullStep.Done } else { http.PullStep.More }
     }
 
@@ -1698,12 +2417,14 @@ pub fn run_http_server(
     let now_ms = std.sys.Clock.now() / 1000000u64
 
     let cache_root = hexnpu_cdsp.resolve_hxmf_cache_root()
+    let model_dirs = default_model_roots([])
     let rt = ServerRuntime {
         has_llm: has_llm,
         gguf_path: if has_llm { gguf_path.clone() } else { "" },
         asr_gguf_path: eff_asr_path,
         asr_use_hmx: asr_use_hmx,
         cache_root: cache_root,
+        model_dirs: model_dirs,
         model_name: model_name,
         max_ctx_len: compile_opts.ctx_len,
         compile_opts: compile_opts,

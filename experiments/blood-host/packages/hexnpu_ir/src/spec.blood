@@ -233,7 +233,7 @@ pub fn spec_verify_greedy(
     //   `n_acc` drafts matched -> positions `[pos0 .. pos0 + n_acc]` hold valid committed KV for
     //   `[last_tok, draft[0], ..., draft[n_acc - 1]]`, while rejected slots `[pos0 + n_acc + 1 .. pos0 + K]`
     //   are discarded cleanly because the next step writes starting at `new_kv_len = base_kv_len + n_acc + 1`!
-    let new_kv_len = base_kv_len + n_acc.to_u32() + 1u32
+    let new_kv_len = std.num.min(base_kv_len.to_u64() + n_acc + 1, max_seq.to_u64()).to_u32()
 
     SpecVerifyResult {
         emitted: emitted,
@@ -304,4 +304,70 @@ pub fn spec_verify_rejection_one(
         j += 1u64
     }
     (false, last_pos_idx)
+}
+
+/// Deferred speculative state correction for MTP and DFlash2, adapted from
+/// https://github.com/erfanzar/inferrax. Consume once at the next draft launch.
+/// rollback_pos includes the previous input and all accepted drafts. The
+/// correction or bonus is the next input, never a row already in the KV cache.
+@derive(Copy, std.Eq, std.Show)
+pub struct DeferredRollback {
+    pub accepted_len: u64,
+    pub rollback_pos: u32,
+    pub bonus_token: Option<u32>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DraftSource {
+    Mtp,
+    DFlash2,
+}
+
+/// One controller per sequence and drafter. The acceptance EMA weights the
+/// most recent verification round by 1/4. A stopped trace is censored.
+@derive(Copy)
+pub struct DraftController {
+    pub source: DraftSource,
+    priv acceptance: f64 = 0.5,
+    priv pending: Option<DeferredRollback> = .None,
+}
+
+/// With eight possible depths, evaluate the fractional objective directly.
+/// Expected useful tokens = 1 + p + ... + p^k. Costs are fixed target time
+/// and incremental time per draft row in the same units. Ties favor less work.
+pub fn DraftController.depth(c: DraftController, target_cost: u64, row_cost: u64) -> u64 {
+    let best: u64 = 1
+    let rate = 0.0
+    let probability = 1.0
+    let useful = 1.0
+    for k in 1..=8 {
+        probability *= c.acceptance
+        useful += probability
+        let cost = target_cost.to_f64() + k.to_f64() * row_cost.to_f64()
+        if useful > rate * cost && cost > 0.0 {
+            rate = useful / cost
+            best = k
+        }
+    }
+    best
+}
+
+/// Publish only scalar metadata. No device wait or KV copies. Refuse to
+/// overwrite an unconsumed correction on a second verification callback.
+pub fn DraftController.defer_result(mut c: DraftController, result: SpecVerifyResult) -> bool {
+    if c.pending.is_some() || result.n_accepted > result.n_drafted { return false }
+    if result.n_drafted > 0 && result.stop == .None {
+        let fraction = result.n_accepted.to_f64() / result.n_drafted.to_f64()
+        c.acceptance += 0.25 * (fraction - c.acceptance)
+    }
+    c.pending = .Some(DeferredRollback {
+        accepted_len: result.n_accepted,
+        rollback_pos: result.new_kv_len,
+        bonus_token: result.emitted.get_cloned(result.n_accepted),
+    })
+    true
+}
+
+pub fn DraftController.take_rollback(mut c: DraftController) -> Option<DeferredRollback> {
+    c.pending.take()
 }

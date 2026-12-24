@@ -232,7 +232,7 @@ pub fn verify_npu_ir(
                 }
             }
             NpuOp.MatMul { layer: _, fmt, flags, n, k, arena, w_off, tile_bytes, aux0, aux1: _ } => {
-                if fmt > HEX2_W2_HMX_SC || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 {
+                if fmt > HEX2_W2_HMX_C || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 {
                     return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
                 }
                 let tile_rows = hex2_fmt_tile_rows(fmt)

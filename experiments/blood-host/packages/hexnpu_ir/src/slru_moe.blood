@@ -1,0 +1,237 @@
+namespace hexnpu_ir
+
+/// Dense layer-major directory. Each expert has one contiguous NVMe extent.
+/// A slab is a fixed-size DMA-BUF region, including any alignment padding.
+@derive(Copy, std.Eq, std.Show)
+pub struct ExpertSpan {
+    pub shard: u32 = 0,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+@derive(Copy)
+pub struct ExpertRoute {
+    pub layer_id: u32,
+    pub top_k: [u32],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RoutePhase {
+    Prefill,
+    Decode,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SlabError {
+    InvalidBudget,
+    InvalidExtent,
+    InvalidRoute,
+    Busy,
+}
+
+@derive(Copy, std.Show)
+pub struct SlabBudget {
+    pub max_slabs: u64,
+    pub max_bytes: u64,
+    pub slab_bytes: u64,
+    pub protected_slabs: u64,
+}
+
+@derive(Copy, std.Show)
+pub struct SlabStats {
+    pub hits: u64 = 0,
+    pub misses: u64 = 0,
+    pub promotions: u64 = 0,
+    pub evictions: u64 = 0,
+    pub pinned_bytes: u64 = 0,
+}
+
+pub fn SlabStats.hit_rate_pct(s: SlabStats) -> f64 {
+    let total = s.hits.to_f64() + s.misses.to_f64()
+    if total == 0.0 { 0.0 } else { 100.0 * s.hits.to_f64() / total }
+}
+
+@derive(Copy, std.Show)
+pub struct ExpertTransfer {
+    pub layer_id: u32,
+    pub expert_id: u32,
+    pub source: ExpertSpan,
+    pub slab: u64,
+}
+
+@derive(Copy)
+priv struct ExpertSlab {
+    key: Option<u64> = .None,
+    hot: bool = false,
+    pinned: bool = false,
+    age: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ExpertLocation {
+    slab: Option<u64> = .None,
+    seen: bool = false,
+}
+
+/// Bounded SLRU and route-only prefill inspired by https://github.com/erfanzar/inferrax.
+/// Probation may borrow unused capacity. Only a decode hit promotes a slab or
+/// demotes the protected LRU. Prefill can never displace a protected expert.
+/// All directory, hit and read storage is allocated at construction.
+pub struct ExpertPool {
+    priv budget: SlabBudget,
+    priv width: u64,
+    priv catalog: Vec<ExpertSpan>,
+    priv locations: Vec<ExpertLocation>,
+    priv slabs: Vec<ExpertSlab>,
+    priv hits: Vec<ExpertTransfer>,
+    priv queue: Vec<ExpertTransfer>,
+    priv start: u64 = 0,
+    priv end: u64 = 0,
+    priv hot_count: u64 = 0,
+    priv clock: u64 = 0,
+    priv counters: SlabStats = SlabStats {},
+}
+
+pub fn ExpertPool.new(budget: SlabBudget, experts_per_layer: u32, move catalog: Vec<ExpertSpan>) -> ExpertPool fails { SlabError } {
+    if budget.slab_bytes == 0 { fail .InvalidBudget }
+    let capacity = std.num.min(budget.max_slabs, budget.max_bytes / budget.slab_bytes)
+    if capacity <= budget.protected_slabs { fail .InvalidBudget }
+    let width = experts_per_layer.to_u64()
+    if width == 0 || catalog.is_empty() || catalog.len() % width != 0 { fail .InvalidExtent }
+    let locations: Vec<ExpertLocation> = Vec.with_capacity(catalog.len())
+    for span in catalog {
+        if span.bytes == 0 || span.bytes > budget.slab_bytes || span.offset > std.u64.MAX - span.bytes {
+            fail .InvalidExtent
+        }
+        locations.push(ExpertLocation {})
+    }
+    let n = std.num.min(capacity, catalog.len())
+    let slabs: Vec<ExpertSlab> = Vec.with_capacity(n)
+    for _ in 0..n { slabs.push(ExpertSlab {}) }
+    ExpertPool {
+        budget, width, slabs, locations, hits: Vec.with_capacity(n),
+        queue: Vec.with_capacity(catalog.len()), catalog,
+    }
+}
+
+pub fn ExpertPool.stats(p: ExpertPool) -> SlabStats { p.counters }
+
+/// Hits can run immediately, overlapped with reads into the other pinned slabs.
+pub fn ExpertPool.ready(p: ExpertPool) -> [ExpertTransfer] { p.hits.view_of() }
+
+/// Only this wave has reservations. Submit reads in order and keep the slots
+/// pinned through the last consumer's fence.
+pub fn ExpertPool.reads(p: ExpertPool) -> [ExpertTransfer] { p.queue[p.start..p.end] }
+
+pub fn ExpertPool.deferred(p: ExpertPool) -> u64 { p.queue.len() - p.end }
+
+priv fn ExpertPool.touch(mut p: ExpertPool, slot: u64, phase: RoutePhase) {
+    p.clock = sat_add_u64(p.clock, 1)
+    p.slabs[slot].age = p.clock
+    p.slabs[slot].pinned = true
+    p.counters.pinned_bytes += p.budget.slab_bytes
+    if phase == .Prefill || p.slabs[slot].hot || p.budget.protected_slabs == 0 { return }
+    if p.hot_count == p.budget.protected_slabs {
+        let oldest = slot
+        for i in 0..p.slabs.len() {
+            if p.slabs[i].hot && (oldest == slot || p.slabs[i].age < p.slabs[oldest].age) { oldest = i }
+        }
+        p.slabs[oldest].hot = false
+    } else {
+        p.hot_count += 1
+    }
+    p.slabs[slot].hot = true
+    p.counters.promotions += 1
+}
+
+priv fn ExpertPool.victim(p: ExpertPool) -> Option<u64> {
+    let oldest = p.slabs.len()
+    for i in 0..p.slabs.len() {
+        let s = p.slabs[i]
+        if s.pinned || s.hot { continue }
+        if s.key.is_none() { return .Some(i) }
+        if oldest == p.slabs.len() || s.age < p.slabs[oldest].age { oldest = i }
+    }
+    if oldest < p.slabs.len() { .Some(oldest) } else { .None }
+}
+
+priv fn ExpertPool.reserve_wave(mut p: ExpertPool) {
+    while p.end < p.queue.len() {
+        let .Some(slot) = p.victim() else { break }
+        if p.slabs[slot].key is .Some(old) {
+            p.locations[old].slab = .None
+            p.counters.evictions += 1
+        }
+        let req = p.queue[p.end]
+        let key = req.layer_id.to_u64() * p.width + req.expert_id.to_u64()
+        p.slabs[slot] = ExpertSlab { key: .Some(key) }
+        // A reservation is not a hit. Publish the directory entry on success.
+        p.touch(slot, .Prefill)
+        p.queue[p.end].slab = slot
+        p.end += 1
+    }
+}
+
+/// Collect unique (layer, expert) pairs and pin every hit before selecting
+/// victims. Validate the complete batch before changing cache state or stats.
+pub fn ExpertPool.plan(mut p: ExpertPool, routes: [ExpertRoute], phase: RoutePhase) fails { SlabError } {
+    if p.counters.pinned_bytes != 0 { fail .Busy }
+    for row in routes {
+        if row.layer_id.to_u64() >= p.catalog.len() / p.width { fail .InvalidRoute }
+        for id in row.top_k {
+            if id.to_u64() >= p.width { fail .InvalidRoute }
+        }
+    }
+    for row in routes {
+        for id in row.top_k {
+            let key = row.layer_id.to_u64() * p.width + id.to_u64()
+            if p.locations[key].seen { continue }
+            p.locations[key].seen = true
+            let req = ExpertTransfer { layer_id: row.layer_id, expert_id: id, source: p.catalog[key], slab: 0 }
+            if p.locations[key].slab is .Some(slot) {
+                p.touch(slot, phase)
+                p.hits.push(ExpertTransfer { slab: slot, ..req })
+            } else {
+                p.queue.push(req)
+            }
+        }
+    }
+    for row in routes {
+        for id in row.top_k { p.locations[row.layer_id.to_u64() * p.width + id.to_u64()].seen = false }
+    }
+    p.counters.hits += p.hits.len()
+    p.counters.misses += p.queue.len()
+    p.queue.sort_unstable_by { a, b =>
+        if a.source.shard != b.source.shard { return a.source.shard.cmp(b.source.shard) }
+        if a.source.offset != b.source.offset { return a.source.offset.cmp(b.source.offset) }
+        if a.layer_id != b.layer_id { return a.layer_id.cmp(b.layer_id) }
+        a.expert_id.cmp(b.expert_id)
+    }
+    p.reserve_wave()
+}
+
+/// After DMA and compute complete, release the wave and reserve the next.
+/// A failed read discards the whole uncommitted wave and cancels pending reads.
+pub fn ExpertPool.finish_wave(mut p: ExpertPool, success: bool) -> bool {
+    for hit in p.hits { p.slabs[hit.slab].pinned = false }
+    p.hits.clear()
+    for i in p.start..p.end {
+        let slot = p.queue[i].slab
+        if success {
+            if p.slabs[slot].key is .Some(key) { p.locations[key].slab = .Some(slot) }
+            p.slabs[slot].pinned = false
+        } else {
+            p.slabs[slot] = ExpertSlab {}
+        }
+    }
+    p.counters.pinned_bytes = 0
+    if success && p.end < p.queue.len() {
+        p.start = p.end
+        p.reserve_wave()
+        return true
+    }
+    p.queue.clear()
+    p.start = 0
+    p.end = 0
+    false
+}

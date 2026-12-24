@@ -440,27 +440,27 @@ pub fn asr_compute_mel(wav: [f32], fb: [f32], win400: [f32]) -> (Vec<f32>, u64) 
 @inline
 pub fn asr_silu(x: f32) -> f32 { ops_silu(x) }
 
-// Conv2D (1 -> C, k=3 s=2 p=1) + bias + ReLU/SiLU, delegated to shared `hexnpu_ops`.
+// Conv2D (1 -> C, k=3 s=2 p=1) + bias + ReLU/SiLU (HWC output), delegated to shared `hexnpu_ops`.
 pub fn asr_sub_conv0_relu(
     in_mel: [f32], w: [f32], b: [f32], mut out: [f32],
     c_ch: u64, h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, use_silu: bool,
-) needs { std.tasks.Tasks } {
+) needs { std.tasks.Tasks, ArmOryonIsa } {
     ops_conv3x3_s2_planes(in_mel, w, b, mut out, c_ch, h_in, w_in, oh_n, ow_n, use_silu)
 }
 
-// Depthwise (k=3 s=2 p=1) + 4x8 SIMD Pointwise (1x1) + ReLU/SiLU, delegated to shared `hexnpu_ops`.
+// HWC Depthwise (k=3 s=2 p=1) + 512-bit SME Pointwise (1x1) + ReLU/SiLU, delegated to shared `hexnpu_ops`.
 pub fn asr_sub_dw_pw_relu(
     in_feat: [f32], dw_w: [f32], dw_b: [f32], pw_w: [f32], pw_b: [f32], mut tmp_dw: [f32], mut out: [f32],
     c_ch: u64, h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, use_silu: bool,
-) needs { std.tasks.Tasks } {
+) needs { std.tasks.Tasks, ArmOryonIsa } {
     ops_dw_pw_conv_4x8(in_feat, dw_w, dw_b, pw_w, pw_b, mut tmp_dw, mut out, c_ch, h_in, w_in, oh_n, ow_n, use_silu)
 }
 
-// Parallel 4-row-tiled linear projection `enc.pre_encode.out`, delegated to shared `hexnpu_ops`.
+// Parallel 64-row-tiled SME linear projection `enc.pre_encode.out`, delegated to shared `hexnpu_ops`.
 pub fn asr_sub_linear_out(
     gbytes: [u8], out_w_base: u64, row_bytes: u64, out_wtype: u32,
     out_b: [f32], flat: [f32], h3: u64, sub_in: u64, enc_d: u64, mut out_t: [f32],
-) needs { std.tasks.Tasks } {
+) needs { std.tasks.Tasks, ArmOryonIsa } {
     ops_linear_dequant_tiled(gbytes, out_w_base, row_bytes, out_wtype, out_b, flat, h3, sub_in, enc_d, mut out_t)
 }
 
@@ -552,7 +552,7 @@ pub fn asr_run_frontend_bytes(
     wav_bytes: [u8],
     max_enc_len: u32,
     use_silu: bool,
-) -> AsrFrontendOut needs { std.tasks.Tasks } fails { NpuError } {
+) -> AsrFrontendOut needs { std.tasks.Tasks, ArmOryonIsa } fails { NpuError } {
     let (wav, audio_s) = asr_parse_wav_preemph(wav_bytes)?
 
     let fb = asr_load_tensor_f32(gbytes, info, t_map, "frontend.mel_filterbank")?
@@ -627,23 +627,20 @@ pub fn asr_run_frontend_bytes(
     asr_sub_dw_pw_relu(b2, c5w, c5b, c6w, c6b, mut dw.items.slice_mut(0u64, b3_len), mut b3, c_ch, h2, w2, h3, w3, use_silu)
     let conv_ms = (std.perf.now_ns() - t_conv0).to_f64() / 1.0e6
 
-    // Parallel Flatten [C x h3 x w3] -> [h3 x (C * w3)] (C outer, w3 inner)
+    // Parallel Flatten HWC [h3 x w3 x C] -> [h3 x (C * w3)] (C outer, w3 inner)
     let t_lin0 = std.perf.now_ns()
     let flat = Vec.filled<f32>(flat_len, 0.0f32)
     let b3_v = b3.view_of()
+    let frame_stride = w3 * c_ch
     std.tasks.par_for_chunks_mut(mut flat, sub_in) { tf, mut dst_row =>
         if tf < h3 {
+            let frame_base = tf * frame_stride
             let c: u64 = 0u64
             while c < c_ch {
                 let dst_off = c * w3
-                let src_off = (c * h3 + tf) * w3
                 let f: u64 = 0u64
-                while f + 4u64 <= w3 {
-                    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(b3_v, src_off + f), mut dst_row, dst_off + f)
-                    f += 4u64
-                }
                 while f < w3 {
-                    dst_row[dst_off + f] = b3_v[src_off + f]
+                    dst_row[dst_off + f] = b3_v[frame_base + f * c_ch + c]
                     f += 1u64
                 }
                 c += 1u64
@@ -690,7 +687,7 @@ pub fn asr_run_frontend(
     wav_path: str,
     max_enc_len: u32,
     use_silu: bool,
-) -> AsrFrontendOut needs { std.os.Libc, std.tasks.Tasks } fails { NpuError } {
+) -> AsrFrontendOut needs { std.os.Libc, std.tasks.Tasks, ArmOryonIsa } fails { NpuError } {
     let wmap = try { std.os.mmap_ro(wav_path)? } catch { std.os.Errno { code } => fail NpuError.InvalidHex2 { code: code } }
     let res = try { asr_run_frontend_bytes(gbytes, info, t_map, wmap.view_of(), max_enc_len, use_silu)? }
     let _ = close_readmap_checked(move wmap)

@@ -1,0 +1,392 @@
+namespace hexnpu_tok
+
+@derive(Copy)
+pub struct SamplerConfig {
+    pub temperature: f64 = 0.0,
+    pub top_k: u32 = 0,
+    pub top_p: f64 = 1.0,
+    pub min_p: f64 = 0.0,
+    pub repeat_penalty: f64 = 1.0,
+    pub presence_penalty: f64 = 0.0,
+    pub frequency_penalty: f64 = 0.0,
+    pub repeat_last_n: u32 = 64,
+    pub seed: u64 = 42,
+}
+
+@derive(Copy)
+pub struct SamplerRng {
+    priv state: u64,
+}
+
+pub fn SamplerRng.new(seed: u64) -> SamplerRng {
+    SamplerRng { state: seed }
+}
+
+// SplitMix64, taking the high 53 bits for a uniform double in [0, 1).
+@overflow(wrap)
+priv fn SamplerRng.uniform(mut rng: SamplerRng) -> f64 {
+    rng.state += 0x9e3779b97f4a7c15u64
+    let z = rng.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn has_active_penalties(history: [u32], cfg: SamplerConfig) -> bool {
+    !history.is_empty() && cfg.repeat_last_n > 0 &&
+        (cfg.repeat_penalty != 1.0 || cfg.presence_penalty != 0.0 || cfg.frequency_penalty != 0.0)
+}
+
+priv struct SmallHistory {
+    ids: [u32; 64],
+    counts: [u64; 64],
+    len: u64,
+}
+
+priv fn build_small_history(history: [u32], window: u64) -> SmallHistory {
+    let sh = SmallHistory { ids: [0u32; 64], counts: [0u64; 64], len: 0u64 }
+    let start = history.len() - window
+    for i in start..history.len() {
+        let id = history[i]
+        let found = for j in 0..sh.len {
+            if sh.ids[j] == id {
+                sh.counts[j] += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            sh.ids[sh.len] = id
+            sh.counts[sh.len] = 1
+            sh.len += 1
+        }
+    }
+    sh
+}
+
+priv fn SmallHistory.contains(sh: SmallHistory, id: u32) -> bool {
+    for j in 0..sh.len {
+        if sh.ids[j] == id { return true }
+    }
+    false
+}
+
+priv fn recent_counts(history: [u32], cfg: SamplerConfig) -> Map<u32, u64> {
+    let counts: Map<u32, u64> = Map.new()
+    if !has_active_penalties(history, cfg) { return counts }
+    let window = std.num.min(history.len(), cfg.repeat_last_n.to_u64())
+    for i in history.len() - window..history.len() {
+        let id = history[i]
+        let n = counts.lookup(id) ?? 0
+        counts.insert(id, n + 1)
+    }
+    counts
+}
+
+priv fn penalized(score: f64, n: u64, cfg: SamplerConfig) -> f64 {
+    if n == 0 { return score }
+    let value = score
+    if cfg.repeat_penalty > 0.0 && cfg.repeat_penalty != 1.0 {
+        if score > 0.0 { value /= cfg.repeat_penalty } else { value *= cfg.repeat_penalty }
+    }
+    value - cfg.presence_penalty - cfg.frequency_penalty * n.to_f64()
+}
+
+// Zero-alloc stack argmax fast-path for greedy (`temperature <= 0.0` or `top_k == 1`).
+// Covers both unpenalized and `repeat_last_n <= 64` penalized decoding with 0 heap allocations.
+priv fn sample_greedy(logits: [f32], history: [u32], cfg: SamplerConfig) -> u32 {
+    if logits.is_empty() { return 0 }
+    if !has_active_penalties(history, cfg) {
+        let best_id: u32 = 0
+        let best_score = std.f64.NEG_INFINITY
+        let found = false
+        for i in 0..logits.len() {
+            let score = logits[i].to_f64()
+            if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY { continue }
+            if !found || score > best_score {
+                best_score = score
+                best_id = i.to_u32()
+                found = true
+            }
+        }
+        return best_id
+    }
+    let window = std.num.min(history.len(), cfg.repeat_last_n.to_u64())
+    let best_id: u32 = 0
+    let best_score = std.f64.NEG_INFINITY
+    let found = false
+    if window <= 64 {
+        let sh = build_small_history(history, window)
+        for j in 0..sh.len {
+            let id = sh.ids[j]
+            if id.to_u64() >= logits.len() { continue }
+            let raw = logits[id.to_u64()].to_f64()
+            if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+            let score = penalized(raw, sh.counts[j], cfg)
+            if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY { continue }
+            if !found || score > best_score || (score == best_score && id < best_id) {
+                best_score = score
+                best_id = id
+                found = true
+            }
+        }
+        for i in 0..logits.len() {
+            let raw = logits[i].to_f64()
+            if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+            let id = i.to_u32()
+            if found && (raw < best_score || (raw == best_score && id >= best_id)) { continue }
+            if sh.contains(id) { continue }
+            best_score = raw
+            best_id = id
+            found = true
+        }
+        return best_id
+    }
+    let counts = recent_counts(history, cfg)
+    for id in counts.keys_view() {
+        if id.to_u64() >= logits.len() { continue }
+        let raw = logits[id.to_u64()].to_f64()
+        if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+        let score = penalized(raw, counts.lookup(id) ?? 0, cfg)
+        if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY { continue }
+        if !found || score > best_score || (score == best_score && id < best_id) {
+            best_score = score
+            best_id = id
+            found = true
+        }
+    }
+    for i in 0..logits.len() {
+        let raw = logits[i].to_f64()
+        if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+        let id = i.to_u32()
+        if found && (raw < best_score || (raw == best_score && id >= best_id)) { continue }
+        if counts.contains(id) { continue }
+        best_score = raw
+        best_id = id
+        found = true
+    }
+    best_id
+}
+
+priv fn push_candidate(
+    mut scores: Vec<(u32, f64)>, id: u32, score: f64, small: bool, limit: u64,
+) {
+    if small {
+        scores.insert_top_k((id, score), limit) { a, b => a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) }
+    } else {
+        scores.push((id, score))
+    }
+}
+
+// Small top-k and logprob queries retain only k entries. Larger nuclei
+// use one sort, with ties resolved in token order.
+priv fn ranked_logits_unpenalized(logits: [f32], limit: u64) -> Vec<(u32, f64)> {
+    let eff_limit = std.num.min(limit, logits.len())
+    let small = eff_limit <= 64
+    let scores: Vec<(u32, f64)> = Vec.with_capacity(if small { eff_limit } else { logits.len() })
+    for i in 0..logits.len() {
+        let id = i.to_u32()
+        let score = logits[i].to_f64()
+        if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY { continue }
+        push_candidate(mut scores, id, score, small, eff_limit)
+    }
+    if !small {
+        scores.sort_by { a, b =>
+            if a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) { .Less }
+            else if a.1 == b.1 && a.0 == b.0 { .Equal }
+            else { .Greater }
+        }
+        if scores.len() > eff_limit { scores.items.truncate(eff_limit) }
+    }
+    scores
+}
+
+pub fn sample_next_token(
+    logits: [f32], history: [u32], cfg: SamplerConfig, mut rng: SamplerRng,
+) -> u32 {
+    let greedy = cfg.temperature <= 0.0 || std.f64.is_nan(cfg.temperature) || cfg.top_k == 1
+    if greedy { return sample_greedy(logits, history, cfg) }
+    if logits.is_empty() { return 0 }
+
+    let use_penalties = has_active_penalties(history, cfg)
+    let window = if use_penalties { std.num.min(history.len(), cfg.repeat_last_n.to_u64()) } else { 0u64 }
+    let use_small_hist = use_penalties && window <= 64
+    let sh = if use_small_hist { build_small_history(history, window) } else {
+        SmallHistory { ids: [0u32; 64], counts: [0u64; 64], len: 0u64 }
+    }
+    let counts: Map<u32, u64> = if use_penalties && !use_small_hist { recent_counts(history, cfg) } else { Map.new() }
+
+    // Pass 1: find exact peak penalized score with O(ln V) history lookups instead of O(V).
+    let peak = std.f64.NEG_INFINITY
+    let found = false
+    if use_small_hist {
+        for j in 0..sh.len {
+            let id = sh.ids[j]
+            if id.to_u64() >= logits.len() { continue }
+            let raw = logits[id.to_u64()].to_f64()
+            if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+            let score = penalized(raw, sh.counts[j], cfg)
+            if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY { continue }
+            if !found || score > peak { peak = score; found = true }
+        }
+    } else if use_penalties {
+        for id in counts.keys_view() {
+            if id.to_u64() >= logits.len() { continue }
+            let raw = logits[id.to_u64()].to_f64()
+            if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+            let score = penalized(raw, counts.lookup(id) ?? 0, cfg)
+            if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY { continue }
+            if !found || score > peak { peak = score; found = true }
+        }
+    }
+    for i in 0..logits.len() {
+        let raw = logits[i].to_f64()
+        if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+        if found && raw <= peak { continue }
+        let id = i.to_u32()
+        if use_small_hist {
+            if sh.contains(id) { continue }
+        } else if use_penalties {
+            if counts.contains(id) { continue }
+        }
+        peak = raw
+        found = true
+    }
+    if !found { return 0 }
+
+    // Filter out tokens below min_p and negligible softmax tail (exp(-28) < 7e-13) BEFORE sorting!
+    let cutoff = if std.f64.is_infinite(peak) {
+        peak
+    } else {
+        let tail_cut = peak - 28.0 * cfg.temperature
+        if cfg.min_p > 0.0 {
+            let mp = std.f64.min(cfg.min_p, 1.0)
+            let mp_cut = peak + (std.f64.ln(mp) - 1.0e-9) * cfg.temperature
+            if mp_cut > tail_cut { mp_cut } else { tail_cut }
+        } else {
+            tail_cut
+        }
+    }
+
+    let limit = if cfg.top_k > 0 { std.num.min(cfg.top_k.to_u64(), logits.len()) } else { logits.len() }
+    let ordered = cfg.top_p < 1.0 || limit < logits.len()
+    let small = ordered && limit <= 64
+    let init_cap = if small { limit } else { std.num.min(limit, 1024u64) }
+    let scores: Vec<(u32, f64)> = Vec.with_capacity(init_cap)
+
+    // Pass 2a: evaluate penalized history IDs (handles both positive and negative penalties).
+    if use_small_hist {
+        for j in 0..sh.len {
+            let id = sh.ids[j]
+            if id.to_u64() >= logits.len() { continue }
+            let raw = logits[id.to_u64()].to_f64()
+            if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+            let score = penalized(raw, sh.counts[j], cfg)
+            if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY || score < cutoff { continue }
+            push_candidate(mut scores, id, score, small, limit)
+        }
+    } else if use_penalties {
+        for id in counts.keys_view() {
+            if id.to_u64() >= logits.len() { continue }
+            let raw = logits[id.to_u64()].to_f64()
+            if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY { continue }
+            let score = penalized(raw, counts.lookup(id) ?? 0, cfg)
+            if std.f64.is_nan(score) || score == std.f64.NEG_INFINITY || score < cutoff { continue }
+            push_candidate(mut scores, id, score, small, limit)
+        }
+    }
+
+    // Pass 2b: scan unpenalized logits, rejecting tokens below `cutoff` before any history check.
+    for i in 0..logits.len() {
+        let raw = logits[i].to_f64()
+        if std.f64.is_nan(raw) || raw == std.f64.NEG_INFINITY || raw < cutoff { continue }
+        let id = i.to_u32()
+        if use_small_hist {
+            if sh.contains(id) { continue }
+        } else if use_penalties {
+            if counts.contains(id) { continue }
+        }
+        push_candidate(mut scores, id, raw, small, limit)
+    }
+
+    if scores.is_empty() { return 0 }
+    if scores.len() == 1 { return scores[0].0 }
+    if ordered && !small {
+        scores.sort_by { a, b =>
+            if a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) { .Less }
+            else if a.1 == b.1 && a.0 == b.0 { .Equal }
+            else { .Greater }
+        }
+        if scores.len() > limit { scores.items.truncate(limit) }
+    } else if !ordered && use_penalties {
+        scores.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater }
+        }
+    }
+
+    // Shift before dividing to avoid overflow at very low temperatures.
+    // A weight of 1 is p_max before normalization, including ties at +inf.
+    let total = 0.0
+    for pair in mut scores {
+        let score = pair.1
+        let weight = if score == peak { 1.0 } else { std.f64.exp((score - peak) / cfg.temperature) }
+        let kept = if weight < cfg.min_p && weight < 1.0 { 0.0 } else { weight }
+        pair.1 = kept
+        total += kept
+    }
+    let end = scores.len()
+    if cfg.top_p < 1.0 {
+        let cutoff_p = cfg.top_p * total
+        total = 0.0
+        for i in 0..end {
+            total += scores[i].1
+            if total >= cutoff_p {
+                end = i + 1
+                break
+            }
+        }
+    }
+    let draw = rng.uniform() * total
+    let last = scores[0].0
+    for i in 0..end {
+        let (id, weight) = scores[i]
+        if weight > 0.0 {
+            if draw < weight { return id }
+            draw -= weight
+            last = id
+        }
+    }
+    last
+}
+
+// Normalize over the entire vocabulary even when only a few entries are
+// requested. The sampled token can be outside the top N.
+pub fn selected_logprobs(logits: [f32], selected: u32, top_n: u32) -> (f64, Vec<(u32, f64)>) {
+    let limit = std.num.max(1u64, std.num.min(logits.len(), top_n.to_u64()))
+    let top = ranked_logits_unpenalized(logits, limit)
+    if top.is_empty() { return (std.f64.NEG_INFINITY, top) }
+    let peak = top[0].1
+    let total = 0.0
+    for x in logits {
+        let score = x.to_f64()
+        if std.f64.is_nan(score) { continue }
+        total += if score == peak { 1.0 } else { std.f64.exp(score - peak) }
+    }
+    let norm = std.f64.ln(total)
+    let chosen = std.f64.NEG_INFINITY
+    if selected.to_u64() < logits.len() {
+        let score = logits[selected.to_u64()].to_f64()
+        if !std.f64.is_nan(score) { chosen = if score == peak { -norm } else { (score - peak) - norm } }
+    }
+    if top_n == 0 { top.clear() }
+    for pair in mut top {
+        let score = pair.1
+        pair.1 = if score == peak { -norm } else { (score - peak) - norm }
+    }
+    (chosen, top)
+}
+
+pub fn compute_top_logprobs(logits: [f32], top_n: u32) -> Vec<(u32, f64)> {
+    if top_n == 0 { return [] }
+    selected_logprobs(logits, 0, top_n).1
+}

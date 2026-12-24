@@ -1,21 +1,34 @@
 namespace studio
 
-@derive(std.Json)
 priv struct Health {
-    status: str,
     model: str,
     cdsp_active: bool,
     idle_releases: u64,
     idle_resumes: u64,
-    prefix_entries: u64,
+    prefix_entries: Option<u64>,
     prefix_hits: u64,
     reused_tokens: u64,
+    kv_tokens: Option<u64>,
 }
 
 priv fn parse_health(body: str) -> Option<Health> {
-    let h = std.json.decode<Health>(body) catch { std.json.Bad { .. } => return .None }
-    if h.status != "ok" || h.model.trim().is_empty() { return .None }
-    .Some(move h)
+    let bytes = std.bytes.of_str(body)
+    let cursor = std.json.Cursor.new(bytes)
+    let _ = (cursor.next_doc() ?? .None)?
+    let root = std.json.Cursor.new(bytes)
+    if !cursor.at_end() || (root.str_or("status", "") ?? "") != "ok" { return .None }
+    let model = (root.str_or("model", "") ?? "").trim()
+    if model.is_empty() { return .None }
+    .Some(Health {
+        model,
+        cdsp_active: root.bool_or("cdsp_active", false) ?? false,
+        idle_releases: root.u64_or("idle_releases", 0) ?? 0,
+        idle_resumes: root.u64_or("idle_resumes", 0) ?? 0,
+        prefix_entries: root.opt_u64("prefix_entries") ?? .None,
+        prefix_hits: root.u64_or("prefix_hits", 0) ?? 0,
+        kv_tokens: root.opt_u64("kv_tokens") ?? .None,
+        reused_tokens: root.u64_or("reused_tokens", 0) ?? 0,
+    })
 }
 
 // Reconstruct the authority from a decimal port. Never pass arbitrary input to HTTP.
@@ -26,15 +39,23 @@ priv fn loopback(value: str) -> Option<str> {
     .Some("http://127.0.0.1:$n")
 }
 
+priv const DEFAULT_ENDPOINT: str = "http://127.0.0.1:8080"
+
+priv fn startup_endpoint() -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("HEXENGINE_URL") ?? ""
+    if loopback(url) is .Some(valid) { return move valid }
+    let port = (std.sys.Env.var("HEXENGINE_PORT") ?? "").trim()
+    loopback("http://127.0.0.1:$port") ?? DEFAULT_ENDPOINT
+}
+
 @derive(Copy, Eq)
-priv enum Preset { Prose, Code, Json, Arabic }
+priv enum Preset { Kernel, Hmx, Arabic }
 
 priv fn example(p: Preset) -> str {
     match p {
-        .Prose => "Explain how a prefix cache speeds up a second chat turn in three sentences."
-        .Code => "Write a Python function that returns the longest common prefix of two lists. Include one test."
-        .Json => "Return the capital of France as a JSON object with one string field named city."
-        .Arabic => "اشرح باختصار كيف تسرّع الذاكرة المؤقتة توليد النصوص."
+        .Kernel => "Write a fast HVX vector dot product kernel for Snapdragon. Explain your layout and include a small correctness test."
+        .Hmx => "Explain Snapdragon HMX with a small matrix multiplication example. When would I use HVX instead?"
+        .Arabic => "ما عاصمة مصر؟ أجب باللغة العربية بصيغة JSON باستخدام المفتاح city."
     }
 }
 
@@ -42,71 +63,25 @@ priv fn example(p: Preset) -> str {
 priv struct Message { role: str, content: str }
 
 priv struct Request {
+    id: u64,
     endpoint: str,
     body: str,
+    load_first: str = "",
     stream: bool,
+}
+
+priv struct ToolCall {
+    index: u64,
+    name: str = "",
+    arguments: str = "",
 }
 
 priv struct Delta {
     text: str = "",
+    reasoning: str = "",
+    calls: Vec<ToolCall> = [],
     finish: str = "",
     usage: Option<u64> = .None,
-}
-
-priv enum Piece { Content(Delta), Done, Invalid }
-
-// The streaming server sends one JSON object per data line, ending in an
-// empty delta with finish_reason and a separate [DONE] sentinel.
-priv fn parse_choice(json: str, stream: bool) -> Delta fails { std.json.Bad } {
-    let bytes = std.bytes.of_str(json)
-    let root = std.json.Cursor.new(bytes)
-    let choice = root.field("choices")?.index(0)?
-    let finish = choice.str_or("finish_reason", "")?
-    if stream {
-        let d = choice.field("delta")?
-        return Delta { text: d.str_or("content", "")?, finish }
-    }
-    Delta {
-        text: choice.field("message")?.field("content")?.as_str()?,
-        finish,
-        usage: .Some(root.field("usage")?.field("completion_tokens")?.as_u64()?),
-    }
-}
-
-priv fn parse_piece(json: str, stream: bool) -> Piece {
-    if stream && json == "[DONE]" { return .Done }
-    let bytes = std.bytes.of_str(json)
-    let cursor = std.json.Cursor.new(bytes)
-    let doc = cursor.next_doc() catch { std.json.Bad { .. } => return .Invalid }
-    if doc.is_none() || !cursor.at_end() { return .Invalid }
-    let d = parse_choice(json, stream) catch { std.json.Bad { .. } => return .Invalid }
-    .Content(move d)
-}
-
-// Split bytes before decoding so a network read may end inside a UTF-8 scalar.
-priv fn feed(mut pending: std.bytes.Bytes, bytes: [u8]) -> Vec<Piece> {
-    let events: Vec<Piece> = []
-    for b in bytes {
-        if b != '\n' {
-            if pending.len() >= 65536 {
-                events.push(.Invalid)
-                break
-            }
-            pending.push_byte(b)
-            continue
-        }
-        let line = pending.to_str() catch {
-            std.Malformed { .. } => {
-                events.push(.Invalid)
-                break
-            }
-        }
-        pending.clear()
-        if line.starts_with("data:") {
-            events.push(parse_piece(line[5..line.len()].trim(), true))
-        }
-    }
-    events
 }
 
 @derive(Copy, Eq)
@@ -169,33 +144,47 @@ priv fn memory(raw: str) -> Option<Memory> {
     .Some(Memory { used: total - free, available: free })
 }
 
-priv struct SplitAnswer {
-    thinking: str,
-    reply: str,
-    still_thinking: bool,
+priv fn npu(s: Sensors) -> Option<u64> {
+    if s.hmx is .Some(mc) { peak(s.hvx, mc) } else { s.hvx }
 }
 
-priv fn split_think(raw: str) -> SplitAnswer {
-    let trimmed = raw.trim()
-    if !trimmed.starts_with("<think>") {
-        return SplitAnswer { thinking: "", reply: trimmed, still_thinking: false }
-    }
-    let body = trimmed[7..trimmed.len()]
-    let end_idx = body.find("</think>") catch {
-        std.NotFound {} => {
-            return SplitAnswer { thinking: body.trim(), reply: "", still_thinking: true }
+priv struct SplitAnswer {
+    thinking: str = "",
+    reply: str = "",
+    still_thinking: bool = false,
+}
+
+// A tag can straddle any number of SSE frames. Hide its incomplete prefix until resolved.
+priv fn split_think(raw: str, streaming: bool = true) -> SplitAnswer {
+    let out = SplitAnswer {}
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let tag = if out.still_thinking { "</think>" } else { "<think>" }
+        let end = raw.find_from(tag, pos) ?? raw.len()
+        let stop = end
+        if streaming && end == raw.len() {
+            for n in 1..tag.len() {
+                if n <= end - pos && raw.ends_with(tag[0..n]) { stop = end - n }
+            }
         }
+        if out.still_thinking { out.thinking.push(raw[pos..stop]) }
+        else { out.reply.push(raw[pos..stop]) }
+        if end == raw.len() { break }
+        if !out.still_thinking && !out.thinking.is_empty() { out.thinking.push("\n") }
+        out.still_thinking = !out.still_thinking
+        pos = end + tag.len()
     }
-    let think_part = body[0..end_idx].trim()
-    let after_start = end_idx + 8
-    let reply_part = if after_start < body.len() { body[after_start..body.len()].trim() } else { "" }
-    SplitAnswer { thinking: think_part, reply: reply_part, still_thinking: false }
+    out.thinking = out.thinking.trim()
+    out.reply = out.reply.trim()
+    move out
 }
 
 priv struct Turn {
     prompt: str,
     model: str = "",
     answer: str = "",
+    reasoning: str = "",
+    calls: Vec<ToolCall> = [],
     start_ns: u64,
     first_ns: Option<u64> = .None,
     tokens: u64 = 0,
@@ -204,8 +193,8 @@ priv struct Turn {
     finish: str = "",
     error: str = "",
     show_think: bool = false,
+    thermal: Option<u64> = .None,
 }
-
 priv fn ttft(t: Turn) -> Option<u64> {
     let first = t.first_ns?
     .Some(first.saturating_sub(t.start_ns) / 1000000)
@@ -226,44 +215,125 @@ priv fn spark_height(rate: f32, maximum: f32, height: f32) -> f32 {
     height * rate / maximum
 }
 
-@derive(std.Json)
 priv struct DiskModelCard {
     id: str,
-    owned_by: str,
-}
-
-@derive(std.Json)
-priv struct DiskModelsReply {
-    data: Vec<DiskModelCard>,
+    owned_by: str = "",
+    active: bool = false,
+    legacy_active: bool = false,
+    selectable: Option<bool> = .None,
+    kind: str = "",
+    backend_hint: str = "",
+    size_bytes: u64 = 0,
+    quant: str = "",
 }
 
 priv fn parse_models(body: str) -> Vec<DiskModelCard> {
-    let parsed = std.json.decode<DiskModelsReply>(body) catch { std.json.Bad { .. } => return [] }
-    parsed.data
+    let bytes = std.bytes.of_str(body)
+    let cursor = std.json.Cursor.new(bytes)
+    let root = std.json.Cursor.new(bytes)
+    let .Some(_) = cursor.next_doc() ?? .None else { return [] }
+    if !cursor.at_end() { return [] }
+    let data = root.field("data") catch { std.json.Bad { .. } => return [] }
+    let cards: Vec<DiskModelCard> = []
+    let ids: Set<str> = Set.new()
+    while (data.next_elem() ?? .None) is .Some(item) {
+        let id = (item.str_or("id", "") ?? "").trim()
+        if id.is_empty() || !ids.insert(id.clone()) { continue }
+        let owned_by = item.str_or("owned_by", "") ?? ""
+        let backend = item.str_or("backend", "") ?? ""
+        let hint = (item.str_or("backend_hint", "") ?? "").trim()
+        let flag = item.opt_bool("active") ?? .None
+        let legacy_active = flag.is_none() && owned_by == "active"
+        cards.push(DiskModelCard {
+            id, owned_by, legacy_active, active: flag ?? legacy_active,
+            selectable: item.opt_bool("selectable") ?? .None,
+            kind: item.str_or("kind", "") ?? "",
+            backend_hint: if hint.is_empty() { backend } else { hint },
+            size_bytes: item.u64_or("size_bytes", 0) ?? 0,
+            quant: item.str_or("quantization", "") ?? "",
+        })
+    }
+    move cards
 }
 
-priv fn short_model_label(file_name: str) -> str {
-    let base = file_name.strip_suffix(".gguf") catch { std.NotFound {} => file_name.clone() }
-    let trimmed = base.replace("-Instruct", "").replace("-instruct", "")
-    if trimmed.len() <= 24 { return trimmed }
-    let stop = trimmed.floor_char_boundary(24)
-    "${trimmed[0..stop]}…"
+// Older servers and local files have no capability flags. Never offer known
+// auxiliary weights as chat targets, even if a catalog marks one active.
+priv fn chat_model(card: DiskModelCard) -> bool {
+    if card.selectable == .Some(false) { return false }
+    let kind = std.text.ascii_lower_str(card.kind.trim())
+    if !kind.is_empty() && kind != "llm" && kind != "chat" && kind != "model" { return false }
+    let name = std.text.ascii_lower_str("${card.id} ${card.quant}").replace("_", "-")
+    for marker in ["eagle3", "eagle-3", "dspark", "d-spark", "draft", "q2k", "q2-k", "moe", "inkling",
+        "vad", "asr", "transcribe", "whisper", "parakeet", "embed", "colbert", "bge", "jina"] {
+        if name.contains(marker) { return false }
+    }
+    true
 }
 
-priv struct ModelSwitchReq {
-    endpoint: str,
-    model_file: str,
+priv fn model_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let custom = (std.sys.Env.var("HEXENGINE_MODELS_DIR") ?? "").trim()
+    if !custom.is_empty() { dirs.push(move custom) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        dirs.push("$home/.local/share/hex/models")
+        dirs.push("$home/hexagon/models")
+        dirs.push("$home/models")
+    }
+    move dirs
 }
+
+priv fn local_models(dirs: Vec<str>) -> Vec<DiskModelCard> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for dir in dirs {
+        for entry in (std.sys.Fs.list(dir) ?? []) {
+            if entry.kind is .Dir || !std.text.ascii_lower_str(entry.name).ends_with(".gguf") { continue }
+            if seen.insert(entry.name.clone()) { names.push(entry.name.clone()) }
+        }
+    }
+    names.sort()
+    let cards: Vec<DiskModelCard> = []
+    for id in move names {
+        let card = DiskModelCard { id, owned_by: "disk" }
+        if chat_model(card) { cards.push(move card) }
+    }
+    move cards
+}
+
+priv fn short_model_label(id: str) -> str {
+    let parts = id.split("/")
+    let file = parts[parts.len() - 1]
+    let base = if std.text.ascii_lower_str(file).ends_with(".gguf") { file[0..file.len()-5].clone() } else { file.clone() }
+    base.replace("-Instruct", "").replace("-instruct", "")
+}
+
+priv struct ModelSwitchReq { id: u64, endpoint: str, model_file: str }
+
+priv enum Work { Load(ModelSwitchReq), Chat(Request) }
+
+priv enum Retry { Send, FailedTurn, Load(str), Poll }
 
 priv struct Console {
-    endpoint: str = "http://127.0.0.1:8089",
+    endpoint: str = DEFAULT_ENDPOINT,
+    endpoint_draft: str = DEFAULT_ENDPOINT,
+    no_chat: bool = false,
     health: Option<Health> = .None,
     models: Vec<DiskModelCard> = [],
-    switching: str = "",
+    connected: bool = false,
+    // The highlighted row may be pending. Chat always uses the committed ID.
+    selected_model: str = "",
+    active_model_id: str = "",
+    switching: bool = false,
+    load_on_send: bool = false,
+    epoch: u64 = 0,
     sensors: Sensors = Sensors {},
     events: Vec<str> = [],
-    prompt: str = "",
-    limit: str = "128",
+    draft: Draft = Draft {},
+    clipboard: Option<Clipboard> = .None,
+    copied: str = "",
+    copied_until: u64 = 0,
+    limit: str = "512",
     temp: str = "0.0",
     schema: bool = false,
     stream: bool = true,
@@ -271,10 +341,17 @@ priv struct Console {
     rates: Vec<f32> = [],
     busy: bool = false,
     notice: str = "",
-    polling: bool = false,
+    retry: Retry = .Send,
     checking: bool = false,
     last_poll: u64 = 0,
-    show_rail: bool = true,
+    show_inspector: bool = false,
+    show_sidebar: bool = true,
+    window_width: f32 = 1280.0,
+    focus_prompt: bool = true,
+    polling: bool = false,
+    compact_rail: bool = false,
+    scroll_y: f32 = 0.0,
+    follow: bool = true,
 }
 
 priv fn log_event(mut s: Console, move event: str) {
@@ -284,6 +361,7 @@ priv fn log_event(mut s: Console, move event: str) {
 
 priv fn observe(mut s: Console, move result: Option<Health>) {
     s.checking = false
+    s.polling = false
     if result is .Some(h) {
         if s.health is .Some(old) && old.model == h.model {
             if h.prefix_hits > old.prefix_hits {
@@ -295,130 +373,257 @@ priv fn observe(mut s: Console, move result: Option<Health>) {
         } else {
             log_event(mut s, "Connected · ${h.model}")
         }
-    } else if s.health.is_some() || s.events.is_empty() {
+    } else if !s.connected && (s.health.is_some() || s.events.is_empty()) {
         log_event(mut s, "Offline · retrying")
     }
     s.health = move result
 }
 
-priv fn build_request(s: Console, prompt: str) -> Result<Request, str> {
-    let .Some(endpoint) = loopback(s.endpoint) else { return .Err("Use http://127.0.0.1 with a port from 1 to 65535.") }
-    if prompt.is_empty() { return .Err("Enter a prompt or choose a preset.") }
-    let limit = std.num.parse_u64(s.limit) ?? 0
-    if limit == 0 || limit > 512 { return .Err("Max tokens must be between 1 and 512.") }
-    let temp = std.num.parse_f64(s.temp) ?? -1.0
-    if !(temp >= 0.0 && temp <= 2.0) { return .Err("Temperature must be between 0 and 2.") }
-    let model = if s.health is .Some(h) { h.model } else { "local" }
-    // The server reads at most 64 messages. Reserve a slot for this prompt.
-    let messages: Vec<Message> = []
-    for i in s.turns.len().saturating_sub(31)..s.turns.len() {
-        let t = s.turns[i]
-        if t.error.is_empty() && !t.answer.is_empty() {
-            messages.push(Message { role: "user", content: t.prompt.clone() })
-            messages.push(Message { role: "assistant", content: t.answer.clone() })
+priv fn backend_badge(s: Console) -> str {
+    for card in s.models {
+        if card.id == s.active_model_id {
+            return shorten(std.text.ascii_upper_str(card.backend_hint), 6)
         }
     }
-    messages.push(Message { role: "user", content: prompt.clone() })
-    let format = if s.schema {
-        r#","response_format":{"type":"json_schema","json_schema":{"name":"capital","strict":true,"schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}}"#
-    } else { "" }
-    let body = "{\"model\":${std.json.encode(model)},\"messages\":${std.json.encode(messages)},\"stream\":${s.stream},\"max_tokens\":$limit,\"temperature\":${std.json.encode(temp)}$format}"
-    .Ok(Request { endpoint, body, stream: s.stream })
+    ""
 }
 
-priv fn begin_turn(mut s: Console, now: u64) -> Option<Request> {
-    if s.busy { return .None }
-    let prompt = s.prompt.trim()
+priv fn catalog_id(models: Vec<DiskModelCard>, hint: str) -> str {
+    if hint.is_empty() { return "" }
+    for card in models { if card.id == hint { return card.id.clone() } }
+    for card in models { if short_model_label(card.id) == short_model_label(hint) { return card.id.clone() } }
+    ""
+}
+
+priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<DiskModelCard>, remote: bool) {
+    s.connected = remote || health.is_some()
+    s.models.clear()
+    for card in move models {
+        if chat_model(card) { s.models.push(move card) }
+    }
+    s.no_chat = remote && s.models.is_empty()
+    observe(mut s, move health)
+    if s.switching || s.busy || !s.connected { return }
+
+    // A server's explicit active flag wins over a stale health display name,
+    // a disk filename or a legacy owner hint. Preserve a manual choice on
+    // request-routed servers that never report the active flag.
+    let initial = ""
+    for card in s.models {
+        if card.active && !card.legacy_active { initial = card.id.clone(); break }
+    }
+    if initial.is_empty() {
+        initial = catalog_id(s.models, s.selected_model)
+    } else { s.load_on_send = false }
+    if initial.is_empty() {
+        s.load_on_send = false
+        for card in s.models { if card.active { initial = card.id.clone(); break } }
+    }
+    if initial.is_empty() && s.health is .Some(h) {
+        if remote { initial = catalog_id(s.models, h.model) }
+        else if chat_model(DiskModelCard { id: h.model.clone() }) { initial = h.model.clone() }
+        else { s.no_chat = true }
+    }
+    if remote && !s.models.is_empty() && initial.is_empty() { initial = s.models[0].id.clone() }
+    s.active_model_id = initial.clone()
+    s.selected_model = move initial
+}
+
+priv fn can_send(s: Console) -> bool {
+    s.connected && !s.no_chat && !s.switching && !s.busy
+}
+
+priv fn current_model(s: Console) -> str {
+    if s.active_model_id.is_empty() { "local" } else { s.active_model_id.clone() }
+}
+
+priv fn token_limit(value: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+    .Some(std.num.clamp(parsed?, 16, 2048))
+}
+
+priv fn build_request(s: Console, prompt: str) -> Result<Request, str> {
+    if s.switching { return .Err("Wait for model selection to finish.") }
+    let .Some(endpoint) = loopback(s.endpoint) else { return .Err("Use http://127.0.0.1 with a port from 1 to 65535.") }
+    if prompt.is_empty() { return .Err("Enter a prompt or choose a starter.") }
+    let .Some(limit) = token_limit(s.limit) else { return .Err("Enter a token count from 16 to 2048.") }
+    let temp = std.num.parse_f64(s.temp) ?? -1.0
+    if !(temp >= 0.0 && temp <= 2.0) { return .Err("Temperature must be between 0 and 2.") }
+    let model = current_model(s)
+    let messages: Vec<Message> = []
+    // Keep the server's 64-message limit and exclude interrupted or private reasoning text.
+    for i in s.turns.len().saturating_sub(31)..s.turns.len() {
+        let t = s.turns[i]
+        if !t.error.is_empty() || t.finish == "stopped" || t.answer.is_empty() { continue }
+        let content = split_think(t.answer, false).reply
+        if content.is_empty() { continue }
+        messages.push(Message { role: "user", content: t.prompt.clone() })
+        messages.push(Message { role: "assistant", content })
+    }
+    messages.push(Message { role: "user", content: prompt.clone() })
+    let format = if s.schema { r#","response_format":{"type":"json_object"}"# } else { "" }
+    let body = "{\"model\":${std.json.encode(model)},\"messages\":${std.json.encode(messages)},\"stream\":${s.stream},\"max_tokens\":$limit,\"temperature\":${std.json.encode(temp)}$format}"
+    let load_first = if s.load_on_send { model.clone() } else { "" }
+    .Ok(Request { id: s.epoch + 1, endpoint, body, stream: s.stream, load_first })
+}
+
+priv fn begin_turn(mut s: Console, now: u64, retrying: bool = false) -> Option<Request> {
+    if !can_send(s) { return .None }
+    let draft = draft_text(s).trim()
+    let prompt = if retrying && !s.turns.is_empty() { s.turns[s.turns.len()-1].prompt.clone() } else { draft.clone() }
+    s.retry = if retrying { .FailedTurn } else { .Send }
     match build_request(s, prompt) {
         .Err(message) => {
             s.notice = move message
             .None
         }
         .Ok(req) => {
+            s.limit = "${token_limit(s.limit) ?? 512}"
+            s.epoch = req.id
             s.busy = true
+            s.follow = true
             s.notice = ""
-            s.prompt = ""
-            let active_model = if s.health is .Some(h) { h.model.clone() } else { "HexEngine" }
-            s.turns.push(Turn { prompt, model: active_model, start_ns: now })
+            if prompt == draft { set_draft(mut s, "") }
+            let model = current_model(s)
+            let turn = Turn { prompt, model, start_ns: now }
+            if retrying && !s.turns.is_empty() { s.turns[s.turns.len()-1] = move turn }
+            else { s.turns.push(move turn) }
             .Some(move req)
         }
     }
 }
 
+priv fn stop(mut s: Console) {
+    if !s.busy { return }
+    s.epoch += 1
+    s.busy = false
+    let i = s.turns.len() - 1
+    s.turns[i].finish = "stopped"
+    s.last_poll = 0
+}
+
+priv fn select_model(mut s: Console, id: str) -> Option<ModelSwitchReq> {
+    if !(s.models.any { card => card.id == id && chat_model(card) }) { return .None }
+    stop(mut s)
+    s.epoch += 1
+    s.notice = ""
+    s.switching = false
+    s.selected_model = s.active_model_id.clone()
+    s.retry = .Load(id.clone())
+    let .Some(endpoint) = loopback(s.endpoint) else {
+        s.notice = "Set a valid loopback server address in Telemetry."
+        return .None
+    }
+    s.selected_model = id.clone()
+    if !s.connected {
+        s.active_model_id = id.clone()
+        s.load_on_send = true
+        return .None
+    }
+    s.switching = true
+    .Some(ModelSwitchReq { id: s.epoch, endpoint, model_file: id.clone() })
+}
+
+priv enum Reply { Text { delta: Delta, at: u64 }, Complete, Failed(str) }
+
 priv enum Update {
-    Status { endpoint: str, value: Option<Health>, models: Vec<DiskModelCard> },
-    Switched { model: str },
-    SwitchFailed(str),
+    Status { endpoint: str, value: Option<Health>, models: Vec<DiskModelCard>, remote: bool },
+    Loaded { id: u64, result: Result<(), str> },
     Sample(Sensors),
-    Text { delta: Delta, at: u64 },
-    Complete,
-    Failed(str),
+    Chat { id: u64, reply: Reply },
+}
+
+priv fn merge_call(mut calls: Vec<ToolCall>, fragment: ToolCall) {
+    for call in mut calls {
+        if call.index == fragment.index {
+            call.name.push(fragment.name)
+            call.arguments.push(fragment.arguments)
+            return
+        }
+    }
+    calls.push(fragment.clone())
 }
 
 priv fn append_delta(mut t: Turn, d: Delta, now: u64) {
     t.answer.push(d.text)
+    t.reasoning.push(d.reasoning)
+    for fragment in d.calls { merge_call(mut t.calls, fragment) }
     if !d.finish.is_empty() { t.finish = d.finish.clone() }
+    let total_ns = now.saturating_sub(t.start_ns)
     if d.usage is .Some(n) {
-        // A buffered response provides exact counts but no first-token time.
         t.estimated = false
         t.tokens = n
-        t.rate = throughput(n, now.saturating_sub(t.start_ns))
-    } else if !d.text.is_empty() {
+    } else if !d.text.is_empty() || !d.reasoning.is_empty() || !d.calls.is_empty() {
         t.tokens += 1
-        let first = t.first_ns ?? now
-        t.first_ns = .Some(first)
-        let decode_ns = now.saturating_sub(first)
-        let total_ns = now.saturating_sub(t.start_ns)
-        if t.tokens > 1 && decode_ns >= 50000000 {
-            t.rate = throughput(t.tokens - 1, decode_ns)
-        } else if total_ns > 0 {
-            t.rate = throughput(t.tokens, total_ns)
+        t.first_ns = .Some(t.first_ns ?? now)
+    } else { return }
+    let decode_ns = now.saturating_sub(t.first_ns ?? now)
+    t.rate = if t.tokens < 2 || total_ns < 10_000_000 { 0.0 }
+        else if t.estimated && decode_ns >= 50_000_000 { throughput(t.tokens - 1, decode_ns) }
+        else { throughput(t.tokens, total_ns) }
+}
+
+priv fn apply_reply(mut s: Console, move reply: Reply) {
+    if !s.busy { return }
+    let i = s.turns.len() - 1
+    s.turns[i].thermal = npu(s.sensors)
+    if reply is .Complete && s.turns[i].answer.is_empty() && s.turns[i].reasoning.is_empty() && s.turns[i].calls.is_empty() {
+        reply = .Failed("The server returned an empty completion.")
+    }
+    match move reply {
+        .Text { delta, at } => {
+            s.connected = true
+            s.load_on_send = false
+            let previous = s.turns[i].tokens
+            append_delta(mut s.turns[i], delta, at)
+            let rate = s.turns[i].rate
+            if rate > 0.0 && (previous != s.turns[i].tokens || delta.usage.is_some()) { rolling(mut s.rates, rate) }
+            return
+        }
+        .Complete => {
+            if s.turns[i].finish.is_empty() { s.turns[i].finish = "done" }
+        }
+        .Failed(reason) => {
+            s.turns[i].error = reason.clone()
+            s.notice = move reason
+            s.retry = .FailedTurn
+            if draft_text(s).is_empty() {
+                let prompt = s.turns[i].prompt.clone()
+                set_draft(mut s, prompt)
+            }
         }
     }
+    s.busy = false
+    s.last_poll = 0
 }
 
 priv fn apply_update(mut s: Console, move event: Update) {
     match move event {
-        .Status { endpoint, value, models } => {
-            if s.endpoint.trim() == endpoint {
-                if !models.is_empty() { s.models = move models }
-                observe(mut s, move value)
-            }
-        }
-        .Switched { model } => {
-            s.switching = ""
-            s.notice = ""
-            s.turns.clear()
-            s.rates.clear()
-            s.last_poll = 0
-            log_event(mut s, "Loaded · $model")
-        }
-        .SwitchFailed(reason) => {
-            s.switching = ""
-            s.notice = move reason
+        .Status { endpoint, value, models, remote } => {
+            if s.endpoint.trim() == endpoint { discover(mut s, move value, move models, remote) }
         }
         .Sample(sample) => s.sensors = sample
-        .Text { delta, at } => {
-            if !s.busy { return }
-            let i = s.turns.len() - 1
-            append_delta(mut s.turns[i], delta, at)
-            let rate = s.turns[i].rate
-            if rate > 0.0 && (!delta.text.is_empty() || delta.usage.is_some()) { rolling(mut s.rates, rate) }
+        .Chat { id, reply } => {
+            if id == s.epoch { apply_reply(mut s, move reply) }
         }
-        .Complete => {
-            if !s.busy { return }
-            let i = s.turns.len() - 1
-            if s.turns[i].finish.is_empty() { s.turns[i].finish = "done" }
-            s.busy = false
+        .Loaded { id, result } => {
+            if !s.switching || id != s.epoch { return }
+            s.switching = false
             s.last_poll = 0
-        }
-        .Failed(reason) => {
-            if !s.busy { return }
-            let i = s.turns.len() - 1
-            s.turns[i].error = move reason
-            if s.prompt.is_empty() { s.prompt = s.turns[i].prompt.clone() }
-            s.busy = false
-            s.last_poll = 0
+            match move result {
+                .Ok(()) => {
+                    s.active_model_id = s.selected_model.clone()
+                    s.load_on_send = false
+                    s.notice = ""
+                    s.connected = true
+                    log_event(mut s, "Selected · ${s.active_model_id}")
+                }
+                .Err(reason) => {
+                    s.retry = .Load(s.selected_model.clone())
+                    s.selected_model = s.active_model_id.clone()
+                    s.notice = move reason
+                }
+            }
         }
     }
 }

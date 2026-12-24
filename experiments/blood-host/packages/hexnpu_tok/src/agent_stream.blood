@@ -1,0 +1,150 @@
+namespace hexnpu_tok
+
+@derive(std.Eq, std.Show)
+pub enum AgentDelta {
+    Content(str),
+    Reasoning(str),
+    ToolCall { id: str, name: str, arguments: str },
+}
+
+@derive(Copy, std.Eq)
+priv enum AgentMode { Text, Thinking, Tool }
+
+pub struct AgentStreamParser {
+    priv mode: AgentMode = .Text,
+    priv pending: str = "",
+    priv payload: str = "",
+    priv quoted: bool = false,
+    priv escaped: bool = false,
+    priv calls: u64 = 0,
+    priv track_content: bool,
+    priv seen: u64 = 0,
+    priv spans: Vec<(u64, u64)>,
+}
+
+pub fn AgentStreamParser.new(track_content: bool = false) -> AgentStreamParser {
+    AgentStreamParser { track_content: track_content, spans: [] }
+}
+
+// Optional byte ranges let logprob consumers match whole BPE tokens to
+// visible text without interpreting the markup a second time.
+pub fn AgentStreamParser.take_content_spans(mut parser: AgentStreamParser) -> Vec<(u64, u64)> {
+    std.mem.replace(mut parser.spans, [])
+}
+
+priv fn AgentStreamParser.content(mut parser: AgentStreamParser, start: u64, move text: str, mut out: Vec<AgentDelta>) {
+    if parser.track_content { parser.spans.push((start, start + text.len())) }
+    out.push(.Content(text))
+}
+
+// A string argument is already encoded by the model. Preserve object bytes
+// verbatim, including number precision, after validating the entire document.
+pub fn parse_agent_tool_call(payload: str, index: u64) -> Option<AgentDelta> {
+    let bytes = std.bytes.of_str(payload)
+    let docs = std.json.Cursor.new(bytes)
+    try {
+        let .Some(doc) = docs.next_doc()? else { return .None }
+        let name = doc.field("name")?.as_str()?
+        if name.trim().is_empty() { return .None }
+        let args = doc.field("arguments")?
+        let arguments = match args.kind()? {
+            .Str => args.as_str()?
+            .Object => slice_to_str_lossy(args.raw()?)
+            _ => return .None
+        }
+        if !docs.at_end() { return .None }
+        .Some(AgentDelta.ToolCall { id: "call_$index", name: name, arguments: arguments })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn AgentStreamParser.emit(mut parser: AgentStreamParser, start: u64, text: view str, mut out: Vec<AgentDelta>) {
+    if text.is_empty() { return }
+    match parser.mode {
+        .Text => parser.content(start, text.to_owned(), mut out)
+        .Thinking => out.push(.Reasoning(text.to_owned()))
+        .Tool => parser.payload.push(text)
+    }
+}
+
+// Only hold a possible tag suffix across calls. Tool JSON is scanned once,
+// retaining quote/escape state so even a literal </tool_call> is valid data.
+pub fn AgentStreamParser.feed(mut parser: AgentStreamParser, chunk: str) -> Vec<AgentDelta> {
+    let out: Vec<AgentDelta> = []
+    let base = parser.seen - parser.pending.len()
+    parser.seen += chunk.len()
+    let input = std.mem.replace(mut parser.pending, "")
+    input.push(chunk)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if parser.mode == .Tool {
+            if parser.escaped {
+                parser.escaped = false
+            } else if parser.quoted && b == '\\' {
+                parser.escaped = true
+            } else if b == '"' {
+                parser.quoted = !parser.quoted
+            }
+        }
+        if b != '<' || parser.quoted {
+            i += 1
+            continue
+        }
+        let rest: view str = input[i..input.len()]
+        let marker = match parser.mode {
+            .Thinking => "</think>"
+            .Tool => "</tool_call>"
+            .Text => if rest.starts_with("<th") { "<think>" } else { "<tool_call>" }
+        }
+        if rest.starts_with(marker) {
+            parser.emit(base + start, input[start..i], mut out)
+            match parser.mode {
+                .Text => parser.mode = if marker == "<think>" { .Thinking } else { .Tool }
+                .Thinking => parser.mode = .Text
+                .Tool => {
+                    if parse_agent_tool_call(parser.payload, parser.calls) is .Some(call) {
+                        out.push(call)
+                        parser.calls += 1
+                    } else {
+                        let text = "<tool_call>${parser.payload}</tool_call>"
+                        parser.content(base + i + marker.len() - text.len(), move text, mut out)
+                    }
+                    parser.payload = ""
+                    parser.mode = .Text
+                }
+            }
+            i += marker.len()
+            start = i
+        } else if marker.starts_with(rest) {
+            parser.emit(base + start, input[start..i], mut out)
+            parser.pending = rest.to_owned()
+            return out
+        } else {
+            i += 1
+        }
+    }
+    parser.emit(base + start, input[start..input.len()], mut out)
+    out
+}
+
+pub fn AgentStreamParser.finish(mut parser: AgentStreamParser) -> Vec<AgentDelta> {
+    let out: Vec<AgentDelta> = []
+    if parser.mode == .Tool {
+        let text = "<tool_call>${parser.payload}${parser.pending}"
+        parser.content(parser.seen - text.len(), move text, mut out)
+    } else if !parser.pending.is_empty() {
+        if parser.mode == .Thinking {
+            out.push(.Reasoning(parser.pending.clone()))
+        } else {
+            let text = parser.pending.clone()
+            parser.content(parser.seen - text.len(), move text, mut out)
+        }
+    }
+    parser.pending = ""
+    parser.payload = ""
+    parser.mode = .Text
+    parser.quoted = false
+    parser.escaped = false
+    out
+}

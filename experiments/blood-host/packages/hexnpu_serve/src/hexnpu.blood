@@ -5,6 +5,7 @@ namespace hexnpu_serve
 //   - Calls ONLY encapsulated `hexnpu_cdsp`, `hexnpu_tok`, and `hexnpu_ir` APIs!
 //   - Supports unified `--spec none|suffix|eagle3`, `--spec-k K`, `--eagle3 PATH`,
 //     `--json-schema SCHEMA`, `prompt=code`, `prompt=json` across CLI, `diagnose`, AND `--serve`!
+//   - Offline planning: `plan-safetensors PATH` and `plan-batch TRACE.json [--cc N]`.
 // ============================================================================
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -33,22 +34,303 @@ priv fn parse_f32_default(s: str, fallback: f32) -> f32 {
     }
 }
 
-priv fn default_cohere_asr_gguf() -> str needs { std.sys.Fs } {
+pub const COHERE_V2_GGUF: str = "/home/kobo/.local/share/hex/models/cohere-transcribe-2.0-Q8_0.gguf"
+pub const COHERE_NANO_GGUF: str = "/home/kobo/.local/share/hex/models/cohere-transcribe-2.0-nano-Q8_0.gguf"
+
+pub fn default_cohere_asr_gguf() -> str needs { std.sys.Fs } {
     let q4_p = "/home/kobo/hexagon/models/cohere-transcribe-arabic-07-2026-Q4_0.gguf"
     let q8_p = "/home/kobo/.local/share/hex/models/custom/910de5c9c57f9fd8.gguf"
     let has_q4 = try { std.sys.Fs.exists(q4_p)? } catch { std.sys.IoError { .. } => false }
     if has_q4 { q4_p } else { q8_p }
 }
 
+priv fn resolve_model_shortcut(arg: str) -> str needs { std.sys.Fs } {
+    if arg == "cohere-v2" { return COHERE_V2_GGUF }
+    if arg == "cohere-nano" { return COHERE_NANO_GGUF }
+    if arg == "cohere-asr" { return default_cohere_asr_gguf() }
+    if arg == "gguf-1b" { return "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf" }
+    if arg == "gguf-8b" { return "/home/kobo/hexagon/models/Qwen3-8B-Q4_K_M.gguf" }
+    arg.clone()
+}
+
+priv fn resolve_cli_model_path(arg: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if arg.is_empty() { return arg.clone() }
+    let exists = try { std.sys.Fs.exists(arg)? } catch { std.sys.IoError { .. } => false }
+    if exists { return arg.clone() }
+    let models = discover_local_models([])
+    if resolve_model_alias_or_path(arg, models) is .Some(found) {
+        return found
+    }
+    resolve_model_shortcut(arg)
+}
+
+priv fn default_pull_dest_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEXENGINE_MODELS_DIR") is .Some(root) { return root }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".local/share/hex/models")
+    }
+    "."
+}
+
+priv fn dir_safetensors_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let total: u64 = 0u64
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.name).ends_with(".safetensors") {
+            let p = std.path.join(dir, entry.name)
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { std.sys.IoError { .. } => continue }
+            if st.kind == .File { total = hexnpu_ir.sat_add_u64(total, st.len) }
+        }
+    }
+    total
+}
+
+priv fn run_plan_moe_cli(raw_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let path = resolve_cli_model_path(raw_arg)
+    let gmap = try { std.os.mmap_ro(path)? } catch {
+        std.os.Errno { code } => {
+            write_line("Error: failed to mmap '${path}' (errno=${code})\n")
+            return 1u8
+        }
+    }
+    let gbytes = gmap.view_of()
+    let out: Result<str, str> = match hexnpu_gpu.inspect_moe_gguf(gbytes, gbytes.len()) {
+        .Ok(gf) => match hexnpu_gpu.parse_moe_gguf_spec(gf) {
+            .Ok(spec) => match hexnpu_gpu.plan_moe_memory(spec, gf) {
+                .Ok(plan) => .Ok(hexnpu_gpu.format_moe_plan(spec, plan))
+                .Err(e) => .Err(e)
+            }
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
+    match out {
+        .Ok(summary) => { write_line("${summary}\n"); 0u8 }
+        .Err(msg) => { write_line("Error: ${msg}\n"); 1u8 }
+    }
+}
+
+// Keep each mapping local to the inspection. No payload reads, cache files
+// or backend selection in this command, even for a multi-shard directory.
+priv fn plan_shard(
+    mut plan: hexnpu_ir.TensorPlan, path: str, index: Option<view hexnpu_ir.SafeIndex>, shard: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .Err("Cannot map $path")
+    }
+    let result = try {
+        let manifest = hexnpu_ir.parse_safetensors(file.view_of())?
+        if index is .Some(idx) { idx.check_shard(shard, manifest)? }
+        plan.add(manifest)?
+    }
+    std.ReadMap.close(move file) catch { std.os.Errno { .. } => return .Err("Cannot unmap $path") }
+    if result is .Err(e) { return .Err("$path ($e)") }
+    .Ok(())
+}
+
+priv fn plan_safetensors(path: str) -> Result<hexnpu_ir.TensorPlan, str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .Err("Cannot stat $path")
+    }
+    let target = path.clone()
+    if st.kind == .Dir {
+        let idx = std.path.join(path, "model.safetensors.index.json")
+        target = if std.sys.Fs.exists(idx) ?? false { idx } else { std.path.join(path, "model.safetensors") }
+    }
+    let plan = hexnpu_ir.TensorPlan {}
+    if target.ends_with(".safetensors.index.json") {
+        let dir = std.path.parent(target) ?? ""
+        let raw = std.sys.Fs.read(target) catch { std.sys.IoError { .. } => return .Err("Cannot read $target") }
+        let .Ok(index) = try { hexnpu_ir.parse_safetensors_index(raw)? } else { return .Err("Invalid index $target") }
+        for i in 0..index.shards.len() {
+            plan_shard(mut plan, std.path.join(dir, index.shards[i]), .Some(index), i)?
+        }
+        if try { index.check_plan(plan)? } is .Err(_) { return .Err("Index tensor count or total_size mismatch") }
+    } else {
+        plan_shard(mut plan, target, .None, 0)?
+    }
+    .Ok(plan)
+}
+
+priv fn concurrency_arg(value: str) -> Result<u16, str> {
+    let n = parse_u64_default(value, 0)
+    if n == 0 || n > std.u16.MAX.to_u64() { return .Err("--cc requires an integer in 1..65535") }
+    .Ok(n.to_u16())
+}
+
+priv fn offline_plan(args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if args[0] == "plan-safetensors" {
+        if args.len() != 2 { return .Err("Usage: hexnpu plan-safetensors <file|index|directory>") }
+        let p = plan_safetensors(args[1])?
+        return .Ok("architecture_hint=${p.features.arch().as_str()} tensors=${p.tensors} source_bytes=${p.source_bytes} fp16_bytes=${p.fp16_bytes} shared_bytes=${p.shared_bytes} expert_bytes=${p.expert_bytes} planned_bytes=${p.total_bytes()} savings_bytes=${p.savings_bytes()}")
+    }
+    let (path_index, cc) = if args.len() == 2 {
+        (1u64, 1u16)
+    } else if args.len() == 4 && args[2] == "--cc" {
+        (1u64, concurrency_arg(args[3])?)
+    } else if args.len() == 4 && args[1] == "--cc" {
+        (3u64, concurrency_arg(args[2])?)
+    } else {
+        return .Err("Usage: hexnpu plan-batch <trace.json> [--cc N]")
+    }
+    let raw = std.sys.Fs.read(args[path_index]) catch { std.sys.IoError { .. } => return .Err("Cannot read ${args[path_index]}") }
+    let .Ok(input) = try { std.json.decode_bytes<BatchTrace>(raw)? } else {
+        return .Err("Expected block_tokens, max_blocks and requests with prompt and decode token arrays")
+    }
+    match try { plan_batch_trace(input, cc)? } {
+        .Ok(report) => .Ok(std.json.encode(report))
+        .Err(e) => .Err("Invalid batch trace ($e)")
+    }
+}
+
+priv fn vec_l2_norm_f64(v: [f32]) -> f64 {
+    let ss = 0.0f64
+    for x in v {
+        let d = x.to_f64()
+        ss += d * d
+    }
+    std.f64.sqrt(ss)
+}
+
+priv fn run_embed_cli_texts(
+    model_path: str,
+    texts: [str],
+    use_last: bool,
+) -> u8 needs { std.sys.Stdio, std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+    match embed_texts_from_gguf_file(model_path, texts, use_last) {
+        .Ok((vectors, total_tokens)) => {
+            let pool_name = if use_last { "last" } else { "mean" }
+            let dim = if vectors.len() > 0u64 { vectors[0].len() } else { 0u64 }
+            write_line("Model: ${model_path} | dim=${dim} | tokens=${total_tokens} | pooling=${pool_name}\n")
+            for idx in 0..vectors.len() {
+                let norm = vec_l2_norm_f64(vectors[idx])
+                write_line("  [${idx}] l2_norm=${std.text.fmt_f64_fixed(norm, 6)}\n")
+            }
+            if vectors.len() >= 2u64 {
+                let sim = cosine_similarity_f32(vectors[0], vectors[1])
+                write_line("  cosine_similarity(0, 1) = ${std.text.fmt_f64_fixed(sim, 6)}\n")
+            }
+            0u8
+        }
+        .Err(msg) => {
+            write_line("Error: ${msg}\n")
+            1u8
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() > 0 && (args[0] == "plan-safetensors" || args[0] == "plan-batch") {
+            match offline_plan(args) {
+                .Ok(summary) => { write_line("$summary\n"); return 0u8 }
+                .Err(msg) => { write_line("Error: $msg\n"); return 1u8 }
+            }
+        }
+        if args.len() > 0u64 && args[0] == "list" {
+            let extra_dirs: Vec<str> = Vec.new()
+            let li: u64 = 1u64
+            while li < args.len() {
+                extra_dirs.push(args[li].clone())
+                li += 1u64
+            }
+            let models = discover_local_models(extra_dirs)
+            write_line(format_models_table(models))
+            return 0u8
+        }
+        if args.len() > 0u64 && args[0] == "pull" {
+            if args.len() < 3u64 {
+                write_line("Usage: hexnpu_blood pull <owner/repo> <filename.gguf> [--dir <dest>]\n")
+                return 1u8
+            }
+            let repo = args[1]
+            let filename = args[2]
+            let dest = default_pull_dest_dir()
+            let pi: u64 = 3u64
+            while pi < args.len() {
+                if args[pi] == "--dir" {
+                    if pi + 1u64 >= args.len() || args[pi + 1u64].is_empty() {
+                        write_line("Error: --dir requires a destination directory\n")
+                        return 1u8
+                    }
+                    pi += 1u64
+                    dest = args[pi].clone()
+                } else {
+                    write_line("Error: unexpected argument '${args[pi]}' in pull\n")
+                    return 1u8
+                }
+                pi += 1u64
+            }
+            match pull_hf_gguf(repo, filename, dest) {
+                .Ok(saved) => {
+                    write_line("Pulled ${saved}\n")
+                    return 0u8
+                }
+                .Err(msg) => {
+                    write_line("Error: ${msg}\n")
+                    return 1u8
+                }
+            }
+        }
+        if args.len() > 0u64 && args[0] == "plan-moe" {
+            if args.len() < 2u64 {
+                write_line("Usage: hexnpu_blood plan-moe <model.gguf|alias>\n")
+                return 1u8
+            }
+            return provide { std.os.Libc } { run_plan_moe_cli(args[1]) }
+        }
+        if args.len() > 0u64 && args[0] == "embed" {
+            let model_arg = ""
+            let texts: Vec<str> = Vec.new()
+            let use_last = false
+            let ei: u64 = 1u64
+            while ei < args.len() {
+                let ea = args[ei]
+                if ea == "--pooling" {
+                    if ei + 1u64 >= args.len() {
+                        write_line("Error: --pooling requires a value (mean or last)\n")
+                        return 1u8
+                    }
+                    ei += 1u64
+                    if args[ei] == "last" || args[ei] == "last_token" {
+                        use_last = true
+                    } else if args[ei] == "mean" {
+                        use_last = false
+                    } else {
+                        write_line("Error: unsupported --pooling '${args[ei]}' (expected mean or last)\n")
+                        return 1u8
+                    }
+                } else if model_arg.is_empty() {
+                    model_arg = ea.clone()
+                } else {
+                    texts.push(ea.clone())
+                }
+                ei += 1u64
+            }
+            if model_arg.is_empty() || texts.is_empty() {
+                write_line("Usage: hexnpu_blood embed <model.gguf|alias> <text1> [text2] [--pooling mean|last]\n")
+                return 1u8
+            }
+            let path = resolve_cli_model_path(model_arg)
+            return provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+                run_embed_cli_texts(path, texts, use_last)
+            }
+        }
         let do_emit_abi = false
         let do_diagnose = false
+        let do_diag_ops = false
+        let do_weight_audit = false
         let do_serve = false
+        let serve_cc: u16 = 0
         let do_bench_dyn = false
         let asr_wav_path = ""
-        let asr_lang = "en"
+        let asr_lang = ""
+        let asr_style = "verbatim"
+        let asr_model_override = ""
+        let asr_use_hmx = true
+        let custom_qpol_spec = ""
         let gguf_explicit = false
         let serve_port: u16 = 8089u16
         let serve_idle_ms: u64 = 6000u64
@@ -67,13 +349,15 @@ pub fn main() -> u8 {
         let ctx_len: u32 = 1024u32
         let ctx_explicit = false
         let kv_fmt = hexnpu_ir.KvFmt.Q8_0
+        let kv_explicit = false
         let use_cache = true
         let mixed_prec = false
         let hmx_native = false
         let hmx_sc = false
         let hmx_sc_full = false
         let do_test_moe = false
-        let use_gpu_backend = false
+        let req_backend = TargetBackend.Npu
+        let backend_explicit = false
         let safetensors_dir = ""
         let hex2_cache_path = ""
         let hex2_out_path = ""
@@ -87,18 +371,61 @@ pub fn main() -> u8 {
         let i: u64 = 0u64
         while i < args.len() {
             let a = args[i]
-            if a == "emit-abi" { do_emit_abi = true }
-            if a == "bench-dyn" { do_bench_dyn = true }
-            if a == "test-moe" { do_test_moe = true }
+            let handled = false
+            if a == "emit-abi" { do_emit_abi = true; handled = true }
+            if a == "bench-dyn" { do_bench_dyn = true; handled = true }
+            if a == "test-moe" { do_test_moe = true; handled = true }
             if a == "diagnose" {
                 do_diagnose = true
+                handled = true
+                if i + 1u64 < args.len() {
+                    let nxt = args[i + 1u64]
+                    if !nxt.starts_with("-") && nxt != "gguf" && nxt != "asr" && !nxt.contains("=") {
+                        i += 1u64
+                        gguf_target = resolve_cli_model_path(nxt)
+                        gguf_explicit = true
+                    }
+                }
+            }
+            if a == "--ops" {
+                do_diag_ops = true
+                do_diagnose = true
+                handled = true
+            }
+            if a == "--wav" && i + 1u64 < args.len() {
+                i += 1u64
+                asr_wav_path = args[i]
+                handled = true
+            }
+            if a == "--quant-policy" {
+                if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                    write_line("Error: --quant-policy requires a policy spec (e.g. hmx_mixed, sc_up, asr_hmx, hmx:e1:d4:sc_deep=ffn_up)\n")
+                    return 1u8
+                }
+                i += 1u64
+                custom_qpol_spec = args[i].clone()
+                handled = true
             }
             if a == "--weight-audit" {
                 do_weight_audit = true
                 do_diagnose = true
+                handled = true
             }
             if a == "--serve" || a == "serve" {
                 do_serve = true
+                handled = true
+            }
+            if a == "--cc" {
+                if i + 1 >= args.len() {
+                    write_line("Error: --cc requires a concurrency value\n")
+                    return 1u8
+                }
+                i += 1
+                serve_cc = match concurrency_arg(args[i]) {
+                    .Ok(n) => n
+                    .Err(msg) => { write_line("Error: $msg\n"); return 1u8 }
+                }
+                handled = true
             }
             if a == "--ctx" && i + 1u64 < args.len() {
                 i += 1u64
@@ -107,16 +434,19 @@ pub fn main() -> u8 {
                     ctx_len = cv.to_u32()
                     ctx_explicit = true
                 }
+                handled = true
             }
             if a == "--port" && i + 1u64 < args.len() {
                 i += 1u64
                 let p = parse_u64_default(args[i], 8089u64)
                 if p > 0u64 && p <= 65535u64 { serve_port = p.to_u16() }
+                handled = true
             }
             if a == "--idle-ms" && i + 1u64 < args.len() {
                 i += 1u64
                 let ms = parse_u64_default(args[i], 6000u64)
                 if ms >= 500u64 { serve_idle_ms = ms }
+                handled = true
             }
             if a == "--spec" && i + 1u64 < args.len() {
                 i += 1u64
@@ -124,105 +454,135 @@ pub fn main() -> u8 {
                 if m == "suffix" || m == "suffix64" { spec_mode = hexnpu_ir.SpecMode.Suffix64 }
                 if m == "eagle3" { spec_mode = hexnpu_ir.SpecMode.Eagle3 }
                 if m == "none" { spec_mode = hexnpu_ir.SpecMode.None }
+                handled = true
             }
-            if a == "spec=suffix" || a == "spec=suffix64" { spec_mode = hexnpu_ir.SpecMode.Suffix64 }
-            if a == "spec=eagle3" { spec_mode = hexnpu_ir.SpecMode.Eagle3 }
-            if a == "spec=none" { spec_mode = hexnpu_ir.SpecMode.None }
+            if a == "spec=suffix" || a == "spec=suffix64" { spec_mode = hexnpu_ir.SpecMode.Suffix64; handled = true }
+            if a == "spec=eagle3" { spec_mode = hexnpu_ir.SpecMode.Eagle3; handled = true }
+            if a == "spec=none" { spec_mode = hexnpu_ir.SpecMode.None; handled = true }
             if a == "--spec-k" && i + 1u64 < args.len() {
                 i += 1u64
                 spec_k = parse_u64_default(args[i], 0u64)
+                handled = true
             }
             if a.starts_with("spec-k=") {
                 spec_k = parse_u64_default(a[7u64..a.len()], 0u64)
+                handled = true
             }
             if a == "--eagle3" && i + 1u64 < args.len() {
                 i += 1u64
                 eagle3_path = args[i]
                 spec_mode = hexnpu_ir.SpecMode.Eagle3
+                handled = true
             }
             if a == "--json-schema" && i + 1u64 < args.len() {
                 i += 1u64
                 json_schema = args[i]
+                handled = true
             }
-            if a == "prompt=code" { prompt_text = code_prompt }
+            if a == "prompt=code" { prompt_text = code_prompt; handled = true }
             if a == "prompt=json" {
                 prompt_text = json_prompt
                 if json_schema.len() == 0u64 { json_schema = default_json_schema }
+                handled = true
             }
             if a == "--prompt" && i + 1u64 < args.len() {
                 i += 1u64
                 prompt_text = args[i]
+                handled = true
             }
-            if a == "exact-lm" { use_sketch = false }
-            if a == "verify-sketch" { verify_sketch = true }
+            if a == "exact-lm" { use_sketch = false; handled = true }
+            if a == "verify-sketch" { verify_sketch = true; handled = true }
             if a == "--kv" && i + 1u64 < args.len() {
                 i += 1u64
                 if args[i] == "q4" || args[i] == "q4_0" {
                     kv_fmt = hexnpu_ir.KvFmt.Q4_0
+                    kv_explicit = true
                 } else if args[i] == "q8" || args[i] == "q8_0" {
                     kv_fmt = hexnpu_ir.KvFmt.Q8_0
+                    kv_explicit = true
                 } else {
                     write_line("Error: unsupported --kv format '${args[i]}' (expected q4 or q8)\n")
                     return 1u8
                 }
+                handled = true
             }
             if a.starts_with("kv=") {
                 let kv_val = a[3u64..a.len()]
                 if kv_val == "q4" || kv_val == "q4_0" {
                     kv_fmt = hexnpu_ir.KvFmt.Q4_0
+                    kv_explicit = true
                 } else if kv_val == "q8" || kv_val == "q8_0" {
                     kv_fmt = hexnpu_ir.KvFmt.Q8_0
+                    kv_explicit = true
                 } else {
                     write_line("Error: unsupported kv format '${kv_val}' (expected q4 or q8)\n")
                     return 1u8
                 }
+                handled = true
             }
             if a == "--backend" && i + 1u64 < args.len() {
                 i += 1u64
-                if args[i] == "gpu" || args[i] == "adreno" {
-                    use_gpu_backend = true
+                if args[i] == "auto" {
+                    req_backend = TargetBackend.Auto
+                    backend_explicit = true
+                } else if args[i] == "gpu" || args[i] == "adreno" {
+                    req_backend = TargetBackend.Gpu
+                    backend_explicit = true
                 } else if args[i] == "npu" || args[i] == "cdsp" {
-                    use_gpu_backend = false
+                    req_backend = TargetBackend.Npu
+                    backend_explicit = true
                 } else {
-                    write_line("Error: unsupported --backend '${args[i]}' (expected gpu or npu)\n")
+                    write_line("Error: unsupported --backend '${args[i]}' (expected auto, gpu, or npu)\n")
                     return 1u8
                 }
+                handled = true
             }
             if a.starts_with("backend=") {
                 let bv = a[8u64..a.len()]
-                if bv == "gpu" || bv == "adreno" {
-                    use_gpu_backend = true
+                if bv == "auto" {
+                    req_backend = TargetBackend.Auto
+                    backend_explicit = true
+                } else if bv == "gpu" || bv == "adreno" {
+                    req_backend = TargetBackend.Gpu
+                    backend_explicit = true
                 } else if bv == "npu" || bv == "cdsp" {
-                    use_gpu_backend = false
+                    req_backend = TargetBackend.Npu
+                    backend_explicit = true
                 } else {
-                    write_line("Error: unsupported backend '${bv}' (expected gpu or npu)\n")
+                    write_line("Error: unsupported backend '${bv}' (expected auto, gpu, or npu)\n")
                     return 1u8
                 }
+                handled = true
             }
-            if a == "--no-cache" { use_cache = false }
-            if a == "--hxmf-mixed" { mixed_prec = true }
-            if a == "--hxmf-hmx" { hmx_native = true }
-            if a == "--hxmf-sc" { hmx_sc = true }
-            if a == "--hxmf-sc-full" { hmx_sc_full = true }
+            if a == "--no-cache" { use_cache = false; handled = true }
+            if a == "--hxmf-mixed" { mixed_prec = true; handled = true }
+            if a == "--hxmf-hmx" { hmx_native = true; handled = true }
+            if a == "--hxmf-sc" { hmx_sc = true; handled = true }
+            if a == "--hxmf-sc-full" { hmx_sc_full = true; handled = true }
             if a == "gguf-1b" {
                 gguf_target = "/home/kobo/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf"
                 gguf_explicit = true
+                handled = true
             }
             if a == "gguf-8b" {
                 gguf_target = "/home/kobo/hexagon/models/Qwen3-8B-Q4_K_M.gguf"
                 gguf_explicit = true
+                handled = true
             }
             if a == "cohere-asr" {
-                gguf_target = default_cohere_asr_gguf()
+                gguf_target = resolve_cli_model_path("cohere-asr")
                 gguf_explicit = true
+                handled = true
             }
             if a == "cohere-v2" {
-                gguf_target = COHERE_V2_GGUF
+                gguf_target = resolve_cli_model_path("cohere-v2")
                 gguf_explicit = true
+                handled = true
             }
             if a == "cohere-nano" {
-                gguf_target = COHERE_NANO_GGUF
+                gguf_target = resolve_cli_model_path("cohere-nano")
                 gguf_explicit = true
+                handled = true
             }
             if a == "--asr-model" {
                 if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
@@ -230,10 +590,11 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 i += 1u64
-                asr_model_override = resolve_asr_shortcut(args[i])
+                asr_model_override = resolve_cli_model_path(args[i])
+                handled = true
             }
-            if a == "--asr-hmx" { asr_use_hmx = true }
-            if a == "--asr-hvx" || a == "--asr-q8" { asr_use_hmx = false }
+            if a == "--asr-hmx" { asr_use_hmx = true; handled = true }
+            if a == "--asr-hvx" || a == "--asr-q8" { asr_use_hmx = false; handled = true }
             if a == "--style" {
                 if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
                     write_line("Error: --style requires verbatim or clean\n")
@@ -245,11 +606,13 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 asr_style = args[i]
+                handled = true
             }
             if a == "gguf" && i + 1u64 < args.len() {
                 i += 1u64
-                gguf_target = args[i].clone()
+                gguf_target = resolve_cli_model_path(args[i])
                 gguf_explicit = true
+                handled = true
             }
             if a == "asr" || a == "--asr" {
                 if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
@@ -258,6 +621,7 @@ pub fn main() -> u8 {
                 }
                 i += 1u64
                 asr_wav_path = args[i]
+                handled = true
             }
             if a == "--lang" {
                 if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
@@ -266,38 +630,62 @@ pub fn main() -> u8 {
                 }
                 i += 1u64
                 asr_lang = args[i]
+                handled = true
             }
             if a == "muse-30b" {
                 safetensors_dir = "/home/kobo/hexagon/models/Muse-Glimmer-1.5-30B"
                 if hex2_cache_path.len() == 0u64 {
                     hex2_cache_path = "/home/kobo/.cache/hexengine/v2_models/muse_glimmer_30b_q4_0.hex2"
                 }
-                use_gpu_backend = true
+                if !backend_explicit { req_backend = TargetBackend.Gpu }
+                handled = true
             }
             if a == "--safetensors" && i + 1u64 < args.len() {
                 i += 1u64
-                safetensors_dir = args[i]
-                use_gpu_backend = true
+                safetensors_dir = args[i].clone()
+                if !backend_explicit { req_backend = TargetBackend.Gpu }
+                handled = true
             }
             if a == "--layers" && i + 1u64 < args.len() {
                 i += 1u64
                 layers_limit = parse_u64_default(args[i], 0u64).to_u32()
+                handled = true
             }
             if a.starts_with("layers=") {
                 layers_limit = parse_u64_default(a[7u64..a.len()], 0u64).to_u32()
+                handled = true
             }
             if a == "--hex2-out" && i + 1u64 < args.len() {
                 i += 1u64
                 hex2_out_path = args[i]
+                handled = true
             }
             if a == "--hex2-cache" && i + 1u64 < args.len() {
                 i += 1u64
                 hex2_cache_path = args[i]
-                use_gpu_backend = true
+                if !backend_explicit { req_backend = TargetBackend.Gpu }
+                handled = true
             }
             if a == "--temp" && i + 1u64 < args.len() {
                 i += 1u64
                 temp = parse_f32_default(args[i], 0.0f32)
+                handled = true
+            }
+            if a == "--n" && i + 1u64 < args.len() {
+                i += 1u64
+                let nv = parse_u64_default(args[i], 64u64)
+                if nv >= 1u64 && nv <= 4096u64 {
+                    n_gen = nv.to_u32()
+                    n_gen_explicit = true
+                }
+                handled = true
+            }
+            if a == "--costream" && i + 1u64 < args.len() {
+                i += 1u64
+                let rv = parse_u64_default(args[i], 0u64)
+                cpu_r = rv.to_u32()
+                cpu_r_explicit = true
+                handled = true
             }
             if a.starts_with("n=") {
                 let nv = parse_u64_default(a[2u64..a.len()], 64u64)
@@ -305,21 +693,82 @@ pub fn main() -> u8 {
                     n_gen = nv.to_u32()
                     n_gen_explicit = true
                 }
+                handled = true
             }
-            if a == "costream=0" { cpu_r = 0u32; cpu_r_explicit = true }
-            if a == "costream=1024" { cpu_r = 1024u32; cpu_r_explicit = true }
-            if a == "costream=1280" { cpu_r = 1280u32; cpu_r_explicit = true }
-            if a == "costream=1408" { cpu_r = 1408u32; cpu_r_explicit = true }
-            if a == "costream" { cpu_r = 1536u32; cpu_r_explicit = true }
-            if a == "costream=1792" { cpu_r = 1792u32; cpu_r_explicit = true }
-            if a == "costream=2048" { cpu_r = 2048u32; cpu_r_explicit = true }
-            if a == "costream=2304" { cpu_r = 2304u32; cpu_r_explicit = true }
-            if a == "costream=2560" { cpu_r = 2560u32; cpu_r_explicit = true }
-            if a == "costream=2816" { cpu_r = 2816u32; cpu_r_explicit = true }
-            if a == "costream=3072" { cpu_r = 3072u32; cpu_r_explicit = true }
-            if a == "costream=3584" { cpu_r = 3584u32; cpu_r_explicit = true }
-            if a == "costream=4096" { cpu_r = 4096u32; cpu_r_explicit = true }
+            if a == "costream=0" { cpu_r = 0u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=1024" { cpu_r = 1024u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=1280" { cpu_r = 1280u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=1408" { cpu_r = 1408u32; cpu_r_explicit = true; handled = true }
+            if a == "costream" { cpu_r = 1536u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=1792" { cpu_r = 1792u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=2048" { cpu_r = 2048u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=2304" { cpu_r = 2304u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=2560" { cpu_r = 2560u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=2816" { cpu_r = 2816u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=3072" { cpu_r = 3072u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=3584" { cpu_r = 3584u32; cpu_r_explicit = true; handled = true }
+            if a == "costream=4096" { cpu_r = 4096u32; cpu_r_explicit = true; handled = true }
+            if !handled && !a.starts_with("-") && !a.contains("=") {
+                let resolved = resolve_cli_model_path(a)
+                let is_dir = match try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? } {
+                    .Ok(st) => st.kind == .Dir
+                    .Err(_) => false
+                }
+                if is_dir {
+                    safetensors_dir = resolved
+                    if !backend_explicit { req_backend = TargetBackend.Gpu }
+                } else {
+                    gguf_target = resolved
+                    gguf_explicit = true
+                }
+            }
             i += 1u64
+        }
+        if serve_cc != 0 && (!do_serve || serve_cc != 1) {
+            write_line("The live server supports --cc 1 with its single KV cursor. Use plan-batch <trace.json> --cc N for multi-request planning.\n")
+            return 1u8
+        }
+        let use_gpu_backend = req_backend == TargetBackend.Gpu
+        let route_embedding_cpu = false
+        let route_asr_npu = false
+        if req_backend == TargetBackend.Auto {
+            let inspect_path = if safetensors_dir.len() > 0u64 { safetensors_dir.clone() } else { gguf_target.clone() }
+            let (is_dir, model_bytes): (bool, u64) = match try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(inspect_path))? } {
+                .Ok(st) => if st.kind == .Dir { (true, dir_safetensors_bytes(inspect_path)) } else { (false, st.len) }
+                .Err(_) => (false, 0u64)
+            }
+            let fname = std.path.file_name(inspect_path) ?? inspect_path
+            let (kind, _hint) = classify_model_filename(fname, model_bytes)
+            let is_st = safetensors_dir.len() > 0u64 || is_dir
+            let hints = BackendHints {
+                is_asr: asr_wav_path.len() > 0u64 || kind == "asr",
+                is_embedding: kind == "embedding",
+                is_safetensors_dir: is_st,
+            }
+            let dec = choose_optimal_backend(TargetBackend.Auto, model_bytes, ctx_len, hints)
+            write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=${model_bytes} B, ctx=${ctx_len}, kv_q4=${dec.recommended_kv_q4})\n")
+            if dec.recommended_kv_q4 && !kv_explicit {
+                kv_fmt = hexnpu_ir.KvFmt.Q4_0
+            }
+            if is_st && safetensors_dir.len() == 0u64 {
+                safetensors_dir = gguf_target.clone()
+            }
+            use_gpu_backend = dec.backend == TargetBackend.Gpu
+            route_embedding_cpu = dec.backend == TargetBackend.EmbeddingCpu
+            route_asr_npu = dec.backend == TargetBackend.AsrNpu
+        }
+        if route_embedding_cpu && !do_serve && !do_diagnose {
+            if prompt_text.is_empty() {
+                write_line("Error: embedding model requires --prompt <text> (or use `hexnpu embed <model> <text>`)\n")
+                return 1u8
+            }
+            return provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+                run_embed_cli_texts(gguf_target, [prompt_text.clone()], false)
+            }
+        }
+        if route_asr_npu && !do_serve && !do_diagnose && asr_wav_path.is_empty() {
+            write_line("Error: ASR model requires --wav <audio.wav> (or use `hexnpu asr <audio.wav>`)\n")
+            return 1u8
         }
         if do_emit_abi {
             return try {
@@ -361,6 +810,18 @@ pub fn main() -> u8 {
             } else {
                 hexnpu_ir.HxmfPolicyMode.Standard
             }
+            let has_custom_policy = custom_qpol_spec.len() > 0u64
+            let parsed_qpol = if has_custom_policy {
+                match hexnpu_ir.quant_policy_parse_spec(custom_qpol_spec) {
+                    .Ok(qp) => qp
+                    .Err(msg) => {
+                        write_line("Error: invalid --quant-policy '${custom_qpol_spec}': ${msg}\n")
+                        return 1u8
+                    }
+                }
+            } else {
+                hexnpu_ir.quant_policy_from_preset(policy)
+            }
             let compile_opts = hexnpu_cdsp.CompileOptions {
                 ctx_len: ctx_len,
                 req_cpu_r: cpu_r,
@@ -369,6 +830,8 @@ pub fn main() -> u8 {
                 need_exact_vocab: !do_serve && (!use_sketch || verify_sketch),
                 use_cache: use_cache,
                 policy: policy,
+                has_custom_policy: has_custom_policy,
+                quant_policy: parsed_qpol,
             }
             if use_gpu_backend {
                 return provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa, hexnpu_gpu.AdrenoVkShim } {
@@ -398,7 +861,42 @@ pub fn main() -> u8 {
             provide { hexnpu_cdsp.CdspHw } {
                 let slot = hexnpu_cdsp.cdsp_slot_new()
                 try {
-                    if asr_wav_path.len() > 0u64 {
+                    if do_diagnose {
+                        let diag_model = if asr_model_override.len() > 0u64 {
+                            asr_model_override.clone()
+                        } else {
+                            gguf_target.clone()
+                        }
+                        let is_asr_diag = asr_wav_path.len() > 0u64 || hexnpu_cdsp.gguf_is_asr_arch(diag_model)
+                        if is_asr_diag {
+                            if asr_wav_path.len() == 0u64 {
+                                write_line("Error: ASR diagnose requires --wav <path>\n")
+                                return 1u8
+                            }
+                            let asr_max_new: u32 = if n_gen_explicit { n_gen } else { 0u32 }
+                            let asr_qpol = if has_custom_policy { parsed_qpol } else { hexnpu_ir.quant_policy_for_asr(asr_use_hmx) }
+                            hexnpu_cdsp.run_diagnose_asr_gguf(slot, hexnpu_cdsp.AsrRunConfig {
+                                gguf_path: diag_model,
+                                wav_path: asr_wav_path.clone(),
+                                lang: asr_lang.clone(),
+                                style: asr_style.clone(),
+                                kv_fmt: kv_fmt,
+                                use_hmx: asr_use_hmx,
+                                has_custom_policy: has_custom_policy,
+                                quant_policy: asr_qpol,
+                                max_new_req: asr_max_new,
+                            }, do_diag_ops)?
+                        } else {
+                            let diag_steps: u32 = if do_weight_audit && !n_gen_explicit {
+                                4u32
+                            } else if n_gen > 32u32 {
+                                16u32
+                            } else {
+                                n_gen
+                            }
+                            hexnpu_cdsp.run_diagnose_gguf_ops(slot, diag_model, spec_cfg, compile_opts, diag_steps, do_diag_ops)?
+                        }
+                    } else if asr_wav_path.len() > 0u64 {
                         let asr_model = if asr_model_override.len() > 0u64 {
                             asr_model_override.clone()
                         } else if gguf_explicit {
@@ -407,6 +905,7 @@ pub fn main() -> u8 {
                             default_cohere_asr_gguf()
                         }
                         let asr_max_new: u32 = if n_gen_explicit { n_gen } else { 0u32 }
+                        let asr_qpol = if has_custom_policy { parsed_qpol } else { hexnpu_ir.quant_policy_for_asr(asr_use_hmx) }
                         hexnpu_cdsp.run_live_asr_gguf(slot, hexnpu_cdsp.AsrRunConfig {
                             gguf_path: asr_model,
                             wav_path: asr_wav_path.clone(),
@@ -414,6 +913,8 @@ pub fn main() -> u8 {
                             style: asr_style.clone(),
                             kv_fmt: kv_fmt,
                             use_hmx: asr_use_hmx,
+                            has_custom_policy: has_custom_policy,
+                            quant_policy: asr_qpol,
                             max_new_req: asr_max_new,
                         })?
                     } else if do_test_moe {
@@ -428,15 +929,6 @@ pub fn main() -> u8 {
                             serve_primary, asr_model_override, asr_use_hmx, serve_port,
                             compile_opts, serve_idle_ms, spec_mode, spec_k,
                         )?
-                    } else if do_diagnose {
-                        let diag_steps: u32 = if do_weight_audit && !n_gen_explicit {
-                            4u32
-                        } else if n_gen > 32u32 {
-                            16u32
-                        } else {
-                            n_gen
-                        }
-                        hexnpu_cdsp.run_diagnose_gguf(slot, gguf_target, spec_cfg, compile_opts, diag_steps)?
                     } else {
                         hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, compile_opts, n_gen)?
                     }

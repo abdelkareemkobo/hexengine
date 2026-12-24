@@ -1,0 +1,281 @@
+namespace studio
+
+// In ui 0.0.19 the shared editor supplies multiline layout and accessibility,
+// but only single-line fields dispatch FieldChange. Use the toolkit's document,
+// shortcut and grapheme APIs for one selection and undo history across all rows.
+priv struct Draft {
+    doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit {}),
+    selection: ui.FieldSelection = ui.FieldSelection {},
+    focused: bool = false,
+    dragging: bool = false,
+    reveal: bool = true,
+}
+
+priv fn draft_text(s: Console) -> str { s.draft.doc.to_str() }
+
+priv fn selected_text(d: Draft) -> str {
+    let text = d.doc.to_str()
+    text[d.selection.start()..d.selection.end()].clone()
+}
+
+priv fn select_text(mut d: Draft, anchor: u64, caret: u64) {
+    d.selection = ui.FieldSelection { anchor, caret }
+    d.reveal = true
+}
+
+priv fn normalized(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+priv fn set_draft(mut s: Console, value: str) {
+    s.draft = Draft { doc: ui.doc.Document.new(normalized(value), ui.doc.HistoryLimit {}) }
+    let end = s.draft.doc.len()
+    select_text(mut s.draft, end, end)
+    s.focus_prompt = true
+}
+
+priv fn splice(mut d: Draft, move edit: ui.doc.Edit) {
+    let rev = d.doc.rev()
+    if d.doc.apply(rev, edit) is .Some(delta) {
+        let at = ui.doc.boundary(d.doc.to_str(), delta.at + delta.inserted_len, .After)
+        select_text(mut d, at, at)
+    }
+}
+
+priv fn insert_text(mut d: Draft, text: str) {
+    let selection = ui.doc.Selection { anchor: d.selection.anchor, caret: d.selection.caret }
+    splice(mut d, .Replace { selection, text: normalized(text) })
+}
+
+priv fn edit_key(mut s: Console, key: ui.EditKey) {
+    let sel = s.draft.selection
+    let n = s.draft.doc.len()
+    match key {
+        .SelectAll => select_text(mut s.draft, 0, n)
+        .Copy | .Cut => {
+            if sel.empty() { return }
+            let text = selected_text(s.draft)
+            s.clipboard = if key is .Cut { .Some(.Cut(text)) } else { .Some(.Write { key: "", text }) }
+        }
+        .Paste => s.clipboard = .Some(.Paste)
+        .Undo => splice(mut s.draft, .Undo)
+        .Redo => splice(mut s.draft, .Redo)
+        .Move { unit, right, extend } => {
+            let to = if !extend && !sel.empty() {
+                if right { sel.end() } else { sel.start() }
+            } else { ui.edit_step(draft_text(s), 0, n, sel.caret, right, unit) }
+            select_text(mut s.draft, if extend { sel.anchor } else { to }, to)
+        }
+        .Delete { unit, right } => {
+            if sel.empty() { s.draft.selection.caret = ui.edit_step(draft_text(s), 0, n, sel.caret, right, unit) }
+            insert_text(mut s.draft, "")
+        }
+        .Pass => ()
+    }
+}
+
+priv fn draft_id() -> ui.Id { ui.key("studio").child("chat").child("composer").child("draft") }
+priv fn editor_id() -> ui.Id { draft_id().child("page").child("prompt") }
+
+@derive(Copy)
+priv struct Row { start: u64, end: u64, right: bool }
+@derive(Copy)
+priv struct Cursor { row: u64, x: f32 }
+
+// The host wraps at spaces and splits overlong words. Keep the same visual
+// stops for pointer hits, vertical navigation and selection without inserting
+// any soft line breaks into the document.
+priv fn visual_rows(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let x: f32 = 0.0
+    let right = rtl(text)
+    let space = v.measure_text(" ", font)
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            rows.push(Row { start, right, end: i })
+            i += 1
+            start = i
+            right = rtl(text[i..text.len()])
+            x = 0.0
+            continue
+        }
+        let word = i
+        while i < text.len() && text.byte(i) != ' ' && text.byte(i) != '\n' { i += 1 }
+        let advance = v.measure_text(text[word..i], font)
+        if x + advance > width && word > start {
+            rows.push(Row { start, right, end: word-1 })
+            start = word
+            x = 0.0
+        }
+        if advance > width {
+            let j = word
+            while j < i {
+                let next = ui.next_utf8_cluster(text, j, i)
+                let w = v.measure_text(text[j..next], font)
+                if x + w > width && j > start {
+                    rows.push(Row { start, right, end: j })
+                    start = j
+                    x = 0.0
+                }
+                x += w
+                j = next
+            }
+        } else { x += advance }
+        if i < text.len() && text.byte(i) == ' ' {
+            x += space
+            i += 1
+        }
+    }
+    rows.push(Row { start, right, end: text.len() })
+    move rows
+}
+
+priv fn row_at(rows: Vec<Row>, at: u64) -> u64 {
+    for i in 1..rows.len() { if rows[i].start > at { return i-1 } }
+    rows.len()-1
+}
+
+// Pointer and vertical movement snap to measured grapheme boundaries. Input
+// handlers cannot borrow the view, so resolve the target before dispatch.
+priv fn input_target(mut v: ui.View<Msg>, text: str, rows: Vec<Row>, cursor: Cursor,
+    width: f32, pitch: f32, font: ui.Font) -> u64 {
+    let .Some(req) = v.input_request else { return 0 }
+    let e = req.event
+    let (index, x) = match e.kind {
+        .Key { key: .Up, .. } => (cursor.row.saturating_sub(1), cursor.x)
+        .Key { key: .Down, .. } => (std.num.min(rows.len()-1, cursor.row+1), cursor.x)
+        .Down { .. } | .Move => (std.num.min(rows.len()-1, (std.num.max(e.y, 0.0) / pitch).to_u64()), e.x)
+        _ => return 0
+    }
+    let row = rows[index]
+    let goal = if row.right { width-x } else { x }
+    let at = row.start
+    let offset: f32 = 0.0
+    while at < row.end {
+        let next = ui.next_utf8_cluster(text, at, row.end)
+        let advance = v.measure_text(text[at..next], font)
+        if goal < offset + advance / 2.0 { break }
+        offset += advance
+        at = next
+    }
+    at
+}
+
+priv fn prompt_input(move e: ui.InputEvent, d: Draft, text: str, row: Row, target: u64) -> ui.Reply<Msg> {
+    let sel = d.selection
+    match move e.kind {
+        .Text { text: inserted } => .Send(.Insert(move inserted))
+        .Key { key, .. } => {
+            if key is .Up || key is .Down || key is .Home || key is .End {
+                let caret = if key is .Home { if e.mods.cmd { 0 } else { row.start } }
+                    else if key is .End { if e.mods.cmd { text.len() } else { row.end } }
+                    else { target }
+                return .Send(.Select { anchor: if e.mods.shift { sel.anchor } else { caret }, caret, drag: false })
+            }
+            let logical = if row.right && key is .Right { ui.KeyIn.Left }
+                else if row.right && key is .Left { ui.KeyIn.Right } else { key }
+            let command = ui.edit_key(logical, e.mods)
+            if command is .Pass { .Pass } else { .Send(.Edit(command)) }
+        }
+        .Down { clicks, .. } => {
+            let caret = target
+            if clicks >= 2 {
+                let (lo, hi) = ui.edit_run(text, 0, text.len(), caret)
+                return .Send(.Select { anchor: lo, caret: hi, drag: false })
+            }
+            .Send(.Select { anchor: if e.mods.shift { sel.anchor } else { caret }, caret, drag: true })
+        }
+        .Move if d.dragging => {
+            .Send(.Select { anchor: sel.anchor, caret: target, drag: true })
+        }
+        .Up { .. } | .Cancel if d.dragging => .Send(.Select { anchor: sel.anchor, caret: sel.caret, drag: false })
+        _ => .Pass
+    }
+}
+
+priv fn editor(s: Console, mut v: ui.View<Msg>, width: f32) {
+    let text = draft_text(s)
+    let mixed = has_arabic(text)
+    let pitch: f32 = if mixed { 23.0 } else { 18.0 }
+    let font = ui.Font.aligned(15.0, if mixed { ui.FACE_USER } else { ui.FACE_REGULAR }, .Left)
+    let rows = visual_rows(mut v, text, font, width)
+    let widths: Vec<f32> = []
+    for row in rows { widths.push(v.measure_text(text[row.start..row.end], font)) }
+    let sel = s.draft.selection
+    let i = row_at(rows, sel.caret)
+    let advance = v.measure_text(text[rows[i].start..sel.caret], font)
+    let cursor = Cursor { row: i, x: if rows[i].right { width-advance } else { advance } }
+    let target = input_target(mut v, text, rows, cursor, width, pitch, font)
+    let anchor_row = row_at(rows, sel.anchor)
+    let anchor_x = v.measure_text(text[rows[anchor_row].start..sel.anchor], font)
+    let h = std.num.max(46.0, rows.len().to_f32() * pitch + 6.0)
+    let visible = std.num.min(h, if v.height() < 580.0 { 54.0 } else { 114.0 })
+    let style = v.style(ui.Style {
+        bg: .Some(color(PANEL)), hover_bg: .Some(color(PANEL)), pressed_bg: .Some(color(PANEL)),
+        color: .Some(if mixed { ui.Color.clear() } else { color(if text.is_empty() { SECONDARY } else { INK }) }),
+        font, pad: ui.Insets.all(0.0),
+    })
+    let .Some(doc) = ui.SharedDocument.new(ui.key("draft-doc"), text.clone(), ui.doc.HistoryLimit {}, 1) else { return }
+    let .Some(owner) = doc.mount(editor_id(), v.window) else { return }
+    let _ = doc.position(owner, 0, ui.doc.Selection { anchor: sel.anchor, caret: sel.caret }, 0.0)
+    v.scroll("draft", ui.Box { h: .Fixed { pt: visible } }) { mut v =>
+        v.stack("page", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+            v.editor_in_styled("prompt", "Ask HexEngine…", .Fill, .Fixed { pt: h }, style, doc, owner)
+            v.on_key(.Enter, ui.Mods {}, .Send)
+            v.on_key(.Enter, ui.Mods { shift: true }, .Insert("\n"))
+            v.on_input { move e => prompt_input(move e, s.draft, text, rows[i], target) }
+            // The host shapes a whole multiline paragraph in one direction.
+            // Paint mixed scripts as individual runs over the native input.
+            if mixed {
+                v.col("bidi", ui.Box {}) { mut v =>
+                    for j in 0..rows.len() {
+                        let row = rows[j]
+                        directional_row(mut v, "line-$j", text[row.start..row.end], row.right,
+                            15.0, INK, ui.FACE_REGULAR, .Fixed { pt: pitch })
+                    }
+                }
+            }
+            if s.draft.focused {
+                v.canvas("selection", ui.Size { w: width, h }) { mut ctx, _time =>
+                    if sel.empty() {
+                        let y = i.to_f32() * pitch
+                        segment(mut ctx, cursor.x, y, cursor.x, y+pitch, 1.5, INK)
+                    } else {
+                        for j in std.num.min(i, anchor_row)..=std.num.max(i, anchor_row) {
+                            let a = if j == anchor_row { anchor_x } else if sel.anchor < sel.caret { 0.0 } else { widths[j] }
+                            let b = if j == i { advance } else if sel.anchor < sel.caret { widths[j] } else { 0.0 }
+                            let y = (j.to_f32()+0.5) * pitch
+                            let left = if rows[j].right { width-a } else { a }
+                            let right = if rows[j].right { width-b } else { b }
+                            ctx.line(ui.canvas.Pt.new(left, y), ui.canvas.Pt.new(right, y),
+                                ui.canvas.StrokeStyle { width: pitch, ink: ui.Color.from_rgb(SECONDARY, 0.32) })
+                        }
+                    }
+                }
+            }
+            v.spacer("caret", .Hug, .Fixed { pt: (i+1).to_f32() * pitch })
+        }
+    }
+}
+
+priv fn sync_editor(mut s: Console, mut scene: ui.Scene<Msg>) {
+    let id = editor_id()
+    let .Some(page) = scene.rect_of(id) else { return }
+    if s.focus_prompt {
+        s.focus_prompt = false
+        let _ = scene.eph.focus_to(id)
+        scene.invalidate()
+    }
+    if s.draft.focused != (scene.focused() == id) {
+        s.draft.focused = scene.focused() == id
+        scene.invalidate()
+    }
+    if !s.draft.reveal { return }
+    let .Some(box) = scene.rect_of(draft_id()) else { return }
+    let .Some(caret) = scene.rect_of(draft_id().child("page").child("caret")) else { return }
+    s.draft.reveal = false
+    let pitch: f32 = if has_arabic(draft_text(s)) { 23.0 } else { 18.0 }
+    let end = page.y + caret.h
+    let offset = if end-pitch < box.y { end-pitch-box.y } else { std.num.max(0.0, end-box.y-box.h) }
+    if scene.eph.scroll_by(draft_id(), offset, std.num.max(0.0, page.h-box.h), scene.now_ns) { scene.invalidate() }
+}

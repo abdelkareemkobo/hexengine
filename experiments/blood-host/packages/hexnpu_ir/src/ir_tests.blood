@@ -220,14 +220,20 @@ test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 prefli
     assert hex2_fmt_tile_rows(HEX2_W4G32_Q4_0) == 32u32
     assert hex2_fmt_tile_rows(HEX2_W4_HMX_N2X) == 64u32
     assert hex2_fmt_tile_rows(HEX2_W2_HMX_SC) == 64u32
+    assert hex2_fmt_tile_rows(HEX2_W2_HMX_C) == 64u32
     assert hex2_hmx_tile_bytes(HEX2_W4_HMX_N2X, 256u64) == 32u64 * 256u64 + 1024u64
     assert hex2_hmx_tile_bytes(HEX2_W2_HMX_SC, 256u64) == 16u64 * 256u64 + 384u64
+    assert hex2_hmx_tile_bytes(HEX2_W2_HMX_C, 256u64) == 16u64 * 256u64 + 384u64
+    assert tile_fmt_wire(TileFmt.HmxC) == 10u32
+    assert tile_fmt_rows(TileFmt.HmxC) == 64u64
+    assert tile_fmt_tile_bytes(TileFmt.HmxC, 256u64) == 16u64 * 256u64 + 384u64
+    assert op_prof_fmt_name(10u64) == "W2_HMX_C"
 
     let caps = snapdragon_x2_elite_caps()
     let arenas: Vec<u64> = [4194304u64]
     let sram: u64 = 65536u64
 
-    // 1. Valid HMX N2X (1024-B aligned) + HMX SC (128-B aligned) with HEX2_MM_FWHT128
+    // 1. Valid HMX N2X (1024-B aligned) + HMX SC & HMX C (128-B aligned) with HEX2_MM_FWHT128
     let ops_ok: Vec<NpuOp> = [
         NpuOp.MatMul {
             layer: 0u16, fmt: HEX2_W4_HMX_N2X, flags: HEX2_MM_FWHT128,
@@ -239,7 +245,12 @@ test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 prefli
             n: 128u32, k: 256u32, arena: 0u32, w_off: 32896u64, // 128-B aligned, not 1024-B aligned -> valid for SC!
             tile_bytes: (16u32 * 256u32 + 384u32), aux0: 0u32, aux1: 0u32,
         },
-        NpuOp.Halt { layer: 1u16 },
+        NpuOp.MatMul {
+            layer: 2u16, fmt: HEX2_W2_HMX_C, flags: HEX2_MM_FWHT128,
+            n: 128u32, k: 256u32, arena: 0u32, w_off: 65664u64, // 128-B aligned -> valid for weight.c!
+            tile_bytes: (16u32 * 256u32 + 384u32), aux0: 0u32, aux1: 0u32,
+        },
+        NpuOp.Halt { layer: 2u16 },
     ]
     assert verify_npu_ir(ops_ok, caps, arenas, sram, 256u32, 512u32).is_ok()
 
@@ -275,7 +286,7 @@ test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 prefli
     ]
     assert verify_npu_ir(ops_bad_fwht_k, caps, arenas, sram, 256u32, 512u32) is .Err(IrError.UnalignedK { .. })
 
-    // 4. Rejects n % 64 != 0, wrong tile_bytes, and fmt > HEX2_W2_HMX_SC
+    // 4. Rejects n % 64 != 0, wrong tile_bytes, and fmt > HEX2_W2_HMX_C
     let ops_bad_n: Vec<NpuOp> = [
         NpuOp.MatMul {
             layer: 0u16, fmt: HEX2_W2_HMX_SC, flags: HEX2_MM_FWHT128,
@@ -298,7 +309,7 @@ test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 prefli
 
     let ops_bad_fmt: Vec<NpuOp> = [
         NpuOp.MatMul {
-            layer: 0u16, fmt: 10u16, flags: 0u16,
+            layer: 0u16, fmt: 11u16, flags: 0u16,
             n: 64u32, k: 128u32, arena: 0u32, w_off: 1024u64,
             tile_bytes: 1024u32, aux0: 0u32, aux1: 0u32,
         },

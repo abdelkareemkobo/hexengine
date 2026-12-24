@@ -18,12 +18,29 @@ pub enum TileFmt {
     WeightF8,
     HmxN2x,
     HmxSc,
+    HmxC,
+}
+
+pub fn tile_fmt_wire(fmt: TileFmt) -> u32 {
+    match fmt {
+        TileFmt.Q4_0 => HEX2_W4G32_Q4_0.to_u32()
+        TileFmt.Q4_1 => HEX2_W4G32_Q4_1.to_u32()
+        TileFmt.Q4_K => HEX2_W4G32_Q4_K.to_u32()
+        TileFmt.Q6_K => HEX2_W6G16_Q6_K.to_u32()
+        TileFmt.Q8_0 => HEX2_W8G32_Q8_0.to_u32()
+        TileFmt.HxmfV2 => HEX2_W4G32_Q4_0.to_u32()
+        TileFmt.WeightF8 => HEX2_W8G32_Q8_0.to_u32()
+        TileFmt.HmxN2x => HEX2_W4_HMX_N2X.to_u32()
+        TileFmt.HmxSc => HEX2_W2_HMX_SC.to_u32()
+        TileFmt.HmxC => HEX2_W2_HMX_C.to_u32()
+    }
 }
 
 pub fn tile_fmt_rows(fmt: TileFmt) -> u64 {
     match fmt {
         TileFmt.HmxN2x => 64u64
         TileFmt.HmxSc => 64u64
+        TileFmt.HmxC => 64u64
         _ => HEX2_TILE_ROWS.to_u64()
     }
 }
@@ -48,6 +65,7 @@ pub fn tile_fmt_tile_bytes(fmt: TileFmt, k_cols: u64) -> u64 {
         TileFmt.WeightF8 => sat_mul_u64(k_cols / 64u64, 2176u64)
         TileFmt.HmxN2x => sat_add_u64(sat_mul_u64(32u64, k_cols), 1024u64)
         TileFmt.HmxSc => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
+        TileFmt.HmxC => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
     }
 }
 
@@ -415,16 +433,16 @@ pub const HMX_AUTO_COSTREAM_MIN_TILES_BYTES: u64 = 2000000000u64
 //   - For large HMX-native models (`tiles_bytes >= 2 GiB`, e.g. Qwen3-8B) when `!cpu_r_explicit`,
 //     automatically chooses CoStream with ~21% FFN rounded to 256 (`R = 2560` on Qwen3-8B's 12288 FFN)
 //     so Oryon CPU takes ~15 ms in parallel (cool <74 C, zero sync_wait) while keeping `pf_full = true`!
-pub fn preflight_estimate_for_policy(
+pub fn preflight_estimate_for_quant_policy(
     caps: HwCaps,
     spec: ModelSpec,
     ctx_len: u32,
     kv_bits: u32,
-    policy: HxmfPolicyMode,
+    qp: QuantPolicy,
     cpu_r_explicit: bool,
 ) -> ModelFit {
     let base_fit = preflight_estimate(caps, spec, ctx_len, kv_bits)
-    if !hxmf_policy_is_hmx(policy) || spec.tiles_bytes < HMX_AUTO_COSTREAM_MIN_TILES_BYTES || cpu_r_explicit {
+    if !qp.use_hmx || spec.tiles_bytes < HMX_AUTO_COSTREAM_MIN_TILES_BYTES || cpu_r_explicit {
         return base_fit
     }
     match base_fit {
@@ -451,4 +469,15 @@ pub fn preflight_estimate_for_policy(
         }
         _ => base_fit
     }
+}
+
+pub fn preflight_estimate_for_policy(
+    caps: HwCaps,
+    spec: ModelSpec,
+    ctx_len: u32,
+    kv_bits: u32,
+    policy: HxmfPolicyMode,
+    cpu_r_explicit: bool,
+) -> ModelFit {
+    preflight_estimate_for_quant_policy(caps, spec, ctx_len, kv_bits, quant_policy_from_preset(policy), cpu_r_explicit)
 }

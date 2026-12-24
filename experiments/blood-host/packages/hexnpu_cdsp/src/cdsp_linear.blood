@@ -344,13 +344,24 @@ pub fn cdsp_step_sync_addr(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32
     cdsp_step_wait_addr(sess, m)?
 }
 
-// Track C ASR encoder step (`HEX2_STEP_ENCODE`): runs 48L Conformer + enc_dec_proj + populates `cross_kv` on CDSP!
+// Read optional 1024-B `hex2_op_profile_t` populated by DSP when `HEX2_STEP_PROFILE` was set!
+pub fn cdsp_read_op_profile(work_addr: u64) -> Option<hexnpu_ir.OpProfile> needs { FastrpcShim } {
+    fastrpc_dc_inval(work_addr, hexnpu_ir.HEX2_WORK_OP_PROF_OFF, hexnpu_ir.HEX2_WORK_OP_PROF_BYTES)
+    let raw: Vec<u8> = Vec.with_capacity(hexnpu_ir.HEX2_WORK_OP_PROF_BYTES)
+    let z: u64 = 0u64
+    while z < hexnpu_ir.HEX2_WORK_OP_PROF_BYTES { raw.push(0u8); z += 1u64 }
+    fastrpc_rpcmem_read(work_addr, hexnpu_ir.HEX2_WORK_OP_PROF_OFF, mut raw, hexnpu_ir.HEX2_WORK_OP_PROF_BYTES)
+    hexnpu_ir.op_profile_decode_bytes(raw.view_of())
+}
+
+// Track C ASR encoder step (`HEX2_STEP_ENCODE`): runs Conformer + enc_dec_proj + populates `cross_kv` on CDSP!
 @overflow(wrap)
-pub fn cdsp_encode_asr_sync(
+pub fn cdsp_encode_asr_sync_ex(
     mut sess: CdspSession,
     enc_in: [f32],
     t_enc: u32,
     enc_dim: u32,
+    profile_ops: bool,
 ) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     if t_enc == 0u32 || enc_dim == 0u32 { fail NpuError.StepFailed { code: -1i32 } }
     let n_f32 = t_enc.to_u64() * enc_dim.to_u64()
@@ -372,11 +383,12 @@ pub fn cdsp_encode_asr_sync(
         sess.serve_ctx = ns
     }
 
+    let step_flags = hexnpu_ir.HEX2_STEP_ENCODE | (if profile_ops { hexnpu_ir.HEX2_STEP_PROFILE } else { 0u32 })
     fastrpc_rpcmem_zero(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
     let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     put_u32_le(mut hdr_b, 0u64, t_enc)
     put_u32_le(mut hdr_b, 4u64, 0u32)
-    put_u32_le(mut hdr_b, 8u64, hexnpu_ir.HEX2_STEP_ENCODE)
+    put_u32_le(mut hdr_b, 8u64, step_flags)
     fastrpc_rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, hdr_b, 12u64)
     let enc_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
     put_u32_le(mut enc_b, 0u64, t_enc)
@@ -407,12 +419,13 @@ pub fn cdsp_encode_asr_sync(
 
 // Track C ASR decoder step (sets `step.enc_len = enc_len` for cross-attention over `cross_kv`)!
 @overflow(wrap)
-pub fn cdsp_asr_decode_step_sync(
+pub fn cdsp_asr_decode_step_sync_ex(
     mut sess: CdspSession,
     in_h: [f32],
     m: u32,
     pos0: u32,
     enc_len: u32,
+    profile_ops: bool,
     mut out_h: [f32],
 ) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     if m == 0u32 || sess.m_cap == 0u32 || m > sess.m_cap || sess.dim == 0u64 { fail NpuError.StepFailed { code: -1i32 } }
@@ -437,11 +450,12 @@ pub fn cdsp_asr_decode_step_sync(
         sess.serve_ctx = ns
     }
 
+    let step_flags = if profile_ops { hexnpu_ir.HEX2_STEP_PROFILE } else { 0u32 }
     fastrpc_rpcmem_zero(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
     let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     put_u32_le(mut hdr_b, 0u64, m)
     put_u32_le(mut hdr_b, 4u64, pos0 + m)
-    put_u32_le(mut hdr_b, 8u64, 0u32)
+    put_u32_le(mut hdr_b, 8u64, step_flags)
     fastrpc_rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, hdr_b, 12u64)
     let enc_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
     put_u32_le(mut enc_b, 0u64, enc_len)

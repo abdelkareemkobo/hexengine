@@ -13,7 +13,7 @@ test "health validates fields and emits only lifecycle changes" {
     observe(mut s, parse_health(HEALTH_JSON))
     assert s.events.len() == 1
     let .Some(h) = s.health.clone() else { assert false; return }
-    assert h.cdsp_active && h.prefix_entries == 3 && h.reused_tokens == 30
+    assert h.cdsp_active && h.prefix_entries == .Some(3) && h.reused_tokens == 30
     h.reused_tokens = 60
     h.prefix_hits = 3
     h.idle_releases = 2
@@ -28,27 +28,28 @@ test "health validates fields and emits only lifecycle changes" {
     assert s.events.len() == 5 && s.health.is_some()
 }
 
-test "loopback only and safe request encoding including JSON schema" {
+test "loopback only and safe request encoding including JSON object mode" {
     assert loopback("http://127.0.0.1:8089").is_some()
     assert loopback("http://localhost:8089").is_none()
     assert loopback("http://127.0.0.1:65536").is_none()
     assert loopback("http://127.0.0.1:0").is_none()
     assert loopback("http://127.0.0.1:80@host").is_none()
-    let s = Console { prompt: "line\n\"quoted\" مرحبا", schema: true, temp: "0.4" }
+    let s = Console { connected: true, schema: true, temp: "0.4" }
+    set_draft(mut s, "line\n\"quoted\" مرحبا")
     let .Some(r) = begin_turn(mut s, 10) else { assert false; return }
     let raw = std.bytes.of_str(r.body)
     let root = std.json.Cursor.new(raw)
     assert root.field("messages")?.index(0)?.field("content")?.as_str()? == s.turns[0].prompt
     assert root.field("temperature")?.as_f64()? == 0.4
-    assert root.field("max_tokens")?.as_u64()? == 128
+    assert root.field("max_tokens")?.as_u64()? == 512
     assert root.field("stream")?.as_bool()?
     let rf = root.field("response_format")?
-    assert rf.field("type")?.as_str()? == "json_schema"
-    assert rf.field("json_schema")?.field("schema")?.field("required")?.index(0)?.as_str()? == "city"
+    assert rf.field("type")?.as_str()? == "json_object"
+    assert !r.body.contains("json_schema") && !r.body.contains("backend")
     assert begin_turn(mut s, 15).is_none()
-    apply_update(mut s, .Failed("busy"))
-    assert !s.busy && s.prompt.contains("مرحبا")
-    s.limit = "513"
+    apply_reply(mut s, .Failed("busy"))
+    assert !s.busy && draft_text(s).contains("مرحبا")
+    s.limit = "oops"
     assert begin_turn(mut s, 20).is_none()
     s.limit = "512"
     s.temp = "NaN"
@@ -56,7 +57,8 @@ test "loopback only and safe request encoding including JSON schema" {
 }
 
 test "history stays inside the server's 64-message window" {
-    let s = Console { prompt: "newest" }
+    let s = Console { connected: true }
+    set_draft(mut s, "newest")
     for i in 0..40 { s.turns.push(Turn { prompt: "q$i", answer: "a$i", start_ns: 0 }) }
     let .Some(r) = begin_turn(mut s, 42) else { assert false; return }
     let raw = std.bytes.of_str(r.body)
@@ -80,7 +82,7 @@ test "SSE handles split bytes, CRLF, final reason, and DONE" {
                     else { assert n == 1 && d.finish == "stop" && d.text.is_empty() }
                 }
                 .Done => assert n == 2
-                .Invalid => assert false
+                .Invalid | .Error(_) => assert false
             }
             n += 1
         }
@@ -100,22 +102,23 @@ test "partial SSE stays pending and malformed events cannot complete a turn" {
 }
 
 test "TTFT, decode rate, sparkline and buffered usage" {
-    let s = Console { prompt: "hello" }
+    let s = Console { connected: true }
+    set_draft(mut s, "hello")
     assert begin_turn(mut s, 10000000).is_some()
-    apply_update(mut s, .Text { delta: Delta {}, at: 20000000 })
+    apply_reply(mut s, .Text { delta: Delta {}, at: 20000000 })
     assert ttft(s.turns[0]).is_none()
-    apply_update(mut s, .Text { delta: Delta { text: "a" }, at: 60000000 })
+    apply_reply(mut s, .Text { delta: Delta { text: "a" }, at: 60000000 })
     assert ttft(s.turns[0]) == .Some(50)
     // Burst (< 50ms decode_ns) falls back to total_ns so buffered socket bursts never report 100k+ tok/s.
-    apply_update(mut s, .Text { delta: Delta { text: "b" }, at: 61000000 })
+    apply_reply(mut s, .Text { delta: Delta { text: "b" }, at: 61000000 })
     assert s.turns[0].rate > 35.0 && s.turns[0].rate < 45.0
     // Steady decode (>= 50ms decode_ns) measures decode_ns directly: 2 intervals / 0.05s = 40.0 tok/s.
-    apply_update(mut s, .Text { delta: Delta { text: "c" }, at: 110000000 })
-    apply_update(mut s, .Text { delta: Delta { finish: "length" }, at: 120000000 })
-    apply_update(mut s, .Complete)
+    apply_reply(mut s, .Text { delta: Delta { text: "c" }, at: 110000000 })
+    apply_reply(mut s, .Text { delta: Delta { finish: "length" }, at: 120000000 })
+    apply_reply(mut s, .Complete)
     assert !s.busy && s.turns[0].finish == "length"
     assert s.turns[0].answer == "abc" && s.turns[0].tokens == 3
-    assert s.rates.len() == 3 && s.turns[0].rate == 40.0
+    assert s.rates.len() == 2 && s.turns[0].rate == 40.0
     assert throughput(1, 0) == 0.0
     for i in 1..=64 { rolling(mut s.rates, i.to_f32()) }
     assert s.rates.len() == 60 && s.rates[0] == 5.0
@@ -137,6 +140,7 @@ test "split_think and disk model list parsing" {
     let models = parse_models(r#"{"data":[{"id":"Llama-3.2-1B-Instruct-Q4_0.gguf","owned_by":"active"},{"id":"Qwen3-8B-Q4_K_M.gguf","owned_by":"disk"}]}"#)
     assert models.len() == 2 && models[0].owned_by == "active"
     assert short_model_label("Llama-3.2-1B-Instruct-Q4_0.gguf") == "Llama-3.2-1B-Q4_0"
+    assert row_name("qwen2.5-1.5b-instruct-q4_k_m.GGUF", "Q4_K_M") == "qwen2.5-1.5b"
 }
 
 test "thermal peaks, exact thresholds, clocks and available memory" {
@@ -174,27 +178,661 @@ test "telemetry tolerates missing sysfs files and reads glymur names" {
 test "HTTP adapter streams single-byte reads and handles busy and truncated replies" {
     let config = http.ClientStubConfig.empty().with_chunk_size(1)
     provide { http.Client.Stub(move config), std.sys.Clock.Fixed } {
-        let req = Request { endpoint: "http://127.0.0.1:8089", body: "{}", stream: true }
+        let current = std.sync.Atomic.new<u64>(1)
+        let req = Request { id: 1, endpoint: "http://127.0.0.1:8089", body: "{}", stream: true }
         http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
         assert health_check(req.endpoint)?.is_some()
         let events = std.sync.Channel.new<Update>(8)
         defer std.sync.Channel.release(move events)
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STREAM)
-        assert complete(req, events)? is .Complete
+        assert complete(req, events, current)? is .Complete
         assert events.len() == 2
-        let .Ok(.Text { delta, .. }) = events.try_recv() else { assert false; return }
+        let .Ok(.Chat { reply: .Text { delta, .. }, .. }) = events.try_recv() else { assert false; return }
         assert delta.text == "أهلاً"
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_post("/v1/chat/completions", 429, "")
-        let .Failed(reason) = complete(req, events)? else { assert false; return }
+        let .Failed(reason) = complete(req, events, current)? else { assert false; return }
         assert reason.contains("429")
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {")
-        assert complete(req, events)? is .Failed(_)
+        assert complete(req, events, current)? is .Failed(_)
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, BUFFERED)
         req.stream = false
-        assert complete(req, events)? is .Complete
+        assert complete(req, events, current)? is .Complete
         assert http.ClientStubCtrl.open_body_count() == 0
     }
+}
+
+priv const CATALOG: str = r#"{"data":[{"id":"team/alpha","backend":"npu"},{"id":"beta.gguf","owned_by":"active","backend":"GPU"},{"id":"whisper-small.gguf"},{"id":"team/alpha"},{"id":" "}]}"#
+
+test "switch every chat model mid-stream and after errors, ignoring obsolete work" {
+    let s = Console {}
+    discover(mut s, parse_health(HEALTH_JSON), parse_models(CATALOG), true)
+    assert s.models.len() == 2 && s.active_model_id == "beta.gguf"
+    assert model_tag(s.models[0]) == "NPU" && model_tag(s.models[1]) == "GPU"
+    for card in s.models.clone() {
+        set_draft(mut s, "first")
+        let .Some(.Chat(req)) = on(mut s, .Send, 1) else { assert false; return }
+        apply_update(mut s, .Chat { id: req.id, reply: .Text { delta: Delta { text: "partial" }, at: 2 } })
+        let .Some(.Load(old)) = on(mut s, .SelectModel("team/alpha"), 3) else { assert false; return }
+        let .Some(.Load(load)) = on(mut s, .SelectModel(card.id.clone()), 4) else { assert false; return }
+        assert !s.busy && s.switching && s.selected_model == card.id
+        assert s.turns[s.turns.len()-1].finish == "stopped"
+        assert begin_turn(mut s, 5).is_none()
+        apply_update(mut s, .Loaded { id: old.id, result: .Err("late") })
+        assert s.switching && s.notice.is_empty()
+        apply_update(mut s, .Loaded { id: load.id, result: .Ok(()) })
+        discover(mut s, parse_health(HEALTH_JSON), parse_models(CATALOG), true)
+        assert !s.switching && s.selected_model == card.id && s.active_model_id == card.id
+        set_draft(mut s, "second")
+        let .Some(next) = begin_turn(mut s, 6) else { assert false; return }
+        let bytes = std.bytes.of_str(next.body)
+        assert std.json.Cursor.new(bytes).field("model")?.as_str()? == card.id
+        assert !next.body.contains("partial")
+        apply_update(mut s, .Chat { id: req.id, reply: .Failed("stale") })
+        assert s.busy && s.notice.is_empty()
+        apply_update(mut s, .Chat { id: next.id, reply: .Failed("busy") })
+        assert !s.busy && s.notice == "busy"
+        let .Some(reload) = select_model(mut s, card.id) else { assert false; return }
+        assert s.notice.is_empty()
+        apply_update(mut s, .Loaded { id: reload.id, result: .Ok(()) })
+    }
+}
+
+test "load failure rolls back, retry targets failed model, committed endpoint changes invalidate replies" {
+    let s = Console {}
+    discover(mut s, .None, parse_models(CATALOG), true)
+    let .Some(load) = select_model(mut s, "team/alpha") else { assert false; return }
+    apply_update(mut s, .Loaded { id: load.id, result: .Err("busy") })
+    assert s.selected_model == "beta.gguf" && s.active_model_id == "beta.gguf" && s.notice == "busy"
+    let .Some(.Load(retry)) = on(mut s, .Retry, 1) else { assert false; return }
+    assert retry.model_file == "team/alpha" && s.notice.is_empty()
+    let _ = on(mut s, .Endpoint("http://127.0.0.1:9999"), 2)
+    assert s.switching && s.connected && s.endpoint == DEFAULT_ENDPOINT
+    let _ = on(mut s, .Poll, 3)
+    apply_update(mut s, .Loaded { id: retry.id, result: .Ok(()) })
+    assert !s.switching && s.selected_model.is_empty() && s.active_model_id.is_empty()
+    assert s.models.is_empty() && !s.connected
+}
+
+test "disk fallback is sorted, selectable offline and sends full IDs" {
+    let env = std.sys.EnvMap.from([("HOME", "/user")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let base = "/user/hexagon/models"
+        std.sys.Fs.make_dir_all("$base/sub.gguf")?
+        std.sys.write_text("$base/beta.GGUF", "")?
+        std.sys.write_text("$base/alpha-Q4_K_M.gguf", "")?
+        std.sys.write_text("$base/other.bin", "")?
+        let s = Console {}
+        discover(mut s, .None, local_models(model_dirs()), false)
+        assert s.models.len() == 2 && s.models[0].id == "alpha-Q4_K_M.gguf"
+        for card in local_models(model_dirs()) {
+            let _ = on(mut s, .SelectModel(card.id.clone()), 1)
+            assert !s.switching && !s.connected && s.selected_model == card.id && s.active_model_id == card.id
+            let .Ok(req) = build_request(s, "test") else { assert false; return }
+            let bytes = std.bytes.of_str(req.body)
+            assert std.json.Cursor.new(bytes).field("model")?.as_str()? == card.id
+        }
+    }
+}
+
+test "reasoning, split think tags, null content, usage and interleaved tool fragments" {
+    let s = Console { connected: true }
+    set_draft(mut s, "test")
+    assert begin_turn(mut s, 1).is_some()
+    let first = r#"{"choices":[{"delta":{"reasoning_content":"plan","content":null,"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{"}},{"index":1,"function":{"name":"run","arguments":"["}}]}}]}"#
+    let second = r#"{"choices":[{"delta":{"content":"<thi","tool_calls":[{"index":1,"function":{"arguments":"]"}},{"index":0,"function":{"arguments":"}"}}]}}]}"#
+    let third = r#"{"choices":[{"delta":{"content":"nk>hidden</th"}}]}"#
+    let last = r#"{"choices":[{"delta":{"content":"ink>answer"},"finish_reason":"tool_calls"}]}"#
+    let usage = r#"{"choices":[],"usage":{"completion_tokens":20}}"#
+    for json in [first, second, third, last, usage] {
+        let .Content(delta) = parse_piece(json, true) else { assert false; return }
+        apply_reply(mut s, .Text { delta, at: 100000001 })
+    }
+    apply_reply(mut s, .Complete)
+    let split = split_think(s.turns[0].answer)
+    assert split_think("<thi").reply.is_empty()
+    assert split_think("<think>hidden</th").thinking == "hidden"
+    assert thought_text(s.turns[0], split) == "plan\nhidden" && split.reply == "answer"
+    assert s.turns[0].calls.len() == 2 && s.turns[0].calls[0].arguments == "{}"
+    assert s.turns[0].calls[1].name == "run" && s.turns[0].calls[1].arguments == "[]"
+    assert !s.turns[0].estimated && s.turns[0].tokens == 20
+    let _ = on(mut s, .ToggleThink(0), 2)
+    assert s.turns[0].show_think
+    let .Ok(req) = build_request(s, "next") else { assert false; return }
+    assert req.body.contains("answer") && !req.body.contains("hidden") && !req.body.contains("plan")
+    assert parse_piece(r#"{"error":{"message":"model busy"}}"#, true) is .Error(_)
+}
+
+test "inspector and rail, three starter prompts, multi-line send, stop and restart" {
+    let s = Console { connected: true }
+    assert !s.show_inspector && s.show_sidebar && s.turns.is_empty()
+    let _ = on(mut s, .Inspector, 0)
+    assert s.show_inspector
+    let _ = on(mut s, .Inspector, 0)
+    let _ = on(mut s, .Sidebar, 0)
+    assert !s.show_inspector && !s.show_sidebar
+    let _ = on(mut s, .Preset(.Kernel), 0)
+    assert draft_text(s).contains("HVX") && !s.schema
+    let _ = on(mut s, .Preset(.Hmx), 0)
+    assert draft_text(s).contains("HMX") && !s.schema
+    let _ = on(mut s, .Preset(.Arabic), 0)
+    assert draft_text(s).contains("مصر") && s.schema && s.turns.is_empty()
+    set_draft(mut s, "أبج")
+    select_text(mut s.draft, 2, 2)
+    let _ = on(mut s, .Insert("\n"), 0)
+    assert draft_text(s) == "أ\nبج" && s.draft.selection.caret == 3
+    let .Some(.Chat(req)) = on(mut s, .Send, 10) else { assert false; return }
+    assert !req.body.contains("backend") && s.busy && draft_text(s).is_empty()
+    assert on(mut s, .Send, 11).is_none() && s.turns.len() == 1
+    let _ = on(mut s, .Stop, 12)
+    assert !s.busy && s.turns[0].finish == "stopped"
+    set_draft(mut s, "retry this")
+    assert on(mut s, .Send, 13).is_some()
+    apply_reply(mut s, .Failed("busy"))
+    assert draft_text(s) == "retry this" && !s.busy
+    assert on(mut s, .Retry, 14).is_some() && s.busy && s.notice.is_empty()
+    let _ = on(mut s, .Clear, 15)
+    assert !s.busy && s.turns.is_empty()
+}
+
+test "model endpoint lists and loads IDs, permits request routing and reports real load errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let req = ModelSwitchReq { id: 1, endpoint: "http://127.0.0.1:8080", model_file: "team/alpha" }
+        http.ClientStubCtrl.on_get("/v1/models", 200, CATALOG)
+        assert (list_models(req.endpoint)? ?? []).len() == 3
+        http.ClientStubCtrl.on_post("/v1/models/load", 200, "{}")
+        assert load_model_remote(req)?.is_ok()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/models/load", 404, "Unknown endpoint")
+        assert load_model_remote(req)?.is_ok()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/models/load", 404, r#"{"error":{"message":"model missing"}}"#)
+        let .Err(reason) = load_model_remote(req)? else { assert false; return }
+        assert reason.contains("model missing")
+    }
+}
+
+priv fn event_for_test(mut s: Console, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = on(mut s, move msg, 10)
+    move cmds
+}
+
+test "rendered history grows from bottom in chronological order and follows streaming" {
+    let s = Console { show_sidebar: false }
+    let scene = ui.Scene.new<Msg>(1000.0, 740.0)
+    let shell = ui.FakeShell {}
+    s.turns.push(Turn { prompt: "oldest", answer: "one", model: "alpha", start_ns: 0 })
+    s.turns.push(Turn { prompt: "newest", answer: "two", model: "beta", start_ns: 1 })
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let id = history_id()
+    let turn = id.child("turns").child("turn")
+    let .Some(first) = scene.rect_of(turn.index(0).child("user")) else { assert false; return }
+    let .Some(last) = scene.rect_of(turn.index(1)) else { assert false; return }
+    let .Some(view) = scene.rect_of(id) else { assert false; return }
+    assert first.y < last.y && first.y > view.y + 50.0
+    assert last.y + last.h > view.y + view.h - 20.0
+    assert view.w <= 800.0
+    let .Some(composer) = scene.rect_of(ui.key("studio").child("chat").child("composer")) else { assert false; return }
+    s.busy = true
+    for i in 0..20 { s.turns[1].answer.push("\nline $i") }
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert follow_history(mut s, mut scene)
+    let offset = scene.scroll_of(id)
+    assert offset > 0.0
+    assert follow_history(mut s, mut scene)
+    assert scene.scroll_of(id) > offset
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(sticky) = scene.rect_of(ui.key("studio").child("chat").child("composer")) else { assert false; return }
+    assert sticky.y == composer.y
+    scene.input_with(mut s, .Wheel { x: view.x + 8.0, y: view.y + 8.0, dy: -48.0 }, draw, event_for_test)
+    assert !follow_history(mut s, mut scene) && !s.follow
+    let _ = on(mut s, .Latest, 11)
+    assert follow_history(mut s, mut scene)
+}
+
+test "composer routes Shift Enter, Enter and Stop in a narrow window" {
+    let s = Console { connected: true }
+    let scene = ui.Scene.new<Msg>(430.0, 720.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut s, mut scene)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let bar = ui.key("studio").child("chat").child("composer").child("bar")
+    let .Some(send) = scene.rect_of(bar.child("send")) else { assert false; return }
+    assert send.x + send.w <= 430.0 && send.y + send.h <= 720.0
+    assert scene.focused() == editor_id()
+    scene.input_with(mut s, .Commit { text: "Hello" }, draw, event_for_test)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Enter, mods: ui.Mods { shift: true } }, draw, event_for_test)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut s, mut scene)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.draft.doc.line_count() == 2 && scene.focused() == editor_id()
+    scene.input_with(mut s, .Commit { text: "World" }, draw, event_for_test)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, event_for_test)
+    assert s.busy && s.turns[0].prompt == "Hello\nWorld"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: bar.child("stop") }, draw, event_for_test)
+    assert !s.busy && s.turns[0].finish == "stopped"
+}
+
+test "worker skips cancelled work and routes the latest model ID into chat" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STREAM)
+        let work = std.sync.Channel.new<Work>(3)
+        let events = std.sync.Channel.new<Update>(8)
+        let current = std.sync.Atomic.new<u64>(2)
+        defer std.sync.Channel.release(move work)
+        defer std.sync.Channel.release(move events)
+        let s = Console { connected: true, active_model_id: "org/Model-X.gguf", selected_model: "org/Model-X.gguf", epoch: 1 }
+        set_draft(mut s, "hello")
+        let .Some(req) = begin_turn(mut s, 1) else { assert false; return }
+        assert work.try_send(.Load(ModelSwitchReq { id: 1, endpoint: s.endpoint.clone(), model_file: "stale" })).is_ok()
+        assert work.try_send(.Chat(move req)).is_ok()
+        std.sync.Channel.close(work)
+        worker(work, events, current)
+        while events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "http://127.0.0.1:8080/v1/chat/completions"
+        let .Json { data } = sent[0].body else { assert false; return }
+        let bytes = std.bytes.of_str(data)
+        assert std.json.Cursor.new(bytes).field("model")?.as_str()? == s.active_model_id
+        assert !s.busy && s.turns[0].answer == "أهلاً"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "clicking a rail row stops generation and the SoC strip opens the drawer" {
+    let s = Console {}
+    discover(mut s, .None, parse_models(CATALOG), true)
+    set_draft(mut s, "start")
+    assert begin_turn(mut s, 100).is_some()
+    let scene = ui.Scene.new<Msg>(1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let rail = ui.key("studio").child("rail")
+    let .Some(row) = scene.rect_of(rail.child("models").child("team/alpha")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: row.x + 24.0, y: row.y + 18.0 }, draw, event_for_test)
+    scene.input_with(mut s, .Up { x: row.x + 24.0, y: row.y + 18.0 }, draw, event_for_test)
+    assert !s.busy && s.switching && s.selected_model == "team/alpha"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: rail.child("soc") }, draw, event_for_test)
+    assert s.show_inspector
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(drawer) = scene.rect_of(ui.key("studio").child("drawer")) else { assert false; return }
+    assert drawer.x >= 979.0 && drawer.x + drawer.w <= 1280.0
+}
+
+test "Retry replaces the failed turn without sending or discarding a newer draft" {
+    let s = Console { connected: true }
+    set_draft(mut s, "original")
+    assert begin_turn(mut s, 1).is_some()
+    set_draft(mut s, "next question")
+    apply_reply(mut s, .Complete)
+    assert !s.notice.is_empty() && !s.busy
+    let .Some(.Chat(req)) = on(mut s, .Retry, 2) else { assert false; return }
+    assert req.body.contains("original") && !req.body.contains("next question")
+    assert s.turns.len() == 1 && s.turns[0].error.is_empty() && draft_text(s) == "next question"
+    apply_reply(mut s, .Failed("unavailable"))
+    let _ = on(mut s, .Dismiss, 3)
+    assert s.notice.is_empty() && draft_text(s) == "next question"
+    assert split_think("x <", false).reply == "x <"
+}
+
+test "first Send after an offline selection loads that exact model before inference" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let s = Console { models: [DiskModelCard { id: "offline.gguf", owned_by: "disk" }] }
+        let _ = select_model(mut s, "offline.gguf")
+        set_draft(mut s, "hello")
+        assert begin_turn(mut s, 0).is_none()
+        discover(mut s, .None, [DiskModelCard { id: "offline.gguf" }], true)
+        let .Some(req) = begin_turn(mut s, 0) else { assert false; return }
+        let current = std.sync.Atomic.new(req.id)
+        let events = std.sync.Channel.new<Update>(8)
+        defer std.sync.Channel.release(move events)
+        http.ClientStubCtrl.on_post("/v1/models/load", 200, "{}")
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STREAM)
+        assert complete(req, events, current)? is .Complete
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[0].url.ends_with("/models/load") && sent[1].url.ends_with("/chat/completions")
+        for request in sent {
+            let .Json { data } = request.body else { assert false; return }
+            let bytes = std.bytes.of_str(data)
+            assert std.json.Cursor.new(bytes).field("model")?.as_str()? == "offline.gguf"
+        }
+        while events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+        assert !s.load_on_send
+        current.store(100, .Release)
+        assert complete(req, events, current)? is .Failed(_)
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}
+
+priv const SERVER_MODELS: str = r#"{"data":[{"id":"Llama-EAGLE3","active":true},{"id":"alpha","kind":"llm","backend":"gpu"},{"id":"Qwen3-8B-Q4_K_M","object":"model","owned_by":"hexengine","active":true,"selectable":true,"size_bytes":5027783488,"kind":"llm","backend_hint":"npu"},{"id":"hidden","active":true,"selectable":false},{"id":"voice","kind":"asr"},{"id":"search","kind":"embedding"},{"id":"mic","kind":"vad"},{"id":"experts","kind":"moe"}]}"#
+
+test "server model flags take priority over order, health and legacy metadata" {
+    let cards = parse_models(SERVER_MODELS)
+    assert cards.len() == 8
+    let active = cards[2]
+    assert active.active && active.selectable == .Some(true) && active.size_bytes == 5027783488
+    assert active.backend_hint == "npu" && active.kind == "llm"
+    assert cards[1].selectable.is_none() && cards[1].backend_hint == "gpu"
+    assert cards[3].selectable == .Some(false)
+    let s = Console {}
+    discover(mut s, parse_health(HEALTH_JSON.replace("Qwen3-8B", "alpha")), move cards, true)
+    assert s.models.len() == 2 && s.selected_model == "Qwen3-8B-Q4_K_M"
+    assert current_model(s) == s.selected_model && backend_badge(s) == "NPU"
+    assert select_model(mut s, "hidden").is_none() && select_model(mut s, "Llama-EAGLE3").is_none()
+    let .Some(load) = select_model(mut s, "alpha") else { assert false; return }
+    assert backend_badge(s) == "NPU"
+    apply_update(mut s, .Loaded { id: load.id, result: .Ok(()) })
+    assert backend_badge(s) == "GPU"
+    let legacy = parse_models(r#"{"data":[{"id":"old","active":false,"owned_by":"active"},{"id":"new","owned_by":"active","backend":"npu"}]}"#)
+    assert !legacy[0].active && legacy[1].active && legacy[1].backend_hint == "npu"
+    discover(mut s, .None, move legacy, true)
+    assert s.active_model_id == "new"
+}
+
+test "reject draft, MoE, Q2K, audio and embedding files even with selectable true" {
+    for name in ["x-EAGLE3", "model-DSpark-Q8_0", "lite-Q2K", "tiny-Q2_K", "Inkling-2-Mini", "some-MoE",
+        "silero-vad", "cohere-transcribe", "Whisper", "Parakeet", "embedding", "ColBERT-v1", "bge-m3", "jina-v2"] {
+        assert !chat_model(DiskModelCard { id: "$name.gguf", selectable: .Some(true) })
+    }
+    assert !chat_model(DiskModelCard { id: "qwen", quant: "Q2_K" })
+    let s = Console {}
+    discover(mut s, parse_health(HEALTH_JSON), parse_models(r#"{"data":[{"id":"head-Eagle3"},{"id":"Whisper"}]}"#), true)
+    assert s.connected && s.no_chat && s.models.is_empty() && s.active_model_id.is_empty()
+    set_draft(mut s, "do not send")
+    assert on(mut s, .Send, 1).is_none() && s.turns.is_empty()
+}
+
+test "local GGUF discovery covers all roots, deduplicates, and keeps only chat models" {
+    let env = std.sys.EnvMap.from([("HOME", "/a"), ("HEXENGINE_MODELS_DIR", "/custom")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let dirs: Vec<str> = ["/custom", "/a/.local/share/hex/models", "/a/hexagon/models", "/a/models"]
+        for i in 0..dirs.len() {
+            let dir = dirs[i]
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/chat-$i.gguf", "")?
+            std.sys.write_text("$dir/model.GGUF", "")?
+            std.sys.write_text("$dir/DSpark-$i.gguf", "")?
+            std.sys.write_text("$dir/whisper.gguf", "")?
+        }
+        let cards = local_models(model_dirs())
+        assert cards.len() == 5 && cards[0].id == "chat-0.gguf" && cards[4].id == "model.GGUF"
+    }
+}
+
+test "startup URL precedes port and only validated loopback endpoints survive" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { assert startup_endpoint() == DEFAULT_ENDPOINT }
+    let env = std.sys.EnvMap.from([("HEXENGINE_PORT", "9001")])?
+    provide { std.sys.Env.Fixed(move env) } { assert startup_endpoint() == "http://127.0.0.1:9001" }
+    let url = std.sys.EnvMap.from([("HEXENGINE_PORT", "9001"), ("HEXENGINE_URL", "http://127.0.0.1:9123")])?
+    provide { std.sys.Env.Fixed(move url) } { assert startup_endpoint() == "http://127.0.0.1:9123" }
+    let bad = std.sys.EnvMap.from([("HEXENGINE_PORT", "80/path"), ("HEXENGINE_URL", "http://127.0.0.1:90@external")])?
+    provide { std.sys.Env.Fixed(move bad) } { assert startup_endpoint() == DEFAULT_ENDPOINT }
+}
+
+test "max tokens clamps to 16 through 2048 without adding backend or a fixed schema" {
+    let s = Console { connected: true, schema: true }
+    let limits: Vec<u64> = [0, 15, 16, 1024, 2048, 4096]
+    for n in limits {
+        s.limit = "$n"
+        let .Ok(req) = build_request(s, "arbitrary prompt") else { assert false; return }
+        let bytes = std.bytes.of_str(req.body)
+        let root = std.json.Cursor.new(bytes)
+        assert root.field("max_tokens")?.as_u64()? == std.num.clamp(n, 16, 2048)
+        assert root.field("response_format")?.field("type")?.as_str()? == "json_object"
+        assert !req.body.contains("city") && !req.body.contains("backend")
+    }
+}
+
+test "burst estimates and server usage both require two tokens and ten milliseconds" {
+    let t = Turn { prompt: "test", start_ns: 20 }
+    append_delta(mut t, Delta { text: "a" }, 20000000)
+    assert rate_text(t) == "—"
+    let fast = Turn { prompt: "test", start_ns: 20 }
+    append_delta(mut fast, Delta { text: "a" }, 40)
+    append_delta(mut fast, Delta { text: "b" }, 10000019)
+    assert rate_text(fast) == "—"
+    append_delta(mut fast, Delta { usage: .Some(20) }, 10000019)
+    assert rate_text(fast) == "—"
+    append_delta(mut fast, Delta { usage: .Some(2) }, 10000020)
+    assert rate_text(fast) == "200.0"
+    append_delta(mut fast, Delta { usage: .Some(1) }, 100000000)
+    assert rate_text(fast) == "—"
+}
+
+test "truncation counts scalars and Arabic paragraphs retain mixed identifiers" {
+    assert shorten("عاصمة مصر", 5) == "عاصمة…"
+    assert shorten("مصر", 3) == "مصر" && shorten("أ", 0) == "…"
+    assert shorten("A🌍مصر", 2) == "A🌍…"
+    assert rtl("  القاهرة") && !rtl("Paris") && !rtl("")
+    let runs = directional_runs("عاصمة مصر JSON.", true)
+    assert runs.len() == 3 && runs[1] == "JSON"
+    assert std.text.join(runs, "") == "عاصمة مصر JSON."
+}
+
+test "narrow offline state blocks mouse and keyboard Send while exposing Reconnect and JSON dismissal" {
+    let s = Console { schema: true }
+    set_draft(mut s, "keep me")
+    let scene = ui.Scene.new<Msg>(400.0, 500.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut s, mut scene)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let chat = ui.key("studio").child("chat")
+    let bar = chat.child("composer").child("bar")
+    let reconnect = chat.child("server-status").child("reconnect")
+    assert scene.rect_of(chat.child("header").child("status")).is_some()
+    assert scene.rect_of(chat.child("header").child("connection")).is_some()
+    assert scene.rect_of(bar.child("send")).is_none() && scene.rect_of(bar.child("disabled")).is_some()
+    assert scene.rect_of(bar.child("inspector")).is_none()
+    let .Some(btn) = scene.rect_of(reconnect) else { assert false; return }
+    let .Some(pill) = scene.rect_of(bar.child("schema")) else { assert false; return }
+    assert pill.x + pill.w <= 400.0 && pill.y + pill.h <= 500.0 && btn.y < pill.y
+    scene.input_with(mut s, .Key { key: .Enter }, draw, event_for_test)
+    assert !s.busy && s.turns.is_empty() && draft_text(s) == "keep me"
+    scene.input_with(mut s, .Activate { id: bar.child("schema") }, draw, event_for_test)
+    assert !s.schema
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: reconnect }, draw, event_for_test)
+    assert s.checking && s.last_poll == 0
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(reconnect).is_none()
+}
+
+test "telemetry chart is absent until the second sample and URL Enter commits the draft" {
+    let s = Console { show_inspector: true, connected: true, rates: [1.0] }
+    let scene = ui.Scene.new<Msg>(1280.0, 880.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let details = ui.key("studio").child("drawer").child("details")
+    assert scene.rect_of(details.child("rate-plot")).is_none()
+    assert scene.rect_of(details.child("rate-note")).is_some()
+    s.rates.push(2.0)
+    let _ = on(mut s, .Endpoint("http://127.0.0.1:"), 1)
+    assert s.connected && s.endpoint == DEFAULT_ENDPOINT && s.epoch == 0
+    let _ = on(mut s, .Poll, 2)
+    assert s.connected && s.endpoint == DEFAULT_ENDPOINT && !s.notice.is_empty()
+    let _ = on(mut s, .Endpoint("http://127.0.0.1:8093"), 3)
+    assert s.endpoint == DEFAULT_ENDPOINT && s.endpoint_draft.ends_with("8093")
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(details.child("rate-plot")).is_some()
+    assert scene.rect_of(details.child("rate-note")).is_none()
+    let _ = scene.eph.focus_to(details.child("address").child("endpoint"))
+    scene.input_with(mut s, .Key { key: .Enter }, draw, event_for_test)
+    assert s.endpoint == "http://127.0.0.1:8093" && s.checking && !s.connected
+    apply_update(mut s, .Status { endpoint: DEFAULT_ENDPOINT, value: parse_health(HEALTH_JSON), models: [], remote: false })
+    assert !s.connected && s.checking
+}
+
+test "Copy actions export fenced source or visible reply and expire feedback" {
+    let answer = "Here\n```c\n    int i = 0;\n```\nThen\n```\nمرحبا\n```"
+    let t = Turn { prompt: "code", answer: "<think>hidden</think>$answer", start_ns: 0, tokens: 2 }
+    let s = Console { connected: true, turns: [t] }
+    let scene = ui.Scene.new<Msg>(1000.0, 840.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(ui.key("studio").child("chat").child("header-rule")).is_some()
+    let a = history_id().child("turns").child("turn").index(0).child("assistant")
+    let blocks: Vec<u64> = [1, 3, 0]
+    for i in blocks {
+        let id = if i == 0 { a.child("footer") } else { a.child("code").index(i).child("head") }
+        assert scene.rect_of(id.child("copy")).is_some()
+        scene.input_with(mut s, .Activate { id: id.child("copy") }, draw, event_for_test)
+        let .Some(.Write { key, text }) = std.mem.replace(mut s.clipboard, .None) else { assert false; return }
+        assert key == "0/$i" && !text.contains("hidden")
+        if i == 1 { assert text == "    int i = 0;\n" }
+        else if i == 3 { assert text == "مرحبا\n" }
+        else { assert text == answer }
+        copied(mut s, move key, 100)
+        assert !expire_copy(mut s, 200) && s.copied == "0/$i"
+        assert expire_copy(mut s, 1500000100) && s.copied.is_empty()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    }
+}
+
+priv fn shortcut(mut scene: ui.Scene<Msg>, mut s: Console, ch: u32) {
+    scene.input_with(mut s, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }, draw, event_for_test)
+}
+
+test "platform Control shortcuts navigate even while composing" {
+    let s = Console { connected: true }
+    let scene = ui.Scene.new<Msg>(1200.0, 820.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut s, mut scene)
+    shortcut(mut scene, mut s, 'b')
+    assert !s.show_sidebar
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    shortcut(mut scene, mut s, 'i')
+    assert s.show_inspector
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = scene.eph.focus_to(ui.key("studio").child("drawer").child("details").child("address").child("endpoint"))
+    shortcut(mut scene, mut s, 'l')
+    let _ = sync_view(mut s, mut scene)
+    assert scene.focused() == editor_id()
+    set_draft(mut s, "hello")
+    assert begin_turn(mut s, 10).is_some()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    shortcut(mut scene, mut s, 'n')
+    assert s.turns.is_empty() && !s.busy && draft_text(s).is_empty()
+}
+
+test "native multiline prompt wraps without hard breaks and selects, copies and navigates across rows" {
+    let s = Console { connected: true }
+    let scene = ui.Scene.new<Msg>(400.0, 720.0)
+    let shell = ui.FakeShell {}
+    set_draft(mut s, example(.Kernel))
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut s, mut scene)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(route) = scene.field_route(editor_id()) else { assert false; return }
+    let .Some(field) = scene.rect_of(editor_id()) else { assert false; return }
+    assert route.kind is .MultiLine && field.h > 46.0 && s.draft.doc.line_count() == 1
+    scene.input_with(mut s, .Key { key: .Up }, draw, event_for_test)
+    assert s.draft.selection.caret > 0 && s.draft.selection.caret < example(.Kernel).len()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    shortcut(mut scene, mut s, 'a')
+    assert selected_text(s.draft) == example(.Kernel)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    shortcut(mut scene, mut s, 'c')
+    let .Some(.Write { text, .. }) = std.mem.replace(mut s.clipboard, .None) else { assert false; return }
+    assert text == example(.Kernel)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    shortcut(mut scene, mut s, 'v')
+    assert s.clipboard is .Some(.Paste)
+    insert_text(mut s.draft, "A\r\nب")
+    assert draft_text(s) == "A\nب"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // The insertion point at the end of the Arabic line is at its left edge.
+    scene.input_with(mut s, .Key { key: .Right }, draw, event_for_test)
+    assert s.draft.selection.caret == 2
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Left }, draw, event_for_test)
+    assert s.draft.selection.caret == 4
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    shortcut(mut scene, mut s, 'z')
+    assert draft_text(s) == example(.Kernel)
+}
+
+test "primary and secondary controls use their designated colors" {
+    let primary = button_style(true, 13.0)
+    assert primary.bg == .Some(color(0xdc1f3a)) && primary.color == .Some(color(0xffffff))
+    assert primary.hover_bg == .Some(color(0xb91c34)) && primary.pressed_bg == .Some(color(0x9e172c))
+    assert button_style(false, 12.0).hover_border == .Some(color(0x4a4640))
+    assert QUIET == 0x858585 && FIELD_RULE == 0x3f3b36 && TINT == 0x261317 && INPUT_EDGE == 0x6e6962
+    assert TINT_INK == 0xf28b99 && TINT_RULE == 0x6e2230
+}
+
+test "live empty catalog stays online and never offers disk weights" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/weights")?
+        std.sys.write_text("/weights/only-local.gguf", "")?
+        http.ClientStubCtrl.on_get("/health", 404, "")
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"object":"list","data":[]}"#)
+        let events = std.sync.Channel.new<Update>(2)
+        let polls = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move events)
+        defer std.sync.Channel.release(move polls)
+        assert polls.try_send(DEFAULT_ENDPOINT.clone()).is_ok()
+        std.sync.Channel.close(polls)
+        monitor(polls, events, ["/weights"])
+        let s = Console {}
+        while events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+        assert s.connected && s.models.is_empty() && !can_send(s)
+    }
+}
+
+test "chat rail and model chip never offer a blocked model or clickable backend" {
+    let s = Console {}
+    discover(mut s, .None, parse_models(SERVER_MODELS), true)
+    let scene = ui.Scene.new<Msg>(1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let rail = ui.key("studio").child("rail").child("models")
+    let chat = ui.key("studio").child("chat")
+    let bar = chat.child("composer").child("bar")
+    assert scene.rect_of(rail.child("Llama-EAGLE3")).is_none() && scene.rect_of(rail.child("hidden")).is_none()
+    assert scene.rect_of(rail.child(s.active_model_id)).is_some()
+    assert scene.rect_of(chat.child("header-rule")).is_none()
+    assert scene.rect_of(bar.child("model").child("dot")).is_some()
+    assert scene.rect_of(bar.child("backend")).is_some()
+    scene.input_with(mut s, .Activate { id: bar.child("backend") }, draw, event_for_test)
+    assert backend_badge(s) == "NPU" && !s.switching && !s.show_inspector
+    scene.input_with(mut s, .Activate { id: bar.child("model") }, draw, event_for_test)
+    assert !s.show_sidebar
+}
+
+test "mouse selection and arrow navigation respect Arabic UTF-8 boundaries" {
+    let s = Console {}
+    set_draft(mut s, "القاهرة")
+    let scene = ui.Scene.new<Msg>(430.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut s, mut scene)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(box) = scene.rect_of(editor_id()) else { assert false; return }
+    let x = box.x + box.w - 1.0
+    let y = box.y + 8.0
+    scene.input_with(mut s, .Down { x, y }, draw, event_for_test)
+    assert s.draft.selection.caret == 0 && s.draft.dragging
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Move { x: box.x + 4.0, y }, draw, event_for_test)
+    assert selected_text(s.draft) == "القاهرة"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Up { x: box.x + 4.0, y }, draw, event_for_test)
+    assert !s.draft.dragging
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Commit { text: "مصر" }, draw, event_for_test)
+    assert draft_text(s) == "مصر"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Right }, draw, event_for_test)
+    assert s.draft.selection.caret == 4
 }

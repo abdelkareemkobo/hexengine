@@ -10,15 +10,22 @@ namespace hexnpu_cdsp
 //     `packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `/usr/lib/libcdsprpc.so.1`, `/usr/lib64/libcdsprpc.so.1`,
-//     `/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1`, and `libcdsprpc.so`.
+//     `/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1`, `libcdsprpc.so`, and
+//     `$HOME/.local/share/hexengine/libcdsprpc.so.1`.
 // ============================================================================
 
 shareable extern service FastrpcDl {
     fn dlopen_cstr(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn dlopen_raw(path_ptr: u64, flags: i32) -> u64 = "dlopen"
+    fn dlopen_bytes(@ptr path: [u8], flags: i32) -> u64 = "dlopen"
     fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
     fn dlclose(handle: u64) -> i32 = "dlclose"
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn setenv(name: std.ffi.CStr, val: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+    fn setenv_bytes(name: std.ffi.CStr, @ptr val: [u8], overwrite: i32) -> i32 = "setenv"
+    fn strnlen_raw(s: u64, max_len: u64) -> u64 = "strnlen"
+    fn access_cstr(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    fn access_bytes(@ptr path: [u8], mode: i32) -> i32 = "access"
     fn malloc(bytes: u64) -> u64 = "malloc"
     fn free(ptr: u64) = "free"
     fn memset_raw(dst: u64, val: i32, len: u64) -> u64 = "memset"
@@ -62,15 +69,26 @@ priv fn fastrpc_get_u32_le(b: [u8], at: u64) -> u32 {
     (b[at + 3u64].to_u32() << 24u32)
 }
 
+priv fn fastrpc_home_cstr_bytes(suffix: str) -> Vec<u8> needs { FastrpcDl } {
+    let home_p = FastrpcDl.getenv(c"HOME")
+    if home_p == 0u64 { return Vec.new() }
+    let h_len = FastrpcDl.strnlen_raw(home_p, 512u64)
+    if h_len == 0u64 || h_len >= 512u64 { return Vec.new() }
+    let path_b = Vec.filled<u8>(h_len + suffix.len() + 1u64, 0u8)
+    let _ = FastrpcDl.memcpy_from_raw(mut path_b, home_p, h_len)
+    let j: u64 = 0u64
+    while j < suffix.len() {
+        path_b[h_len + j] = suffix.byte(j)
+        j += 1u64
+    }
+    path_b
+}
+
 priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
     let env_p = FastrpcDl.getenv(c"HEXENGINE_CDSPRPC")
-    if env_p != 0u64 {
-        let first: Vec<u8> = [0u8]
-        let _ = FastrpcDl.memcpy_from_raw(mut first, env_p, 1u64)
-        if first[0u64] != 0u8 {
-            let h = FastrpcDl.dlopen_raw(env_p, FASTRPC_DLOPEN_FLAGS)
-            if h != 0u64 { return h }
-        }
+    if env_p != 0u64 && FastrpcDl.strnlen_raw(env_p, 1u64) > 0u64 {
+        let h = FastrpcDl.dlopen_raw(env_p, FASTRPC_DLOPEN_FLAGS)
+        if h != 0u64 { return h }
     }
     let candidates: [std.ffi.CStr; 8] = [
         c"libcdsprpc.so.1",
@@ -88,12 +106,64 @@ priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
         if h != 0u64 { return h }
         i += 1u64
     }
+    let home_lib = fastrpc_home_cstr_bytes("/.local/share/hexengine/libcdsprpc.so.1")
+    if home_lib.len() > 0u64 {
+        let h = FastrpcDl.dlopen_bytes(home_lib, FASTRPC_DLOPEN_FLAGS)
+        if h != 0u64 { return h }
+    }
     0u64
+}
+
+priv fn fastrpc_env_nonempty(name: std.ffi.CStr) -> bool needs { FastrpcDl } {
+    let p = FastrpcDl.getenv(name)
+    p != 0u64 && FastrpcDl.strnlen_raw(p, 1u64) > 0u64
+}
+
+priv fn fastrpc_ensure_dsp_library_path() needs { FastrpcDl, ArmOryonIsa } {
+    if ArmOryonIsa.dsp_path_once() == 0i32 { return }
+    if fastrpc_env_nonempty(c"DSP_LIBRARY_PATH") || fastrpc_env_nonempty(c"ADSP_LIBRARY_PATH") {
+        return
+    }
+    // Probe common repo/install locations so `hexnpu` runs with ZERO env vars.
+    let skel_files: [std.ffi.CStr; 5] = [
+        c"./dsp/out/libhex2_skel.so",
+        c"../dsp/out/libhex2_skel.so",
+        c"../../dsp/out/libhex2_skel.so",
+        c"./libhex2_skel.so",
+        c"/usr/lib/hexengine/libhex2_skel.so",
+    ]
+    let skel_dirs: [std.ffi.CStr; 5] = [
+        c"./dsp/out",
+        c"../dsp/out",
+        c"../../dsp/out",
+        c".",
+        c"/usr/lib/hexengine",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if FastrpcDl.access_cstr(skel_files[i], 4i32) == 0i32 {
+            let _ = FastrpcDl.setenv(c"DSP_LIBRARY_PATH", skel_dirs[i], 1i32)
+            let _ = FastrpcDl.setenv(c"ADSP_LIBRARY_PATH", skel_dirs[i], 1i32)
+            return
+        }
+        i += 1u64
+    }
+    // Also probe $HOME/.local/share/hexengine/libhex2_skel.so using direct @ptr slice FFI.
+    let dir_s = "/.local/share/hexengine"
+    let file_s = "/.local/share/hexengine/libhex2_skel.so"
+    let path_b = fastrpc_home_cstr_bytes(file_s)
+    if path_b.len() > 0u64 && FastrpcDl.access_bytes(path_b, 4i32) == 0i32 {
+        let h_len = path_b.len() - file_s.len() - 1u64
+        path_b[h_len + dir_s.len()] = 0u8
+        let _ = FastrpcDl.setenv_bytes(c"DSP_LIBRARY_PATH", path_b, 1i32)
+        let _ = FastrpcDl.setenv_bytes(c"ADSP_LIBRARY_PATH", path_b, 1i32)
+    }
 }
 
 priv fn fastrpc_ensure_lib() -> u64 needs { FastrpcDl, ArmOryonIsa } {
     let cached = ArmOryonIsa.dl_cache_get()
     if cached != 0u64 { return cached }
+    fastrpc_ensure_dsp_library_path()
     let h = fastrpc_probe_dlopen()
     if h == 0u64 { return 0u64 }
     let winner = ArmOryonIsa.dl_cache_cas(0u64, h)
@@ -110,6 +180,9 @@ priv fn fastrpc_sym(name: std.ffi.CStr) -> u64 needs { FastrpcDl, ArmOryonIsa } 
 }
 
 pub fn fastrpc_rpcmem_init() needs { FastrpcShim } {
+    if ArmOryonIsa.dl_cache_get() == 0u64 {
+        fastrpc_ensure_dsp_library_path()
+    }
     let fp_init = fastrpc_sym(c"rpcmem_init")
     if fp_init != 0u64 {
         ArmOryonIsa.call_v(fp_init)
