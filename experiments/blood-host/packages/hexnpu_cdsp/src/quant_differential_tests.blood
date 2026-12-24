@@ -694,7 +694,151 @@ test "verify: P0-2 mixed-quant gate/up (Q4_1 + Q4_K) activation routing matches 
     assert std.f32.abs(broken_q4_1 - ref_q4_1) > 50.0f32
 }
 
-test "verify: M4a single-weight-read batched co-stream (Q4_0, Q4_K, Q6_K) matches M=1 row dots bit-exact" {
+// The two Q4_K paths scale the partial sums in different orders. These are
+// the original f32 bits for the M4a fixture, including its one-ulp difference.
+@budget(max_heap_allocs: 0)
+priv fn check_k_dots(w4: [i8], w6: [i8], q: [i8], s: [f32], bs: [i16]) {
+    let single4: [u32; 4] = [0xc0dded94, 0xc24f92ef, 0x429b6f50, 0x414fed48]
+    let batch4: [u32; 4] = [0xc0dded94, 0xc24f92ee, 0x429b6f50, 0x414fed48]
+    let expected6: [u32; 4] = [0x4322d033, 0x4438071b, 0x43ac53a9, 0xc3bf64af]
+    let out4: [f32; 4] = [0.0; 4]
+    let out6: [f32; 4] = [0.0; 4]
+    blood_dot_q4_k_q8_k_batch(w4, q, s, bs, 1, 4, mut out4)
+    blood_dot_q6_k_q8_k_batch(w6, q, s, bs, 1, 4, mut out6)
+    for t in 0u64..4u64 {
+        let row = q[t * 256..(t + 1) * 256]
+        let scale = s[t..t + 1]
+        let sums = bs[t * 16..(t + 1) * 16]
+        let v4 = blood_dot_q4_k_q8_k(w4, row, scale, sums, 1)
+        let v6 = blood_dot_q6_k_q8_k(w6, row, scale, sums, 1)
+        assert v4.to_bits() == single4[t]
+        assert out4[t].to_bits() == batch4[t]
+        assert std.f32.abs(out4[t] - v4) < 1.0e-5f32
+        assert v6.to_bits() == expected6[t]
+        assert out6[t].to_bits() == expected6[t]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_q8_scales(x: [f32]) {
+    let q0: [i8; 64] = [1; 64]
+    let q1: [i8; 64] = [1; 64]
+    let s0: [f32; 2] = [1.0; 2]
+    let s1: [f32; 2] = [1.0; 2]
+    let sums: [f32; 2] = [1.0; 2]
+    blood_quant_q8_0(x, mut q0, mut s0, 64)
+    blood_quant_q8_1(x, mut q1, mut s1, mut sums, 64)
+    for i in 0u64..64u64 {
+        let expected: i8 = if i == 32 { 127 } else if i == 33 { 2 } else { 0 }
+        assert q0[i] == expected && q1[i] == expected
+    }
+    assert s0[0].to_bits() == 0 && s1[0].to_bits() == 0 && sums[0].to_bits() == 0
+    assert s0[1].to_bits() == 0x3a9acf38 && s1[1].to_bits() == 0x3a9acf38
+    assert sums[1].to_bits() == 0x3e1c04d6
+    let _ = blood_quant_i8(x, mut q0, 64)
+    assert q0[33] == 1
+}
+
+test "Q8 block scales preserve zero blocks and reciprocal rounding without allocation" {
+    let x: [f32; 64] = [0.0; 64]
+    x[32] = 0.15f32
+    // Multiplies to 1.5 with 1 / (amax / 127), just below 1.5 with 127 / amax.
+    x[33] = std.f32.from_bits(0x3ae836d4)
+    check_q8_scales(x)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_lm_logits(weights: [u8], scales: [u8], bias: [f32]) {
+    let a0: [i8; 32] = [2; 32]
+    let a1: [i8; 32] = [-1; 32]
+    let start = BestTok { val: -1.0e30f32, id: 0 }
+    for n in 1u64..=16u64 {
+        let best = blood_lm_block16_bytes(weights, scales, a0, a1, 1.0, 0.5, 2, 16, 16 + n, start)
+        assert best.id == 15 + n
+        assert best.val == (n.to_i32() - 4).to_f32() * 3.0f32
+    }
+    let biased = blood_lm_block16_bytes_bias(weights, scales, bias, a0, a1, 1.0, 0.5, 2, 16, 30, start)
+    assert biased.id == 18 && biased.val == 30.0f32
+}
+
+test "INT8 block logits preserve signed lanes, bias ties and vocabulary tails without allocation" {
+    let weights: [u8; 128] = [0; 128]
+    let scales: [u8; 128] = [0; 128]
+    for i in 0u64..16u64 {
+        weights[4 * i] = (i.to_i32() - 7).to_u8()
+        weights[64 + 4 * i + 1] = 4
+        scales[64 + 4 * i + 3] = 0x40 // 2.0f32, little-endian
+    }
+    let bias: [f32; 32] = [0.0; 32]
+    bias[18] = 33.0f32 // Tie row 29 and win on id.
+    check_lm_logits(weights, scales, bias)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_sketch_scores(codes: [u8], table: [u8]) {
+    let alpha: [f32; 32] = [0.5; 32]
+    let scales: [f32; 32] = [0.25; 32]
+    let w0: [u8; 64] = [252; 64]
+    let w1: [u8; 64] = [8; 64]
+    let offsets: [u64; 8] = [0; 8]
+    let act: [i32; 8] = [-2, 0, 0, 0, 0, 0, 0, 0]
+    let pure: [f32; 32] = [0.0; 32]
+    let packed: [f32; 32] = [0.0; 32]
+    let mx = sketch_score_block32_pure(codes, table, alpha, 129, mut pure)
+    let corrected = sketch_score_block32(codes, table, w0, w1, alpha, scales, offsets, offsets, act, 0.5, 129, mut packed)
+    for i in 0u64..32u64 {
+        let nibble = if i < 16 { i } else { 31 - i }
+        let expected = (112 + nibble).to_f32() * 64.5f32
+        assert pure[i] == expected
+        assert packed[i] == expected + (if i < 16 { 1.0f32 } else { -2.0f32 })
+    }
+    assert mx == pure[15] && corrected == packed[15]
+}
+
+test "Sketch sums widen after 128 groups and preserve exact channel corrections without allocation" {
+    let codes: [u8; 2064] = [0; 2064]
+    let table: [u8; 2064] = [0; 2064]
+    for i in 0..codes.len() {
+        let j = (i % 16).to_u8()
+        codes[i] = j | ((15 - j) << 4)
+        table[i] = 240 + j
+    }
+    check_sketch_scores(codes, table)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_topk_chunks(mut sk: SketchLm) {
+    let first = empty_chunk_res()
+    first.cnt = LMSK_K_CHUNK
+    first.ids[0] = 29
+    first.vals[0] = 4.0f32
+    for j in 1..LMSK_K_CHUNK {
+        first.ids[j] = (j - 1).to_u32()
+        first.vals[j] = 1.0f32
+    }
+    sk.chunk_res[0] = first
+    let tail = empty_chunk_res()
+    tail.cnt = 2
+    tail.ids[0] = 33
+    tail.vals[0] = 7.0f32
+    tail.ids[1] = 32
+    tail.vals[1] = 4.0f32
+    tail.vals[2] = 100.0f32 // Outside the last chunk's count.
+    sk.chunk_res[1] = tail
+    assert merge_topk_chunks(mut sk) == 4
+    let expected: [u32; 4] = [33, 29, 32, 0]
+    let scores: [f32; 4] = [7.0, 4.0, 4.0, 1.0]
+    for i in 0..expected.len() {
+        assert sk.top_ids[i] == expected[i] && sk.cand_v[i] == scores[i]
+    }
+}
+
+test "Fixed top-K merges tied chunks and skips unused slots without allocation" {
+    let sk = sketch_lm_init_scratch(128, 34, 4, [], [], [])
+    check_topk_chunks(mut sk)
+}
+
+test "verify: M4a single-weight-read batched co-stream (Q4_0, Q4_K, Q6_K) preserves row and batch results" {
     let dim: u64 = 256u64
     let m: u64 = 4u64
     let nb32 = dim / 32u64
@@ -732,14 +876,12 @@ test "verify: M4a single-weight-read batched co-stream (Q4_0, Q4_K, Q6_K) matche
         blood_quant_q8_0(xs_f[t * dim..(t + 1u64) * dim], mut xq0[t * dim..(t + 1u64) * dim], mut xs0[t * nb32..(t + 1u64) * nb32], dim)
         t += 1u64
     }
-    let checked: u64 = 0u64
     let out_q4: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
     blood_dot_q4_0_q8_0_batch(wq4, ws4, xq0, xs0, nb32, m, mut out_q4)
     t = 0u64
     while t < m {
         let ref_v = blood_dot_q4_0_q8_0(wq4, ws4, xq0[t * dim..(t + 1u64) * dim], xs0[t * nb32..(t + 1u64) * nb32], nb32)
         assert std.f32.abs(out_q4[t] - ref_v) < 1.0e-5f32
-        checked += 1u64
         t += 1u64
     }
 
@@ -774,31 +916,13 @@ test "verify: M4a single-weight-read batched co-stream (Q4_0, Q4_K, Q6_K) matche
     w_q4k.push((dm16 >> 8u16).to_u8().to_i8())
     i = 4u64
     while i < 144u64 { w_q4k.push(((i * 17u64 + 3u64) & 255u64).to_i8()); i += 1u64 }
-    let out_q4k: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    blood_dot_q4_k_q8_k_batch(w_q4k, xqk, xsk, xbk, nb256, m, mut out_q4k)
-    t = 0u64
-    while t < m {
-        let ref_v = blood_dot_q4_k_q8_k(w_q4k, xqk[t * dim..(t + 1u64) * dim], xsk[t * nb256..(t + 1u64) * nb256], xbk[t * nbs..(t + 1u64) * nbs], nb256)
-        assert std.f32.abs(out_q4k[t] - ref_v) < 1.0e-5f32
-        checked += 1u64
-        t += 1u64
-    }
 
     let w_q6k: Vec<i8> = Vec.with_capacity(210u64)
     i = 0u64
     while i < 208u64 { w_q6k.push(((i * 19u64 + 5u64) & 255u64).to_i8()); i += 1u64 }
     w_q6k.push((d16 & 255u16).to_u8().to_i8())
     w_q6k.push((d16 >> 8u16).to_u8().to_i8())
-    let out_q6k: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    blood_dot_q6_k_q8_k_batch(w_q6k, xqk, xsk, xbk, nb256, m, mut out_q6k)
-    t = 0u64
-    while t < m {
-        let ref_v = blood_dot_q6_k_q8_k(w_q6k, xqk[t * dim..(t + 1u64) * dim], xsk[t * nb256..(t + 1u64) * nb256], xbk[t * nbs..(t + 1u64) * nbs], nb256)
-        assert std.f32.abs(out_q6k[t] - ref_v) < 1.0e-5f32
-        checked += 1u64
-        t += 1u64
-    }
-    assert checked == 12u64
+    check_k_dots(w_q4k, w_q6k, xqk, xsk, xbk)
 }
 
 test "verify: M4c SafeOracle mixed-precision Q6_K -> Q4_0 down-pack cosine > 0.99 and layer policy" {
