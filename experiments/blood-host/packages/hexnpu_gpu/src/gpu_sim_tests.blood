@@ -1,233 +1,580 @@
 namespace hexnpu_gpu
 
-// ============================================================================
-// Pure-Blood & `provide { gpu.Gpu.Sim }` Proof Suite (`BLOOD_TEST_VM=1 blood test`)
-//   - Proves <= 1 GiB SSBO weight sharding (Qwen3-8B & Muse-30B scales)
-//   - Proves Q8_0 / Q4_0 KV sharding for 48K context & hybrid SWA-2048 + NoPE
-//   - Proves hazard-tracked dispatch schedules & QuantQ8 reuse across Q/K/V and gate/up
-//   - Proves `gpu.CacheHeader` integrity & `gpu.LruIndex` eviction
-//   - Proves full `gpu.Gpu.Sim` Encoder/ComputePass/BindGroup/Fence/LeaseTracker lifecycle
-//   - Proves deferred out-of-order fence completion & device-loss recovery with 0 leaked handles
-//   - Proves `verify.Model` + `verify.breaks` mutation resistance!
-// ============================================================================
+// ----------------------------------------------------------------------------
+// `pkg/gpu` `Gpu` Service Execution & Device-Loss Recovery (Proven under `Gpu.Sim`)
+// ----------------------------------------------------------------------------
 
-priv fn make_sample_layer_ops(n_layers: u32, dim: u32, ffn_dim: u32, kv_dim: u32, tile_bytes_dim: u32, tile_bytes_ffn: u32) -> (Vec<hexnpu_ir.NpuOp>, u64) {
-    let ops: Vec<hexnpu_ir.NpuOp> = Vec.new()
-    let w_off: u64 = 0u64
-    let l: u32 = 0u32
-    while l < n_layers {
-        let lu16 = l.to_u16()
-        // 1. Pre-attention RMSNorm: X -> XNORM
-        ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: lu16, flags: 0u16, n: dim, gamma_off: l * 1024u32, beta_off: 0u32 })
+priv linear struct GpuSimSession {
+    pub epoch: u64,
+    pub device_gen: u64,
+    pub lease: gpu.LeaseTracker,
+    pub ring: gpu.FrameRing,
+    pub lru: gpu.LruIndex,
 
-        // 2. Q, K, V projections from XNORM (all 3 should reuse ONE QuantQ8!)
-        let q_bytes = (dim / 32u32).to_u64() * tile_bytes_dim.to_u64()
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_K,
-            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
-            n: dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += q_bytes
+    pub sram_buf: gpu.Buffer,
+    pub slots_buf: gpu.Buffer,
+    pub aq_buf: gpu.Buffer,
+    pub as_buf: gpu.Buffer,
+    pub asum16_buf: gpu.Buffer,
+    pub gate_buf: gpu.Buffer,
+    pub weight_bufs: Vec<gpu.Buffer>,
+    pub kv_bufs: Vec<gpu.Buffer>,
 
-        let kv_bytes = (kv_dim / 32u32).to_u64() * tile_bytes_dim.to_u64()
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_K,
-            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4u16),
-            n: kv_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += kv_bytes
+    pub common_shader: gpu.Shader,
+    pub pipe_rmsnorm: gpu.ComputePipeline,
+    pub pipe_quant: gpu.ComputePipeline,
+    pub pipe_matmul: gpu.ComputePipeline,
+    pub pipe_attn_prep: gpu.ComputePipeline,
+    pub pipe_attention: gpu.ComputePipeline,
+    pub pipe_swiglu: gpu.ComputePipeline,
 
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W6G16_Q6_K,
-            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_V << 4u16),
-            n: kv_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += kv_bytes
+    pub bg_common: gpu.BindGroup,
+    pub bg_weights: Vec<gpu.BindGroup>,
+    pub bg_kvs: Vec<gpu.BindGroup>,
 
-        // 3. Attention (AttnPrep + Flash Attention -> OUT)
-        ops.push(hexnpu_ir.NpuOp.Attention {
-            layer: lu16, flags: hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_QK_NORM,
-            n: dim, k: kv_dim, q_norm_off: 0u32, k_norm_off: 0u32,
-        })
-
-        // 4. O projection: OUT -> X (residual add)
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_K,
-            flags: hexnpu_ir.HEX2_SLOT_OUT | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST,
-            n: dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += q_bytes
-
-        // 5. Post-attention RMSNorm: X -> XNORM
-        ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: lu16, flags: 0u16, n: dim, gamma_off: l * 1024u32, beta_off: 0u32 })
-
-        // 6. Gate & Up projections from XNORM (should reuse ONE QuantQ8!)
-        let gu_bytes = (ffn_dim / 32u32).to_u64() * tile_bytes_dim.to_u64()
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
-            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
-            n: ffn_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += gu_bytes
-
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
-            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4u16),
-            n: ffn_dim, k: dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_dim, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += gu_bytes
-
-        // 7. SwiGlu(Q, K) -> XNORM
-        ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: lu16, flags: 0u16, n: ffn_dim })
-
-        // 8. Down projection: XNORM -> X (residual add)
-        let dn_bytes = (dim / 32u32).to_u64() * tile_bytes_ffn.to_u64()
-        ops.push(hexnpu_ir.NpuOp.MatMul {
-            layer: lu16, fmt: hexnpu_ir.HEX2_W6G16_Q6_K,
-            flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST,
-            n: dim, k: ffn_dim, arena: 0u32, w_off: w_off, tile_bytes: tile_bytes_ffn, aux0: 0u32, aux1: 0u32,
-        })
-        w_off += dn_bytes
-
-        l += 1u32
-    }
-    ops.push(hexnpu_ir.NpuOp.Halt { layer: 0u16 })
-    (ops, w_off)
+    pub active_resources: Vec<gpu.ResourceId>,
+    pub w_chunk_sizes: Vec<u64>,
+    pub kv_chunk_sizes: Vec<u64>,
+    pub sram_bytes: u64,
+    pub slots_bytes: u64,
+    pub aq_bytes: u64,
+    pub as_bytes: u64,
+    pub asum16_bytes: u64,
+    pub gate_bytes: u64,
 }
 
-test "gpu_plan: shards Qwen3-8B and Muse-30B scale weights into <= 1 GiB SSBO chunks strictly at matrix boundaries" {
-    // 1. Qwen3-8B scale: 36 layers, dim=4096, ffn=12288, kv_dim=1024 -> ~3.91 GB tiles -> 4 chunks <= 1 GiB
-    let (ops_8b, tiles_8b) = make_sample_layer_ops(36u32, 4096u32, 12288u32, 1024u32, 73728u32, 221184u32)
-    assert tiles_8b > 3800000000u64
-
-    let plan_res = plan_weight_chunks(ops_8b.view_of(), tiles_8b, 0u32, ADRENO_MAX_SSBO_RANGE)
-    let .Ok(plan) = plan_res else { assert false; return }
-    assert plan.chunks.len() >= 4u64 && plan.chunks.len() <= ADRENO_MAX_W_CHUNKS.to_u64()
-    assert plan.bindings.len() == 36u64 * 7u64
-
-    // Every chunk strictly <= 1 GiB and < 2 GiB - 1 B Adreno SSBO limit
-    let ci: u64 = 0u64
-    while ci < plan.chunks.len() {
-        assert plan.chunks[ci].seg_bytes <= ADRENO_DEFAULT_CHUNK_BYTES
-        assert plan.chunks[ci].seg_bytes <= ADRENO_MAX_SSBO_RANGE
-        ci += 1u64
-    }
-
-    // Every MatMul binding fits inside its owning chunk
-    let bi: u64 = 0u64
-    while bi < plan.bindings.len() {
-        let b = plan.bindings[bi]
-        let ch = plan.chunks[b.chunk_idx.to_u64()]
-        assert b.w_off_u32.to_u64() * 4u64 + b.bytes <= ch.seg_bytes
-        bi += 1u64
-    }
-
-    // 2. Muse-Glimmer-1.5-30B scale: 48 layers -> ~15.6 GB tiles -> >= 15 chunks <= 1 GiB, fits 34.91 GiB UMA
-    let (ops_30b, tiles_30b) = make_sample_layer_ops(48u32, 4096u32, 24576u32, 1024u32, 147456u32, 442368u32)
-    assert tiles_30b > 14000000000u64
-    let .Ok(plan_30b) = plan_weight_chunks(ops_30b.view_of(), tiles_30b, 0u32, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-    assert plan_30b.chunks.len() >= 14u64 && plan_30b.chunks.len() <= ADRENO_MAX_W_CHUNKS.to_u64()
-    for j in 0..plan_30b.chunks.len() {
-        assert plan_30b.chunks[j].seg_bytes <= ADRENO_DEFAULT_CHUNK_BYTES
-    }
-    let ext_30b = gpu_ext_cfg_hybrid_swa(48u32, 2048u32, 4u32, 0.00001f32, true)
-    let .Ok(kv_30b) = plan_kv_chunks(48u32, 4u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_30b, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-    let uma_ok = verify_uma_budget(plan_30b, kv_30b, 2097152u64, 67108864u64, ADRENO_UMA_HEAP_BYTES)
-    assert uma_ok is .Ok(_)
-
-    // Oversized single MatMul must be rejected cleanly
-    let bad_res = plan_weight_chunks(ops_8b.view_of(), tiles_8b, 1u32, ADRENO_MAX_SSBO_RANGE)
-    assert bad_res is .Err(GpuPlanError.MatmulExceedsChunk { .. })
+priv fn make_ssbo(size: u64) -> gpu.Buffer needs { gpu.Gpu } fails { gpu.Error } {
+    let eff = if size < 256u64 { 256u64 } else { size }
+    let .Some(aligned) = gpu.align_up_u64(eff, 256u64) else { fail .InvalidDesc }
+    let usage = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    gpu.Gpu.create_buffer(gpu.BufferDesc { size: aligned, usage: usage, memory: .HostVisible })?
 }
 
-test "gpu_plan: plans 48K Qwen3-8B KV (Q8_0 vs Q4_0) and hybrid SWA-2048 + full NoPE Muse-30B KV" {
-    // 1. Qwen3-8B 48K context (49152 tokens), 36 layers, 8 KV heads, head_dim=128
-    let ext_8b = gpu_ext_cfg_default(36u32)
-    let .Ok(kv_q8) = plan_kv_chunks(36u32, 8u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_8b, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-    let .Ok(kv_q4) = plan_kv_chunks(36u32, 8u32, 128u32, 49152u32, GPU_KV_Q4_0, ext_8b, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-    assert kv_q8.layers.len() == 36u64
-    assert kv_q4.total_kv_bytes < kv_q8.total_kv_bytes
-    assert kv_q4.total_kv_bytes * 9u64 == kv_q8.total_kv_bytes * 5u64
-    // All chunks <= 1 GiB
-    for i in 0..kv_q8.chunk_bytes.len() {
-        assert kv_q8.chunk_bytes[i] <= ADRENO_DEFAULT_CHUNK_BYTES
+priv fn build_common_bg(
+    sram: gpu.Buffer,
+    slots: gpu.Buffer,
+    aq: gpu.Buffer,
+    as_b: gpu.Buffer,
+    asum16: gpu.Buffer,
+    gate: gpu.Buffer,
+) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let ok = try {
+        gpu.Gpu.bind_buffer(mut bgb, 0u32, sram, 0u64, sram.size())?
+        gpu.Gpu.bind_buffer(mut bgb, 1u32, slots, 0u64, slots.size())?
+        gpu.Gpu.bind_buffer(mut bgb, 2u32, aq, 0u64, aq.size())?
+        gpu.Gpu.bind_buffer(mut bgb, 3u32, as_b, 0u64, as_b.size())?
+        gpu.Gpu.bind_buffer(mut bgb, 4u32, asum16, 0u64, asum16.size())?
+        gpu.Gpu.bind_buffer(mut bgb, 5u32, gate, 0u64, gate.size())?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match ok {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move bgb)
+            fail e
+        }
+        .None => gpu.Gpu.build_bind_group(move bgb)?
     }
-
-    // 2. Muse-Glimmer-1.5-30B hybrid SWA-2048 + periodic full NoPE (48 layers, 1-in-4 full NoPE @ 48K, 3-in-4 SWA-2048 ring)
-    let ext_muse = gpu_ext_cfg_hybrid_swa(48u32, 2048u32, 4u32, 0.00001f32, true)
-    let .Ok(kv_muse) = plan_kv_chunks(48u32, 4u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_muse, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-    let ext_full = gpu_ext_cfg_default(48u32)
-    let .Ok(kv_all_full) = plan_kv_chunks(48u32, 4u32, 128u32, 49152u32, GPU_KV_Q8_0, ext_full, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-
-    // Layer 0 is SWA ring (2048 + 63 = 2111 rows), Layer 3 is full NoPE (49152 rows)
-    assert kv_muse.layers[0u64].use_ring == true
-    assert kv_muse.layers[0u64].rows == 2111u32
-    assert kv_muse.layers[0u64].no_rope == false
-    assert kv_muse.layers[3u64].use_ring == false
-    assert kv_muse.layers[3u64].rows == 49152u32
-    assert kv_muse.layers[3u64].no_rope == true
-    // Hybrid SWA cuts 48K KV memory by > 3x compared to all-full!
-    assert kv_muse.total_kv_bytes * 3u64 < kv_all_full.total_kv_bytes
 }
 
-test "gpu_plan: hazard-tracked step schedule reuses QuantQ8 across Q/K/V and gate/up and selects BM=1/8/32" {
-    let (ops, tiles_b) = make_sample_layer_ops(2u32, 256u32, 512u32, 128u32, 256u32, 512u32)
-    let ext = gpu_ext_cfg_default(2u32)
-    let .Ok(w_plan) = plan_weight_chunks(ops.view_of(), tiles_b, 0u32, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-    let .Ok(kv_plan) = plan_kv_chunks(2u32, 2u32, 64u32, 256u32, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
-
-    // M=1 decode: 2 layers x (Q,K,V reuse 2 + gate,up reuse 1) = 6 QuantQ8 reuses!
-    let .Ok(s1) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 0u32, 1u32) else { assert false; return }
-    assert s1.n_matmuls == 14u32
-    assert s1.n_attentions == 2u32
-    assert s1.n_quant_reuses == 6u32
-    assert s1.n_barriers > 0u32 && s1.n_barriers < s1.dispatches.len().to_u32()
-
-    // M=8 batch -> BM=8; M=32 prefill -> BM=32
-    let .Ok(s8) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 1u32, 8u32) else { assert false; return }
-    let .Ok(s32) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 9u32, 32u32) else { assert false; return }
-    let saw_bm8 = false
-    let saw_bm32 = false
-    for i in 0..s8.dispatches.len() {
-        if s8.dispatches[i].pipe is GpuPipeKind.MatMul { bm: 8u32, .. } { saw_bm8 = true }
+priv fn build_chunk_bg(buf: gpu.Buffer) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let ok = try {
+        gpu.Gpu.bind_buffer(mut bgb, 0u32, buf, 0u64, buf.size())?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match ok {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move bgb)
+            fail e
+        }
+        .None => gpu.Gpu.build_bind_group(move bgb)?
     }
-    for i in 0..s32.dispatches.len() {
-        if s32.dispatches[i].pipe is GpuPipeKind.MatMul { bm: 32u32, .. } { saw_bm32 = true }
-    }
-    assert saw_bm8 && saw_bm32
-
-    // Exceeding max_seq on non-ring layer fails closed with SeqOverflow (including u32::MAX pos wrap!)
-    let ovf = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 250u32, 8u32)
-    assert ovf is .Err(GpuPlanError.SeqOverflow { .. })
-    let ovf_wrap = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 0xFFFFFFFFu32, 1u32)
-    assert ovf_wrap is .Err(GpuPlanError.SeqOverflow { .. })
 }
 
-test "gpu_plan: CacheHeader integrity check and LruIndex bounded eviction" {
-    let spv_blob: [u8; 12] = [0x03u8, 0x02u8, 0x23u8, 0x07u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
-    let dev_h: u64 = 0xAD2E_0000_0000_0290u64
-    let src_h: u64 = 0x1122_3344_5566_7788u64
-    let hdr = build_pipeline_cache_header(dev_h, src_h, spv_blob)
-    let raw = encode_pipeline_cache_header(hdr)
-    assert raw.len() == gpu.CACHE_HEADER_BYTES
-    assert verify_pipeline_cache_blob(raw.view_of(), dev_h, src_h, spv_blob)
-    // Wrong device hash rejected
-    assert !verify_pipeline_cache_blob(raw.view_of(), dev_h + 1u64, src_h, spv_blob)
-    // Tampered payload rejected
-    let bad_blob: [u8; 12] = [0x03u8, 0x02u8, 0x23u8, 0x07u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8]
-    assert !verify_pipeline_cache_blob(raw.view_of(), dev_h, src_h, bad_blob)
+priv fn open_sim_resources(
+    epoch: u64,
+    sram_bytes: u64,
+    slots_bytes: u64,
+    aq_bytes: u64,
+    as_bytes: u64,
+    asum16_bytes: u64,
+    gate_bytes: u64,
+    w_chunk_sizes: [u64],
+    kv_chunk_sizes: [u64],
+) -> GpuSimSession needs { gpu.Gpu } fails { gpu.Error } {
+    let dev_gen = gpu.Gpu.device_gen()
+    let total_res = 6u64 + w_chunk_sizes.len() + kv_chunk_sizes.len()
+    let lease = gpu.LeaseTracker.new(epoch, total_res * 4u64, 16u64, total_res * 16u64)
+    let .Some(ring) = gpu.FrameRing.new(4u32, 4096u64) else { fail .InvalidDesc }
+    let lru = gpu.LruIndex.new(32u32, 65536u64)
 
-    // Bounded LruIndex evicts oldest entry cleanly
-    let lru = gpu.LruIndex.new(2u32, 4096u64)
-    let k1 = gpu.CacheKey.hash_bytes([1u8, 2u8, 3u8])
-    let k2 = gpu.CacheKey.hash_bytes([4u8, 5u8, 6u8])
-    let k3 = gpu.CacheKey.hash_bytes([7u8, 8u8, 9u8])
-    assert lru.insert(k1, 2048u64) is .Some(_)
-    assert lru.insert(k2, 2048u64) is .Some(_)
-    assert lru.touch(k1) is .Some(_) // k2 is now LRU
-    let .Some(ev_slot) = lru.next_evict(2048u64) else { assert false; return }
-    assert lru.remove(ev_slot) == .Some(k2)
-    assert lru.insert(k3, 2048u64) is .Some(_)
+    let sram_buf = make_ssbo(sram_bytes)?
+    let slots_buf = try { make_ssbo(slots_bytes)? } catch { e => { gpu.Gpu.destroy_buffer(move sram_buf); fail e } }
+    let aq_buf = try { make_ssbo(aq_bytes)? } catch { e => { gpu.Gpu.destroy_buffer(move slots_buf); gpu.Gpu.destroy_buffer(move sram_buf); fail e } }
+    let as_buf = try { make_ssbo(as_bytes)? } catch { e => { gpu.Gpu.destroy_buffer(move aq_buf); gpu.Gpu.destroy_buffer(move slots_buf); gpu.Gpu.destroy_buffer(move sram_buf); fail e } }
+    let asum16_buf = try { make_ssbo(asum16_bytes)? } catch { e => { gpu.Gpu.destroy_buffer(move as_buf); gpu.Gpu.destroy_buffer(move aq_buf); gpu.Gpu.destroy_buffer(move slots_buf); gpu.Gpu.destroy_buffer(move sram_buf); fail e } }
+    let gate_buf = try { make_ssbo(gate_bytes)? } catch { e => { gpu.Gpu.destroy_buffer(move asum16_buf); gpu.Gpu.destroy_buffer(move as_buf); gpu.Gpu.destroy_buffer(move aq_buf); gpu.Gpu.destroy_buffer(move slots_buf); gpu.Gpu.destroy_buffer(move sram_buf); fail e } }
+
+    let weight_bufs: Vec<gpu.Buffer> = Vec.new_linear<gpu.Buffer>()
+    let kv_bufs: Vec<gpu.Buffer> = Vec.new_linear<gpu.Buffer>()
+    let bg_weights: Vec<gpu.BindGroup> = Vec.new_linear<gpu.BindGroup>()
+    let bg_kvs: Vec<gpu.BindGroup> = Vec.new_linear<gpu.BindGroup>()
+
+    // Allocate weight chunk SSBOs and Set 1 bind groups
+    let wi: u64 = 0u64
+    let alloc_err: Option<gpu.Error> = .None
+    while wi < w_chunk_sizes.len() {
+        let res_b = try {
+            let b = make_ssbo(w_chunk_sizes[wi])?
+            let bg = try { build_chunk_bg(b)? } catch { e => { gpu.Gpu.destroy_buffer(move b); fail e } }
+            weight_bufs.push(move b)
+            bg_weights.push(move bg)
+            Option<gpu.Error>.None
+        } catch { e => Option.Some(e) }
+        if res_b is .Some(e) {
+            alloc_err = .Some(e)
+            break
+        }
+        wi += 1u64
+    }
+
+    if alloc_err is .None {
+        let ki: u64 = 0u64
+        while ki < kv_chunk_sizes.len() {
+            let res_k = try {
+                let b = make_ssbo(kv_chunk_sizes[ki])?
+                let bg = try { build_chunk_bg(b)? } catch { e => { gpu.Gpu.destroy_buffer(move b); fail e } }
+                kv_bufs.push(move b)
+                bg_kvs.push(move bg)
+                Option<gpu.Error>.None
+            } catch { e => Option.Some(e) }
+            if res_k is .Some(e) {
+                alloc_err = .Some(e)
+                break
+            }
+            ki += 1u64
+        }
+    }
+
+    if alloc_err is .Some(e) {
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    }
+
+    // Build Set 0 common bind group
+    let bg_common = try { build_common_bg(sram_buf, slots_buf, aq_buf, as_buf, asum16_buf, gate_buf)? } catch { e => {
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+
+    // Compile SPIR-V compute shader module & 6 pipeline stages (tracked in LRU cache!)
+    let spv_stub: [u8; 16] = [
+        0x03u8, 0x02u8, 0x23u8, 0x07u8, // SPIR-V magic 0x07230203
+        0x00u8, 0x03u8, 0x01u8, 0x00u8, // SPIR-V 1.3
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let common_shader = try { gpu.Gpu.compile_shader(.Spirv, spv_stub)? } catch { e => {
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+
+    let pipe_rmsnorm = try { gpu.Gpu.create_compute_pipeline(common_shader, "rmsnorm_main")? } catch { e => {
+        gpu.Gpu.destroy_shader(move common_shader)
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+    let pipe_quant = try { gpu.Gpu.create_compute_pipeline(common_shader, "quant_act_q8_main")? } catch { e => {
+        gpu.Gpu.destroy_compute_pipeline(move pipe_rmsnorm)
+        gpu.Gpu.destroy_shader(move common_shader)
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+    let pipe_matmul = try { gpu.Gpu.create_compute_pipeline(common_shader, "matmul_dp4acc_main")? } catch { e => {
+        gpu.Gpu.destroy_compute_pipeline(move pipe_quant)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_rmsnorm)
+        gpu.Gpu.destroy_shader(move common_shader)
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+    let pipe_attn_prep = try { gpu.Gpu.create_compute_pipeline(common_shader, "attn_prep_main")? } catch { e => {
+        gpu.Gpu.destroy_compute_pipeline(move pipe_matmul)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_quant)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_rmsnorm)
+        gpu.Gpu.destroy_shader(move common_shader)
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+    let pipe_attention = try { gpu.Gpu.create_compute_pipeline(common_shader, "attention_main")? } catch { e => {
+        gpu.Gpu.destroy_compute_pipeline(move pipe_attn_prep)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_matmul)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_quant)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_rmsnorm)
+        gpu.Gpu.destroy_shader(move common_shader)
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+    let pipe_swiglu = try { gpu.Gpu.create_compute_pipeline(common_shader, "swiglu_main")? } catch { e => {
+        gpu.Gpu.destroy_compute_pipeline(move pipe_attention)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_attn_prep)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_matmul)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_quant)
+        gpu.Gpu.destroy_compute_pipeline(move pipe_rmsnorm)
+        gpu.Gpu.destroy_shader(move common_shader)
+        gpu.Gpu.destroy_bind_group(move bg_common)
+        bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+        kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+        gpu.Gpu.destroy_buffer(move gate_buf)
+        gpu.Gpu.destroy_buffer(move asum16_buf)
+        gpu.Gpu.destroy_buffer(move as_buf)
+        gpu.Gpu.destroy_buffer(move aq_buf)
+        gpu.Gpu.destroy_buffer(move slots_buf)
+        gpu.Gpu.destroy_buffer(move sram_buf)
+        fail e
+    } }
+
+    // Register every SSBO in LeaseTracker and pipelines in LruIndex
+    let active_resources: Vec<gpu.ResourceId> = Vec.with_capacity<gpu.ResourceId>(total_res)
+    let rslot: u32 = 0u32
+    while rslot.to_u64() < total_res {
+        if lease.bind(rslot, dev_gen) is .Some(rid) {
+            active_resources.push(rid)
+        }
+        rslot += 1u32
+    }
+    let pk: u64 = 0u64
+    while pk < 6u64 {
+        let _ = lru.insert(gpu.CacheKey.from_u64(pk + 1u64), 2048u64)
+        pk += 1u64
+    }
+
+    let w_copy: Vec<u64> = std.slice.to_vec(w_chunk_sizes)
+    let kv_copy: Vec<u64> = std.slice.to_vec(kv_chunk_sizes)
+
+    GpuSimSession {
+        epoch: epoch,
+        device_gen: dev_gen,
+        lease: lease,
+        ring: ring,
+        lru: lru,
+        sram_buf: move sram_buf,
+        slots_buf: move slots_buf,
+        aq_buf: move aq_buf,
+        as_buf: move as_buf,
+        asum16_buf: move asum16_buf,
+        gate_buf: move gate_buf,
+        weight_bufs: move weight_bufs,
+        kv_bufs: move kv_bufs,
+        common_shader: move common_shader,
+        pipe_rmsnorm: move pipe_rmsnorm,
+        pipe_quant: move pipe_quant,
+        pipe_matmul: move pipe_matmul,
+        pipe_attn_prep: move pipe_attn_prep,
+        pipe_attention: move pipe_attention,
+        pipe_swiglu: move pipe_swiglu,
+        bg_common: move bg_common,
+        bg_weights: move bg_weights,
+        bg_kvs: move bg_kvs,
+        active_resources: active_resources,
+        w_chunk_sizes: w_copy,
+        kv_chunk_sizes: kv_copy,
+        sram_bytes: sram_bytes,
+        slots_bytes: slots_bytes,
+        aq_bytes: aq_bytes,
+        as_bytes: as_bytes,
+        asum16_bytes: asum16_bytes,
+        gate_bytes: gate_bytes,
+    }
+}
+
+priv fn gpu_sim_open(
+    epoch: u64,
+    sram_bytes: u64,
+    layout: SlotLayout,
+    w_plan: WeightChunkPlan,
+    kv_plan: KvChunkPlan,
+) -> GpuSimSession needs { gpu.Gpu } fails { gpu.Error } {
+    let ws: Vec<u64> = Vec.with_capacity<u64>(w_plan.chunks.len())
+    let i: u64 = 0u64
+    while i < w_plan.chunks.len() {
+        ws.push(w_plan.chunks[i].seg_bytes)
+        i += 1u64
+    }
+    open_sim_resources(
+        epoch,
+        sram_bytes,
+        layout.slots_bytes,
+        layout.aq_bytes,
+        layout.as_bytes,
+        layout.asum16_bytes,
+        layout.gate_bytes,
+        ws.view_of(),
+        kv_plan.chunk_bytes.view_of(),
+    )?
+}
+
+// Execute a planned StepSchedule through `gpu.Gpu` (Encoder -> ComputePass -> submit -> Fence + LeaseTracker)!
+priv fn gpu_sim_submit_step(
+    mut sess: GpuSimSession,
+    schedule: StepSchedule,
+    input_bytes: [u8],
+) -> (gpu.Fence, gpu.Fence) needs { gpu.Gpu } fails { gpu.Error } {
+    if input_bytes.len() > 0u64 {
+        gpu.Gpu.write_buffer(mut sess.slots_buf, 0u64, input_bytes)?
+    }
+
+    // Reserve per-step uniform slice from FrameRing (zero heap alloc!)
+    let _ = sess.ring.alloc(256u64, 256u64)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = try { gpu.Gpu.begin_compute(move enc)? } catch { e => {
+        fail e
+    } }
+
+    let pass_err = try {
+        gpu.Gpu.set_compute_bind_group(mut pass, 0u32, sess.bg_common)?
+        let i: u64 = 0u64
+        while i < schedule.dispatches.len() {
+            let d = schedule.dispatches[i]
+            match d.set1 {
+                Set1Kind.None => ()
+                Set1Kind.WeightChunk { idx } => {
+                    if idx.to_u64() >= sess.bg_weights.len() { fail .InvalidHandle }
+                    gpu.Gpu.set_compute_bind_group(mut pass, 1u32, sess.bg_weights[idx.to_u64()])?
+                }
+                Set1Kind.KvChunk { idx } => {
+                    if idx.to_u64() >= sess.bg_kvs.len() { fail .InvalidHandle }
+                    gpu.Gpu.set_compute_bind_group(mut pass, 1u32, sess.bg_kvs[idx.to_u64()])?
+                }
+            }
+            match d.pipe {
+                GpuPipeKind.RmsNorm => {
+                    let _ = sess.lru.touch(gpu.CacheKey.from_u64(1u64))
+                    gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_rmsnorm)?
+                }
+                GpuPipeKind.QuantQ8 => {
+                    let _ = sess.lru.touch(gpu.CacheKey.from_u64(2u64))
+                    gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_quant)?
+                }
+                GpuPipeKind.MatMul { .. } => {
+                    let _ = sess.lru.touch(gpu.CacheKey.from_u64(3u64))
+                    gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_matmul)?
+                }
+                GpuPipeKind.AttnPrep => {
+                    let _ = sess.lru.touch(gpu.CacheKey.from_u64(4u64))
+                    gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_attn_prep)?
+                }
+                GpuPipeKind.Attention => {
+                    let _ = sess.lru.touch(gpu.CacheKey.from_u64(5u64))
+                    gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_attention)?
+                }
+                GpuPipeKind.SwiGlu => {
+                    let _ = sess.lru.touch(gpu.CacheKey.from_u64(6u64))
+                    gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_swiglu)?
+                }
+            }
+            gpu.Gpu.dispatch(mut pass, d.gx, d.gy, d.gz)?
+            i += 1u64
+        }
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+
+    let enc2 = try { gpu.Gpu.end_compute(move pass)? } catch { e => {
+        fail e
+    } }
+    if pass_err is .Some(e) {
+        gpu.Gpu.discard_encoder(move enc2)
+        fail e
+    }
+
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let gpu_fence = gpu.Gpu.submit(move cmd)?
+
+    let lease_fence = try {
+        sess.lease.submit(sess.device_gen, sess.active_resources.view_of())?
+    } catch { _ => fail .SubmitFailed }
+    let _ = sess.ring.finish_frame(lease_fence)
+    (gpu_fence, lease_fence)
+}
+
+priv fn gpu_sim_complete_step(
+    mut sess: GpuSimSession,
+    gpu_fence: gpu.Fence,
+    lease_fence: gpu.Fence,
+) -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    gpu.Gpu.wait_fence(gpu_fence)?
+    let _ = sess.lease.complete(lease_fence)
+    let _ = sess.ring.complete(lease_fence)
+    let reclaimed: u64 = 0u64
+    while sess.lease.reclaim() is .Some(_) {
+        reclaimed += 1u64
+    }
+    reclaimed
+}
+
+// Guaranteed zero-leak linear teardown of every Gpu handle!
+priv fn gpu_sim_close(move sess: GpuSimSession) -> u64 needs { gpu.Gpu } {
+    let GpuSimSession {
+        epoch: _,
+        device_gen,
+        lease,
+        ring: _,
+        lru: _,
+        sram_buf,
+        slots_buf,
+        aq_buf,
+        as_buf,
+        asum16_buf,
+        gate_buf,
+        weight_bufs,
+        kv_bufs,
+        common_shader,
+        pipe_rmsnorm,
+        pipe_quant,
+        pipe_matmul,
+        pipe_attn_prep,
+        pipe_attention,
+        pipe_swiglu,
+        bg_common,
+        bg_weights,
+        bg_kvs,
+        active_resources: _,
+        w_chunk_sizes: _,
+        kv_chunk_sizes: _,
+        sram_bytes: _,
+        slots_bytes: _,
+        aq_bytes: _,
+        as_bytes: _,
+        asum16_bytes: _,
+        gate_bytes: _,
+    } = move sess
+
+    let retired = lease.retire_device(device_gen)
+    gpu.Gpu.destroy_compute_pipeline(move pipe_swiglu)
+    gpu.Gpu.destroy_compute_pipeline(move pipe_attention)
+    gpu.Gpu.destroy_compute_pipeline(move pipe_attn_prep)
+    gpu.Gpu.destroy_compute_pipeline(move pipe_matmul)
+    gpu.Gpu.destroy_compute_pipeline(move pipe_quant)
+    gpu.Gpu.destroy_compute_pipeline(move pipe_rmsnorm)
+    gpu.Gpu.destroy_shader(move common_shader)
+    gpu.Gpu.destroy_bind_group(move bg_common)
+    bg_kvs.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+    bg_weights.drain_with { move g => gpu.Gpu.destroy_bind_group(move g) }
+    kv_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+    weight_bufs.drain_with { move b => gpu.Gpu.destroy_buffer(move b) }
+    gpu.Gpu.destroy_buffer(move gate_buf)
+    gpu.Gpu.destroy_buffer(move asum16_buf)
+    gpu.Gpu.destroy_buffer(move as_buf)
+    gpu.Gpu.destroy_buffer(move aq_buf)
+    gpu.Gpu.destroy_buffer(move slots_buf)
+    gpu.Gpu.destroy_buffer(move sram_buf)
+    retired
+}
+
+// Device-loss recovery: retires old device_gen, destroys all dead handles, and recreates cleanly on new device_gen!
+priv fn gpu_sim_recover(move old_sess: GpuSimSession, new_epoch: u64) -> GpuSimSession needs { gpu.Gpu } fails { gpu.Error } {
+    let sram_b = old_sess.sram_bytes
+    let slots_b = old_sess.slots_bytes
+    let aq_b = old_sess.aq_bytes
+    let as_b = old_sess.as_bytes
+    let asum16_b = old_sess.asum16_bytes
+    let gate_b = old_sess.gate_bytes
+    let w_sizes: Vec<u64> = std.slice.to_vec(old_sess.w_chunk_sizes.view_of())
+    let kv_sizes: Vec<u64> = std.slice.to_vec(old_sess.kv_chunk_sizes.view_of())
+
+    let _ = gpu_sim_close(move old_sess)
+    open_sim_resources(
+        new_epoch,
+        sram_b,
+        slots_b,
+        aq_b,
+        as_b,
+        asum16_b,
+        gate_b,
+        w_sizes.view_of(),
+        kv_sizes.view_of(),
+    )?
 }
 
 priv fn run_full_sim_lifecycle() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
@@ -361,145 +708,4 @@ test "Gpu.Sim: proves fault-injected allocation failure rolls back cleanly with 
         assert gpu.SimGpuTape.live_bind_groups() == 0u64
         assert gpu.SimGpuTape.live_pipelines() == 0u64
     }
-}
-
-test "adreno_vk: ABI encoders, WGSL uniforms, and GGUF format mapping are exact" {
-    let wgsl = generate_adreno_wgsl_abi()
-    assert wgsl.contains("struct AdrenoMatmulPush")
-    assert wgsl.contains("struct AdrenoAttnPush")
-
-    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_0) == .Some(hexnpu_ir.HEX2_W4G32_Q4_0)
-    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_1) == .Some(hexnpu_ir.HEX2_W4G32_Q4_1)
-    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_K) == .Some(hexnpu_ir.HEX2_W4G32_Q4_K)
-    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q6_K) == .Some(hexnpu_ir.HEX2_W6G16_Q6_K)
-    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q8_0) == .Some(hexnpu_ir.HEX2_W8G32_Q8_0)
-    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_F32) is .None
-
-    let hdr = hexnpu_ir.Hex2Header {
-        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION,
-        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
-        n_heads: 32u32, n_kv_heads: 8u32, head_dim: 128u32,
-        vocab_size: 151936u32, max_seq: 49152u32,
-        rms_eps: 0.000001f32, rope_theta: 1000000.0f32,
-        manifest_off: 0u64, manifest_bytes: 0u64,
-        sram_off: 0u64, sram_bytes: 0u64,
-        tiles_off: 0u64, tiles_bytes: 0u64,
-        vocab_off: 0u64, vocab_bytes: 0u64,
-        n_instructions: 1u32, rope_dim: 128u32,
-        sram_rope_freq_off: 0u32, vocab_scales_off: 0u32,
-        vocab_emb_off: 0u64, vocab_rows: 151936u32,
-        bos_id: 151643i32, eos_id: 151645i32, eot_id: -1i32,
-        max_k: 12288u32, pf_n_instructions: 0u32,
-        runtime_flags: hexnpu_ir.HEX2_KV_Q8_0, ext_off: 0u32,
-    }
-    let hb = encode_hex2_header_le(hdr)
-    assert hb.len() == 168u64
-    assert std.bytes.load_u32_le(hb.view_of(), 0u64) == hexnpu_ir.HEX2_MAGIC
-    assert std.bytes.load_u32_le(hb.view_of(), 36u64) == 49152u32
-
-    let ins = hexnpu_ir.lower_npu_op(hexnpu_ir.NpuOp.Halt { layer: 7u16 })
-    let ib = encode_vm_insts_le([ins])
-    assert ib.len() == 40u64
-    assert ib[2u64] == 7u8
-}
-
-// ----------------------------------------------------------------------------
-// `pkg/verify` Mutation Proof (`verify.Model` + `verify.breaks`)
-// ----------------------------------------------------------------------------
-
-@derive(Copy, std.Eq, std.Hash, std.Show)
-pub struct GpuPlanState {
-    checked: bool,
-    accepted: bool,
-}
-
-@derive(Copy, std.Eq, std.Show)
-pub enum GpuPlanAction {
-    RunCheck,
-}
-
-@derive(Copy)
-pub struct GpuPlanModel {
-    bug_unaligned: bool,
-    bug_oob_weight: bool,
-    bug_bad_head_dim: bool,
-    bug_seq_overflow: bool,
-}
-
-impl verify.Named<GpuPlanAction> for GpuPlanModel {
-    fn action_name(_m: GpuPlanModel, _a: GpuPlanAction) -> str { "RunCheck" }
-}
-
-impl verify.Model<GpuPlanState, GpuPlanAction> for GpuPlanModel {
-    fn init(_m: GpuPlanModel, mut out: Vec<GpuPlanState>) {
-        out.push(GpuPlanState { checked: false, accepted: false })
-    }
-
-    fn actions(_m: GpuPlanModel, s: GpuPlanState, mut out: Vec<GpuPlanAction>) {
-        if !s.checked { out.push(GpuPlanAction.RunCheck) }
-    }
-
-    fn step(m: GpuPlanModel, s: GpuPlanState, _a: GpuPlanAction) -> Option<GpuPlanState> {
-        if s.checked { return .None }
-        let w_off: u64 = if m.bug_unaligned { 4u64 } else if m.bug_oob_weight { 65536u64 } else { 0u64 }
-        let ops: Vec<hexnpu_ir.NpuOp> = [
-            hexnpu_ir.NpuOp.MatMul {
-                layer: 0u16, fmt: hexnpu_ir.HEX2_W4G32_Q4_0,
-                flags: hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4u16),
-                n: 64u32, k: 64u32, arena: 0u32, w_off: w_off, tile_bytes: 256u32, aux0: 0u32, aux1: 0u32,
-            },
-            hexnpu_ir.NpuOp.Attention {
-                layer: 0u16, flags: 0u16, n: 64u32, k: 64u32, q_norm_off: 0u32, k_norm_off: 0u32,
-            },
-            hexnpu_ir.NpuOp.Halt { layer: 0u16 },
-        ]
-        let head_dim: u32 = if m.bug_bad_head_dim { 96u32 } else { 64u32 }
-        let pos: u32 = if m.bug_seq_overflow { 128u32 } else { 0u32 }
-        let ext = gpu_ext_cfg_default(1u32)
-
-        let ok = match plan_weight_chunks(ops.view_of(), 4096u64, 0u32, ADRENO_MAX_SSBO_RANGE) {
-            .Err(_) => false
-            .Ok(wp) => match plan_kv_chunks(1u32, 1u32, head_dim, 128u32, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) {
-                .Err(_) => false
-                .Ok(kp) => match plan_step_schedule(ops.view_of(), wp, kp, 64u32, 128u32, 1u32, 1u32, pos, 1u32) {
-                    .Ok(_) => true
-                    .Err(_) => false
-                }
-            }
-        }
-        .Some(GpuPlanState { checked: true, accepted: ok })
-    }
-
-    fn check(_m: GpuPlanModel, s: GpuPlanState, mut broken: Vec<verify.FailureId>) {
-        if s.checked && !s.accepted {
-            broken.push(verify.FailureId.invariant("RunCheck", verify.FailureKind.Custom("gpu_planner_rejected_program")))
-        }
-    }
-}
-
-test "verify: GpuPlanModel accepts valid plans and verify.breaks catches every injected bug" {
-    let good = GpuPlanModel { bug_unaligned: false, bug_oob_weight: false, bug_bad_head_dim: false, bug_seq_overflow: false }
-    let ok_v = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(good)
-        .try_explore(verify.ExploreOptions { name: "gpu_plan_clean" }).verdict
-    ok_v.assert_proved()
-
-    let m1 = GpuPlanModel { bug_unaligned: true, bug_oob_weight: false, bug_bad_head_dim: false, bug_seq_overflow: false }
-    let v1 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m1)
-        .try_explore(verify.ExploreOptions { name: "gpu_plan_unaligned" }).verdict
-    verify.breaks("gpu_unaligned_matmul", v1, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
-
-    let m2 = GpuPlanModel { bug_unaligned: false, bug_oob_weight: true, bug_bad_head_dim: false, bug_seq_overflow: false }
-    let v2 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m2)
-        .try_explore(verify.ExploreOptions { name: "gpu_plan_oob_weight" }).verdict
-    verify.breaks("gpu_oob_weight", v2, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
-
-    let m3 = GpuPlanModel { bug_unaligned: false, bug_oob_weight: false, bug_bad_head_dim: true, bug_seq_overflow: false }
-    let v3 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m3)
-        .try_explore(verify.ExploreOptions { name: "gpu_plan_bad_hd" }).verdict
-    verify.breaks("gpu_bad_head_dim", v3, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
-
-    let m4 = GpuPlanModel { bug_unaligned: false, bug_oob_weight: false, bug_bad_head_dim: false, bug_seq_overflow: true }
-    let v4 = verify.spec<GpuPlanModel, GpuPlanState, GpuPlanAction>(m4)
-        .try_explore(verify.ExploreOptions { name: "gpu_plan_seq_ovf" }).verdict
-    verify.breaks("gpu_seq_overflow", v4, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
 }

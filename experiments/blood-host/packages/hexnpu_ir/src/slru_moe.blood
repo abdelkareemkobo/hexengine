@@ -116,14 +116,9 @@ pub fn ExpertPool.new(budget: SlabBudget, experts_per_layer: u32, move catalog: 
 
 pub fn ExpertPool.stats(p: ExpertPool) -> SlabStats { p.counters }
 
-/// Hits can run immediately, overlapped with reads into the other pinned slabs.
-pub fn ExpertPool.ready(p: ExpertPool) -> [ExpertTransfer] { p.hits.view_of() }
-
 /// Only this wave has reservations. Submit reads in order and keep the slots
 /// pinned through the last consumer's fence.
 pub fn ExpertPool.reads(p: ExpertPool) -> [ExpertTransfer] { p.queue[p.start..p.end] }
-
-pub fn ExpertPool.deferred(p: ExpertPool) -> u64 { p.queue.len() - p.end }
 
 priv fn ExpertPool.touch(mut p: ExpertPool, slot: u64, phase: RoutePhase) {
     p.clock = sat_add_u64(p.clock, 1)

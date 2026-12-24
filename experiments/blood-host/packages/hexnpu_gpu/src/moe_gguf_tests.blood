@@ -1,8 +1,14 @@
 namespace hexnpu_gpu
 
+priv fn test_model_path(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEXENGINE_MODELS_DIR") is .Some(root) { return std.path.join(root, name) }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    std.path.join(std.path.join(home, "hexagon/models"), name)
+}
+
 test "MoE GGUF Inkling-2-Mini real header" {
     provide { std.sys.Host } {
-        let path = "/home/kobo/hexagon/models/Inkling-2-Mini-Q2K-hybrid.gguf"
+        let path = test_model_path("Inkling-2-Mini-Q2K-hybrid.gguf")
         if !std.sys.Fs.exists(path)? { return }
         let start = std.sys.Clock.now()
         let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
@@ -174,6 +180,55 @@ test "MoE GGUF Adreno binding bounds and placement at exact thresholds" {
             if !p.fits_npu_va { assert p.recommended_regime == "ADRENO_GPU_UMA" }
         }
     }
+}
+
+// Rank logits directly (both transforms are monotone) so saturated sigmoids
+// don't create ties. Equal logits keep their lower id first. NaNs are
+// ineligible. If fewer than k candidates remain, return just those candidates.
+priv fn moe_route_topk_f32(logits: [f32], top_k: u32, gate: MoeGate, norm_weights_softmax: bool) -> Vec<(u32, f32)> {
+    let sigmoid = gate == .Sigmoid
+    let k = top_k.to_u64()
+    if k == 0 || k > logits.len() || logits.len() > std.u32.MAX.to_u64() { return [] }
+    let ids: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..logits.len() {
+        if std.f32.is_nan(logits[i]) { continue }
+        let pos = ids.len()
+        if pos == k && logits[i] <= logits[ids[k - 1]] { continue }
+        if pos < k { ids.push(i) } else { pos -= 1 }
+        while pos > 0 && logits[i] > logits[ids[pos - 1]] {
+            ids[pos] = ids[pos - 1]
+            pos -= 1
+        }
+        ids[pos] = i
+    }
+    if ids.is_empty() { return [] }
+    let peak = logits[ids[0]].to_f64()
+    let denom = 0.0
+    if !sigmoid && !norm_weights_softmax {
+        for x in logits {
+            if !std.f32.is_nan(x) { denom += moe_score(x.to_f64(), peak, false, false) }
+        }
+    } else if !norm_weights_softmax {
+        denom = 1.0
+    } else {
+        for id in ids { denom += moe_score(logits[id].to_f64(), peak, sigmoid, true) }
+    }
+    let routes: Vec<(u32, f32)> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let w = moe_score(logits[id].to_f64(), peak, sigmoid, norm_weights_softmax)
+        routes.push((id.to_u32(), (w / denom).to_f32()))
+    }
+    routes
+}
+
+priv fn moe_score(x: f64, peak: f64, sigmoid: bool, normalize: bool) -> f64 {
+    // Equal infinities share mass without inf - inf. For all-negative
+    // sigmoids factor out exp(peak) before normalization to avoid 0/0.
+    if !sigmoid { return if x == peak { 1.0 } else { std.f64.exp(x - peak) } }
+    if x >= 0.0 { return 1.0 / (1.0 + std.f64.exp(-x)) }
+    let shift = if normalize && peak < 0.0 { peak } else { 0.0 }
+    let num = if shift == x { 1.0 } else { std.f64.exp(x - shift) }
+    num / (1.0 + std.f64.exp(x))
 }
 
 test "MoE GGUF router full softmax vs top-k renormalization and sigmoid" {

@@ -203,12 +203,6 @@ priv fn asr_fft512_twiddles() -> (Vec<f64>, Vec<f64>) {
     (tw_r, tw_i)
 }
 
-// In-place FP64 radix-2 Cooley-Tukey 512-point FFT
-pub fn asr_fft512_f64(mut re: [f64], mut im: [f64]) {
-    let (tw_r, tw_i) = asr_fft512_twiddles()
-    asr_fft512_f64_tw(mut re, mut im, tw_r, tw_i)
-}
-
 // In-place FP64 radix-2 Cooley-Tukey 512-point FFT using precomputed stage twiddles
 @overflow(wrap)
 priv fn asr_fft512_f64_tw(mut re: [f64], mut im: [f64], tw_r: [f64], tw_i: [f64]) {
@@ -436,9 +430,6 @@ pub fn asr_compute_mel(wav: [f32], fb: [f32], win400: [f32]) -> (Vec<f32>, u64) 
     }
     (mel, t_mel)
 }
-
-@inline
-pub fn asr_silu(x: f32) -> f32 { ops_silu(x) }
 
 // Conv2D (1 -> C, k=3 s=2 p=1) + bias + ReLU/SiLU (HWC output), delegated to shared `hexnpu_ops`.
 pub fn asr_sub_conv0_relu(

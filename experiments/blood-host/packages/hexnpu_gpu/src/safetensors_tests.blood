@@ -7,9 +7,118 @@ namespace hexnpu_gpu
 //   - Muse-Glimmer 52-layer `782`-instruction bytecode & `SEG_SRAM` exact byte offsets
 //     (`q_norm=128`, `k_norm=640`, `rope=1152`, `5,565,824 B` total)
 //   - `NormedEmbedding` unit-RMS norm accuracy & `final_logit_softcap` monotonicity/bounds
-//   - Live read-only metadata parse on `/home/kobo/hexagon/models/Muse-Glimmer-1.5-30B/`
+//   - Live read-only metadata parse on the local Muse-Glimmer checkpoint
 //   - End-to-end streaming compile + cache hit on a tiny synthetic 2-layer BF16 checkpoint!
 // ============================================================================
+
+// IEEE-754 round-to-nearest-even FP32 -> BF16 encoder (for tests & utilities)
+@overflow(wrap)
+priv fn f32_to_bf16_bits(v: f32) -> u16 {
+    let u = std.f32.to_bits(v)
+    if (u & 0x7F800000u32) == 0x7F800000u32 && (u & 0x007FFFFFu32) != 0u32 {
+        return ((u >> 16u32) | 0x0040u32).to_u16()
+    }
+    let lsb = (u >> 16u32) & 1u32
+    let rounded = u + 0x7FFFu32 + lsb
+    (rounded >> 16u32).to_u16()
+}
+
+// Decode ONE 32-row `HEX2_W4G32_Q4_0` tile back to contiguous FP32 `[32 * k_cols]`
+priv fn dequantize_tile32_q4_0(tile: [u8], k_cols: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(32u64 * k_cols, 0.0f32)
+    let n_sb = k_cols / ST_Q4_0_SBK
+    let r: u64 = 0u64
+    while r < 32u64 {
+        let s: u64 = 0u64
+        while s < n_sb {
+            let sb_src = s * ST_Q4_0_SBB
+            let g: u64 = 0u64
+            while g < 2u64 {
+                let d_bits = st_read_u16_le(tile, sb_src + 1024u64 + g * 64u64 + r * 2u64)
+                let d = std.f16.to_f32(std.f16.from_bits(d_bits))
+                let grp_src = sb_src + g * 512u64
+                let col_base = s * ST_Q4_0_SBK + g * 32u64
+                let p: u64 = 0u64
+                while p < 4u64 {
+                    let vec_src = grp_src + p * 128u64 + r * 4u64
+                    let lo_col = col_base + p * 8u64
+                    let hi_col = lo_col + 4u64
+                    let j: u64 = 0u64
+                    while j < 4u64 {
+                        let packed = tile[vec_src + j]
+                        let q_lo = (packed & 0x0Fu8).to_i32() - 8i32
+                        let q_hi = (packed >> 4u8).to_i32() - 8i32
+                        out[r * k_cols + lo_col + j] = d * q_lo.to_f32()
+                        out[r * k_cols + hi_col + j] = d * q_hi.to_f32()
+                        j += 1u64
+                    }
+                    p += 1u64
+                }
+                g += 1u64
+            }
+            s += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+// Quantize a row chunk `[rows, k_cols]` of LM head into SME INT8 `[rows_pad/16][K/4][16][4]`
+// plus FP32 row scales with `output_multiplier` pre-folded in f64!
+@overflow(wrap)
+priv fn quantize_raw_lmhead_chunk_i8(
+    raw: [u8],
+    dtype: StDtype,
+    rows: u64,
+    k_cols: u64,
+    output_multiplier: f64,
+) -> (Vec<u8>, Vec<f32>) {
+    let item_b = st_dtype_itemsize(dtype)
+    let row_b = k_cols * item_b
+    let rows_pad = st_align_up_u64(rows, 16u64)
+    let blk_bytes = 16u64 * k_cols
+    let n_blks = rows_pad / 16u64
+    let packed = Vec.filled<u8>(rows_pad * k_cols, 0u8)
+    let scales = Vec.filled<f32>(rows, 0.0f32)
+
+    let rb: u64 = 0u64
+    while rb < n_blks {
+        let r0 = rb * 16u64
+        let take = if rows - r0 < 16u64 { rows - r0 } else { 16u64 }
+        let p_sl = packed.items.slice_mut(rb * blk_bytes, blk_bytes)
+        let s_sl = scales.items.slice_mut(r0, take)
+        quantize_raw_lmhead_block16_i8(
+            raw[r0 * row_b..(r0 + take) * row_b],
+            dtype, take, k_cols, output_multiplier,
+            mut p_sl, mut s_sl,
+        )
+        rb += 1u64
+    }
+    (packed, scales)
+}
+
+// Parse binary `.safetensors` blob header (`[0..8)` u64 LE `hlen`, `[8..8+hlen)` JSON header)
+priv fn parse_safetensors_blob_header(
+    shard_path: str,
+    blob: [u8],
+    skip_vision: bool,
+) -> Vec<StTensorMeta> fails { SafetensorsError } {
+    if blob.len() < 8u64 {
+        fail SafetensorsError.InvalidHeader { reason: "safetensors file shorter than 8 bytes" }
+    }
+    let hlen = st_read_u64_le(blob, 0u64)
+    if hlen == 0u64 || hlen > blob.len() - 8u64 {
+        fail SafetensorsError.InvalidHeader { reason: "invalid safetensors header length" }
+    }
+    parse_safetensors_header_bytes(shard_path, blob[8u64..8u64 + hlen], 8u64 + hlen, skip_vision)?
+}
+
+priv fn compile_safetensors_dir_to_hex2(
+    model_dir: str,
+    out_hex2_path: str,
+) -> StCompileReport needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { SafetensorsError } {
+    compile_safetensors_dir_to_hex2_opts(model_dir, out_hex2_path, 4096u32, 0u32, true)?
+}
 
 priv fn cosine_sim(a: [f32], b: [f32]) -> f64 {
     let dot = 0.0f64
@@ -309,7 +418,7 @@ test "safetensors: NormedEmbedding unit-RMS accuracy + SME INT8 LM head pre-fold
 
 test "safetensors: live read-only metadata parse on Muse-Glimmer-1.5-30B config.json + index.json" {
     provide { std.sys.Host } {
-        let model_dir = "/home/kobo/hexagon/models/Muse-Glimmer-1.5-30B"
+        let model_dir = test_model_path("Muse-Glimmer-1.5-30B")
         let cfg_path = "${model_dir}/config.json"
         let idx_path = "${model_dir}/model.safetensors.index.json"
         let exists = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }

@@ -1,0 +1,115 @@
+namespace hexnpu_ir
+
+/// Deferred speculative state correction for MTP and DFlash2, adapted from
+/// https://github.com/erfanzar/inferrax. Consume once at the next draft launch.
+/// rollback_pos includes the previous input and all accepted drafts. The
+/// correction or bonus is the next input, never a row already in the KV cache.
+@derive(Copy, std.Eq, std.Show)
+priv struct DeferredRollback {
+    pub accepted_len: u64,
+    pub rollback_pos: u32,
+    pub bonus_token: Option<u32>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum DraftSource {
+    Mtp,
+    DFlash2,
+}
+
+/// One controller per sequence and drafter. The acceptance EMA weights the
+/// most recent verification round by 1/4. A stopped trace is censored.
+@derive(Copy)
+priv struct DraftController {
+    pub source: DraftSource,
+    priv acceptance: f64 = 0.5,
+    priv pending: Option<DeferredRollback> = .None,
+}
+
+/// With eight possible depths, evaluate the fractional objective directly.
+/// Expected useful tokens = 1 + p + ... + p^k. Costs are fixed target time
+/// and incremental time per draft row in the same units. Ties favor less work.
+priv fn DraftController.depth(c: DraftController, target_cost: u64, row_cost: u64) -> u64 {
+    let best: u64 = 1
+    let rate = 0.0
+    let probability = 1.0
+    let useful = 1.0
+    for k in 1..=8 {
+        probability *= c.acceptance
+        useful += probability
+        let cost = target_cost.to_f64() + k.to_f64() * row_cost.to_f64()
+        if useful > rate * cost && cost > 0.0 {
+            rate = useful / cost
+            best = k
+        }
+    }
+    best
+}
+
+/// Publish only scalar metadata. No device wait or KV copies. Refuse to
+/// overwrite an unconsumed correction on a second verification callback.
+priv fn DraftController.defer_result(mut c: DraftController, result: SpecVerifyResult) -> bool {
+    if c.pending.is_some() || result.n_accepted > result.n_drafted { return false }
+    if result.n_drafted > 0 && result.stop == .None {
+        let fraction = result.n_accepted.to_f64() / result.n_drafted.to_f64()
+        c.acceptance += 0.25 * (fraction - c.acceptance)
+    }
+    c.pending = .Some(DeferredRollback {
+        accepted_len: result.n_accepted,
+        rollback_pos: result.new_kv_len,
+        bonus_token: result.emitted.get_cloned(result.n_accepted),
+    })
+    true
+}
+
+priv fn DraftController.take_rollback(mut c: DraftController) -> Option<DeferredRollback> {
+    c.pending.take()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn deferred_round(mut c: DraftController, r: SpecVerifyResult) -> DeferredRollback {
+    assert c.defer_result(r) && !c.defer_result(r)
+    let .Some(record) = c.take_rollback() else {
+        assert false
+        return DeferredRollback { accepted_len: 0, rollback_pos: 0, bonus_token: .None }
+    }
+    assert c.take_rollback().is_none()
+    record
+}
+
+test "MTP and DFlash2 defer exact corrections, bonuses and EOS once" {
+    let st = spec_stats_new()
+    let partial = spec_verify_greedy([3u32, 4], [3u32, 9, 5], [], 20, 8, 64, mut st)?
+    let full = spec_verify_greedy([3u32, 4], [3u32, 4, 0], [], 20, 8, 64, mut st)?
+    let reject = spec_verify_greedy([3u32], [9u32, 0], [], 20, 8, 64, mut st)?
+    let eos = spec_verify_greedy([3u32], [3u32, 4], [4u32], 20, 8, 64, mut st)?
+    for source in [DraftSource.Mtp, DraftSource.DFlash2] {
+        let c = DraftController { source }
+        assert deferred_round(mut c, partial) == DeferredRollback { accepted_len: 1, rollback_pos: 22, bonus_token: .Some(9) }
+        assert deferred_round(mut c, full) == DeferredRollback { accepted_len: 2, rollback_pos: 23, bonus_token: .Some(0) }
+        assert deferred_round(mut c, reject) == DeferredRollback { accepted_len: 0, rollback_pos: 21, bonus_token: .Some(9) }
+        assert deferred_round(mut c, eos) == DeferredRollback { accepted_len: 1, rollback_pos: 22, bonus_token: .None }
+    }
+}
+
+test "MTP acceptance EMA adapts bounded draft depth to yield and cost" {
+    let c = DraftController { source: .Mtp }
+    let st = spec_stats_new()
+    let good = spec_verify_greedy([1u32], [1u32, 2], [], 0, 8, 8, mut st)?
+    let bad = spec_verify_greedy([1u32], [9u32, 2], [], 0, 8, 8, mut st)?
+    assert c.depth(10, 1) == 2
+    for _ in 0..32 { let _ = deferred_round(mut c, good) }
+    assert c.depth(10, 1) == 8 && c.depth(0, 1) == 1
+    for _ in 0..32 { let _ = deferred_round(mut c, bad) }
+    assert c.depth(10, 1) == 1 && c.depth(0, 0) == 1
+}
+
+test "DFlash2 stopped verification stays within the u32 KV limit" {
+    let c = DraftController { source: .DFlash2 }
+    let st = spec_stats_new()
+    let end = spec_verify_greedy([], [1u32], [], std.u32.MAX, 3, std.u32.MAX, mut st)?
+    let r = deferred_round(mut c, end)
+    assert end.stop == .MaxSeq && r.rollback_pos == std.u32.MAX && r.bonus_token.is_none()
+    let cap = spec_verify_greedy([2u32], [2u32, 3], [], 10, 1, 20, mut st)?
+    assert cap.stop == .MaxTokens && deferred_round(mut c, cap).bonus_token.is_none()
+}

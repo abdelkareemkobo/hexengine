@@ -8,13 +8,13 @@ namespace hexnpu_cdsp
 //   - Orthogonal services: `EmbedService`, `ComputeBackend`, `LmHeadService`,
 //     `SamplerService`, `TelemetrySink`
 //   - Composable & wrapping layers:
-//       * `LiveHex2Embed` / `MockEmbed`
-//       * `LivePureNpuBackend` / `LiveCoStreamBackend` / `MockComputeBackend`
-//       * `Sketch2BitLmHead` / `ExactInt8LmHead` / `MockLmHead`
+//       * `LiveHex2Embed`
+//       * `LivePureNpuBackend` / `LiveCoStreamBackend`
+//       * `Sketch2BitLmHead` / `ExactInt8LmHead`
 //       * `OracleGateLayer` (WRAPPING `LmHeadService needs { LmHeadService }`)
 //       * `PureSamplerLayer`
 //       * `ChannelTelemetry` / `TelemetryStatsWrap` (WRAPPING `TelemetrySink needs { TelemetrySink }`)
-//   - `generate_stream` has ZERO `if cpu_r` / `if use_sketch` / `if verify_sketch` branches!
+//   - `generate_stream_with_stops` has ZERO `if cpu_r` / `if use_sketch` / `if verify_sketch` branches!
 // ============================================================================
 
 // --- 1. Single Active CDSP Session Guard (Enforces ONE live CDSP session!) ---
@@ -215,18 +215,6 @@ pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAsse
             if dst.len() < dim { fail NpuError.InvalidHex2 { code: -4i32 } }
             let i: u64 = 0u64
             while i < dim { dst[i] = a.emb_tmp[i]; i += 1u64 }
-        }
-    }
-}
-
-pub layer MockEmbed(dim: u64): EmbedService {
-    fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
-        if dst.len() < dim { fail NpuError.InvalidHex2 { code: -30i32 } }
-        let base = ((tok % 64u32).to_f32() + 1.0f32) * 0.01f32
-        let i: u64 = 0u64
-        while i < dim {
-            dst[i] = base + (i % 8u64).to_f32() * 0.001f32
-            i += 1u64
         }
     }
 }
@@ -481,74 +469,6 @@ pub layer LiveCoStreamBackend(
     }
 }
 
-pub layer MockComputeBackend(dim: u64): ComputeBackend {
-    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let total = n_prompt.to_u64() * dim
-        if in_h.len() < total || out_h.len() < total { fail NpuError.StepFailed { code: -31i32 } }
-        let i: u64 = 0u64
-        while i < total {
-            out_h[i] = in_h[i] * 0.95f32 + 0.02f32
-            i += 1u64
-        }
-        StepMetrics { dsp_us: n_prompt.to_u64() * 120u64 }
-    }
-
-    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        if in_h.len() < dim || out_h.len() < dim { fail NpuError.StepFailed { code: -32i32 } }
-        let shift = (pos % 16u32).to_f32() * 0.01f32
-        let i: u64 = 0u64
-        while i < dim {
-            out_h[i] = in_h[i] + shift
-            i += 1u64
-        }
-        StepMetrics { dsp_us: 250u64 }
-    }
-
-    fn forward_batch(
-        in_h: [f32],
-        m: u32,
-        pos0: u32,
-        _flags: u32,
-        _tap_layers: [u32; 3],
-        n_taps: u32,
-        mut out_h: [f32],
-        mut out_taps: [f32],
-    ) -> StepMetrics fails { NpuError } {
-        let total = m.to_u64() * dim
-        if in_h.len() < total || out_h.len() < total { fail NpuError.StepFailed { code: -33i32 } }
-        let r: u32 = 0u32
-        while r < m {
-            let ru = r.to_u64()
-            let shift = ((pos0 + r) % 16u32).to_f32() * 0.01f32
-            let d: u64 = 0u64
-            while d < dim {
-                out_h[ru * dim + d] = in_h[ru * dim + d] + shift
-                d += 1u64
-            }
-            if n_taps == 3u32 && out_taps.len() >= (ru + 1u64) * 3u64 * dim {
-                let d2: u64 = 0u64
-                while d2 < dim {
-                    let v = out_h[ru * dim + d2]
-                    out_taps[ru * 3u64 * dim + d2] = v * 0.5f32
-                    out_taps[ru * 3u64 * dim + dim + d2] = v * 0.75f32
-                    out_taps[ru * 3u64 * dim + 2u64 * dim + d2] = v
-                    d2 += 1u64
-                }
-            }
-            r += 1u32
-        }
-        StepMetrics { dsp_us: 260u64 }
-    }
-
-    fn max_verify_m() -> u32 {
-        8u32
-    }
-
-    fn last_profile() -> StepProfile {
-        empty_step_profile()
-    }
-}
-
 priv fn drop_samp_shared(move s: std.sync.Shared<std.sync.Mutex<Sampler>>) {
     std.sync.Shared.release_mutex(move s)
 }
@@ -615,41 +535,6 @@ pub layer OracleGateLayer(
             if fallback_to_exact {
                 SamplerService.replace_last_accepted(exact_tok)
                 exact_tok
-            } else {
-                fast_tok
-            }
-        } else {
-            fast_tok
-        }
-        chosen
-    }
-}
-
-// Pure deterministic mock LM-head + mock oracle wrapper for hardware-free VM verification!
-pub layer MockLmHead(bias_tok: u32): LmHeadService needs { SamplerService } {
-    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
-        let h0 = if hidden.len() > 0u64 { hidden[0] } else { 0.0f32 }
-        let base_id = (bias_tok + (std.f32.abs(h0) * 100.0f32).to_u32()) % 1000u32
-        let cands: Vec<hexnpu_ir.LogitPair> = [
-            hexnpu_ir.LogitPair { id: base_id, logit: 4.0f32 },
-            hexnpu_ir.LogitPair { id: base_id + 1u32, logit: 2.0f32 },
-        ]
-        SamplerService.pick_and_accept(cands)?
-    }
-}
-
-pub layer MockOracleGateLayer(
-    expected_tok: u32,
-    mismatches_m: view std.sync.Mutex<u64>,
-    fallback_to_expected: bool,
-): LmHeadService needs { LmHeadService, SamplerService } {
-    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
-        let fast_tok = LmHeadService.select_next(hidden)?
-        let chosen = if fast_tok != expected_tok {
-            mismatches_m.with { mut mm => mm += 1u64 }
-            if fallback_to_expected {
-                SamplerService.replace_last_accepted(expected_tok)
-                expected_tok
             } else {
                 fast_tok
             }
@@ -790,16 +675,6 @@ pub fn generate_stream_with_stops(
 
     TelemetrySink.emit(TokenEvent.Finished { total_tokens: gen_toks.len().to_u32() })
     gen_toks
-}
-
-pub fn generate_stream(
-    prompt: [u32],
-    dim: u64,
-    n_gen: u32,
-    cancel: std.tasks.CancelToken,
-) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
-    let no_stops: Vec<u32> = Vec.new()
-    generate_stream_with_stops(prompt, dim, n_gen, no_stops, cancel)?
 }
 
 // --- 7. Unified `StepBatch(M = 1 + K)` Speculative & Forced-Grammar EngineRunner! ---

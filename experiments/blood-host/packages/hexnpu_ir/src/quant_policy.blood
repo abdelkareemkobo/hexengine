@@ -6,7 +6,6 @@ namespace hexnpu_ir
 //   - 100% bit-exact backward compatibility with all 6 legacy `HxmfPolicyMode` presets.
 //   - Stable cache hashing: returns 0..5 for legacy presets, 0x80000000 | fnv32 for custom.
 //   - Clean human-readable spec encoder/parser with round-trip guarantee.
-//   - Conservative -> aggressive per-layer precision candidate lattices.
 // ============================================================================
 
 pub const QROLE_ATTN_QKV: u16 = 1u16     // 1 << 0 (Q, K, and ASR linear_q/k/v/pos)
@@ -430,45 +429,4 @@ pub fn quant_policy_parse_spec(s: str) -> Result<QuantPolicy, str> {
         i += 1u64
     }
     .Ok(p)
-}
-
-// Conservative -> aggressive LLM search lattice (baseline first)
-pub fn llm_search_candidates() -> Vec<(str, QuantPolicy)> {
-    let base = quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed)
-    let ffn_all = QROLE_FFN_GATE | QROLE_FFN_UP | QROLE_FFN_DOWN
-    [
-        ("hmx_mixed", base),
-        ("sc_up_d4", quant_policy_from_preset(HxmfPolicyMode.HmxScUp)),
-        ("c_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
-        ("sc_up_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
-        ("sc_up_d1", QuantPolicy { deep_margin: 1u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
-        ("sc_gate_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
-        ("c_gate_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
-        ("sc_up_down_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP | QROLE_FFN_DOWN, ..base }),
-        ("c_up_down_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP | QROLE_FFN_DOWN, ..base }),
-        ("sc_ffn_all_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
-        ("c_ffn_all_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
-        ("sc_ffn_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
-    ]
-}
-
-// Conservative -> aggressive ASR search lattice (baseline first)
-pub fn asr_search_candidates() -> Vec<(str, QuantPolicy)> {
-    let base = quant_policy_for_asr(true)
-    let ffn_all = QROLE_FFN_GATE | QROLE_FFN_UP | QROLE_FFN_DOWN
-    [
-        ("asr_hmx", base),
-        ("asr_sc_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
-        ("asr_c_ffn_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
-        ("asr_sc_ffn_up_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
-        ("asr_sc_ffn_gate_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
-        ("asr_sc_ffn_all_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
-        ("asr_c_ffn_all_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
-        ("asr_sc_ffn_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
-        ("asr_c_ffn_all_d2", QuantPolicy { use_c_2bit: true, deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
-        ("asr_sc_ffn_conv_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW, ..base }),
-        ("asr_c_ffn_conv_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW, ..base }),
-        ("asr_sc_ffn_qkv_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW | QROLE_ATTN_QKV, ..base }),
-        ("asr_sc_enc_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_ALL_ENC, ..base }),
-    ]
 }

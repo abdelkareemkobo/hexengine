@@ -223,33 +223,11 @@ pub struct ParsedChatReq {
     pub has_tools: bool,
 }
 
-@derive(std.Json)
-pub struct OpenAiMessage {
-    pub role: str,
-    pub content: str,
-}
-
-@derive(std.Json)
-pub struct OpenAiChoice {
-    pub index: u32,
-    pub message: OpenAiMessage,
-    pub finish_reason: str,
-}
-
 @derive(Copy, std.Json)
 pub struct OpenAiUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
-}
-
-@derive(std.Json)
-pub struct OpenAiChatReply {
-    pub id: str,
-    pub object: str,
-    pub model: str,
-    pub choices: Vec<OpenAiChoice>,
-    pub usage: OpenAiUsage,
 }
 
 // Both response paths consume the same typed events. Constrained JSON is
@@ -2062,17 +2040,6 @@ priv fn embed_token_ids_with_table(
         for d in 0..tbl.dim { sums[d] += row[d].to_f64() }
     }
     .Ok(normalize_l2_f64(sums))
-}
-
-priv fn embed_token_ids_from_gguf_bytes(
-    gbytes: [u8],
-    token_ids: [u32],
-    use_last: bool,
-) -> Result<Vec<f32>, str> {
-    let tbl = inspect_gguf_emb_table(gbytes)?
-    let row = Vec.filled(tbl.dim, 0.0f32)
-    let sums = Vec.filled(tbl.dim, 0.0f64)
-    embed_token_ids_with_table(gbytes, tbl, token_ids, use_last, mut row, mut sums)
 }
 
 priv fn embed_texts_with_tok_from_gguf(

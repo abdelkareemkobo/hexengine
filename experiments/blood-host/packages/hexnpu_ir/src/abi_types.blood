@@ -129,11 +129,6 @@ pub const HEX2_EXT_MAGIC: u32 = 0x33584548u32 // "HEX3"
 pub const HEX2_EXT_OFF_STD: u32 = 192u32      // 64-B aligned right after 168-B Hex2Header
 pub const HEX2_MOE_MAX_TOPK: u64 = 16u64
 
-pub fn hex2_exp_route_off(m: u32, n: u32) -> u32 {
-    let raw = m * n * 4u32
-    ((raw + 127u32) / 128u32) * 128u32
-}
-
 @derive(Copy, std.Eq, std.Show)
 pub enum KvFmt {
     Q8_0,
@@ -516,22 +511,6 @@ pub fn op_prof_slot_name(idx: u64) -> str {
     if idx == 14u64 { return "SYNC_WAIT" }
     if idx == 15u64 { return "OTHER" }
     "OP_${idx}"
-}
-
-// Matches `hex2_wfmt_t` in `include/hex2_format.h` (1..10)
-pub fn op_prof_fmt_name(fmt: u64) -> str {
-    if fmt == 0u64 { return "NONE" }
-    if fmt == 1u64 { return "W4G32_Q4_0" }
-    if fmt == 2u64 { return "W4G32_Q4_1" }
-    if fmt == 3u64 { return "W4G32_Q4_K" }
-    if fmt == 4u64 { return "W6G16_Q6_K" }
-    if fmt == 5u64 { return "W8G32_Q8_0" }
-    if fmt == 6u64 { return "W_FP32" }
-    if fmt == 7u64 { return "W_FP16" }
-    if fmt == 8u64 { return "W4_HMX_N2X" }
-    if fmt == 9u64 { return "W2_HMX_SC" }
-    if fmt == 10u64 { return "W2_HMX_C" }
-    "FMT_${fmt}"
 }
 
 // 5. Arena & KV table entries shared with Hexagon CDSP

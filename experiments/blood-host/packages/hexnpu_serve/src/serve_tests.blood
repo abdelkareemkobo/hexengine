@@ -64,6 +64,28 @@ test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume,
     }
 }
 
+@derive(std.Json)
+priv struct OpenAiMessage {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+priv struct OpenAiChoice {
+    pub index: u32,
+    pub message: OpenAiMessage,
+    pub finish_reason: str,
+}
+
+@derive(std.Json)
+priv struct OpenAiChatReply {
+    pub id: str,
+    pub object: str,
+    pub model: str,
+    pub choices: Vec<OpenAiChoice>,
+    pub usage: OpenAiUsage,
+}
+
 test "verify: M3/M4.0 server request validation, flight ownership, trie prefix KV, and @derive(std.Json)" {
     // 1. Flight ownership guard (mismatched conn_id or request_id MUST NOT tear down active flight!)
     let c1 = http.ConnId { slot: 1u32, gen: 1u32 }
@@ -549,6 +571,17 @@ test "verify: POST /v1/embeddings parses string, string array, pooling and rejec
     assert parse_embeddings_request(std.bytes.of_str("{\"input\":[]}")).is_err()
     assert parse_embeddings_request(std.bytes.of_str("{\"input\":[1,2]}")).is_err()
     assert parse_embeddings_request(std.bytes.of_str("{\"input\":\"hi\",\"pooling\":\"bad\"}")).is_err()
+}
+
+priv fn embed_token_ids_from_gguf_bytes(
+    gbytes: [u8],
+    token_ids: [u32],
+    use_last: bool,
+) -> Result<Vec<f32>, str> {
+    let tbl = inspect_gguf_emb_table(gbytes)?
+    let row = Vec.filled(tbl.dim, 0.0f32)
+    let sums = Vec.filled(tbl.dim, 0.0f64)
+    embed_token_ids_with_table(gbytes, tbl, token_ids, use_last, mut row, mut sums)
 }
 
 test "verify: embed_token_ids_from_gguf_bytes pools token_embd rows with mean and last-token L2 norm" {

@@ -1,0 +1,613 @@
+namespace hexnpu_cdsp
+
+// The experimental direct planner runs on borrowed GGUF fixtures without opening a device.
+
+// Direct GGUF -> HEX3. Arena 0 holds the program, expert table and SRAM.
+// The remaining arenas contain independently addressable router/weight data.
+// Keep the source borrowed so a caller can pack and release one arena at a
+// time without copying the model or opening a CDSP session.
+priv struct MoeHex3Plan {
+    pub header: hexnpu_ir.Hex2Header,
+    pub ext: hexnpu_ir.Hex2ExtHdr,
+    pub proof: hexnpu_ir.IrProof,
+    pub arena_sizes: Vec<u64>,
+    pub va_bytes: u64,
+    priv src: [u8],
+    priv prefix: std.bytes.Bytes,
+    priv jobs: Vec<MoeTileJob>,
+}
+
+@derive(Copy)
+priv struct MoeTileJob {
+    src_off: u64,
+    row_bytes: u64,
+    n: u32,
+    k: u32,
+    arena: u32,
+    off: u32,
+    fmt: u16,
+    tile_bytes: u32,
+    tiles: Option<hexnpu_ir.TileFmt>,
+}
+
+priv struct MoeSource {
+    bytes: [u8],
+    data: u64,
+    kv: Map<str, gguf.KvEntry>,
+    tensors: Map<str, gguf.TensorInfo>,
+}
+
+priv fn moe_kv_f32(bytes: [u8], kv: Map<str, gguf.KvEntry>, key: str) -> Option<f32> {
+    let .Some(e) = kv.lookup(key) else { return .None }
+    e.as_f32(bytes)
+}
+
+priv fn moe_kv_bool(bytes: [u8], kv: Map<str, gguf.KvEntry>, key: str) -> Option<bool> {
+    let .Some(e) = kv.lookup(key) else { return .None }
+    e.as_bool(bytes)
+}
+
+priv struct MoeProgram {
+    ops: Vec<hexnpu_ir.NpuOp>,
+    sram: Vec<u8>,
+    locations: Vec<hexnpu_ir.Hex2ExpertLoc>,
+    sizes: Vec<u64>,
+    jobs: Vec<MoeTileJob>,
+    total: u64,
+    max_k: u32,
+    max_ffn: u32,
+}
+
+priv fn moe_place(mut prog: MoeProgram, bytes: u64, alignment: u64) -> Result<(u32, u32), str> {
+    let limit = hexnpu_ir.HEX2_ARENA_MAX_BYTES
+    if bytes == 0 || bytes > limit { return .Err("Matrix exceeds HEX3 arena") }
+    let a = prog.sizes.len() - 1
+    let off = align_up_u64(prog.sizes[a], alignment)
+    if off > limit - bytes {
+        if prog.sizes.len() >= hexnpu_ir.HEX2_MAX_ARENAS { return .Err("Too many HEX3 arenas") }
+        prog.sizes.push(0)
+        a += 1
+        off = 0
+    }
+    prog.sizes[a] = off + bytes
+    prog.total += bytes
+    .Ok((a.to_u32(), off.to_u32()))
+}
+
+// The GGUF expert axis is outermost. Use the source block geometry for
+// slicing, never the padded HVX tile size (notably different for K-quants).
+priv fn moe_matrix(src: MoeSource, mut prog: MoeProgram, name: str, k: u32, n: u32,
+                   count: u32, id: u32) -> Result<MoeTileJob, str> {
+    let .Some(t) = src.tensors.get_view(name) else { return .Err("Missing $name") }
+    if t.dims[0] != k.to_u64() || t.dims[1] != n.to_u64() ||
+        (count == 0 && (t.n_dims != 2 || id != 0)) ||
+        (count != 0 && (t.n_dims != 3 || t.dims[2] != count.to_u64() || id >= count)) {
+        return .Err("Invalid HEX3 shape $name")
+    }
+    let .Some(tf) = tile_fmt_from_ggml(t.elem_type) else { return .Err("Unsupported HEX3 weight type in $name") }
+    let (fmt, sbk, _, _, _) = tile_fmt_spec(tf)
+    let cols = k.to_u64()
+    let rows = n.to_u64()
+    if cols % sbk != 0 || rows % 32 != 0 { return .Err("Unaligned HEX3 matrix $name") }
+    let row_bytes = ggml_tensor_row_bytes(t.elem_type, cols)
+    let slice_bytes = row_bytes * rows
+    if row_bytes == 0 || slice_bytes != t.byte_len / std.num.max(1u64, count.to_u64()) {
+        return .Err("Invalid expert stride $name")
+    }
+    let src_off = src.data + t.offset + id.to_u64() * slice_bytes
+    if src_off > src.bytes.len() || slice_bytes > src.bytes.len() - src_off {
+        return .Err("Truncated expert $name")
+    }
+    let tb = hexnpu_ir.tile_fmt_tile_bytes(tf, cols)
+    let (arena, off) = moe_place(mut prog, (rows / 32) * tb, hexnpu_ir.hex2_fmt_w_align(fmt))?
+    let job = MoeTileJob { src_off, row_bytes, n, k, arena, off, fmt, tile_bytes: tb.to_u32(), tiles: .Some(tf) }
+    prog.jobs.push(job)
+    prog.max_k = std.num.max(prog.max_k, k)
+    .Ok(job)
+}
+
+priv fn moe_vector(src: MoeSource, mut prog: MoeProgram, name: str, n: u32) -> Result<u32, str> {
+    let .Some(t) = src.tensors.get_view(name) else { return .Err("Missing $name") }
+    if t.n_dims != 1 || t.dims[0] != n.to_u64() || !is_supported_dequant_wtype(t.elem_type) ||
+        ggml_tensor_row_bytes(t.elem_type, n.to_u64()) != t.byte_len {
+        return .Err("Invalid vector $name")
+    }
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    if align_up_u64(prog.sram.len(), 128) + n.to_u64() * 4 > caps.vtcm_bytes {
+        return .Err("Vector exceeds VTCM")
+    }
+    let values = Vec.filled<f32>(n.to_u64(), 0.0f32)
+    dequant_ggml_row_f32(src.bytes, src.data + t.offset, t.elem_type, n.to_u64(), mut values)
+    .Ok(sram_push_f32_slice(mut prog.sram, values))
+}
+
+priv fn moe_matmul(src: MoeSource, mut prog: MoeProgram, layer: u16, role: str, k: u32, n: u32,
+                   input: u16, output: u16) -> Result<(), str> {
+    let job = moe_matrix(src, mut prog, "$role.weight", k, n, 0, 0)?
+    let flags = input | (output << 4u16)
+    if output == hexnpu_ir.HEX2_SLOT_X { flags |= hexnpu_ir.HEX2_MM_ADD_TO_DST }
+    let bias = "$role.bias"
+    let aux0: u32 = 0
+    if src.tensors.contains(bias) {
+        aux0 = moe_vector(src, mut prog, bias, n)?
+        flags |= hexnpu_ir.HEX2_MM_BIAS
+    }
+    prog.ops.push(hexnpu_ir.NpuOp.MatMul {
+        layer, fmt: job.fmt, flags, n, k, arena: job.arena, w_off: job.off.to_u64(), tile_bytes: job.tile_bytes, aux0, aux1: 0,
+    })
+    .Ok(())
+}
+
+priv fn moe_dense_ffn(src: MoeSource, mut prog: MoeProgram, layer: u16, dim: u32, width: u32, suffix: str) -> Result<(), str> {
+    let p = "blk.$layer.ffn"
+    let xn = hexnpu_ir.HEX2_SLOT_XNORM
+    moe_matmul(src, mut prog, layer, "${p}_gate$suffix", dim, width, xn, hexnpu_ir.HEX2_SLOT_Q)?
+    moe_matmul(src, mut prog, layer, "${p}_up$suffix", dim, width, xn, hexnpu_ir.HEX2_SLOT_K)?
+    prog.ops.push(hexnpu_ir.NpuOp.SwiGlu { layer, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: width })
+    moe_matmul(src, mut prog, layer, "${p}_down$suffix", width, dim, xn, hexnpu_ir.HEX2_SLOT_X)?
+    prog.max_ffn = std.num.max(prog.max_ffn, width)
+    .Ok(())
+}
+
+priv fn moe_attention(src: MoeSource, mut prog: MoeProgram, layer: u16, dim: u32, q: u32, kv: u32,
+                      hd: u32, neox: bool) -> Result<(), str> {
+    let p = "blk.$layer"
+    let gamma = moe_vector(src, mut prog, "$p.attn_norm.weight", dim)?
+    prog.ops.push(hexnpu_ir.NpuOp.RmsNorm { layer, flags: 0, n: 0, gamma_off: gamma, beta_off: 0 })
+    let xn = hexnpu_ir.HEX2_SLOT_XNORM
+    moe_matmul(src, mut prog, layer, "$p.attn_q", dim, q, xn, hexnpu_ir.HEX2_SLOT_Q)?
+    moe_matmul(src, mut prog, layer, "$p.attn_k", dim, kv, xn, hexnpu_ir.HEX2_SLOT_K)?
+    moe_matmul(src, mut prog, layer, "$p.attn_v", dim, kv, xn, hexnpu_ir.HEX2_SLOT_V)?
+    let flags = if neox { hexnpu_ir.HEX2_ATT_NEOX } else { 0u16 }
+    let q_norm_off: u32 = 0
+    let k_norm_off: u32 = 0
+    if src.tensors.contains("$p.attn_q_norm.weight") || src.tensors.contains("$p.attn_k_norm.weight") {
+        flags |= hexnpu_ir.HEX2_ATT_QK_NORM
+        q_norm_off = moe_vector(src, mut prog, "$p.attn_q_norm.weight", hd)?
+        k_norm_off = moe_vector(src, mut prog, "$p.attn_k_norm.weight", hd)?
+    }
+    prog.ops.push(hexnpu_ir.NpuOp.Attention { layer, flags, n: q, k: kv, q_norm_off, k_norm_off })
+    moe_matmul(src, mut prog, layer, "$p.attn_output", q, dim, hexnpu_ir.HEX2_SLOT_OUT, hexnpu_ir.HEX2_SLOT_X)?
+    let ffn_gamma = moe_vector(src, mut prog, "$p.ffn_norm.weight", dim)?
+    prog.ops.push(hexnpu_ir.NpuOp.RmsNorm { layer, flags: 0, n: 0, gamma_off: ffn_gamma, beta_off: 0 })
+    .Ok(())
+}
+
+@derive(Copy)
+priv struct MoeRouting {
+    dim: u32,
+    experts: u32,
+    top_k: u32,
+    width: u32,
+    flags: u16,
+    scale_bits: u32,
+    shared: u32,
+}
+
+priv fn moe_sparse_ffn(src: MoeSource, mut prog: MoeProgram, layer: u16, r: MoeRouting) -> Result<(), str> {
+    let p = "blk.$layer.ffn"
+    let name = "${p}_gate_inp.weight"
+    let .Some(t) = src.tensors.get_view(name) else { return .Err("Missing $name") }
+    if t.n_dims != 2 || t.dims[0] != r.dim.to_u64() || t.dims[1] != r.experts.to_u64() {
+        return .Err("Invalid router $name")
+    }
+    // HEX3 has no correction-bias or independently gated shared-FFN op.
+    if src.tensors.contains("blk.$layer.exp_probs_b.bias") || src.tensors.contains("${p}_gate_inp.bias") ||
+        src.tensors.contains("${p}_gate_inp_shexp.weight") {
+        return .Err("Unsupported auxiliary router in $p")
+    }
+    let fmt = match t.elem_type {
+        hexnpu_ir.GGML_T_F32 => hexnpu_ir.HEX2_W_FP32
+        hexnpu_ir.GGML_T_F16 => hexnpu_ir.HEX2_W_FP16
+        _ => return .Err("Expected FP16 or FP32 router $name")
+    }
+    let row_bytes = t.byte_len / r.experts.to_u64()
+    let (arena, off) = moe_place(mut prog, t.byte_len, 1024)?
+    prog.jobs.push(MoeTileJob {
+        src_off: src.data + t.offset, row_bytes, n: r.experts, k: r.dim, arena, off, fmt, tile_bytes: 0, tiles: .None,
+    })
+    prog.ops.push(hexnpu_ir.NpuOp.RouterTopK {
+        layer, fmt, flags: r.flags, n_experts: r.experts, k: r.dim, arena, w_off: off.to_u64(),
+        row_bytes: row_bytes.to_u32(), top_k: r.top_k, scale_bits: r.scale_bits,
+    })
+
+    // OP_EXPERT_FFN.w_off is relative to ext.moe_table_off, indexed by
+    // sparse layers only. ExpertLoc offsets are absolute within each arena.
+    let table_off = prog.locations.len() * 24
+    let stacked = src.tensors.contains("${p}_gate_exps.weight")
+    if stacked == src.tensors.contains("${p}_gate.0.weight") || src.tensors.contains("${p}_gate_up_exps.weight") {
+        return .Err("Invalid or unsupported expert layout in $p")
+    }
+    let count = if stacked { r.experts } else { 0u32 }
+    let gu_fmt: u16 = 0
+    let dn_fmt: u16 = 0
+    let gu_tile_bytes: u32 = 0
+    let dn_tile_bytes: u32 = 0
+    for e in 0..r.experts.to_u64() {
+        let suffix = if stacked { "_exps.weight" } else { ".$e.weight" }
+        let id = if stacked { e.to_u32() } else { 0u32 }
+        let g = moe_matrix(src, mut prog, "${p}_gate$suffix", r.dim, r.width, count, id)?
+        let u = moe_matrix(src, mut prog, "${p}_up$suffix", r.dim, r.width, count, id)?
+        let d = moe_matrix(src, mut prog, "${p}_down$suffix", r.width, r.dim, count, id)?
+        if e == 0 {
+            gu_fmt = g.fmt
+            dn_fmt = d.fmt
+            gu_tile_bytes = g.tile_bytes
+            dn_tile_bytes = d.tile_bytes
+        }
+        if g.fmt != gu_fmt || u.fmt != gu_fmt || d.fmt != dn_fmt {
+            return .Err("Inconsistent expert formats in $p")
+        }
+        prog.locations.push(hexnpu_ir.Hex2ExpertLoc {
+            gate_arena: g.arena, gate_off: g.off, up_arena: u.arena, up_off: u.off,
+            down_arena: d.arena, down_off: d.off,
+        })
+    }
+    prog.ops.push(hexnpu_ir.NpuOp.ExpertFfn {
+        layer, gu_fmt, dn_fmt, flags: hexnpu_ir.HEX2_SLOT_XNORM | hexnpu_ir.HEX2_MM_ADD_TO_DST |
+            (hexnpu_ir.HEX2_SLOT_X << 4u16) | (hexnpu_ir.HEX2_ACT_SWIGLU << 10u16),
+        expert_ffn_dim: r.width, dim: r.dim, table_off, gu_tile_bytes, dn_tile_bytes, n_experts: r.experts,
+    })
+    let has_shared = src.tensors.contains("${p}_gate_shexp.weight") || src.tensors.contains("${p}_gate_shared.weight")
+    if has_shared != (r.shared != 0) { return .Err("Inconsistent shared experts in $p") }
+    if r.shared != 0 {
+        let suffix = if src.tensors.contains("${p}_gate_shared.weight") { "_shared" } else { "_shexp" }
+        moe_dense_ffn(src, mut prog, layer, r.dim, r.shared, suffix)?
+    }
+    .Ok(())
+}
+
+priv fn moe_routing(src: MoeSource, a: str, first: u32, dim: u32) -> Result<MoeRouting, str> {
+    let experts = moe_kv_u32(src.bytes, src.kv, "$a.expert_count") ?? 0u32
+    let top_k = moe_kv_u32(src.bytes, src.kv, "$a.expert_used_count") ?? 0u32
+    if experts < 2 || top_k == 0 || top_k > experts || top_k.to_u64() > hexnpu_ir.HEX2_MOE_MAX_TOPK {
+        return .Err("Invalid HEX3 expert count or top-k")
+    }
+    let p = "blk.$first.ffn"
+    let gate_name = if src.tensors.contains("${p}_gate_exps.weight") { "${p}_gate_exps.weight" } else { "${p}_gate.0.weight" }
+    let .Some(gate) = src.tensors.get_view(gate_name) else { return .Err("Missing $gate_name") }
+    if gate.dims[1] > std.u32.MAX.to_u64() { return .Err("Invalid expert width") }
+    let width = moe_kv_u32(src.bytes, src.kv, "$a.expert_feed_forward_length") ?? gate.dims[1].to_u32()
+    let shared_name = if src.tensors.contains("${p}_gate_shared.weight") { "${p}_gate_shared.weight" } else { "${p}_gate_shexp.weight" }
+    let shared_rows = if src.tensors.get_view(shared_name) is .Some(t) { t.dims[1] } else { 0u64 }
+    if shared_rows > std.u32.MAX.to_u64() { return .Err("Invalid shared width") }
+    let shared = moe_kv_u32(src.bytes, src.kv, "$a.expert_shared_feed_forward_length") ?? shared_rows.to_u32()
+    let shared_count = moe_kv_u32(src.bytes, src.kv, "$a.expert_shared_count") ?? (if shared > 0 { 1u32 } else { 0u32 })
+    if width == 0 || shared.to_u64() != shared_rows || (shared_count == 0) != (shared == 0) || shared_count > shared {
+        return .Err("Invalid HEX3 FFN widths")
+    }
+    let gating = moe_kv_u32(src.bytes, src.kv, "$a.expert_gating_func") ?? 0u32
+    let norm = moe_kv_bool(src.bytes, src.kv, "$a.expert_weights_norm") ?? (a == "qwen3moe" || a == "mixtral" || a == "llama")
+    let scale = moe_kv_f32(src.bytes, src.kv, "$a.expert_weights_scale") ?? 1.0f32
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 || gating > 2 ||
+        (moe_kv_u32(src.bytes, src.kv, "$a.expert_group_count") ?? 1u32) > 1 {
+        return .Err("Unsupported HEX3 router parameters")
+    }
+    let flags = hexnpu_ir.HEX2_SLOT_XNORM | (if norm { hexnpu_ir.HEX2_RTR_RENORM } else { 0u16 }) |
+        (if gating == 2 { hexnpu_ir.HEX2_RTR_SIGMOID } else { 0u16 })
+    let scale_bits = if scale == 1.0f32 { 0u32 } else { std.f32.to_bits(scale) }
+    .Ok(MoeRouting { dim, experts, top_k, width, flags, scale_bits, shared })
+}
+
+/// Build a verified direct-load image from a borrowed GGUF mmap. As in the
+/// dense NPU compiler, token embeddings and the LM head stay in the host GGUF.
+priv fn compile_moe_gguf_to_hex3(bytes: [u8], ctx_len: u32) -> Result<MoeHex3Plan, str> {
+    let info = gguf.inspect_strict(bytes, bytes.len())
+    if !info.is_ok() { return .Err("Invalid GGUF ${info.status}") }
+    let kv = moe_index_kv(bytes, info)?
+    let a = moe_kv_str(bytes, kv, "general.architecture") ?? ""
+    let neox = a == "qwen3moe" || a == "qwen2moe" || a == "olmoe"
+    if !neox && a != "llama" && a != "mixtral" && a != "deepseek2" && a != "bailingmoe" {
+        return .Err("Unsupported HEX3 architecture $a")
+    }
+    let n_layers = moe_kv_u32(bytes, kv, "$a.block_count") ?? 0u32
+    let dim = moe_kv_u32(bytes, kv, "$a.embedding_length") ?? 0u32
+    let n_heads = moe_kv_u32(bytes, kv, "$a.attention.head_count") ?? 0u32
+    let n_kv_heads = moe_kv_u32(bytes, kv, "$a.attention.head_count_kv") ?? n_heads
+    let max_ctx = moe_kv_u32(bytes, kv, "$a.context_length") ?? 0u32
+    if n_layers == 0 || n_layers.to_u64() > hexnpu_ir.HEX2_MAX_LAYERS || dim == 0 || dim % 64 != 0 ||
+        n_kv_heads == 0 || n_heads < n_kv_heads || n_heads % n_kv_heads != 0 || ctx_len == 0 || ctx_len > max_ctx {
+        return .Err("Invalid HEX3 model dimensions")
+    }
+    let key_length = moe_kv_u32(bytes, kv, "$a.attention.key_length")
+    if key_length.is_none() && dim % n_heads != 0 { return .Err("Cannot infer HEX3 head width") }
+    let head_dim = key_length ?? (dim / n_heads)
+    let rope_dim = moe_kv_u32(bytes, kv, "$a.rope.dimension_count") ?? head_dim
+    let rms_eps = moe_kv_f32(bytes, kv, "$a.attention.layer_norm_rms_epsilon") ?? 1.0e-5f32
+    let rope_theta = moe_kv_f32(bytes, kv, "$a.rope.freq_base") ?? 10000.0f32
+    if (head_dim != 64 && head_dim != 128) || n_heads > std.u32.MAX / head_dim ||
+        (moe_kv_u32(bytes, kv, "$a.attention.value_length") ?? head_dim) != head_dim ||
+        rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0 || !std.f32.is_finite(rope_theta) ||
+        rope_theta <= 0.0f32 || !std.f32.is_finite(rms_eps) || rms_eps <= 0.0f32 {
+        return .Err("Unsupported HEX3 attention geometry")
+    }
+    let q = n_heads * head_dim
+    let kv_dim = n_kv_heads * head_dim
+    let limit = hexnpu_ir.HEX2_ARENA_MAX_BYTES
+    if kv_dim.to_u64() * ctx_len.to_u64() > limit { return .Err("KV layer exceeds arena") }
+    let kv_layer = hexnpu_ir.kv_layer_bytes_u64(ctx_len, kv_dim, .Q8_0)
+    if kv_layer > limit || n_layers.to_u64() > (limit / kv_layer) * hexnpu_ir.HEX2_MAX_ARENAS {
+        return .Err("KV cache exceeds HEX3 slab limits")
+    }
+    let tensors: Map<str, gguf.TensorInfo> = Map.new()
+    let it = gguf.TensorIter.new(info)
+    let total: u64 = 0
+    while it.next(bytes) is .Some(t) {
+        let .Some(name) = t.name.to_str(bytes) else { return .Err("Invalid tensor name") }
+        if tensors.contains(name) { return .Err("Duplicate tensor $name") }
+        if name != "token_embd.weight" && name != "output.weight" {
+            if t.byte_len > 3_750_000_000 - total { return .Err("GGUF exceeds Regime 1 VA") }
+            total += t.byte_len
+        }
+        tensors.insert(name, t)
+    }
+    let src = MoeSource { bytes, data: info.data_offset, kv, tensors }
+    let .Some(emb) = src.tensors.get_view("token_embd.weight") else { return .Err("Missing embedding") }
+    if emb.n_dims != 2 || emb.dims[0] != dim.to_u64() || emb.dims[1] > 0x7fffffff || !is_supported_dequant_wtype(emb.elem_type) {
+        return .Err("Invalid GGUF embedding")
+    }
+    let vocab_size = emb.dims[1].to_u32()
+    if src.tensors.get_view("output.weight") is .Some(out) {
+        if out.n_dims != 2 || out.dims != emb.dims || !is_supported_dequant_wtype(out.elem_type) { return .Err("Invalid LM head") }
+    }
+    let first: u32 = 0
+    while first < n_layers && !src.tensors.contains("blk.$first.ffn_gate_inp.weight") { first += 1 }
+    if first == n_layers || (moe_kv_u32(bytes, src.kv, "$a.leading_dense_block_count") ?? first) != first {
+        return .Err("Invalid leading dense block count")
+    }
+    let routing = moe_routing(src, a, first, dim)?
+    let dense = moe_kv_u32(bytes, src.kv, "$a.feed_forward_length") ?? routing.width
+    let prog = MoeProgram {
+        ops: [], sram: Vec.filled<u8>(128, 0), locations: [], sizes: [0, 0], jobs: [],
+        total: 0, max_k: dim, max_ffn: routing.width,
+    }
+    for l in 0..n_layers.to_u64() {
+        let layer = l.to_u16()
+        moe_attention(src, mut prog, layer, dim, q, kv_dim, head_dim, neox)?
+        if l < first.to_u64() {
+            moe_dense_ffn(src, mut prog, layer, dim, dense, "")?
+        } else {
+            moe_sparse_ffn(src, mut prog, layer, routing)?
+        }
+    }
+    let gamma = moe_vector(src, mut prog, "output_norm.weight", dim)?
+    prog.ops.push(hexnpu_ir.NpuOp.RmsNorm {
+        layer: n_layers.to_u16(), flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0, gamma_off: gamma, beta_off: 0,
+    })
+    prog.ops.push(hexnpu_ir.NpuOp.Halt { layer: 0 })
+    if src.tensors.get_view("rope_freqs.weight") is .Some(t) {
+        if t.n_dims != 1 || t.dims[0] != rope_dim.to_u64() / 2 { return .Err("Invalid RoPE frequencies") }
+    }
+    let inv = build_rope_inv_freq(bytes, info, a, rope_dim, rope_theta) catch { _ => return .Err("Unsupported RoPE scaling") }
+    for freq in inv {
+        if !std.f32.is_finite(freq) || freq <= 0.0f32 { return .Err("Invalid RoPE frequency") }
+    }
+    let rope_off = sram_push_f32_slice(mut prog.sram, inv)
+    let manifest_off: u64 = 4096
+    let manifest_bytes = prog.ops.len() * 40
+    let table = align_up_u64(manifest_off + manifest_bytes, 64)
+    let sram_off = align_up_u64(table + prog.locations.len() * 24, 4096)
+    let sram_bytes = prog.sram.len()
+    if sram_off + sram_bytes > limit { return .Err("HEX3 metadata exceeds arena 0") }
+    prog.sizes[0] = sram_off + sram_bytes
+    let va_bytes = hexnpu_ir.HEX2_WORK_KV_OFF + kv_layer * n_layers.to_u64()
+    for size in mut prog.sizes {
+        size = align_up_u64(size, 65536)
+        va_bytes += size
+    }
+    if va_bytes > 3_750_000_000 { return .Err("Packed HEX3 weights and KV exceed Regime 1 VA") }
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let proof = match hexnpu_ir.verify_npu_ir(prog.ops, caps, prog.sizes, sram_bytes, dim, prog.max_ffn) {
+        .Ok(v) => v
+        .Err(err) => return .Err("Invalid HEX3 program $err")
+    }
+    let header = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION, n_layers, dim, ffn_dim: prog.max_ffn,
+        n_heads, n_kv_heads, head_dim, vocab_size, max_seq: ctx_len, rms_eps, rope_theta,
+        manifest_off, manifest_bytes, sram_off, sram_bytes, tiles_off: 0, tiles_bytes: prog.total,
+        vocab_off: 0, vocab_bytes: 0, n_instructions: prog.ops.len().to_u32(), rope_dim,
+        sram_rope_freq_off: rope_off, vocab_scales_off: 0, vocab_emb_off: 0,
+        vocab_rows: align_up_u64(vocab_size.to_u64(), 64).to_u32(),
+        bos_id: (moe_kv_u32(bytes, src.kv, "tokenizer.ggml.bos_token_id") ?? 1u32).to_i32(),
+        eos_id: (moe_kv_u32(bytes, src.kv, "tokenizer.ggml.eos_token_id") ?? 2u32).to_i32(),
+        eot_id: -1, max_k: prog.max_k, pf_n_instructions: 0, runtime_flags: hexnpu_ir.HEX2_HDR_MOE,
+        ext_off: hexnpu_ir.HEX2_EXT_OFF_STD,
+    }
+    let ext = hexnpu_ir.Hex2ExtHdr {
+        n_experts: routing.experts, n_experts_used: routing.top_k, expert_ffn_dim: routing.width,
+        moe_table_off: table.to_u32(), n_moe_layers: n_layers - first, ..hexnpu_ir.hex2_ext_hdr_empty()
+    }
+    let prefix = std.bytes.Bytes.zeroed(prog.sizes[0])
+    prefix.copy_from_slice(0, encode_hex2_header(header), 0, 168)
+    prefix.copy_from_slice(header.ext_off.to_u64(), encode_hex2_ext_hdr(ext), 0, 128)
+    let manifest = std.bytes.Writer.with_capacity(manifest_bytes)
+    for op in prog.ops { push_vm_inst_gguf(mut manifest, hexnpu_ir.lower_npu_op(op)) }
+    prefix.copy_from_slice(manifest_off, manifest.into_vec(), 0, manifest_bytes)
+    let locs = std.bytes.Writer.with_capacity(prog.locations.len() * 24)
+    for loc in prog.locations { push_hex2_expert_loc(mut locs, loc) }
+    prefix.copy_from_slice(table, locs.into_vec(), 0, prog.locations.len() * 24)
+    prefix.copy_from_slice(sram_off, prog.sram, 0, sram_bytes)
+    .Ok(MoeHex3Plan { header, ext, proof, arena_sizes: prog.sizes, va_bytes, src: bytes, prefix, jobs: prog.jobs })
+}
+
+priv fn MoeHex3Plan.pack_arena(plan: MoeHex3Plan, arena: u32) -> Result<std.bytes.Bytes, str> {
+    if arena.to_u64() >= plan.arena_sizes.len() { return .Err("Invalid HEX3 arena") }
+    if arena == 0 { return .Ok(plan.prefix.clone()) }
+    let buf = std.bytes.Bytes.zeroed(plan.arena_sizes[arena.to_u64()])
+    for j in plan.jobs {
+        if j.arena != arena { continue }
+        let dst = j.off.to_u64()
+        if j.tiles is .Some(tf) {
+            let tb = j.tile_bytes.to_u64()
+            for t in 0..j.n.to_u64() / 32 {
+                let at = dst + t * tb
+                let tile = buf.slice_mut(at, at + tb)
+                pack_one_tile(tf, plan.src, j.src_off + t * 32 * j.row_bytes, j.row_bytes, 0, j.k.to_u64(), false, mut tile)
+            }
+        } else {
+            buf.copy_from_slice(dst, plan.src, j.src_off, j.row_bytes * j.n.to_u64())
+        }
+    }
+    .Ok(buf)
+}
+
+// GGUF wire fixtures for the direct compiler. Different byte patterns in
+// each expert make an incorrect source stride observable after repacking.
+priv fn moe_test_string(mut w: std.bytes.Bytes, value: str) {
+    w.push_u64_le(value.len())
+    w.push_str(value)
+}
+
+priv fn moe_test_tensor(mut w: std.bytes.Bytes, mut data: std.bytes.Bytes, name: str,
+                        dims: [u64], ty: u32, marker: u8) {
+    moe_test_string(mut w, "$name.weight")
+    w.push_u32_le(dims.len().to_u32())
+    for d in dims { w.push_u64_le(d) }
+    w.push_u32_le(ty)
+    w.push_u64_le(data.len())
+    let rows = if dims.len() > 1 { dims[1] } else { 1u64 }
+    let size = rows * ggml_tensor_row_bytes(ty, dims[0])
+    data.resize(data.len() + size, marker)
+    if dims.len() == 3 { data.resize(data.len() + size, marker + 1) }
+}
+
+priv fn moe_test_gguf(split: bool) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le(if split { 43u64 } else { 37u64 })
+    let keys: Vec<str> = ["block_count", "context_length", "embedding_length", "attention.head_count",
+        "leading_dense_block_count", "feed_forward_length", "expert_count", "expert_used_count",
+        "expert_feed_forward_length", "expert_shared_count", "expert_gating_func"]
+    let vals: Vec<u32> = [3, 2048, 64, 1, 1, 64, 2, 1, 128, 1, 2]
+    w.push_u64_le(keys.len() + 1)
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, "qwen3moe")
+    for i in 0..keys.len() {
+        moe_test_string(mut w, "qwen3moe.${keys[i]}")
+        w.push_u32_le(4)
+        w.push_u32_le(vals[i])
+    }
+    moe_test_tensor(mut w, mut data, "token_embd", [64, 32], 1, 0)
+    moe_test_tensor(mut w, mut data, "output_norm", [64], 0, 0)
+    for l in 0..3u64 {
+        let p = "blk.$l"
+        moe_test_tensor(mut w, mut data, "$p.attn_norm", [64], 0, 0)
+        moe_test_tensor(mut w, mut data, "$p.ffn_norm", [64], 0, 0)
+        let att: Vec<str> = ["q", "k", "v", "output"]
+        for role in att { moe_test_tensor(mut w, mut data, "$p.attn_$role", [64, 64], 2, 0) }
+        let suffix = if l == 0 { "" } else { "_shexp" }
+        let ffn: Vec<str> = ["gate", "up", "down"]
+        for role in ffn { moe_test_tensor(mut w, mut data, "$p.ffn_$role$suffix", [64, 64], 2, 0) }
+        if l == 0 { continue }
+        moe_test_tensor(mut w, mut data, "$p.ffn_gate_inp", [64, 2], 0, 0x71)
+        for i in 0..ffn.len() {
+            let role = ffn[i]
+            let k = if i == 2 { 128u64 } else { 64u64 }
+            let n = if i == 2 { 64u64 } else { 128u64 }
+            let marker = (10 * l + i * 2).to_u8()
+            if split {
+                moe_test_tensor(mut w, mut data, "$p.ffn_$role.0", [k, n], 2, marker)
+                moe_test_tensor(mut w, mut data, "$p.ffn_$role.1", [k, n], 2, marker + 1)
+            } else {
+                moe_test_tensor(mut w, mut data, "$p.ffn_${role}_exps", [k, n, 2], 2, marker)
+            }
+        }
+    }
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data.view_of())
+    w
+}
+
+test "MoE HEX3 stacked and split GGUF yield identical packed programs and expert tiles" {
+    let a = moe_test_gguf(false)
+    let b = moe_test_gguf(true)
+    let pa = compile_moe_gguf_to_hex3(a, 128)
+    let pb = compile_moe_gguf_to_hex3(b, 128)
+    let .Ok(plan) = pa else { assert false; return }
+    let .Ok(split) = pb else { assert false; return }
+    assert plan.arena_sizes.len() == 2 && plan.va_bytes < 3_750_000_000
+    let .Ok(meta) = plan.pack_arena(0) else { assert false; return }
+    let .Ok(tiles) = plan.pack_arena(1) else { assert false; return }
+    let .Ok(meta2) = split.pack_arena(0) else { assert false; return }
+    let .Ok(tiles2) = split.pack_arena(1) else { assert false; return }
+    assert std.bytes.eq(meta, meta2) && std.bytes.eq(tiles, tiles2)
+    let .Some(h) = parse_hex2_header(meta) else { assert false; return }
+    assert h.runtime_flags == hexnpu_ir.HEX2_HDR_MOE && h.n_layers == 3 && h.ffn_dim == 128
+    let .Some(ext) = parse_hex2_ext_hdr(meta.view_of()[h.ext_off.to_u64()..]) else { assert false; return }
+    assert ext.n_experts == 2 && ext.n_moe_layers == 2 && ext.n_experts_used == 1 && ext.expert_ffn_dim == 128
+    let .Some(ops) = parse_hex2_vm_insts(meta.view_of()[h.manifest_off..], h.n_instructions) else { assert false; return }
+    assert ops.len() == 39 && plan.proof.n_ops == h.n_instructions
+    assert ops[9].op == hexnpu_ir.HEX2_OP_SWIGLU && ops[9].layer == 0
+    for i in 0..2u64 {
+        let pc = 18 + i * 13
+        let router = ops[pc]
+        assert router.op == hexnpu_ir.HEX2_OP_ROUTER_TOPK && router.layer.to_u64() == i + 1
+        assert router.flags == (hexnpu_ir.HEX2_SLOT_XNORM | hexnpu_ir.HEX2_RTR_SIGMOID | hexnpu_ir.HEX2_RTR_RENORM)
+        assert router.arena == 1 && tiles.view_of()[router.w_off] == 0x71
+        assert ops[pc + 1].op == hexnpu_ir.HEX2_OP_EXPERT_FFN && ops[pc + 1].w_off == i * 48
+        assert ops[pc + 4].op == hexnpu_ir.HEX2_OP_SWIGLU && ops[pc + 4].n == 64
+        for e in 0..2u64 {
+            for m in 0..3u64 {
+                let at = ext.moe_table_off.to_u64() + i * 48 + e * 24 + m * 8
+                assert std.bytes.load_u32_le(meta, at) == 1
+                let off = std.bytes.load_u32_le(meta, at + 4).to_u64()
+                assert off % 128 == 0 && tiles.view_of()[off + 1024] == ((i + 1) * 10 + m * 2 + e).to_u8()
+            }
+        }
+    }
+    assert plan.pack_arena(2).is_err()
+    assert compile_moe_gguf_to_hex3(a, 2049).is_err()
+    assert compile_moe_gguf_to_hex3(b.view_of()[0..b.len() - 1], 128).is_err()
+}
+
+test "MoE HEX3 Q4_K expert slices use source stride across arena boundaries" {
+    let tensors: Map<str, gguf.TensorInfo> = Map.new()
+    let name = "blk.0.ffn_gate_exps.weight"
+    tensors.insert(name.clone(), gguf.TensorInfo {
+        name: gguf.Span { offset: 0, len: name.len() }, n_dims: 3, elem_type: hexnpu_ir.GGML_T_Q4_K,
+        dims: [256, 32, 2, 1], offset: 32, byte_len: 2 * 32 * 144,
+    })
+    let data = std.bytes.Bytes.zeroed(128 + 32 + 2 * 32 * 144)
+    let src = MoeSource { bytes: data.view_of(), data: 128, kv: Map.new(), tensors }
+    let limit = hexnpu_ir.HEX2_ARENA_MAX_BYTES
+    let prog = MoeProgram {
+        ops: [], sram: [], locations: [], sizes: [65536, limit - 4736], jobs: [],
+        total: 0, max_k: 256, max_ffn: 32,
+    }
+    let .Ok(g0) = moe_matrix(src, mut prog, name, 256, 32, 2, 0) else { assert false; return }
+    let .Ok(g1) = moe_matrix(src, mut prog, name, 256, 32, 2, 1) else { assert false; return }
+    assert g0.src_off == 160 && g1.src_off == 160 + 4608
+    assert g0.tile_bytes == 4736 && g0.arena == 1 && g0.off.to_u64() + 4736 == limit
+    assert g1.arena == 2 && g1.off == 0
+    assert moe_matrix(src, mut prog, name, 256, 32, 2, 2).is_err()
+    assert moe_matrix(src, mut prog, name, 256, 32, 3, 0).is_err()
+    assert moe_matrix(src, mut prog, name, 256, 32, 0, 0).is_err()
+    assert prog.jobs.len() == 2 && prog.total == 9472
+}
+
+test "MoE HEX3 rejects duplicate tensor names cleanly" {
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le(2u64)
+    w.push_u64_le(7u64)
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, "qwen3moe")
+    let keys: Vec<str> = ["block_count", "context_length", "embedding_length", "attention.head_count", "expert_count", "expert_used_count"]
+    let vals: Vec<u32> = [1, 128, 64, 1, 2, 1]
+    for i in 0..keys.len() {
+        moe_test_string(mut w, "qwen3moe.${keys[i]}")
+        w.push_u32_le(4)
+        w.push_u32_le(vals[i])
+    }
+    moe_test_tensor(mut w, mut data, "token_embd", [64, 32], 1, 0)
+    moe_test_tensor(mut w, mut data, "token_embd", [64, 32], 1, 0)
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data.view_of())
+    assert compile_moe_gguf_to_hex3(w, 128).is_err()
+}

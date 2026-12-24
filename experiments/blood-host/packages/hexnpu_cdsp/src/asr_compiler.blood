@@ -382,10 +382,6 @@ priv fn asr_emit_rmsnorm(
     insts.push(asr_mk_inst(hexnpu_ir.HEX2_OP_RMSNORM, layer, 0u16, flags, dim_k, dim_k, 0u32, w_off, 0u32))
 }
 
-pub fn asr_can_pack_hmx_n2x(use_hmx: bool, n_u: u64, k_u: u64, elem_type: u32) -> bool {
-    use_hmx && (n_u % 64u64) == 0u64 && (k_u % 128u64) == 0u64 && is_supported_dequant_wtype(elem_type)
-}
-
 @derive(Copy)
 priv struct AsrMatmulStats {
     max_k: u32,

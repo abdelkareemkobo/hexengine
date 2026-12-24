@@ -11,6 +11,19 @@ namespace hexnpu_cdsp
 //   6. Arabic & English SentencePiece ASR detokenizer (`<0xHH>`, `▁`, `<|...`)
 // ============================================================================
 
+// In-place FP64 radix-2 Cooley-Tukey 512-point FFT
+priv fn asr_fft512_f64(mut re: [f64], mut im: [f64]) {
+    let (tw_r, tw_i) = asr_fft512_twiddles()
+    asr_fft512_f64_tw(mut re, mut im, tw_r, tw_i)
+}
+
+@inline
+priv fn asr_silu(x: f32) -> f32 { ops_silu(x) }
+
+priv fn asr_can_pack_hmx_n2x(use_hmx: bool, n_u: u64, k_u: u64, elem_type: u32) -> bool {
+    use_hmx && (n_u % 64u64) == 0u64 && (k_u % 128u64) == 0u64 && is_supported_dequant_wtype(elem_type)
+}
+
 priv fn push_wav_u16(mut dst: Vec<u8>, v: u16) {
     dst.push((v & 0xFFu16).to_u8())
     dst.push((v >> 8u16).to_u8())

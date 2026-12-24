@@ -42,12 +42,6 @@ pub struct SafeFile {
     pub tensors: Vec<SafeTensor>,
 }
 
-pub fn SafeFile.payload(f: SafeFile, index: u64) -> Option<[u8]> {
-    let .Some(t) = f.tensors.get_view(index) else { return .None }
-    if t.offset > f.file.len() || t.bytes > f.file.len() - t.offset { return .None }
-    .Some(f.file[t.offset..t.offset + t.bytes])
-}
-
 priv fn tensor_descriptor(move name: str, move d: TensorDescriptor, base: u64, available: u64) -> SafeTensor fails { TensorError } {
     let (dtype, width): (TensorDtype, u64) = match d.dtype {
         "F32" => (.F32, 4)

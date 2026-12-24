@@ -1,5 +1,10 @@
 namespace hexnpu_tok
 
+priv fn compute_top_logprobs(logits: [f32], top_n: u32) -> Vec<(u32, f64)> {
+    if top_n == 0 { return [] }
+    selected_logprobs(logits, 0, top_n).1
+}
+
 test "sampling: default and negative temperatures are exact, deterministic greedy" {
     let cfg = SamplerConfig {}
     let rng = SamplerRng.new(cfg.seed)

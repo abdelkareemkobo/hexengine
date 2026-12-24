@@ -1,5 +1,10 @@
 namespace hexnpu_ir
 
+/// Hits can run immediately, overlapped with reads into the other pinned slabs.
+priv fn ExpertPool.ready(p: ExpertPool) -> [ExpertTransfer] { p.hits.view_of() }
+
+priv fn ExpertPool.deferred(p: ExpertPool) -> u64 { p.queue.len() - p.end }
+
 priv fn small_pool() -> ExpertPool fails { SlabError } {
     let catalog: Vec<ExpertSpan> = []
     for i in 0..24 { catalog.push(ExpertSpan { offset: (23 - i) * 64, bytes: 60 }) }

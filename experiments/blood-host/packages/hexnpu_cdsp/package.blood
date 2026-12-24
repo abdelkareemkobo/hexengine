@@ -3,10 +3,10 @@ Package {
     deps: [
         Dep { name: "hexnpu_ir", source: .Path { path: "../hexnpu_ir" } },
         Dep { name: "hexnpu_tok", source: .Path { path: "../hexnpu_tok" } },
-        Dep { name: "abi", source: .Blood },
         Dep { name: "gguf", source: .Blood },
     ],
     test_deps: [
+        Dep { name: "abi", source: .Blood },
         Dep { name: "verify", source: .Blood },
     ],
     ffi: Ffi {

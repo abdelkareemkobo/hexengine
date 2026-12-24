@@ -7,7 +7,6 @@ namespace hexnpu_gpu
 //     VkBuffer / VkPipeline / VkDevice / VkInstance handles on any exit path!
 //   - Supports BOTH `.hex2` fd streaming AND direct `.gguf` chunk uploads, plus
 //     extended SWA / post_norm_eps / attn_gated / max_chunk_mib for Muse-30B!
-//   - Shares layout-asserted WGSL/C uniforms via `@derive(abi.C, abi.Wgsl)`.
 // ============================================================================
 
 shareable extern service AdrenoVkShim {
@@ -42,59 +41,6 @@ shareable extern service AdrenoVkShim {
     fn reset_kv(handle: u64) = "avk_reset_kv"
     fn get_info(handle: u64, @ptr mut out_name: [u8], name_cap: u64, @ptr mut out_u64: [u64], @ptr mut out_u32: [u32]) -> i32 = "avk_get_info"
     fn destroy(handle: u64) = "avk_destroy"
-}
-
-// Single-source-of-truth Adreno compute push-constant uniform (`@derive(abi.C, abi.Wgsl)`)
-@repr(C)
-@derive(Copy, std.Eq, abi.C, abi.Wgsl)
-pub struct AdrenoMatmulPush {
-    pub n: u32,
-    pub k: u32,
-    pub m: u32,
-    pub w_off_u32: u32,
-    pub tile_u32: u32,
-    pub dst_off: u32,
-    pub bias_off: u32,
-    pub flags: u32,
-    pub k_off: u32,
-    pub act_stride: u32,
-}
-
-@repr(C)
-@derive(Copy, std.Eq, abi.C, abi.Wgsl)
-pub struct AdrenoAttnPush {
-    pub m: u32,
-    pub pos0: u32,
-    pub n_heads: u32,
-    pub n_kv: u32,
-    pub head_dim: u32,
-    pub q_off: u32,
-    pub out_off: u32,
-    pub kv_base_u32: u32,
-    pub kv_stride_u32: u32,
-    pub kv_rows: u32,
-    pub sliding_window: u32,
-    pub flags: u32,
-    pub gate_off: u32,
-    pub scale: f32,
-}
-
-pub fn generate_adreno_wgsl_abi() -> str {
-    let decls: Vec<str> = [
-        abi.Wgsl.wgsl_decl(Option<AdrenoMatmulPush>.None),
-        abi.Wgsl.wgsl_decl(Option<AdrenoAttnPush>.None),
-    ]
-    abi.wgsl_header(decls)
-}
-
-// Map GGUF tensor quantization type (`pkg/gguf` / GGML_T_*) -> Adreno `dp4acc` shader format
-pub fn ggml_type_to_adreno_wfmt(ggml_type: u32) -> Option<u16> {
-    if ggml_type == hexnpu_ir.GGML_T_Q4_0 { return .Some(hexnpu_ir.HEX2_W4G32_Q4_0) }
-    if ggml_type == hexnpu_ir.GGML_T_Q4_1 { return .Some(hexnpu_ir.HEX2_W4G32_Q4_1) }
-    if ggml_type == hexnpu_ir.GGML_T_Q4_K { return .Some(hexnpu_ir.HEX2_W4G32_Q4_K) }
-    if ggml_type == hexnpu_ir.GGML_T_Q6_K { return .Some(hexnpu_ir.HEX2_W6G16_Q6_K) }
-    if ggml_type == hexnpu_ir.GGML_T_Q8_0 { return .Some(hexnpu_ir.HEX2_W8G32_Q8_0) }
-    .None
 }
 
 // Inspect a GGUF file header cleanly via first-party `pkg/gguf` before touching Vulkan

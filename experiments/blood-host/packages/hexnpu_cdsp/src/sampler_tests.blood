@@ -1,0 +1,189 @@
+namespace hexnpu_cdsp
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct RingState {
+    // 3-slot history tracking tokens 0..2 (cap = 2)
+    slot0: u8,
+    slot1: u8,
+    len: u8,
+    pos: u8,
+    last_picked: u8,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum RingAction {
+    Accept { tok: u8 },
+    GreedySamplePair, // samples from [(id=1, logit=2.0), (id=2, logit=1.5)] with penalty 2.0!
+}
+
+@derive(Copy)
+priv struct SamplerRingModel {}
+
+impl verify.Named<RingAction> for SamplerRingModel {
+    fn action_name(_m: SamplerRingModel, a: RingAction) -> str {
+        match a {
+            RingAction.Accept { .. } => "Accept"
+            RingAction.GreedySamplePair => "GreedySamplePair"
+        }
+    }
+}
+
+impl verify.Model<RingState, RingAction> for SamplerRingModel {
+    fn init(_m: SamplerRingModel, mut out: Vec<RingState>) {
+        out.push(RingState { slot0: 0u8, slot1: 0u8, len: 0u8, pos: 0u8, last_picked: 0u8 })
+    }
+
+    fn actions(_m: SamplerRingModel, _s: RingState, mut out: Vec<RingAction>) {
+        out.push(RingAction.Accept { tok: 1u8 })
+        out.push(RingAction.Accept { tok: 2u8 })
+        out.push(RingAction.Accept { tok: 3u8 })
+        out.push(RingAction.GreedySamplePair)
+    }
+
+    fn step(_m: SamplerRingModel, s: RingState, a: RingAction) -> Option<RingState> {
+        let next = s
+        match a {
+            RingAction.Accept { tok } => {
+                if s.pos == 0u8 { next.slot0 = tok } else { next.slot1 = tok }
+                next.pos = if s.pos == 0u8 { 1u8 } else { 0u8 }
+                if s.len < 2u8 { next.len = s.len + 1u8 }
+            }
+            RingAction.GreedySamplePair => {
+                let pen1 = (s.len >= 1u8 && s.slot0 == 1u8) || (s.len >= 2u8 && s.slot1 == 1u8)
+                let pen2 = (s.len >= 1u8 && s.slot0 == 2u8) || (s.len >= 2u8 && s.slot1 == 2u8)
+                // Logits: tok 1 = 2.0 (penalized -> 1.0), tok 2 = 1.5 (penalized -> 0.75)
+                let l1: f32 = if pen1 { 1.0f32 } else { 2.0f32 }
+                let l2: f32 = if pen2 { 0.75f32 } else { 1.5f32 }
+                next.last_picked = if l1 >= l2 { 1u8 } else { 2u8 }
+            }
+        }
+        .Some(next)
+    }
+}
+
+priv struct RealSamplerSut {
+    pub s: Sampler,
+    pub last_picked: u8,
+}
+
+priv fn make_ring_sampler() -> Sampler {
+    sampler_new(SamplerParams {
+        temp: 0.0f32, top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32,
+        repeat_penalty: 2.0f32, repeat_last_n: 2u32, seed: 42u64,
+    })
+}
+
+impl verify.Sut<RingState, RingAction> for RealSamplerSut {
+    fn reset(mut sut: RealSamplerSut) {
+        sut.s = make_ring_sampler()
+        sut.last_picked = 0u8
+    }
+
+    fn apply(mut sut: RealSamplerSut, a: RingAction) fails { verify.Refused } {
+        match a {
+            RingAction.Accept { tok } => sampler_accept(mut sut.s, tok.to_u32())
+            RingAction.GreedySamplePair => {
+                let cands: Vec<hexnpu_ir.LogitPair> = [
+                    hexnpu_ir.LogitPair { id: 1u32, logit: 2.0f32 },
+                    hexnpu_ir.LogitPair { id: 2u32, logit: 1.5f32 },
+                ]
+                let picked = try { sampler_sample_candidates(mut sut.s, cands)? } catch {
+                    SamplerError.EmptyInput => fail verify.Refused {}
+                    SamplerError.NanLogit { .. } => fail verify.Refused {}
+                }
+                sut.last_picked = picked.id.to_u8()
+            }
+        }
+    }
+
+    fn observe(sut: RealSamplerSut) -> RingState {
+        RingState {
+            slot0: sut.s.ring[0].to_u8(),
+            slot1: sut.s.ring[1].to_u8(),
+            len: sut.s.ring_len.to_u8(),
+            pos: sut.s.ring_pos.to_u8(),
+            last_picked: sut.last_picked,
+        }
+    }
+}
+
+test "verify: Spec.conform proves REAL production Sampler repeat-penalty ring matches model" {
+    let sp = verify.spec<SamplerRingModel, RingState, RingAction>(SamplerRingModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "sampler_ring_model", deadlock: true })
+    let real_sut = RealSamplerSut { s: make_ring_sampler(), last_picked: 0u8 }
+    sp.conform(space, mut real_sut, verify.ConformOptions { name: "sampler_ring_conform" })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sample_check(mut s: Sampler, cands: [hexnpu_ir.LogitPair]) -> hexnpu_ir.LogitPair fails { SamplerError } {
+    sampler_sample_candidates(mut s, cands)?
+}
+
+test "verify: zero-alloc Pure Blood Sampler laws (greedy tie-break, NaN reject, top-k/p/min-p)" {
+    verify.property(verify.TrialOptions { seed: 777u64, trials: 150u64, name: "sampler_greedy_prop" }) { mut t =>
+        let n = 1u64 + t.pick(48u64)
+        let cands: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(n)
+        let best_id: u32 = 0u32
+        let best_v: f32 = -1.0e30f32
+        let i: u64 = 0u64
+        while i < n {
+            let id = t.pick(200u64).to_u32()
+            let logit = (t.pick(11u64).to_i64() - 5i64).to_f32()
+            cands.push(hexnpu_ir.LogitPair { id: id, logit: logit })
+            if i == 0u64 || logit > best_v || (logit == best_v && id < best_id) {
+                best_v = logit; best_id = id
+            }
+            i += 1u64
+        }
+        let s = sampler_new(default_greedy_params())
+        let got = try { zero_alloc_sample_check(mut s, cands)? } catch {
+            SamplerError.EmptyInput => hexnpu_ir.LogitPair { id: 999999u32, logit: 0.0f32 }
+            SamplerError.NanLogit { .. } => hexnpu_ir.LogitPair { id: 999999u32, logit: 0.0f32 }
+        }
+        got.id == best_id && got.logit == best_v
+    }
+
+    let s_nan = sampler_new(default_greedy_params())
+    let bad_cands: Vec<hexnpu_ir.LogitPair> = [
+        hexnpu_ir.LogitPair { id: 10u32, logit: 1.5f32 },
+        hexnpu_ir.LogitPair { id: 42u32, logit: std.f32.NAN },
+    ]
+    let caught_nan = try {
+        let _ = sampler_sample_candidates(mut s_nan, bad_cands)?
+        false
+    } catch {
+        SamplerError.NanLogit { token_id } => token_id == 42u32
+        SamplerError.EmptyInput => false
+    }
+    assert caught_nan
+}
+
+test "verify: P1-4 OracleGateLayer fallback keeps Sampler repeat-penalty ring synced to exact token" {
+    let p = SamplerParams {
+        temp: 0.0f32, top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32,
+        repeat_penalty: 2.0f32, repeat_last_n: 8u32, seed: 1u64,
+    }
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(p))
+    let mm_m = std.sync.Mutex.new(0u64)
+    let hidden: Vec<f32> = [0.5f32, 0.1f32]
+
+    let chosen = provide {
+        PureSamplerLayer(std.sync.Shared.share(samp_s)),
+        MockLmHead(50u32),
+        MockOracleGateLayer(777u32, mm_m, true),
+    } {
+        try { LmHeadService.select_next(hidden)? } catch {
+            SamplerError.EmptyInput => 0u32
+            SamplerError.NanLogit { .. } => 0u32
+        }
+    }
+    assert chosen == 777u32
+    let mm_got = std.sync.Mutex.into_inner(move mm_m)
+    assert mm_got == 1u64
+
+    // Inspect the Sampler's repeat-penalty ring directly: must contain 777, NOT the overridden fast_tok (100)!
+    let (rlen, r0) = std.sync.Shared.with_mutex(samp_s) { s => (s.ring_len, s.ring[0]) }
+    std.sync.Shared.release_mutex(move samp_s)
+    assert rlen == 1u64
+    assert r0 == 777u32
+}

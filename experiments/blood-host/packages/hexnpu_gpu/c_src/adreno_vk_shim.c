@@ -15,8 +15,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "vk_min.h"
-#include "shaders_spv.h"
+#include "../../../../../gpu/vk_min.h"
+#include "../../../../../gpu/shaders_spv.h"
 
 #include <dlfcn.h>
 #include <errno.h>

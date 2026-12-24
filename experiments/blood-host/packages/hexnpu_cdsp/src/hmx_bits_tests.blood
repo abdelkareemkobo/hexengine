@@ -398,6 +398,22 @@ test "verify: M5a-2 pack_tile_hmx_sc layout, exact w_sum, ALS fit & FWHT dot par
     assert cos > 0.95
 }
 
+priv fn select_matmul_tile_fmt(
+    layer: u64,
+    n_layers: u64,
+    kind: str,
+    elem_type: u32,
+    tf_orig: hexnpu_ir.TileFmt,
+    n_rows: u64,
+    k_cols: u64,
+    policy: hexnpu_ir.HxmfPolicyMode,
+) -> (hexnpu_ir.TileFmt, bool, u16) {
+    select_matmul_tile_fmt_qp(
+        layer, n_layers, kind, elem_type, tf_orig, n_rows, k_cols,
+        hexnpu_ir.quant_policy_from_preset(policy),
+    )
+}
+
 test "verify: M5a-2 6-mode HMX & Unsloth Dynamic 2.0/3.0 policy (Standard, LegacyMixed, HmxA1, HmxA1Mixed, HmxScUp, HmxScFull)" {
     let nl: u64 = 36u64
 

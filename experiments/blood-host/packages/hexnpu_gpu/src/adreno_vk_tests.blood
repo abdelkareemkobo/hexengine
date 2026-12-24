@@ -1,0 +1,94 @@
+namespace hexnpu_gpu
+
+// Single-source-of-truth Adreno compute push-constant uniform (`@derive(abi.C, abi.Wgsl)`)
+@repr(C)
+@derive(Copy, std.Eq, abi.C, abi.Wgsl)
+priv struct AdrenoMatmulPush {
+    pub n: u32,
+    pub k: u32,
+    pub m: u32,
+    pub w_off_u32: u32,
+    pub tile_u32: u32,
+    pub dst_off: u32,
+    pub bias_off: u32,
+    pub flags: u32,
+    pub k_off: u32,
+    pub act_stride: u32,
+}
+
+@repr(C)
+@derive(Copy, std.Eq, abi.C, abi.Wgsl)
+priv struct AdrenoAttnPush {
+    pub m: u32,
+    pub pos0: u32,
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub head_dim: u32,
+    pub q_off: u32,
+    pub out_off: u32,
+    pub kv_base_u32: u32,
+    pub kv_stride_u32: u32,
+    pub kv_rows: u32,
+    pub sliding_window: u32,
+    pub flags: u32,
+    pub gate_off: u32,
+    pub scale: f32,
+}
+
+priv fn generate_adreno_wgsl_abi() -> str {
+    let decls: Vec<str> = [
+        abi.Wgsl.wgsl_decl(Option<AdrenoMatmulPush>.None),
+        abi.Wgsl.wgsl_decl(Option<AdrenoAttnPush>.None),
+    ]
+    abi.wgsl_header(decls)
+}
+
+// Map GGUF tensor quantization type (`pkg/gguf` / GGML_T_*) -> Adreno `dp4acc` shader format
+priv fn ggml_type_to_adreno_wfmt(ggml_type: u32) -> Option<u16> {
+    if ggml_type == hexnpu_ir.GGML_T_Q4_0 { return .Some(hexnpu_ir.HEX2_W4G32_Q4_0) }
+    if ggml_type == hexnpu_ir.GGML_T_Q4_1 { return .Some(hexnpu_ir.HEX2_W4G32_Q4_1) }
+    if ggml_type == hexnpu_ir.GGML_T_Q4_K { return .Some(hexnpu_ir.HEX2_W4G32_Q4_K) }
+    if ggml_type == hexnpu_ir.GGML_T_Q6_K { return .Some(hexnpu_ir.HEX2_W6G16_Q6_K) }
+    if ggml_type == hexnpu_ir.GGML_T_Q8_0 { return .Some(hexnpu_ir.HEX2_W8G32_Q8_0) }
+    .None
+}
+
+test "adreno_vk: ABI encoders, WGSL uniforms, and GGUF format mapping are exact" {
+    let wgsl = generate_adreno_wgsl_abi()
+    assert wgsl.contains("struct AdrenoMatmulPush")
+    assert wgsl.contains("struct AdrenoAttnPush")
+
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_0) == .Some(hexnpu_ir.HEX2_W4G32_Q4_0)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_1) == .Some(hexnpu_ir.HEX2_W4G32_Q4_1)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q4_K) == .Some(hexnpu_ir.HEX2_W4G32_Q4_K)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q6_K) == .Some(hexnpu_ir.HEX2_W6G16_Q6_K)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_Q8_0) == .Some(hexnpu_ir.HEX2_W8G32_Q8_0)
+    assert ggml_type_to_adreno_wfmt(hexnpu_ir.GGML_T_F32) is .None
+
+    let hdr = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION,
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
+        n_heads: 32u32, n_kv_heads: 8u32, head_dim: 128u32,
+        vocab_size: 151936u32, max_seq: 49152u32,
+        rms_eps: 0.000001f32, rope_theta: 1000000.0f32,
+        manifest_off: 0u64, manifest_bytes: 0u64,
+        sram_off: 0u64, sram_bytes: 0u64,
+        tiles_off: 0u64, tiles_bytes: 0u64,
+        vocab_off: 0u64, vocab_bytes: 0u64,
+        n_instructions: 1u32, rope_dim: 128u32,
+        sram_rope_freq_off: 0u32, vocab_scales_off: 0u32,
+        vocab_emb_off: 0u64, vocab_rows: 151936u32,
+        bos_id: 151643i32, eos_id: 151645i32, eot_id: -1i32,
+        max_k: 12288u32, pf_n_instructions: 0u32,
+        runtime_flags: hexnpu_ir.HEX2_KV_Q8_0, ext_off: 0u32,
+    }
+    let hb = encode_hex2_header_le(hdr)
+    assert hb.len() == 168u64
+    assert std.bytes.load_u32_le(hb.view_of(), 0u64) == hexnpu_ir.HEX2_MAGIC
+    assert std.bytes.load_u32_le(hb.view_of(), 36u64) == 49152u32
+
+    let ins = hexnpu_ir.lower_npu_op(hexnpu_ir.NpuOp.Halt { layer: 7u16 })
+    let ib = encode_vm_insts_le([ins])
+    assert ib.len() == 40u64
+    assert ib[2u64] == 7u8
+}
