@@ -1,32 +1,42 @@
 # Life of a token
 
-Ask “Why is the sky blue?” twice. The second prompt can skip some work if the first conversation is still in memory. Follow one request from the HTTP socket to the point where Hexagon goes idle.
+Ask “Why is the sky blue?” twice. Trace the first request through the heart of Hexagon, then see which work the second request can skip.
 
 ## From request to reply
 
 <figure>
-<div class="fighead"><b>Fig. 05</b> A single chat stream <span>HTTP → NPU → SSE</span></div>
+<div class="fighead"><b>Fig. 05</b> The token path <span>HTTP → NPU → SSE</span></div>
 <svg class="diagram journey" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 351" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="flow-title flow-desc">
 <title id="flow-title">Nine steps from an HTTP request to zero-watt NPU idle</title>
 <desc id="flow-desc">Parse a chat completion, tokenize, reuse a prefix, send the job through FastRPC, execute in VTCM, update KV, send events and retire the session after six idle seconds.</desc>
-<defs><marker id="next-step" viewBox="0 0 8 8" markerWidth="5" markerHeight="5" refX="7" refY="4" orient="auto"><path class="gold" d="M0 0l8 4-8 4z"/></marker></defs>
+<defs><marker id="next-step" viewBox="0 0 8 8" markerWidth="5" markerHeight="5" refX="7" refY="4" orient="auto"><path class="gold" d="M0 0l8 4-8 4z"/></marker>
+<path id="token-route" pathLength="100" d="M18 80H695q12 0 12 12v104q0 12-12 12H21q-12 0-12 12v104q0 12 12 12h681"/>
+</defs>
 <g class="canvas">
-<g class="wide wire gold" marker-end="url(#next-step)">
-<path d="M223 47h24"/><path d="M471 47h24"/><path d="M609 94v32"/><path d="M497 175h-24"/><path d="M249 175h-24"/><path d="M111 222v32"/><path d="M223 303h24"/><path d="M471 303h24"/>
-</g>
-<path class="wire gold compact" d="M179 51v874"/>
 <g class="step a"><rect class="box ash" width="220" height="91" rx="8"/><text class="mono" x="14" y="31">01 · HTTP POST</text><text class="small" x="14" y="64">/v1/chat/completions</text></g>
 <g class="step b"><rect class="box ash" width="220" height="91" rx="8"/><text class="mono" x="14" y="31">02 · Parse JSON</text><text x="14" y="64">std.json.Cursor</text></g>
-<g class="step c"><rect class="box ash" width="220" height="91" rx="8"/><text class="mono" x="14" y="31">03 · BPE</text><text x="14" y="64">RFC 8259 grammar</text></g>
+<g class="step c"><rect class="box ash" width="220" height="91" rx="8"/><text class="mono" x="14" y="31">03 · BPE</text><text x="14" y="64">Text to token IDs</text></g>
 <g class="step d"><rect class="box red" width="220" height="91" rx="8"/><text class="mono red" x="14" y="31">04 · Prefix KV</text><text x="14" y="64">RadixMap lookup</text></g>
 <g class="step e"><rect class="box red" width="220" height="91" rx="8"/><text class="mono red" x="14" y="31">05 · FastRPC</text><text x="14" y="64">Mapped arenas</text></g>
-<g class="step f"><rect class="box red" width="220" height="91" rx="8"/><text class="mono red" x="14" y="31">06 · VTCM</text><text x="14" y="64">DMA64 ‖ HMX ‖ HVX</text></g>
+<g class="step f"><rect class="chamber" width="220" height="91" rx="8"/><text class="mono red" x="14" y="31">06 · VTCM</text><text x="14" y="64">DMA64 · HMX · HVX</text></g>
 <g class="step g"><rect class="box gold" width="220" height="91" rx="8"/><text class="mono gold" x="14" y="31">07 · KV update</text><text x="14" y="64">Q4_0 or Q8_0</text></g>
 <g class="step h"><rect class="box gold" width="220" height="91" rx="8"/><text class="mono gold" x="14" y="31">08 · SSE stream</text><text class="small" x="14" y="64">&lt;think&gt; · &lt;tool_call&gt;</text></g>
-<g class="step i"><rect class="box gold" width="220" height="91" rx="8"/><text class="mono gold" x="14" y="31">09 · Idle 6s</text><text x="14" y="64">CDSP release · 0 W</text></g>
+<g class="step i"><rect class="box gold" width="220" height="91" rx="8"/><text class="mono gold" x="14" y="31">09 · Idle 6 s</text><text x="14" y="64">CDSP release · 0 W</text></g>
+<g class="wide">
+<use class="trace" href="#token-route"/>
+<g class="wire gold" marker-end="url(#next-step)">
+<path d="M224 80h22"/><path d="M472 80h22"/><path d="M707 95v31"/><path d="M496 208h-22"/><path d="M248 208h-22"/><path d="M9 223v31"/><path d="M224 336h22"/><path d="M472 336h22"/>
+</g>
+<use class="spark" href="#token-route"/>
+</g>
+<g class="compact">
+<path class="trace" d="M321 33v911"/>
+<path class="wire gold" d="M315 100l6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6"/>
+<path class="spark" pathLength="100" d="M321 33v911"/>
+</g>
 </g>
 </svg>
-<figcaption>Steps 6–8 repeat as the model produces tokens. The idle timer only matters after the last active request finishes.</figcaption>
+<figcaption>Follow the pulse through one chat stream. Steps 6–8 repeat for each new token. The six-second idle timer starts after the last active request finishes.</figcaption>
 </figure>
 
 **Read the request.** `std.json.Cursor` walks the request fields. The tokenizer applies the chat template, then byte-pair encoding (BPE) turns the text into IDs. If the caller requests structured output, the sampler masks tokens that would break the RFC 8259 JSON grammar and supported schema constraints.
@@ -60,13 +70,19 @@ A mixture-of-experts (MoE) router selects a few experts at each layer. Inkling-2
 <defs><pattern id="slab-slot" width="34" height="29" patternUnits="userSpaceOnUse"><rect x="2" y="1" width="28" height="26" rx="3" class="tile"/></pattern></defs>
 <g class="canvas">
 <g class="wide">
-<path class="wire" d="M173 96v51m-6-9 6 9 6-9M345 207h30m-9-6 9 6-9 6M173 263v44m375-44v44"/>
+<path class="wire gold" d="M173 96v51m-6-9 6 9 6-9M345 207h30m-9-6 9 6-9 6M173 263v44m375-44v44"/>
+<path class="spark" pathLength="100" d="M173 96v51"/>
+<path class="spark ember" pathLength="100" d="M345 207h30"/>
+<path class="spark" pathLength="100" d="M548 263v44"/>
 <text x="377" y="42" class="strong">364 MiB budget · 128 slabs</text><text x="377" y="72">17.4× smaller than the full gate set</text>
 <rect class="tile" x="2" y="307" width="715" height="60" rx="8"/>
 <text x="20" y="344" class="mono">Hex2ExpertLoc</text><text class="end" x="697" y="344">DSP L2 · dc_inv_range before lookup</text>
 </g>
 <g class="compact">
-<path class="wire" d="M175 96v42m-6-9 6 9 6-9m-6 125v42m-6-9 6 9 6-9m-6 126v32m-6-9 6 9 6-9"/>
+<path class="wire gold" d="M175 96v42m-6-9 6 9 6-9M175 254v42m-6-9 6 9 6-9M175 413v41m-6-9 6 9 6-9"/>
+<path class="spark" pathLength="100" d="M175 96v42"/>
+<path class="spark ember" pathLength="100" d="M175 254v42"/>
+<path class="spark" pathLength="100" d="M175 413v41"/>
 <rect class="tile" x="2" y="455" width="346" height="82" rx="8"/>
 <text x="19" y="488" class="mono">Hex2ExpertLoc</text><text x="19" y="516">DSP L2 · dc_inv_range</text>
 </g>
@@ -84,7 +100,7 @@ A mixture-of-experts (MoE) router selects a few experts at each layer. Inkling-2
 </g>
 </g>
 </svg>
-<figcaption>A slab is a reusable region sized for an expert. The colors show example occupancy. The pool protects frequently reused experts from a burst of cold prefill reads.</figcaption>
+<figcaption>Each slab has room for one expert. Crimson marks new arrivals. Gold marks experts protected by a decode hit. A burst of prefill reads can replace the crimson entries and leave the gold ones intact.</figcaption>
 </figure>
 
 **The storage test.** The host indexes 3,072 gate-tensor extents, each a byte range in the GGUF. It sorts misses by file offset and streams them from NVMe. With 128 slots and up to 64 protected, the pool budget was **364 MiB**, or **17.4× smaller** than keeping all the indexed gate tensors resident. This measures extent streaming, separate from full model generation.
@@ -95,7 +111,7 @@ A mixture-of-experts (MoE) router selects a few experts at each layer. Inkling-2
 
 ## Two speech architectures
 
-For speech recognition, a model name tells you less than its position encoding. Look at how the two Cohere Transcribe families represent the distance between audio frames.
+Blood decodes WAV with `pkg/audio` and native FLAC with `pkg/flac`. Both paths feed the encoder 16 kHz mono audio. The two Cohere Transcribe families differ in how they represent the distance between frames.
 
 | | v1 · `cohere_asr` | v2 · `cohere_v2` |
 | --- | --- | --- |

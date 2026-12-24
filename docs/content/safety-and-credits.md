@@ -1,10 +1,11 @@
 # Safety & credits
 
-Read the hardware rules before opening a FastRPC session. The measurements below come from the project’s device runs. Your model, context length and cooling will affect your results.
+Before you wake Hexagon, check the session count and temperature limits. The measurements below come from the project’s device runs. Model choice, context length and cooling affect your results.
 
 ## Golden hardware safety rules
 
 <div class="warnings">
+<strong class="ward">Dragon ward · Hardware safety</strong>
 <section><h3>Stop gracefully</h3><p>Never use <code>kill -9</code> on a live CDSP client. SIGKILL prevents cleanup and can crash the unsigned DSP protection domain or leak SMMU mappings. Use <kbd>Ctrl+C</kbd> or <code>SIGTERM</code> and wait for exit.</p></section>
 <section><h3>Keep FastRPC loaded</h3><p>Never run <code>rmmod fastrpc</code>. On the X2 Elite running Linux 7.3, unloading the driver can leave <code>remoteproc1</code> and audio unavailable until a full reboot.</p></section>
 <section><h3>One CDSP session at a time</h3><p>Stop the server before starting another NPU process. To serve several clients, use <code>--cc N</code> within one process. Leave Adreno on <code>simple_ondemand</code>.</p></section>
@@ -17,15 +18,15 @@ The laptop is an ASUS Zenbook A16 with a Snapdragon X2 Elite Extreme (`X2E-96-10
 
 ### Continuous batching
 
-Qwen3-8B with `--hxmf-hmx --kv q4`. The single-row HMX result is the baseline for this series. At four clients the live SSE run averaged 3.83 rows per HMX step. The eight-row check had zero mismatches in 100 comparisons.
+Qwen3-8B ran with `--hxmf-hmx --kv q4`. The table shows the gains reported for each run and the average rate per stream. The single-row measurement is a reference for HMX decode. A four-client SSE trace averaged 3.83 rows per HMX step. The eight-row check had zero mismatches in 100 comparisons.
 
 | Rows | Aggregate | Per stream | Reported gain |
 | --- | ---: | ---: | ---: |
 | 1 | 31.01 tok/s | 31.01 tok/s | 1.00× |
-| `--cc 4` | 87.38 tok/s | 21.85 tok/s | 2.80× |
+| `--cc 4` | 89.93 tok/s | 22.48 tok/s | 2.91× |
 | `--cc 8` | 140.59 tok/s | 17.57 tok/s | 4.53× |
 
-> Moving from four to eight clients lifts total throughput while each client receives tokens more slowly. For a single chat, use the decode table.
+> **Throughput or latency?** Eight streams share the weight read, but each gets 17.57 tok/s instead of 22.48. For a single chat, use the [decode table](#decode).
 
 ### Decode
 

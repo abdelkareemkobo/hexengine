@@ -1,6 +1,6 @@
 # Pure-Blood architecture
 
-A tokenizer should be able to turn “hello” into token IDs without permission to open a file or talk to a DSP. In HexEngine, you can check that promise in its package manifest.
+Which parts of the Blood host can wake the dragon? Start with the tokenizer. Its manifest lets you check that it can turn “hello” into IDs without opening a file or a DSP session.
 
 ## Five packages
 
@@ -11,10 +11,13 @@ A tokenizer should be able to turn “hello” into token IDs without permission
 <desc id="pkg-desc">IR and tokenizer need no host capabilities. CDSP and GPU provide different backends. The server exposes them to applications across an HTTP and SSE boundary.</desc>
 <g class="canvas">
 <g class="wide">
-<path class="wire" d="M112 90v26m-6-8 6 8 6-8M220 50h22v108h28M242 50h28M220 158h22M462 50h21v108h-21M483 104h23"/>
-<path class="arrow" d="M261 45l10 5-10 5zm0 108 10 5-10 5zm236-54 10 5-10 5z"/>
+<path class="wire red" d="M112 90v26m-6-8 6 8 6-8M220 50h22v108h28M242 50h28M220 158h22M462 50h21v108h-21M483 104h23"/>
+<path class="red" d="M261 45l10 5-10 5zm0 108 10 5-10 5zm236-54 10 5-10 5z"/>
 <path class="wire gold" d="M610 161v194m-6-184 6-10 6 10m-12 174 6 10 6-10"/>
 <path class="gridline" d="M8 263h700"/>
+<path class="spark" pathLength="100" d="M219 158h23V50h28"/>
+<path class="spark" pathLength="100" d="M461 50h22v54h23"/>
+<path class="spark ember" pathLength="100" d="M610 161v194"/>
 <text class="tag" x="10" y="240">ENGINE</text><text class="tag" x="10" y="294">CLIENT</text>
 <text class="strong gold end" x="585" y="243">HTTP / SSE</text>
 <text x="10" y="350" class="strong">A separate process</text>
@@ -22,8 +25,11 @@ A tokenizer should be able to turn “hello” into token IDs without permission
 <text x="10" y="398">rebuilding the engine or linking a driver.</text>
 </g>
 <g class="compact">
-<path class="wire" d="M180 80v19m-6-8 6 8 6-8M180 181v16m-6-8 6 8 6-8M15 141H5v197h10m-7-6 7 6-7 6M342 238h10v207h-10m7-6-7 6 7 6M180 379v24m-6-8 6 8 6-8"/>
+<path class="wire red" d="M180 80v19m-6-8 6 8 6-8M180 181v16m-6-8 6 8 6-8M15 141H5v197h10m-7-6 7 6-7 6M342 238h10v207h-10m7-6-7 6 7 6M180 379v24m-6-8 6 8 6-8"/>
 <path class="wire gold" d="M180 491v72m-6-62 6-10 6 10m-12 52 6 10 6-10"/>
+<path class="spark" pathLength="100" d="M15 141H5v197h10"/>
+<path class="spark" pathLength="100" d="M342 238h10v207h-10"/>
+<path class="spark ember" pathLength="100" d="M180 491v72"/>
 <text class="tag gold" x="202" y="532">HTTP / SSE</text>
 </g>
 <g class="ir">
@@ -46,7 +52,7 @@ A tokenizer should be able to turn “hello” into token IDs without permission
 </g>
 </g>
 </svg>
-<figcaption>The host builds on two pure packages, selects a device backend and exposes an API. Only HTTP and server-sent events cross into Studio.</figcaption>
+<figcaption>Crimson traces the path from pure Blood packages through a device backend to the server. The gold line crosses a process boundary. Studio talks to the engine over HTTP and server-sent events.</figcaption>
 </figure>
 
 - **`hexnpu_ir`** describes operations and checks arena bounds, tile layout and cache policy. **`hexnpu_tok`** uses that foundation for BPE, sampling and grammar masks. Both declare `caps: []`. Their callers supply the input bytes.

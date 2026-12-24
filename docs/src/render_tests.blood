@@ -13,6 +13,13 @@ test "trusted figure and SVG keep case and attributes" {
     assert markdown(svg).trim() == svg
 }
 
+test "syntax accents preserve command text, escaped characters and indentation" {
+    let html = markdown("Use --cc here.\n\n```sh\n  blood run --cc 4 && x < y\n```\n\n```blood\nlet x = 1\n```\n")
+    let lit = accent_code(html)
+    assert lit.contains("Use --cc here.") && lit.contains(">--cc</span>") && lit.contains(">let</span>")
+    assert lit.replace("<span class=\"option\">", "").replace("<span class=\"keyword\">", "").replace("</span>", "") == html
+}
+
 test "escape reserved HTML in text and attributes without damaging Unicode" {
     assert escape("a < b & \"c\" > 'd' · عربي") == "a &lt; b &amp; &quot;c&quot; &gt; &#39;d&#39; · عربي"
     assert escape("") == ""

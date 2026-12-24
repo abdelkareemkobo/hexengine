@@ -1,26 +1,32 @@
 # Snapdragon X2 Elite
 
-The CPU, GPU and NPU share one 152 GB/s memory bus. How many times does a layer need to fetch its weights?
+Hexagon is the dragon’s heart. It can feed eight streams from one weight read on the shared 152 GB/s bus.
 
 <figure>
-<div class="fighead"><b>Fig. 01</b> Shared memory bus <span>X2E-96-100</span></div>
+<div class="fighead"><b>Fig. 01</b> The dragon’s lifeblood <span>X2E-96-100</span></div>
 <svg class="diagram die" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 377" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="die-title die-desc">
 <title id="die-title">Snapdragon X2 Elite shared memory map</title>
 <desc id="die-desc">The Hexagon NPU contains vector and matrix engines, DMA and local SRAM. It shares a 152 GB/s memory bus with the Oryon CPU and Adreno GPU.</desc>
 <defs>
+<linearGradient id="memory"><stop stop-color="#591528"/><stop offset=".47" stop-color="#43131a"/><stop offset="1" stop-color="#50250b"/></linearGradient>
+<linearGradient id="current"><stop stop-color="#ff4059"/><stop offset=".55" stop-color="#ff7436"/><stop offset="1" stop-color="#ffcd70"/></linearGradient>
+<radialGradient id="hearth" cx=".4" cy=".2" r=".9"><stop stop-color="#662411"/><stop offset="1" stop-color="#250e19"/></radialGradient>
 <pattern id="cells" width="9" height="9" patternUnits="userSpaceOnUse"><rect width="6" height="6" rx="1" fill="#ff6473"/></pattern>
 <pattern id="cores" width="12" height="12" patternUnits="userSpaceOnUse"><rect x="1" y="1" width="9" height="9" rx="1.5" fill="#fb923c"/></pattern>
 <pattern id="lanes" width="8" height="8" patternTransform="skewX(-22)" patternUnits="userSpaceOnUse"><path stroke="#c0a7ff" stroke-width="4" d="M2 0v8"/></pattern>
 </defs>
 <g class="canvas">
 <g class="wide">
-<path class="wire red" d="M175 268v43m-6-43v43m12-43v43"/><circle class="red" cx="175" cy="290" r="5"/>
-<path class="wire gold" d="M385 64h-16v222h55v25"/><circle class="gold" cx="369" cy="144" r="4"/>
-<path class="wire lilac" d="M550 268v43m6-43v43"/><circle class="lilac" cx="553" cy="290" r="5"/>
+<path class="wire red" d="M175 268v43m-6-43v43m12-43v43"/>
+<path class="wire gold" d="M385 64h-16v222h55v25"/>
+<path class="wire lilac" d="M550 268v43m6-43v43"/>
+<path class="spark" pathLength="100" d="M175 311V268"/>
+<path class="spark ember" pathLength="100" d="M385 64h-16v222h55v25"/>
+<path class="spark" pathLength="100" d="M550 311V268"/>
 </g>
 <g class="npu">
 <rect class="box red" x="2" y="2" width="346" height="266" rx="12"/>
-<text x="20" y="34" class="heading">Hexagon v81</text><text x="330" y="34" class="tag red end">NPU</text>
+<text x="20" y="34" class="heading">Hexagon v81</text><text x="330" y="34" class="tag red end">HEART · NPU</text>
 <text x="20" y="58">Matrix tiles and vector operations</text>
 <g transform="translate(18 76)">
 <rect width="151" height="82" rx="6" class="tile"/><path class="wire red" d="M14 13h36m-36 6h36m-36 6h36m-36 6h36M57 13h36m-36 6h36m-36 6h36m-36 6h36"/>
@@ -35,35 +41,43 @@ The CPU, GPU and NPU share one 152 GB/s memory bus. How many times does a layer 
 <text x="13" y="52" class="strong">DMA64</text><text class="small" x="13" y="71">Async transfers</text>
 </g>
 <g transform="translate(181 169)">
-<rect width="151" height="82" rx="6" class="tile"/><path class="wire red" d="M14 13h72v18H14zm9 0v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18"/>
+<rect width="151" height="82" rx="6" class="hearth"/><path class="wire gold" d="M14 13h72v18H14zm9 0v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18"/>
 <text x="13" y="52" class="strong">8 MiB VTCM</text><text class="small" x="13" y="71">On-chip SRAM</text>
 </g>
+<path class="trace" d="M103 191h92m72 0h38v-77l-6-6h-32"/>
+<path class="spark" pathLength="100" d="M103 191h92"/>
+<path class="spark ember" pathLength="100" d="M267 191h38v-77l-6-6h-32"/>
 </g>
 <g class="cpu">
 <rect class="box gold" x="2" y="2" width="340" height="122" rx="12"/>
-<text class="heading" x="20" y="35">Oryon Gen-3</text><text class="tag gold end" x="322" y="35">CPU</text>
+<text class="heading" x="20" y="35">Oryon Gen-3</text><text class="tag gold end" x="322" y="35">MIND · CPU</text>
 <text class="strong" x="20" y="70">18 cores · 512-bit SME</text><text x="20" y="98">Control and sampling</text>
 <rect x="252" y="60" width="72" height="36" fill="url(#cores)"/>
 </g>
 <g class="gpu">
 <rect class="box lilac" x="2" y="2" width="340" height="122" rx="12"/>
-<text class="heading" x="20" y="35">Adreno X2-90</text><text class="tag lilac end" x="322" y="35">GPU</text>
+<text class="heading" x="20" y="35">Adreno X2-90</text><text class="tag lilac end" x="322" y="35">WINGS · GPU</text>
 <text class="strong" x="20" y="70">Vulkan dp4acc</text><text x="20" y="98">Long-context decode</text>
 <path d="M264 58h61l-15 38h-61z" fill="url(#lanes)"/>
 </g>
 <g class="wide">
 <rect class="bus" x="2" y="311" rx="8" width="716" height="64"/>
-<text x="25" y="350" class="strong">LPDDR5X</text><path class="wire gold" d="M145 343h395m-10-8 10 8-10 8m-375-16-10 8 10 8"/>
+<text x="25" y="350" class="strong">LPDDR5X</text><path class="artery" d="M145 343h395m-10-8 10 8-10 8m-375-16-10 8 10 8"/>
+<path class="spark" pathLength="100" d="M145 343h395"/>
+<path class="spark ember" pathLength="100" d="M540 343H145"/>
 <text x="694" y="350" class="heading gold end">152 GB/s</text>
 </g>
 <g class="compact">
 <path class="wire gold" d="M347 140h10v481h-24m24-259h-14m14 146h-14"/>
+<path class="spark ember" pathLength="100" d="M343 621h14V140h-10"/>
 <rect x="2" y="590" width="341" height="62" rx="8" class="bus"/>
 <text x="19" y="628" class="strong">LPDDR5X</text><text x="321" y="628" class="heading gold end">152 GB/s</text>
+<path class="artery" d="M118 621h84m-6-6 6 6-6 6m-72-12-6 6 6 6"/>
+<path class="spark" pathLength="100" d="M118 621h84"/>
 </g>
 </g>
 </svg>
-<figcaption>Each colored path reaches the same memory controller. The NPU can reuse data already in VTCM without another trip to LPDDR5X.</figcaption>
+<figcaption>DMA64 brings weights into the 8 MiB VTCM at the heart of Hexagon. HMX reuses them without another trip to LPDDR5X.</figcaption>
 </figure>
 
 ## One shared memory bus
@@ -80,33 +94,36 @@ In single-stream decode each step has one new token. Call the number of independ
 <div class="fighead"><b>Fig. 02</b> Weight reuse <span>Qwen3-8B · HMX</span></div>
 <svg class="diagram rows" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 274" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="rows-title rows-desc">
 <title id="rows-title">Arithmetic intensity and aggregate decode speed</title>
-<desc id="rows-desc">One 4.5 GiB weight pass feeds one, four or eight rows. Measured aggregate throughput rises from 31 to 87.4 to 140.6 tokens per second.</desc>
+<desc id="rows-desc">One 4.5 GiB weight pass feeds one, four or eight rows. Measured aggregate throughput rises from 31.01 to 89.93 to 140.59 tokens per second.</desc>
 <g class="canvas">
 <g class="wide">
 <text class="tag" x="4" y="18">INPUT ROWS</text><text class="tag" x="190" y="18">ONE DDR READ</text><text class="tag" x="383" y="18">TOTAL THROUGHPUT</text>
-<path class="gridline" d="M383 32v234m100-234v234m100-234v234m100-234v234"/>
+<path class="gridline" d="M383 32v34m0 47v34m0 47v34M483 32v34m0 47v34m0 47v34M583 32v34m0 47v34m0 47v34M683 32v34m0 47v34m0 47v34"/>
 </g>
 <g class="row1">
-<text class="strong" x="4" y="30">M = 1</text><path class="wire" d="M88 23h67"/>
+<text class="strong" x="4" y="30">M = 1</text><path class="wire ash" d="M88 23h100"/>
+<path class="spark ember" pathLength="100" d="M88 23h100"/>
 <g class="read"><rect class="tile" width="158" height="48" rx="6"/><text class="center" x="79" y="30">4.5 GiB · ≈32 ms</text></g>
-<g class="throughput"><rect class="ash" width="66" height="10" rx="3"/><text class="strong" y="37">31.0 tok/s</text><text class="end" x="318" y="37">1.00×</text></g>
+<g class="throughput"><rect class="ash" width="66" height="10" rx="3"/><text class="strong" y="37">31.01 tok/s</text><text class="end" x="318" y="37">1.00×</text></g>
 </g>
 <g class="row4">
-<text class="strong" x="4" y="30">M = 4</text><path class="wire red" d="M88 14h67m-67 6h67m-67 6h67m-67 6h67"/>
+<text class="strong" x="4" y="30">M = 4</text><path class="wire red" d="M88 14h100m-100 6h100m-100 6h100m-100 6h100"/>
+<path class="spark" pathLength="100" d="M88 20h100"/>
 <g class="read"><rect class="tile" width="158" height="48" rx="6"/><text class="center" x="79" y="30">4.5 GiB · ≈32 ms</text></g>
-<g class="throughput"><rect class="red" width="186" height="10" rx="3"/><text class="strong" y="37">87.4 tok/s</text><text class="red end" x="318" y="37">2.80×</text></g>
+<g class="throughput"><rect class="red" width="192" height="10" rx="3"/><text class="strong" y="37">89.93 tok/s</text><text class="red end" x="318" y="37">2.91×</text></g>
 </g>
 <g class="row8">
-<text class="strong" x="4" y="30">M = 8</text><path class="wire gold" d="M88 2h67m-67 6h67m-67 6h67m-67 6h67m-67 6h67m-67 6h67m-67 6h67m-67 6h67"/>
+<text class="strong" x="4" y="30">M = 8</text><path class="wire gold" d="M88 2h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100"/>
+<path class="spark ember" pathLength="100" d="M88 32h100"/>
 <g class="read"><rect class="tile" width="158" height="48" rx="6"/><text class="center" x="79" y="30">4.5 GiB · ≈32 ms</text></g>
-<g class="throughput"><rect class="gold" width="300" height="10" rx="3"/><text class="strong" y="37">140.6 tok/s</text><text class="gold end" x="318" y="37">4.53×</text></g>
+<g class="throughput"><rect class="gold" width="300" height="10" rx="3"/><text class="strong" y="37">140.59 tok/s</text><text class="gold end" x="318" y="37">4.53×</text></g>
 </g>
 </g>
 </svg>
-<figcaption>Each line on the left is a sequence. Bar lengths show measured aggregate tokens per second. The 32 ms estimate covers weight transfer alone.</figcaption>
+<figcaption>Each strand represents a sequence sharing one weight read. The bars show total throughput across all streams. The 32 ms estimate covers weight transfer alone.</figcaption>
 </figure>
 
-With `--cc 8` the same tile can serve eight sequences before eviction. More arithmetic per byte means more useful HMX work. The scheduler still has to update eight independent key/value caches and sample eight outputs. That’s why the measured gain is **4.53×** and each client gets 17.57 tok/s.
+The live `--cc 4` run reached **89.93 tok/s** (2.91×). With `--cc 8` the same tile serves eight sequences before eviction, reaching **140.59 tok/s** (4.53×). The scheduler still updates eight independent key/value caches and samples eight outputs. Each client gets 17.57 tok/s on average.
 
 [Compare both batch sizes](safety-and-credits.html#continuous-batching) or [plan a trace offline](guide.html#offline-planning).
 
@@ -122,8 +139,14 @@ An 8 MiB scratchpad cannot hold a 4.5 GiB model. It can hold the tiles needed fo
 <g class="canvas">
 <g class="wide">
 <text class="tag" x="6" y="22">TIME →</text><text x="252" y="22" class="center">Previous</text><text x="440" y="22" class="center strong">Now</text><text x="628" y="22" class="center">Next</text>
-<rect x="348" y="34" width="184" height="223" class="tile" rx="10"/>
+<rect x="348" y="34" width="184" height="223" class="chamber" rx="10"/>
 <path class="gridline" d="M160 34v222m186-222v222m188-222v222"/>
+</g>
+<g class="now">
+<path class="trace wide" d="M82 102v17m0 54v17"/><path class="spark wide" pathLength="100" d="M82 102v17"/>
+<path class="spark wide ember" pathLength="100" d="M82 173v17"/>
+<path class="trace compact" d="M82 64v21m0 54v21"/><path class="spark compact" pathLength="100" d="M82 64v21"/>
+<path class="spark compact ember" pathLength="100" d="M82 139v21"/>
 </g>
 <g class="dma">
 <text class="strong red" x="6" y="22">DMA64</text><text x="6" y="44">Load weights</text>
@@ -142,7 +165,7 @@ An 8 MiB scratchpad cannot hold a 4.5 GiB model. It can hold the tiles needed fo
 </g>
 </g>
 </svg>
-<figcaption>One instant in steady state. HMX writes buffer A while the HVX epilogue reads B. On the next step the buffers swap roles.</figcaption>
+<figcaption>One beat of the pipeline. DMA64 loads the next tile while HMX writes buffer A and the HVX epilogue reads B. On the next step the buffers swap roles.</figcaption>
 </figure>
 
 The weight ring and the two output buffers solve different problems. Three weight slots allow a new transfer while HVX still needs metadata from the previous chunk. Two output buffers let HMX start work before HVX finishes. Reuse a slot only after its last reader finishes.

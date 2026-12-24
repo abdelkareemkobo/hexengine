@@ -1,6 +1,6 @@
 # Quick start & API
 
-Build the Blood host, try the scheduler offline, then serve a local GGUF. Start at the repository root on Linux arm64 with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), a C23-capable Clang and Podman.
+Build the Blood host and try the scheduler offline. Then wake Hexagon to serve a local GGUF. Start at the repository root on Linux arm64 with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), a C23-capable Clang and Podman.
 
 ## Five steps to a local server
 
@@ -69,7 +69,7 @@ Both targets install to `dsp/out/libhex2_skel.so`. Use the build matching your d
 
 ### 5. Start the server
 
-<div class="warning"><strong>Before opening the device</strong><p>Read the <a href="safety-and-credits.html#golden-hardware-safety-rules">hardware safety rules</a>. Run one CDSP process and stop it with <kbd>Ctrl+C</kbd> or <code>SIGTERM</code>. Never force-kill it or unload FastRPC.</p></div>
+<div class="warning"><strong class="ward">Dragon ward · Hardware safety</strong><p>Read the <a href="safety-and-credits.html#golden-hardware-safety-rules">hardware safety rules</a>. Run one CDSP process and stop it with <kbd>Ctrl+C</kbd> or <code>SIGTERM</code>. Never force-kill it or unload FastRPC.</p></div>
 
 Use an X2 Elite with the FastRPC driver and runtime library available. Put a supported chat GGUF in `~/models/`. The example uses `Qwen3-8B-Q4_K_M.gguf`. Change the path and API model name together if yours differs.
 
@@ -103,7 +103,7 @@ Run the commands below from `experiments/blood-host`. Replace the SafeTensors ex
 | `plan-safetensors PATH` | Inspect a SafeTensors file, index or directory. |
 | `plan-batch TRACE.json --cc N` | Replay token IDs through the offline scheduler. |
 | `embed MODEL.gguf TEXT` | Pool token embeddings with `--pooling mean` or `last`. |
-| `asr CLIP.wav --lang ar` | Transcribe a local clip with a compatible speech model. |
+| `asr CLIP.wav --lang ar` | Transcribe a local WAV or native FLAC file with a compatible speech model. |
 | `bench-cc MODEL.gguf --cc 4` | Run a device batch benchmark. Stop the server first. |
 
 | Option | Meaning |
@@ -168,7 +168,9 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/v1/embeddings \
 
 ### Transcribe audio
 
-Wait for active chats to finish. For `cohere-nano`, install `cohere-transcribe-2.0-nano-Q8_0.gguf` under `~/.local/share/hex/models/`. Replace `speech.wav` with your Arabic recording. The server switches the active engine to speech.
+Wait for active chats to finish. For `cohere-nano`, install `cohere-transcribe-2.0-nano-Q8_0.gguf` under `~/.local/share/hex/models/`. The server switches the active engine to speech.
+
+Replace `speech.wav` with your Arabic recording. Blood decodes WAV with `pkg/audio` and native FLAC with `pkg/flac`. To upload FLAC, change the file field to `-F 'file=@speech.flac'`. The decoder checks the file header, so no conversion is needed.
 
 ```sh
 curl --noproxy '*' -sS http://127.0.0.1:8080/v1/audio/transcriptions \

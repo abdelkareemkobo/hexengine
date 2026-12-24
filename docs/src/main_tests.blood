@@ -52,16 +52,27 @@ test "generate the full site in a temporary directory and follow every local lin
     }
 }
 
+test "no rendered page contains an em dash" {
+    provide { std.sys.Host } {
+        let dash = std.text.from_utf8_slice(b"\xe2\x80\x94")?
+        for i in 0..PAGES.len() {
+            let source = std.sys.Fs.read_text("content/${PAGES[i].slug}.md")?
+            assert !render(i, markdown(source)).contains(dash)
+        }
+    }
+}
+
 test "six labeled diagrams retain SVG view boxes, titles and descriptions" {
     provide { std.sys.Host } {
         let counts: [u64; 6] = [0, 0, 3, 1, 2, 0]
         for i in 0..PAGES.len() {
             let body = markdown(std.sys.Fs.read_text("content/${PAGES[i].slug}.md")?)
-            let figures = body.split("<svg class=\"diagram ")
+            let figures = body.split("<figure>")
             assert figures.len() == counts[i] + 1
-            assert body.split("</svg>").len() == figures.len()
+            assert body.split("<svg ").len() == body.split("</svg>").len()
             for j in 1..figures.len() {
                 let fig = figures[j]
+                assert fig.contains("<svg class=\"diagram ") && fig.contains("class=\"spark")
                 assert fig.contains("viewBox=\"0 0 ") && fig.contains("role=\"img\"")
                 assert fig.contains("</title>") && fig.contains("</desc>")
                 assert fig.contains("</svg>") && fig.contains("</figcaption>")
