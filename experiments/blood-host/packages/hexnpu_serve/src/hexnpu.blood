@@ -194,8 +194,8 @@ priv fn auto_backend(mut opts: RunOptions) needs { std.sys.Fs, std.sys.Stdio } {
         is_safetensors_dir: !opts.args.safetensors.is_empty() || is_dir,
     }
     let dec = choose_optimal_backend(.Auto, bytes, opts.ctx, hints)
-    write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, kv_q4=${dec.recommended_kv_q4})\n")
-    if dec.recommended_kv_q4 && opts.args.kv.is_empty() { opts.kv = .Q4_0 }
+    write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, recommended_kv_q4=${dec.recommended_kv_q4})\n")
+    if opts.recipe_mode == .Auto && dec.recommended_kv_q4 && opts.args.kv.is_empty() { opts.kv = .Q4_0 }
     if is_dir && opts.args.safetensors.is_empty() { opts.args.safetensors = opts.model.clone() }
     opts.backend = dec.backend
 }
@@ -218,30 +218,35 @@ priv fn hxmf_policy(args: RunArgs) -> hexnpu_ir.HxmfPolicyMode {
 priv fn compile_options(opts: RunOptions) -> Result<hexnpu_cdsp.CompileOptions, str> {
     let a = opts.args
     let policy = hxmf_policy(a)
-    let custom = !a.quant_policy.is_empty()
-    let quant = if custom {
-        match hexnpu_ir.quant_policy_parse_spec(a.quant_policy) {
+    let quant = if a.quant_policy is .Some(spec) {
+        match hexnpu_ir.quant_policy_parse_spec(spec) {
             .Ok(qp) => qp
-            .Err(msg) => return .Err("invalid --quant-policy '${a.quant_policy}': $msg")
+            .Err(msg) => return .Err("invalid --quant-policy '$spec': $msg")
         }
     } else {
         hexnpu_ir.quant_policy_from_preset(policy)
     }
     .Ok(hexnpu_cdsp.CompileOptions {
+        recipe_mode: opts.recipe_mode, cc: opts.cc, kv_explicit: !a.kv.is_empty(),
         ctx_len: opts.ctx, req_cpu_r: opts.cpu_r, cpu_r_explicit: a.costream.is_some(),
         kv_fmt: opts.kv, need_exact_vocab: !a.serve && (a.exact_lm || a.verify_sketch),
-        use_cache: !a.no_cache, policy, has_custom_policy: custom, quant_policy: quant,
+        use_cache: !a.no_cache, policy, has_custom_policy: a.quant_policy.is_some(), quant_policy: quant,
     })
+}
+
+priv fn asr_policy(opts: RunOptions, compile: hexnpu_cdsp.CompileOptions) -> hexnpu_ir.QuantPolicy {
+    if compile.has_custom_policy || compile.policy != .Standard { return compile.quant_policy }
+    if opts.args.asr_engine is .Some(engine) { return hexnpu_ir.quant_policy_for_asr(engine == "hmx") }
+    hexnpu_ir.ArchFamily.CohereAsr.recipe(opts.ctx, opts.cc, opts.recipe_mode).quant_policy
 }
 
 priv fn asr_options(
     opts: RunOptions, compile: hexnpu_cdsp.CompileOptions, move path: str,
 ) -> hexnpu_cdsp.AsrRunConfig {
-    let hmx = opts.args.asr_engine == "hmx"
+    let policy = asr_policy(opts, compile)
     hexnpu_cdsp.AsrRunConfig {
         gguf_path: path, wav_path: opts.args.wav.clone(), lang: opts.args.lang.clone(), style: opts.args.style.clone(),
-        kv_fmt: opts.kv, use_hmx: hmx, has_custom_policy: compile.has_custom_policy,
-        quant_policy: if compile.has_custom_policy { compile.quant_policy } else { hexnpu_ir.quant_policy_for_asr(hmx) },
+        kv_fmt: opts.kv, use_hmx: policy.use_hmx, has_custom_policy: true, quant_policy: policy,
         max_new_req: if opts.explicit_tokens { opts.tokens } else { 0 },
     }
 }
@@ -265,13 +270,14 @@ priv fn run_npu(
             } else {
                 opts.model.clone()
             }
+            let arch = if a.wav.is_empty() { hexnpu_cdsp.gguf_architecture(path) } else { "" }
             if opts.mode == .Asr {
                 hexnpu_cdsp.run_live_asr_gguf(slot, asr_options(opts, compile, move path))?
-            } else if !a.wav.is_empty() || hexnpu_cdsp.gguf_is_asr_arch(path) {
+            } else if !a.wav.is_empty() || hexnpu_ir.classify_arch_family(arch) == .CohereAsr {
                 if a.wav.is_empty() { return cli_error("ASR diagnose requires --wav <path>") }
                 hexnpu_cdsp.run_diagnose_asr_gguf(slot, asr_options(opts, compile, move path), a.ops)?
             } else {
-                hexnpu_cdsp.run_diagnose_gguf_ops(slot, path, opts.spec, compile, diagnostic_steps(opts), a.ops)?
+                hexnpu_cdsp.run_diagnose_gguf_ops(slot, path, opts.spec, compile.for_arch(arch), diagnostic_steps(opts), a.ops)?
             }
         }
         .TestMoe => hexnpu_cdsp.run_live_moe_parity_proof(slot)?
@@ -280,11 +286,16 @@ priv fn run_npu(
         .Serve => {
             let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
             run_http_server(
-                primary, a.asr_model, a.asr_engine == "hmx", opts.port, compile, opts.idle_ms,
+                primary, a.asr_model, asr_policy(opts, compile), opts.port, compile, opts.idle_ms,
                 opts.spec.mode, opts.spec.spec_k, opts.cc,
             )?
         }
-        .Generate => hexnpu_cdsp.run_live_npu_gguf(slot, opts.model, [], a.prompt, lm_mode(a), opts.spec, compile, opts.tokens)?
+        .Generate => {
+            let effective = if compile.recipe_mode == .Tuned {
+                compile.for_arch(hexnpu_cdsp.gguf_architecture(opts.model))
+            } else { compile }
+            hexnpu_cdsp.run_live_npu_gguf(slot, opts.model, [], a.prompt, lm_mode(a), opts.spec, effective, opts.tokens)?
+        }
         .EmitAbi | .BenchDyn => return 1
     }
     0

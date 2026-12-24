@@ -1,5 +1,28 @@
 namespace hexnpu_cdsp
 
+test "concurrent HMX cannot map an unsplit model when preflight needs CPU rows" {
+    let spec = hexnpu_ir.ModelSpec {
+        n_layers: 36, dim: 4096, ffn_dim: 12288, n_kv_heads: 8, head_dim: 128, vocab_size: 151936,
+        sram_bytes: 2424832, tiles_bytes: 3514466304, vocab_bytes: 156000000,
+    }
+    let base = CompileOptions {
+        recipe_mode: .Tuned, cc: 4, ctx_len: 16384, kv_fmt: .Q8_0, req_cpu_r: 0, cpu_r_explicit: false,
+        need_exact_vocab: false, use_cache: true, policy: .Standard, has_custom_policy: false,
+        quant_policy: hexnpu_ir.quant_policy_from_preset(.Standard),
+    }
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = base.for_arch("qwen3")
+    let bits = hexnpu_ir.kv_fmt_bits(opts.kv_fmt)
+    let qp = compile_opts_effective_policy(opts)
+    let fit = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, opts.ctx_len, bits, qp, opts.cpu_r_explicit)
+    assert fit is .CoStream { .. }
+    assert (try compile_cpu_rows(opts, fit, spec.ffn_dim)) is .Err(NpuError.InvalidHex2(-19))
+    let split = CompileOptions { req_cpu_r: 3072, cpu_r_explicit: true, ..base }
+    assert compile_cpu_rows(split.for_arch("qwen3"), fit, spec.ffn_dim)? == 3072
+    let small = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, 8192, bits, qp, opts.cpu_r_explicit)
+    assert small is .PureNpu { .. } && compile_cpu_rows(opts, small, spec.ffn_dim)? == 0
+}
+
 test "GGUF SRAM preserves optional bias and norm order and the zero sentinel" {
     let data = moe_test_gguf(false)
     let info = gguf.inspect(data, data.len())

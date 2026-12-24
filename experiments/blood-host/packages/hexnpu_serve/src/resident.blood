@@ -5,7 +5,7 @@ pub linear struct ServerRuntime {
     pub has_llm: bool,
     pub gguf_path: str,
     pub asr_gguf_path: str,
-    pub asr_use_hmx: bool,
+    pub asr_policy: hexnpu_ir.QuantPolicy,
     pub cache_root: str,
     pub model_dirs: Vec<str>,
     pub model_name: str,
@@ -38,7 +38,7 @@ pub linear struct ServerRuntime {
 
 pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
-        cohere: _, has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _,
+        cohere: _, has_llm: _, gguf_path: _, asr_gguf_path: _, asr_policy: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _,
         max_cc: _, slot_cap: _, scheduler: _, slot_kv_tokens: _, batched_steps: _, batched_rows: _,
         compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
         tok: _, gv_list, slot, active_eng, active_asr, active_flight,
@@ -123,7 +123,7 @@ priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys
         server_log("[hexnpu-server] Released resident ASR engine before opening LLM CDSP session\n")
     }
 
-    let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts)?
+    let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts.for_arch(rt.tok.arch))?
     rt.active_eng.push_linear(move eng)
     rt.active_kv_tokens.clear()
     if rt.idle_releases > 0u64 {
@@ -155,7 +155,7 @@ priv fn server_ensure_asr_active(
         server_log("[hexnpu-server] Released resident LLM engine before opening ASR CDSP session\n")
     }
 
-    let asr_eng = hexnpu_cdsp.active_asr_open(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_use_hmx)?
+    let asr_eng = hexnpu_cdsp.active_asr_open_policy(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_policy)?
     rt.asr_gguf_path = target_path
     rt.active_asr.push_linear(move asr_eng)
     if rt.idle_releases > 0u64 {
@@ -257,18 +257,13 @@ priv fn server_switch_model(
     let base_ctx = if rt.max_ctx_len > 0u32 { rt.max_ctx_len } else { rt.compile_opts.ctx_len }
     let try_ctxs: Vec<u32> = [base_ctx, 16384u32, 8192u32, 4096u32, 2048u32]
     let loaded_eng: Vec<hexnpu_cdsp.ActiveServerEngine> = Vec.new_linear()
-    let chosen_opts = hexnpu_cdsp.CompileOptions { ctx_len: base_ctx, req_cpu_r: 0u32, cpu_r_explicit: false, ..rt.compile_opts }
+    let chosen_opts = rt.compile_opts
     let ci: u64 = 0u64
     while ci < try_ctxs.len() {
         let c = try_ctxs[ci]
         if ci == 0u64 || c < base_ctx {
-            let cand_opts = hexnpu_cdsp.CompileOptions {
-                ctx_len: c,
-                req_cpu_r: 0u32,
-                cpu_r_explicit: false,
-                ..rt.compile_opts
-            }
-            if try { hexnpu_cdsp.active_engine_open(rt.slot, full_path, rt.cache_root, cand_opts)? } is .Ok(e) {
+            let cand_opts = hexnpu_cdsp.CompileOptions { ctx_len: c, ..rt.compile_opts }
+            if try { hexnpu_cdsp.active_engine_open(rt.slot, full_path, rt.cache_root, cand_opts.for_arch(new_tok.arch))? } is .Ok(e) {
                 loaded_eng.push_linear(move e)
                 chosen_opts = cand_opts
                 break
@@ -399,7 +394,7 @@ priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
 
 // Construct resident state separately from opening a session or binding a socket.
 priv fn prepare_runtime(
-    gguf_path: str, asr_gguf_path: str, asr_use_hmx: bool, compile_opts: hexnpu_cdsp.CompileOptions,
+    gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16,
 ) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
     let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
@@ -440,7 +435,7 @@ priv fn prepare_runtime(
         has_llm: has_llm,
         gguf_path: if has_llm { gguf_path.clone() } else { "" },
         asr_gguf_path: eff_asr_path,
-        asr_use_hmx: asr_use_hmx,
+        asr_policy,
         cache_root: cache_root,
         model_dirs: model_dirs,
         model_name: model_name,

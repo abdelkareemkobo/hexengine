@@ -519,7 +519,7 @@ priv fn server_advance_flight(
 pub fn run_http_server(
     gguf_path: str,
     asr_gguf_path: str,
-    asr_use_hmx: bool,
+    asr_policy: hexnpu_ir.QuantPolicy,
     port: u16,
     compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64,
@@ -530,7 +530,7 @@ pub fn run_http_server(
     std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
 } fails { hexnpu_cdsp.NpuError } {
     let rt = prepare_runtime(
-        gguf_path, asr_gguf_path, asr_use_hmx, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req,
+        gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req,
     )?
     let now_ms = rt.last_activity_ms
     let eff_cc = rt.max_cc

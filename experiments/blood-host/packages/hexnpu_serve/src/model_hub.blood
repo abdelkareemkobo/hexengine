@@ -104,11 +104,12 @@ priv fn gguf_model_kind(path: str, size: u64) -> str needs { std.sys.Fs } fails 
     let header = std.bytes.Bytes.with_capacity(limit)
     if std.sys.Fs.read_at(fd, 0, limit, mut header)? != limit { return "unknown" }
     let arch = gguf.get_str(header, "general.architecture") ?? ""
+    if hexnpu_ir.classify_arch_family(arch) == .CohereAsr { return "asr" }
     match arch {
-        "cohere_asr" | "cohere_v2" | "cohere_transcribe" | "conformer" | "parakeet" | "whisper" => "asr"
+        "cohere_transcribe" | "conformer" | "parakeet" | "whisper" => "asr"
         "inkling2_loop" | "qwen3moe" => "moe"
         "eagle3" | "dflash" => "draft"
-        _ => if hexnpu_cdsp.is_supported_model_arch(arch) && has_chat_metadata(header, size, arch) {
+        _ => if hexnpu_ir.is_supported_dense_arch(arch) && has_chat_metadata(header, size, arch) {
             "llm"
         } else { "unknown" }
     }

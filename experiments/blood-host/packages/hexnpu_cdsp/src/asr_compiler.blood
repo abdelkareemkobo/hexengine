@@ -505,17 +505,8 @@ priv fn asr_emit_matmul(
     }
 }
 
-// Fast GGUF architecture probe: returns true for Cohere Transcribe v1 (`cohere_asr`) and v2 (`cohere_v2`).
 pub fn gguf_is_asr_arch(gguf_path: str) -> bool needs { CdspHw } {
-    let gmap = match try { std.os.mmap_ro(gguf_path)? } {
-        .Ok(m) => m
-        .Err(_) => return false
-    }
-    defer close_readmap_quiet(move gmap)
-    let gbytes = gmap.view_of()
-    let info = gguf.inspect(gbytes, gbytes.len())
-    let arch = if info.is_ok() { gguf.get_str(gbytes, "general.architecture") ?? "" } else { "" }
-    arch == "cohere_asr" || arch == "cohere_v2"
+    hexnpu_ir.classify_arch_family(gguf_architecture(gguf_path)) == .CohereAsr
 }
 
 pub struct AsrResult {
@@ -626,7 +617,7 @@ pub fn active_asr_open_policy(
     let info = gguf.inspect(gbytes, gbytes.len())
     let arch = if info.is_ok() { gguf.get_str(gbytes, "general.architecture") ?? "" } else { "" }
     let is_v2 = arch == "cohere_v2"
-    if !info.is_ok() || (arch != "cohere_asr" && !is_v2) {
+    if hexnpu_ir.classify_arch_family(arch) != .CohereAsr {
         fail NpuError.GgufFailed { code: -37i32 }
     }
 
@@ -1240,16 +1231,6 @@ pub fn active_asr_open_policy(
         vocab: vocab,
         ex: ex,
     }
-}
-
-// Compatibility wrapper for callers using boolean `use_hmx` (`--asr-hmx` / `--asr-q8`)
-pub fn active_asr_open(
-    slot: CdspSlot,
-    gguf_path: str,
-    kv_fmt: hexnpu_ir.KvFmt,
-    use_hmx: bool,
-) -> ActiveAsrEngine needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
-    active_asr_open_policy(slot, gguf_path, kv_fmt, hexnpu_ir.quant_policy_for_asr(use_hmx))?
 }
 
 pub fn active_asr_run_enc_dec_ex(

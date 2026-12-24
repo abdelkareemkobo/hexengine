@@ -262,8 +262,19 @@ pub fn open_gguf_vocab_source(gguf_path: str, dim: u64, vocab_size: u64) -> Gguf
     }
 }
 
+pub fn gguf_architecture(gguf_path: str) -> str needs { std.os.Libc } {
+    let gmap = std.os.mmap_ro(gguf_path) catch { std.os.Errno { .. } => return "" }
+    defer close_readmap_quiet(move gmap)
+    let bytes = gmap.view_of()
+    if !gguf.inspect(bytes, bytes.len()).is_ok() { return "" }
+    gguf.get_str(bytes, "general.architecture") ?? ""
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct CompileOptions {
+    pub recipe_mode: hexnpu_ir.RecipeMode = .Auto,
+    pub cc: u16 = 0,
+    pub kv_explicit: bool = false,
     pub ctx_len: u32,
     pub req_cpu_r: u32,
     pub cpu_r_explicit: bool,
@@ -275,12 +286,42 @@ pub struct CompileOptions {
     pub quant_policy: hexnpu_ir.QuantPolicy,
 }
 
+// Resolve from the original CLI options for each model and context, before
+// constructing the cache key. Keep the server's options free of model defaults.
+pub fn CompileOptions.for_arch(opts: CompileOptions, arch: str) -> CompileOptions {
+    let recipe = hexnpu_ir.resolve_model_recipe(arch, opts.ctx_len, opts.cc, opts.recipe_mode)
+    if !recipe.runnable_chat { return opts }
+    let out = opts
+    if !opts.kv_explicit && opts.recipe_mode != .Auto { out.kv_fmt = recipe.kv_fmt }
+    if !opts.has_custom_policy && opts.policy == .Standard && recipe.prefer_hmx {
+        out.quant_policy = recipe.quant_policy
+        out.has_custom_policy = true
+    }
+    // Use the same preflight and cache settings as an explicit --costream 0.
+    if recipe.disable_costream_on_cc && opts.cc >= 2 && !opts.cpu_r_explicit && compile_opts_effective_policy(out).use_hmx {
+        out.cpu_r_explicit = true
+        out.req_cpu_r = 0
+    }
+    out
+}
+
 pub fn compile_opts_effective_policy(opts: CompileOptions) -> hexnpu_ir.QuantPolicy {
     if opts.has_custom_policy {
         opts.quant_policy
     } else {
         hexnpu_ir.quant_policy_from_preset(opts.policy)
     }
+}
+
+priv fn compile_cpu_rows(opts: CompileOptions, fit: hexnpu_ir.ModelFit, ffn_dim: u32) -> u32 fails { NpuError } {
+    if fit is .Unsafe { .. } { fail NpuError.InvalidHex2(-19) }
+    if fit is .HybridGpu { .. } { fail NpuError.InvalidHex2(-20) }
+    if opts.req_cpu_r > 0 && opts.req_cpu_r < ffn_dim { return opts.req_cpu_r }
+    let .CoStream { cpu_r, .. } = fit else { return 0 }
+    // With automatic splitting suppressed, a remaining CoStream fit needs CPU
+    // rows for capacity. Never map the full model against that smaller estimate.
+    if opts.cpu_r_explicit { fail NpuError.InvalidHex2(-19) }
+    cpu_r
 }
 
 pub linear struct CompiledGgufNpu {
@@ -356,10 +397,6 @@ pub fn is_supported_dequant_wtype(wtype: u32) -> bool {
     wtype == hexnpu_ir.GGML_T_F32 || wtype == hexnpu_ir.GGML_T_F16 || wtype == hexnpu_ir.GGML_T_BF16 ||
     wtype == hexnpu_ir.GGML_T_Q4_0 || wtype == hexnpu_ir.GGML_T_Q4_1 || wtype == hexnpu_ir.GGML_T_Q8_0 ||
     wtype == hexnpu_ir.GGML_T_Q4_K || wtype == hexnpu_ir.GGML_T_Q6_K
-}
-
-pub fn is_supported_model_arch(arch: str) -> bool {
-    arch == "llama" || arch == "qwen2" || arch == "qwen3"
 }
 
 // --- Exact GGML Scalar Row Dequantizer (F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K) ---
@@ -1541,7 +1578,7 @@ pub fn build_gguf_sram(
     let data = info.data_offset
     let has_bias = tensors.contains("blk.0.attn_q.bias")
     let has_norm = tensors.contains("blk.0.attn_q_norm.weight")
-    let att_flags: u16 = if arch == "qwen2" || arch == "qwen3" { hexnpu_ir.HEX2_ATT_NEOX } else { 0 }
+    let att_flags: u16 = if hexnpu_ir.classify_arch_family(arch) is .DenseQwen2 | .DenseQwen3 { hexnpu_ir.HEX2_ATT_NEOX } else { 0 }
     if has_norm { att_flags |= hexnpu_ir.HEX2_ATT_QK_NORM }
     let sram: Vec<u8> = Vec.with_capacity(capacity)
     sram.resize_u8(128, 0)
@@ -1821,7 +1858,6 @@ pub fn compile_gguf_to_npu_opts(
     opts: CompileOptions,
 ) -> CompiledGgufNpu needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let ctx_len = opts.ctx_len
-    let req_cpu_r = opts.req_cpu_r
     let kv_fmt = opts.kv_fmt
     let kv_bits = hexnpu_ir.kv_fmt_bits(kv_fmt)
     let qp = compile_opts_effective_policy(opts)
@@ -1837,7 +1873,7 @@ pub fn compile_gguf_to_npu_opts(
 
     // 1. Parse GGUF architecture metadata & fail loudly on unsupported arch/types/alignment!
     let arch = gguf.get_str(gbytes, "general.architecture") ?? ""
-    if !is_supported_model_arch(arch) {
+    if !hexnpu_ir.is_supported_dense_arch(arch) {
         fail NpuError.GgufFailed { code: -37i32 }
     }
     let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
@@ -1946,24 +1982,7 @@ pub fn compile_gguf_to_npu_opts(
     }
     let caps = profile.caps
     let fit = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, ctx_len, kv_bits, qp, opts.cpu_r_explicit)
-    if fit is hexnpu_ir.ModelFit.Unsafe { .. } {
-        fail NpuError.InvalidHex2 { code: -19i32 }
-    }
-    if fit is hexnpu_ir.ModelFit.HybridGpu { .. } {
-        fail NpuError.InvalidHex2 { code: -20i32 }
-    }
-
-    // Choose `cpu_r`: explicit request (including `costream=0`!) overrides, else adopt `ModelFit.CoStream { cpu_r }` automatically!
-    let r_cpu: u32 = if opts.cpu_r_explicit {
-        if req_cpu_r < ffn_dim { req_cpu_r } else { 0u32 }
-    } else if req_cpu_r > 0u32 && req_cpu_r < ffn_dim {
-        req_cpu_r
-    } else {
-        match fit {
-            hexnpu_ir.ModelFit.CoStream { cpu_r: auto_r, .. } => auto_r
-            _ => 0u32
-        }
-    }
+    let r_cpu = compile_cpu_rows(opts, fit, ffn_dim)?
     let f_dsp = ffn_dim - r_cpu
     let kv_bytes = hexnpu_ir.estimate_kv_bytes(n_layers, ctx_len, n_kv_heads * head_dim, kv_bits)
     let is_hmx_pol = qp.use_hmx

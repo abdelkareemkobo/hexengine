@@ -993,7 +993,7 @@ test "pkg/http routes, busy responses and closing one of two real exchange fligh
         let conn = http.ConnId { slot: 8, gen: 5 }
         let other = http.ConnId { slot: 8, gen: 6 }
         let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hello"}]}"#, .OpenAi) else { assert false; return }
-        let rt = prepare_runtime("", "", true, compile, 6000, .None, 0, 2)?
+        let rt = prepare_runtime("", "", asr_policy(options, compile), compile, 6000, .None, 0, 2)?
         rt.tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "hello"], [], [0], .Raw)
         let .Ok(first) = try { rt.scheduler.admit(11)? } else {
             server_runtime_close(move rt)

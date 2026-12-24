@@ -1,0 +1,64 @@
+namespace hexnpu_ir
+
+test "GGUF family and runnable modes agree for dense, speech and unsupported models" {
+    let cases: Vec<(str, ArchFamily)> = [
+        ("llama", .DenseLlama), ("qwen2", .DenseQwen2), ("qwen3", .DenseQwen3),
+        ("cohere_asr", .CohereAsr), ("cohere_v2", .CohereAsr),
+        ("inkling2_loop", .Unsupported), ("qwen3moe", .Unsupported),
+        ("whisper", .Unsupported), ("unknown", .Unsupported), ("", .Unsupported),
+    ]
+    for (arch, family) in cases {
+        assert classify_arch_family(arch) == family
+        let chat = family is .DenseLlama | .DenseQwen2 | .DenseQwen3
+        assert is_supported_dense_arch(arch) == chat
+        for mode in [RecipeMode.Auto, RecipeMode.Standard, RecipeMode.Tuned] {
+            let r = resolve_model_recipe(arch, 16384, 4, mode)
+            assert r.family == family && r.runnable_chat == chat
+            assert r.runnable_asr == (family == .CohereAsr)
+            if family == .Unsupported {
+                assert r.name == "unsupported" && !r.prefer_hmx && !r.disable_costream_on_cc
+                assert r.kv_fmt == .Q8_0 && r.quant_policy == quant_policy_from_preset(.Standard)
+            }
+        }
+    }
+}
+
+test "auto preserves dense defaults and flags concurrent HMX, standard stays untuned" {
+    let auto = resolve_model_recipe("qwen3", 16384, 4, .Auto)
+    assert auto.kv_fmt == .Q8_0 && !auto.prefer_hmx && auto.disable_costream_on_cc
+    assert auto.quant_policy == quant_policy_from_preset(.Standard)
+    assert !resolve_model_recipe("llama", 16384, 1, .Auto).disable_costream_on_cc
+    for arch in ["llama", "qwen2", "qwen3", "cohere_v2"] {
+        let base = resolve_model_recipe(arch, 16384, 4, .Standard)
+        assert base.name == "standard" && base.kv_fmt == .Q8_0
+        assert !base.disable_costream_on_cc && !base.prefer_hmx
+        assert base.quant_policy == quant_policy_from_preset(.Standard)
+    }
+}
+
+test "tuned Qwen3 uses mixed HMX and switches KV for either long context or concurrency" {
+    let r = resolve_model_recipe("qwen3", 16384, 4, .Tuned)
+    assert r.name == "qwen3-tuned" && r.kv_fmt == .Q4_0 && r.prefer_hmx
+    assert r.disable_costream_on_cc && r.quant_policy == quant_policy_from_preset(.HmxA1Mixed)
+    assert resolve_model_recipe("qwen3", 8192, 1, .Tuned).kv_fmt == .Q8_0
+    assert resolve_model_recipe("qwen3", 8193, 1, .Tuned).kv_fmt == .Q4_0
+    assert resolve_model_recipe("qwen3", 8192, 2, .Tuned).kv_fmt == .Q4_0
+}
+
+test "tuned Llama and Qwen2 use Q4 KV only above 8192 tokens" {
+    for arch in ["llama", "qwen2"] {
+        let r = resolve_model_recipe(arch, 8192, 4, .Tuned)
+        assert r.name == "$arch-tuned" && r.kv_fmt == .Q8_0
+        assert r.disable_costream_on_cc && r.prefer_hmx
+        assert r.quant_policy == quant_policy_from_preset(.HmxA1)
+        assert resolve_model_recipe(arch, 8193, 1, .Tuned).kv_fmt == .Q4_0
+    }
+}
+
+test "Cohere uses the ASR HMX policy in auto and tuned" {
+    for mode in [RecipeMode.Auto, RecipeMode.Tuned] {
+        let r = resolve_model_recipe("cohere_asr", 16384, 4, mode)
+        assert r.name == "cohere-asr-hmx" && r.prefer_hmx && r.kv_fmt == .Q8_0
+        assert !r.disable_costream_on_cc && r.quant_policy == quant_policy_for_asr(true)
+    }
+}

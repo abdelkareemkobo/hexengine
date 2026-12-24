@@ -72,8 +72,9 @@ test "CLI implicit defaults differ from explicit zero co-stream and token limits
         assert d.spec.mode == .None && d.spec.spec_k == 0 && d.spec.json_schema.is_empty()
         assert d.spec.eagle3_path == "/user/hexagon/models/Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf"
         assert d.port == 8089 && d.idle_ms == 6000 && d.cc == 0
-        assert d.args.style == "verbatim" && d.args.asr_engine == "hmx" && d.args.prompt == ""
+        assert d.args.style == "verbatim" && d.args.asr_engine.is_none() && d.args.prompt == ""
         let .Ok(c) = compile_options(d) else { assert false; return }
+        assert asr_policy(d, c) == hexnpu_ir.quant_policy_for_asr(true)
         assert !c.cpu_r_explicit && !c.need_exact_vocab && c.use_cache && c.policy == .Standard
         let .Ok(e) = parse_run(["--costream", "0", "--ctx", "1024", "n=64", "exact-lm", "--no-cache"]) else { assert false; return }
         let .Ok(ec) = compile_options(e) else { assert false; return }
@@ -110,10 +111,10 @@ test "CLI model and ASR shortcuts resolve against HOME without hardware" {
         std.sys.Env.TestControl.set("HOME", "/user")
         let .Ok(asr) = parse_run(["asr", "file.wav", "--lang", "ar", "--style", "clean", "--asr-q8", "--asr-model", "cohere-v2"]) else { assert false; return }
         assert asr.mode == .Asr && asr.args.lang == "ar" && asr.args.wav == "file.wav"
-        assert asr.args.style == "clean" && asr.args.asr_engine == "hvx"
+        assert asr.args.style == "clean" && asr.args.asr_engine is .Some("hvx")
         assert asr.args.asr_model == "/user/.local/share/hex/models/cohere-transcribe-2.0-Q8_0.gguf"
         let .Ok(nano) = parse_run(["--asr", "input.flac", "cohere-nano", "--asr-hvx", "--asr-hmx"]) else { assert false; return }
-        assert nano.mode == .Asr && nano.args.wav == "input.flac" && nano.args.asr_engine == "hmx" && nano.model == cohere_paths().nano
+        assert nano.mode == .Asr && nano.args.wav == "input.flac" && nano.args.asr_engine is .Some("hmx") && nano.model == cohere_paths().nano
         let .Ok(cohere) = parse_run(["diagnose", "cohere-asr", "--wav", "a.wav"]) else { assert false; return }
         assert cohere.mode == .Diagnose && cohere.model.ends_with("custom/910de5c9c57f9fd8.gguf")
         std.sys.Fs.make_dir_all("/user/hexagon/models")?
@@ -154,6 +155,7 @@ test "CLI usage errors return one before backend dispatch" {
             ["embed", "m", "text", "--pooling", "bad"], ["asr"], ["--lang"], ["--style", "bad"],
             ["--quant-policy"], ["--asr-model"], ["--cc"], ["--cc", "2"], ["serve", "--cc", "65536"],
             ["serve", "--cc", "abc"], ["--kv", "bad"], ["kv=bad"], ["--backend", "bad"], ["backend=bad"],
+            ["--recipe", "foo"], ["--recipe"], ["--recipe="],
         ]
         for argv in invalid {
             let .Err(message) = parse_command(argv) else { assert false; return }
@@ -165,10 +167,132 @@ test "CLI usage errors return one before backend dispatch" {
         assert parse_command(["pull", "o/m", "m", "--bad"]) is .Err("unexpected argument '--bad' in pull")
         assert parse_command(["kv=bad"]) is .Err("unsupported kv format 'bad' (expected q4 or q8)")
         assert parse_command(["--kv", "bad"]) is .Err("unsupported --kv format 'bad' (expected q4 or q8)")
+        assert parse_command(["--recipe", "foo"]) is .Err("unsupported --recipe 'foo' (expected auto, standard, or tuned)")
         assert parse_command(["backend=bad"]) is .Err("unsupported backend 'bad' (expected auto, gpu, or npu)")
         assert parse_command(["serve", "--cc", ""]) is .Err("--cc requires an integer in 1..65535")
         let .Ok(bad) = parse_run(["--quant-policy", "invalid"]) else { assert false; return }
         assert compile_options(bad).is_err()
+        let .Ok(empty) = parse_run(["--recipe=tuned", "--quant-policy="]) else { assert false; return }
+        assert compile_options(empty).is_err()
+    }
+}
+
+test "CLI recipe defaults to auto and the last explicit mode wins" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_run([]) is .Ok(d) && d.recipe_mode == .Auto
+        let modes: Vec<(str, hexnpu_ir.RecipeMode)> = [("auto", .Auto), ("standard", .Standard), ("tuned", .Tuned)]
+        for (word, mode) in modes {
+            let .Ok(opts) = parse_run(["serve", "--cc", "4", "--ctx", "16384", "--recipe", word.clone()]) else { assert false; return }
+            let .Ok(c) = compile_options(opts) else { assert false; return }
+            assert c.recipe_mode == mode && c.cc == 4
+            let q = c.for_arch("qwen3")
+            assert (q.kv_fmt == .Q4_0) == (mode == .Tuned)
+            assert q.cpu_r_explicit == (mode == .Tuned) && q.req_cpu_r == 0
+            let expected = hexnpu_ir.quant_policy_from_preset(if mode == .Tuned { .HmxA1Mixed } else { .Standard })
+            assert hexnpu_cdsp.compile_opts_effective_policy(q) == expected
+        }
+        assert parse_run(["--recipe=tuned", "--recipe", "standard"]) is .Ok(o) && o.recipe_mode == .Standard
+        assert parse_run(["--prompt", "--recipe=tuned"]) is .Ok(o) && o.recipe_mode == .Auto
+    }
+}
+
+test "explicit KV, co-stream and quantization override only their own recipe settings" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let .Ok(opts) = parse_run(["bench-cc", "--recipe", "tuned", "--kv", "q8", "--costream", "1536"]) else { assert false; return }
+        let .Ok(c) = compile_options(opts) else { assert false; return }
+        for arch in ["qwen3", "llama"] {
+            let r = c.for_arch(arch)
+            assert r.kv_fmt == .Q8_0 && r.cpu_r_explicit && r.req_cpu_r == 1536
+            assert hexnpu_cdsp.compile_opts_effective_policy(r).use_hmx
+        }
+        let .Ok(std) = parse_run(["serve", "--cc", "2", "--quant-policy", "std", "--recipe=tuned"]) else { assert false; return }
+        let .Ok(s) = compile_options(std) else { assert false; return }
+        let q = s.for_arch("qwen3")
+        assert q.kv_fmt == .Q4_0 && !q.cpu_r_explicit
+        assert hexnpu_cdsp.compile_opts_effective_policy(q) == hexnpu_ir.quant_policy_from_preset(.Standard)
+        let .Ok(h) = parse_run(["--hxmf-sc-full", "--recipe=tuned", "--ctx", "16384", "costream=0"]) else { assert false; return }
+        let .Ok(hc) = compile_options(h) else { assert false; return }
+        let tuned = hc.for_arch("qwen3")
+        assert tuned.kv_fmt == .Q4_0 && tuned.cpu_r_explicit && tuned.req_cpu_r == 0
+        assert hexnpu_cdsp.compile_opts_effective_policy(tuned) == hexnpu_ir.quant_policy_from_preset(.HmxScFull)
+    }
+}
+
+test "concurrent HMX suppresses implicit co-stream only in auto and tuned" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        for mode in ["auto", "standard", "tuned"] {
+            let .Ok(opts) = parse_run(["serve", "--cc=2", "--recipe=$mode", "--hxmf-hmx"]) else { assert false; return }
+            let .Ok(c) = compile_options(opts) else { assert false; return }
+            let q = c.for_arch("qwen3")
+            assert q.cpu_r_explicit == (mode != "standard") && q.req_cpu_r == 0
+            assert hexnpu_cdsp.compile_opts_effective_policy(q) == hexnpu_ir.quant_policy_from_preset(.HmxA1)
+            let single = hexnpu_cdsp.CompileOptions { cc: 1, ..c }
+            assert !single.for_arch("qwen3").cpu_r_explicit
+        }
+        let .Ok(opts) = parse_run(["serve", "--cc=2", "--quant-policy=hmx", "--costream=2560"]) else { assert false; return }
+        let .Ok(c) = compile_options(opts) else { assert false; return }
+        assert c.for_arch("llama").req_cpu_r == 2560
+    }
+}
+
+test "automatic backend KV recommendation applies only to auto without explicit KV" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null } {
+        for mode in ["auto", "standard", "tuned"] {
+            let .Ok(o) = parse_run(["--backend=auto", "--ctx=8192", "--recipe=$mode"]) else { assert false; return }
+            let opts = o.clone()
+            auto_backend(mut opts)
+            let .Ok(c) = compile_options(opts) else { assert false; return }
+            assert (c.for_arch("llama").kv_fmt == .Q4_0) == (mode == "auto")
+        }
+        let .Ok(o) = parse_run(["--backend=auto", "--ctx=8192", "--kv=q8"]) else { assert false; return }
+        let explicit = o.clone()
+        auto_backend(mut explicit)
+        assert explicit.kv == .Q8_0
+    }
+}
+
+test "GGUF header selects the tuned preset even under a misleading filename" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("recipe_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "llama.gguf")
+        std.sys.Fs.write(path, hub_gguf("qwen3", 16, 1))?
+        let .Ok(opts) = parse_run([path, "--recipe", "tuned"]) else { assert false; return }
+        let .Ok(c) = compile_options(opts) else { assert false; return }
+        let q = c.for_arch(hexnpu_cdsp.gguf_architecture(opts.model))
+        assert hexnpu_cdsp.compile_opts_effective_policy(q) == hexnpu_ir.quant_policy_from_preset(.HmxA1Mixed)
+    }
+}
+
+test "server can resolve a different family and smaller context from the same CLI settings" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let .Ok(opts) = parse_run(["serve", "--cc=2", "--recipe=tuned", "--ctx=16384"]) else { assert false; return }
+        let .Ok(c) = compile_options(opts) else { assert false; return }
+        assert c.for_arch("llama").kv_fmt == .Q4_0
+        let shorter = hexnpu_cdsp.CompileOptions { ctx_len: 8192, ..c }
+        assert shorter.for_arch("qwen3").kv_fmt == .Q4_0
+        assert shorter.for_arch("llama").kv_fmt == .Q8_0
+        assert shorter.for_arch("inkling2_loop") == shorter
+        assert shorter.for_arch("cohere_asr") == shorter
+    }
+}
+
+test "ASR recipes honor engine and quantization flags" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let cases: Vec<(Vec<str>, hexnpu_ir.QuantPolicy)> = [
+            (["--recipe=standard"], hexnpu_ir.quant_policy_from_preset(.Standard)),
+            (["--recipe=tuned"], hexnpu_ir.quant_policy_for_asr(true)),
+            (["--recipe=standard", "--asr-hmx"], hexnpu_ir.quant_policy_for_asr(true)),
+            (["--asr-hvx", "--recipe=tuned"], hexnpu_ir.quant_policy_for_asr(false)),
+            (["--recipe=tuned", "--quant-policy=asr_q8"], hexnpu_ir.quant_policy_for_asr(false)),
+        ]
+        for (args, expected) in cases {
+            let .Ok(opts) = parse_run(args) else { assert false; return }
+            let .Ok(c) = compile_options(opts) else { assert false; return }
+            let cfg = asr_options(opts, c, "speech.gguf")
+            assert hexnpu_cdsp.asr_cfg_effective_policy(cfg) == expected
+            assert asr_policy(opts, c) == expected
+        }
     }
 }
 

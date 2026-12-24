@@ -18,7 +18,7 @@ pub fn run_live_multi_seq_bench(
         .Err(_) => fail NpuError.GgufFailed { code: -50i32 }
     }
     let cache_root = resolve_hxmf_cache_root()
-    let eng = active_engine_open(slot, gguf_path, cache_root, opts)?
+    let eng = active_engine_open(slot, gguf_path, cache_root, opts.for_arch(tok.arch))?
     let max_cc = active_engine_max_cc_m(eng)
     let cc_u = if req_cc.to_u32() > max_cc { max_cc.to_u64() } else if req_cc < 2u16 { 2u64 } else { req_cc.to_u64() }
     let max_seq = active_engine_max_seq(eng)

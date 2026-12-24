@@ -22,12 +22,13 @@ priv struct RunArgs {
     hxmf_sc_full: bool,
     muse_30b: bool,
     json_prompt: bool,
-    @cli.Command(last_wins: true, default: "hmx") asr_engine: str,
+    @cli.Command(last_wins: true) asr_engine: Option<str>,
     @cli.Command(last_wins: true, default: "") wav: str,
     @cli.Command(last_wins: true, default: "") lang: str,
     @cli.Command(last_wins: true, default: "verbatim") style: str,
     @cli.Command(last_wins: true, default: "") asr_model: str,
-    @cli.Command(last_wins: true, default: "") quant_policy: str,
+    @cli.Command(last_wins: true, default: "auto") recipe: str,
+    @cli.Command(last_wins: true) quant_policy: Option<str>,
     @cli.Command(last_wins: true, default: "") safetensors: str,
     @cli.Command(last_wins: true, default: "") hex2_cache: str,
     @cli.Command(last_wins: true, default: "") hex2_out: str,
@@ -77,6 +78,7 @@ priv enum RunMode {
 priv struct RunOptions {
     args: RunArgs,
     mode: RunMode,
+    recipe_mode: hexnpu_ir.RecipeMode,
     backend: TargetBackend,
     model: str,
     explicit_model: bool,
@@ -197,6 +199,7 @@ priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
         if value.is_empty() {
             match word {
                 "--cc" if i == args.len() => return .Err("--cc requires a concurrency value")
+                "--recipe" => return .Err("--recipe requires auto, standard, or tuned")
                 "--quant-policy" => return .Err("--quant-policy requires a policy spec (e.g. hmx_mixed, sc_up, asr_hmx, hmx:e1:d4:sc_deep=ffn_up)")
                 "--asr-model" => return .Err("--asr-model requires a GGUF path or shortcut (cohere-v2|cohere-nano|cohere-asr)")
                 "--style" => return .Err("--style requires verbatim or clean")
@@ -318,6 +321,12 @@ priv fn model_args(mut a: RunArgs) -> (str, bool) needs { std.sys.Fs, std.sys.En
 priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, std.sys.Env } {
     let words = normalize_run(args)?
     let a = cli.parse<RunArgs>(words) catch { e => return .Err(e.message) }
+    let recipe_mode: hexnpu_ir.RecipeMode = match a.recipe {
+        "auto" => .Auto
+        "standard" => .Standard
+        "tuned" => .Tuned
+        _ => return .Err("unsupported --recipe '${a.recipe}' (expected auto, standard, or tuned)")
+    }
     if a.style != "verbatim" && a.style != "clean" {
         return .Err("unsupported --style '${a.style}' (expected verbatim or clean)")
     }
@@ -337,7 +346,7 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
     let tokens = bounded_arg(a.n, 64, 1, 4096)
     let cpu_r = if a.costream is .Some(v) { parse_u64_default(v, 0).to_u32() } else { 0u32 }
     .Ok(RunOptions {
-        mode, backend, model, explicit_model, spec: spec_options(a), kv,
+        mode, recipe_mode, backend, model, explicit_model, spec: spec_options(a), kv,
         ctx: (ctx ?? 1024).to_u32(), explicit_ctx: ctx.is_some(),
         tokens: (tokens ?? 64).to_u32(), explicit_tokens: tokens.is_some(),
         port: (bounded_arg(a.port, 8089, 1, 65535) ?? 8089).to_u16(),
