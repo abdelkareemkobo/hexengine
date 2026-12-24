@@ -6,7 +6,6 @@ namespace hexnpu_cdsp
 //   - ZERO flag soup (`opened`, `mapped`, `inited`, `serve_started`)
 //   - Linear structs (`RpcmemArena`, `CdspOpened`, `CdspSession`) + `Vec.new_linear`
 //     make it a COMPILE-TIME ERROR to leak rpcmem, skip munmap, or teardown while serving!
-//   - Pure `NpuRuntime` typed effect decouples generation from hardware (`MockNpu` runs in VM!).
 //   - Backed by Zero-C pure-Blood `fastrpc_dyn.blood` (`dlopen("libcdsprpc.so.1")` + `@indirect`).
 // ============================================================================
 
@@ -25,23 +24,6 @@ pub enum NpuError {
 @derive(Copy)
 pub struct StepMetrics {
     pub dsp_us: u64,
-}
-
-// Pure hardware-agnostic runtime effect (swappable between Live CDSP and MockNpu!)
-pub service NpuRuntime {
-    fn forward(in_h: [f32], m: u32, pos0: u32, flags: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
-}
-
-pub layer MockNpu: NpuRuntime {
-    fn forward(in_h: [f32], m: u32, _pos0: u32, _flags: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let n = in_h.len()
-        let i: u64 = 0u64
-        while i < n && i < out_h.len() {
-            out_h[i] = in_h[i] * 0.95f32 + 0.01f32
-            i += 1u64
-        }
-        StepMetrics { dsp_us: m.to_u64() * 100u64 }
-    }
 }
 
 // --- Process-Wide Linear CDSP Guard (Enforces ONE live CDSP session across ALL threads!) ---
@@ -225,6 +207,95 @@ pub fn cdsp_step_post_with_taps(
 // Helper to post a step to the live CdspSession mailbox (non-blocking for co-streaming!)
 pub fn cdsp_step_post(mut sess: CdspSession, in_h: [f32], m: u32, pos0: u32, flags: u32) needs { FastrpcShim } fails { NpuError } {
     cdsp_step_post_with_taps(mut sess, in_h, m, pos0, flags, [0u32, 0u32, 0u32], 0u32)?
+}
+
+// Post a multi-sequence step (`HEX2_STEP_MULTI_SEQ`) with per-row `(kv_base[r], kv_pos[r])` at `HEX2_WORK_SEQ_OFF`!
+pub fn cdsp_step_post_multi_seq(
+    mut sess: CdspSession,
+    in_h: [f32],
+    seq_base: [u32],
+    seq_pos: [u32],
+    flags: u32,
+) needs { FastrpcShim } fails { NpuError } {
+    let m_u = seq_base.len()
+    if m_u == 0u64 || m_u > hexnpu_ir.HEX2_MAX_SEQ_BATCH || seq_pos.len() != m_u {
+        fail NpuError.StepFailed { code: -1i32 }
+    }
+    let m = m_u.to_u32()
+    let full_flags = flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ
+    let is_pf = (full_flags & hexnpu_ir.HEX2_STEP_PREFILL) != 0u32
+    if is_pf {
+        if sess.pf_cap == 0u32 || m > sess.pf_cap { fail NpuError.StepFailed { code: -1i32 } }
+    } else {
+        if sess.m_cap == 0u32 || m > sess.m_cap { fail NpuError.StepFailed { code: -1i32 } }
+    }
+    let max_end: u64 = 0u64
+    let r: u64 = 0u64
+    while r < m_u {
+        let b = seq_base[r].to_u64()
+        let p = seq_pos[r].to_u64()
+        if b >= sess.max_seq.to_u64() || p >= sess.max_seq.to_u64() - b {
+            fail NpuError.StepFailed { code: -2i32 }
+        }
+        let e = b + p + 1u64
+        if e > max_end { max_end = e }
+        r += 1u64
+    }
+    let n_f32 = m_u * sess.dim
+    let max_in_bytes = hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF
+    if n_f32 * 4u64 > max_in_bytes { fail NpuError.StepFailed { code: -4i32 } }
+    if in_h.len() < n_f32 { fail NpuError.StepFailed { code: -5i32 } }
+
+    let work_addr = sess.work.addr
+    let mbox_addr = work_addr + hexnpu_ir.HEX2_WORK_MBOX_OFF
+    if fastrpc_serve_alive(sess.serve_ctx) == 0i32 {
+        if sess.serve_ctx != 0u64 {
+            let rc_old = fastrpc_serve_stop(sess.serve_ctx, mbox_addr)
+            sess.serve_ctx = 0u64
+            if rc_old != 0i32 { fail NpuError.ServeFailed }
+        }
+        let ns = fastrpc_serve_start(sess.handle, mbox_addr)
+        if ns == 0u64 { fail NpuError.ServeFailed }
+        sess.serve_ctx = ns
+    }
+
+    // Write hex2_seq_table_t (512 B: kv_base[64] then kv_pos[64]) at HEX2_WORK_SEQ_OFF (128)
+    let seq_buf = Vec.filled<u8>(hexnpu_ir.HEX2_WORK_SEQ_BYTES, 0u8)
+    r = 0u64
+    while r < m_u {
+        put_u32_le(mut seq_buf, r * 4u64, seq_base[r])
+        put_u32_le(mut seq_buf, 256u64 + r * 4u64, seq_pos[r])
+        r += 1u64
+    }
+    fastrpc_rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_SEQ_OFF, seq_buf, hexnpu_ir.HEX2_WORK_SEQ_BYTES)
+    fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_SEQ_OFF, hexnpu_ir.HEX2_WORK_SEQ_BYTES)
+
+    // Write step descriptor (112 B)
+    fastrpc_rpcmem_zero(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
+    let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    put_u32_le(mut hdr_b, 0u64, m)
+    put_u32_le(mut hdr_b, 4u64, max_end.to_u32())
+    put_u32_le(mut hdr_b, 8u64, full_flags)
+    fastrpc_rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, hdr_b, 12u64)
+
+    fastrpc_rpcmem_write_f32(work_addr, hexnpu_ir.HEX2_WORK_IN_OFF, in_h, n_f32)
+    fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
+    fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_IN_OFF, n_f32 * 4u64)
+
+    sess.go_seq += 1u32
+    fastrpc_rpcmem_store_u32(mbox_addr, hexnpu_ir.MBOX_OFF_GO_SEQ, sess.go_seq)
+}
+
+pub fn cdsp_step_sync_multi_seq_addr(
+    mut sess: CdspSession,
+    in_h: [f32],
+    seq_base: [u32],
+    seq_pos: [u32],
+    flags: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let m = seq_base.len().to_u32()
+    cdsp_step_post_multi_seq(mut sess, in_h, seq_base, seq_pos, flags)?
+    cdsp_step_wait_addr(sess, m)?
 }
 
 // Invalidate & read 3-layer hidden-state taps `[n_taps][m][dim]` FP32 from `hexnpu_ir.HEX2_WORK_TAP_OFF` (for EAGLE-3)!

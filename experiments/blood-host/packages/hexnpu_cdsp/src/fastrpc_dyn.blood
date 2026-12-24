@@ -10,8 +10,8 @@ namespace hexnpu_cdsp
 //     `packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `/usr/lib/libcdsprpc.so.1`, `/usr/lib64/libcdsprpc.so.1`,
-//     `/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1`, `libcdsprpc.so`, and
-//     `$HOME/.local/share/hexengine/libcdsprpc.so.1`.
+//     `/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1`, `libcdsprpc.so`,
+//     `/vendor/lib64/libcdsprpc.so`, and `$HOME/.local/share/hexengine/libcdsprpc.so.1`.
 // ============================================================================
 
 shareable extern service FastrpcDl {
@@ -90,7 +90,7 @@ priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
         let h = FastrpcDl.dlopen_raw(env_p, FASTRPC_DLOPEN_FLAGS)
         if h != 0u64 { return h }
     }
-    let candidates: [std.ffi.CStr; 8] = [
+    let candidates: [std.ffi.CStr; 9] = [
         c"libcdsprpc.so.1",
         c"./libcdsprpc.so.1",
         c"packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1",
@@ -99,9 +99,10 @@ priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
         c"/usr/lib64/libcdsprpc.so.1",
         c"/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1",
         c"libcdsprpc.so",
+        c"/vendor/lib64/libcdsprpc.so",
     ]
     let i: u64 = 0u64
-    while i < 8u64 {
+    while i < candidates.len() {
         let h = FastrpcDl.dlopen_cstr(candidates[i], FASTRPC_DLOPEN_FLAGS)
         if h != 0u64 { return h }
         i += 1u64

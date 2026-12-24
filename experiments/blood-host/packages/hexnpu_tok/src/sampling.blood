@@ -385,8 +385,3 @@ pub fn selected_logprobs(logits: [f32], selected: u32, top_n: u32) -> (f64, Vec<
     }
     (chosen, top)
 }
-
-pub fn compute_top_logprobs(logits: [f32], top_n: u32) -> Vec<(u32, f64)> {
-    if top_n == 0 { return [] }
-    selected_logprobs(logits, 0, top_n).1
-}

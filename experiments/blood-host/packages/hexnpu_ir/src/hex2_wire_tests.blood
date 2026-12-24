@@ -1,0 +1,88 @@
+namespace hexnpu_ir
+
+// The fixtures use the byte offset as the byte value after the magic/size.
+// This pins every field and byte order independently of the decoder.
+priv fn assert_wire(bytes: [u8], size: u64, prefix: [u8]) {
+    assert bytes.len() == size
+    assert bytes[..prefix.len()].eq(prefix)
+    for i in prefix.len()..size { assert bytes[i] == i.to_u8() }
+}
+
+test "HEX2 header matches all 168 legacy bytes including signed token IDs" {
+    let h = Hex2Header {
+        magic: HEX2_MAGIC, version: 0x07060504, n_layers: 0x0b0a0908, dim: 0x0f0e0d0c,
+        ffn_dim: 0x13121110, n_heads: 0x17161514, n_kv_heads: 0x1b1a1918, head_dim: 0x1f1e1d1c,
+        vocab_size: 0x23222120, max_seq: 0x27262524, rms_eps: std.f32.from_bits(0x2b2a2928),
+        rope_theta: std.f32.from_bits(0x2f2e2d2c),
+        manifest_off: 0x3736353433323130, manifest_bytes: 0x3f3e3d3c3b3a3938,
+        sram_off: 0x4746454443424140, sram_bytes: 0x4f4e4d4c4b4a4948,
+        tiles_off: 0x5756555453525150, tiles_bytes: 0x5f5e5d5c5b5a5958,
+        vocab_off: 0x6766656463626160, vocab_bytes: 0x6f6e6d6c6b6a6968,
+        n_instructions: 0x73727170, rope_dim: 0x77767574, sram_rope_freq_off: 0x7b7a7978,
+        vocab_scales_off: 0x7f7e7d7c, vocab_emb_off: 0x8786858483828180, vocab_rows: 0x8b8a8988,
+        bos_id: 0x8f8e8d8cu32.to_i32(), eos_id: 0x93929190u32.to_i32(), eot_id: 0x97969594u32.to_i32(),
+        max_k: 0x9b9a9998, pf_n_instructions: 0x9f9e9d9c, runtime_flags: 0xa3a2a1a0, ext_off: 0xa7a6a5a4,
+    }
+    let bytes = encode_hex2_header(h)
+    assert_wire(bytes, 168, b"HEX2")
+    assert parse_hex2_header(bytes) == .Some(h)
+    assert parse_hex2_header(bytes[..167]).is_none()
+}
+
+test "HEX3 extension matches all 128 legacy bytes including padding" {
+    let ext = Hex2ExtHdr {
+        magic: HEX2_EXT_MAGIC, size: 128, n_experts: 0x0b0a0908, n_experts_used: 0x0f0e0d0c,
+        expert_ffn_dim: 0x13121110, moe_table_off: 0x17161514, n_moe_layers: 0x1b1a1918,
+        moe_flags: 0x1f1e1d1c, enc_layers: 0x23222120, enc_dim: 0x27262524,
+        enc_ffn_dim: 0x2b2a2928, enc_heads: 0x2f2e2d2c, enc_head_dim: 0x33323130, enc_max_seq: 0x37363534,
+        enc_n_inst: 0x3b3a3938, enc_conv_kernel: 0x3f3e3d3c, enc_ln_eps: std.f32.from_bits(0x43424140),
+        vocab_bias_off: 0x47464544, vocab_pos_off: 0x4b4a4948, vocab_emb_norm_w_off: 0x4f4e4d4c,
+        vocab_emb_norm_b_off: 0x53525150, sliding_window: 0x57565554, post_norm_eps: std.f32.from_bits(0x5b5a5958),
+        output_multiplier: std.f32.from_bits(0x5f5e5d5c), final_logit_softcap: std.f32.from_bits(0x63626160),
+        cross_kv_heads: 0x67666564, enc_rope_theta: std.f32.from_bits(0x6b6a6968),
+        pad: [0x6f6e6d6c, 0x73727170, 0x77767574, 0x7b7a7978, 0x7f7e7d7c],
+    }
+    let bytes = encode_hex2_ext_hdr(ext)
+    assert_wire(bytes, 128, b"HEX3\x80\x00\x00\x00")
+    assert parse_hex2_ext_hdr(bytes) == .Some(ext)
+    assert parse_hex2_ext_hdr(bytes[..127]).is_none()
+}
+
+test "HEX2 instruction matches all 40 legacy bytes" {
+    let ins = Hex2VmInst {
+        op: 0x0100, layer: 0x0302, fmt: 0x0504, flags: 0x0706, n: 0x0b0a0908, k: 0x0f0e0d0c,
+        w_off: 0x1716151413121110, tile_bytes: 0x1b1a1918, aux0: 0x1f1e1d1c, aux1: 0x23222120, arena: 0x27262524,
+    }
+    let bytes = encode_vm_insts([ins], [])
+    assert_wire(bytes, 40, b"")
+    assert parse_hex2_vm_insts(bytes[..39], 1).is_none()
+    let pf = Hex2VmInst { arena: 3, ..ins }
+    let manifest = encode_vm_insts([ins], [pf])
+    let expected: Vec<Hex2VmInst> = [ins, pf]
+    assert parse_hex2_vm_insts(manifest, 2) == .Some(expected)
+}
+
+test "HEX3 expert location matches all 24 legacy bytes" {
+    let w = std.bytes.Writer.with_capacity(24)
+    push_hex2_expert_loc(mut w, Hex2ExpertLoc {
+        gate_arena: 0x03020100, gate_off: 0x07060504, up_arena: 0x0b0a0908,
+        up_off: 0x0f0e0d0c, down_arena: 0x13121110, down_off: 0x17161514,
+    })
+    assert_wire(w.into_vec(), 24, b"")
+}
+
+test "SRAM keeps float bits and zeroes only the alignment gap" {
+    let bytes: Vec<u8> = [0xa5]
+    let values: [f32; 3] = [1.0, std.f32.from_bits(0x80000000), std.f32.from_bits(0x7fc00123)]
+    assert sram_push_f32_slice(mut bytes, values) == 128
+    assert bytes[0] == 0xa5 && bytes.len() == 140
+    for i in 1..128u64 { assert bytes[i] == 0 }
+    assert bytes[128..].eq(b"\x00\x00\x80\x3f\x00\x00\x00\x80\x23\x01\xc0\x7f")
+}
+
+test "RoPE applies optional GGUF frequencies before linear scaling" {
+    let plain = rope_inv_freq(4, 16.0, [], 1.0)
+    assert plain.len() == 2 && plain[0] == 1.0 && plain[1] == 0.25
+    let scaled = rope_inv_freq(4, 16.0, [2.0, 4.0], 2.0)
+    assert scaled[0] == 0.25 && scaled[1] == 0.03125
+}

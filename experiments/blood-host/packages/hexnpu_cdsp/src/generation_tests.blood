@@ -1,0 +1,657 @@
+namespace hexnpu_cdsp
+
+// Exercise a typed forward call without opening a device.
+priv service NpuRuntime {
+    fn forward(in_h: [f32], m: u32, pos0: u32, flags: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError }
+}
+
+priv layer MockNpu: NpuRuntime {
+    fn forward(in_h: [f32], m: u32, _pos0: u32, _flags: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let n = in_h.len()
+        let i: u64 = 0u64
+        while i < n && i < out_h.len() {
+            out_h[i] = in_h[i] * 0.95f32 + 0.01f32
+            i += 1u64
+        }
+        StepMetrics { dsp_us: m.to_u64() * 100u64 }
+    }
+}
+
+test "verify: MockNpu typed effect runs forward without Hexagon silicon" {
+    provide { MockNpu } {
+        let inp: Vec<f32> = [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+        let out: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let sm = NpuRuntime.forward(inp, 1u32, 0u32, 0u32, mut out)?
+        assert sm.dsp_us == 100u64
+        assert out[0] > 0.19f32
+    }
+}
+
+priv layer MockEmbed(dim: u64): EmbedService {
+    fn read_embed(tok: u32, mut dst: [f32]) fails { NpuError } {
+        if dst.len() < dim { fail NpuError.InvalidHex2 { code: -30i32 } }
+        let base = ((tok % 64u32).to_f32() + 1.0f32) * 0.01f32
+        let i: u64 = 0u64
+        while i < dim {
+            dst[i] = base + (i % 8u64).to_f32() * 0.001f32
+            i += 1u64
+        }
+    }
+}
+
+priv layer MockComputeBackend(dim: u64): ComputeBackend {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let total = n_prompt.to_u64() * dim
+        if in_h.len() < total || out_h.len() < total { fail NpuError.StepFailed { code: -31i32 } }
+        let i: u64 = 0u64
+        while i < total {
+            out_h[i] = in_h[i] * 0.95f32 + 0.02f32
+            i += 1u64
+        }
+        StepMetrics { dsp_us: n_prompt.to_u64() * 120u64 }
+    }
+
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        if in_h.len() < dim || out_h.len() < dim { fail NpuError.StepFailed { code: -32i32 } }
+        let shift = (pos % 16u32).to_f32() * 0.01f32
+        let i: u64 = 0u64
+        while i < dim {
+            out_h[i] = in_h[i] + shift
+            i += 1u64
+        }
+        StepMetrics { dsp_us: 250u64 }
+    }
+
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        _flags: u32,
+        _tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut out_taps: [f32],
+    ) -> StepMetrics fails { NpuError } {
+        let total = m.to_u64() * dim
+        if in_h.len() < total || out_h.len() < total { fail NpuError.StepFailed { code: -33i32 } }
+        let r: u32 = 0u32
+        while r < m {
+            let ru = r.to_u64()
+            let shift = ((pos0 + r) % 16u32).to_f32() * 0.01f32
+            let d: u64 = 0u64
+            while d < dim {
+                out_h[ru * dim + d] = in_h[ru * dim + d] + shift
+                d += 1u64
+            }
+            if n_taps == 3u32 && out_taps.len() >= (ru + 1u64) * 3u64 * dim {
+                let d2: u64 = 0u64
+                while d2 < dim {
+                    let v = out_h[ru * dim + d2]
+                    out_taps[ru * 3u64 * dim + d2] = v * 0.5f32
+                    out_taps[ru * 3u64 * dim + dim + d2] = v * 0.75f32
+                    out_taps[ru * 3u64 * dim + 2u64 * dim + d2] = v
+                    d2 += 1u64
+                }
+            }
+            r += 1u32
+        }
+        StepMetrics { dsp_us: 260u64 }
+    }
+
+    fn max_verify_m() -> u32 {
+        8u32
+    }
+
+    fn last_profile() -> StepProfile {
+        empty_step_profile()
+    }
+}
+
+// Pure deterministic mock LM-head + mock oracle wrapper for hardware-free VM verification!
+priv layer MockLmHead(bias_tok: u32): LmHeadService needs { SamplerService } {
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let h0 = if hidden.len() > 0u64 { hidden[0] } else { 0.0f32 }
+        let base_id = (bias_tok + (std.f32.abs(h0) * 100.0f32).to_u32()) % 1000u32
+        let cands: Vec<hexnpu_ir.LogitPair> = [
+            hexnpu_ir.LogitPair { id: base_id, logit: 4.0f32 },
+            hexnpu_ir.LogitPair { id: base_id + 1u32, logit: 2.0f32 },
+        ]
+        SamplerService.pick_and_accept(cands)?
+    }
+}
+
+priv layer MockOracleGateLayer(
+    expected_tok: u32,
+    mismatches_m: view std.sync.Mutex<u64>,
+    fallback_to_expected: bool,
+): LmHeadService needs { LmHeadService, SamplerService } {
+    fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
+        let fast_tok = LmHeadService.select_next(hidden)?
+        let chosen = if fast_tok != expected_tok {
+            mismatches_m.with { mut mm => mm += 1u64 }
+            if fallback_to_expected {
+                SamplerService.replace_last_accepted(expected_tok)
+                expected_tok
+            } else {
+                fast_tok
+            }
+        } else {
+            fast_tok
+        }
+        chosen
+    }
+}
+
+priv fn generate_stream(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    cancel: std.tasks.CancelToken,
+) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError, SamplerError } {
+    let no_stops: Vec<u32> = Vec.new()
+    generate_stream_with_stops(prompt, dim, n_gen, no_stops, cancel)?
+}
+
+test "verify: composable OracleGateLayer + TelemetryStatsWrap + Channel<TokenEvent> + CancelToken" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let dim: u64 = 16u64
+        let prompt: Vec<u32> = [1u32, 2u32, 3u32]
+
+        // 1. Full stream with MockOracleGateLayer (fallback_to_expected=true) catching every divergence!
+        let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let stats_m = std.sync.Mutex.new(stream_stats_new())
+        let mm_m = std.sync.Mutex.new(0u64)
+        let ch = std.sync.Channel.new<TokenEvent>(32u64)
+        let sink_m = std.sync.Mutex.new(ch.sink())
+        let cs = std.tasks.CancelSource.new()
+        let ctok = cs.token()
+
+        let toks_res: Result<Vec<u32>, NpuError> = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                MockLmHead(50u32),
+                MockOracleGateLayer(777u32, mm_m, true),
+                ChannelTelemetry(sink_m),
+                TelemetryStatsWrap(stats_m),
+            } {
+                try { generate_stream(prompt, dim, 5u32, ctok)? } catch {
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+
+        let sink = std.sync.Mutex.into_inner(move sink_m)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let evs = std.sync.Channel.into_vec(move ch)
+        std.tasks.CancelSource.close(move cs)
+
+        let st = std.sync.Mutex.into_inner(move stats_m)
+        let mm_got = std.sync.Mutex.into_inner(move mm_m)
+        std.sync.Shared.release_mutex(move samp_s)
+
+        let .Ok(toks) = toks_res else { assert false; return }
+        assert toks.len() == 5u64
+        assert toks[0] == 777u32 && toks[4] == 777u32
+        assert mm_got == 5u64
+        assert st.n_prompt == 3u32
+        assert st.n_decode_steps == 4u32
+        assert !st.cancelled
+        // 1 PrefillDone + 5 Token + 1 Finished = 7 events!
+        assert evs.len() == 7u64
+        assert evs[6] == TokenEvent.Finished(5)
+
+        // 2. Pre-cancelled CancelToken stops cleanly after prefill token and emits TokenEvent.Cancelled!
+        let samp_s2 = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let stats_m2 = std.sync.Mutex.new(stream_stats_new())
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let sink_m2 = std.sync.Mutex.new(ch2.sink())
+        let cs2 = std.tasks.CancelSource.new()
+        cs2.cancel()
+        let ctok2 = cs2.token()
+
+        let toks2_res: Result<Vec<u32>, NpuError> = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_s2)),
+                MockLmHead(10u32),
+                ChannelTelemetry(sink_m2),
+                TelemetryStatsWrap(stats_m2),
+            } {
+                try { generate_stream(prompt, dim, 8u32, ctok2)? } catch {
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+
+        let sink2 = std.sync.Mutex.into_inner(move sink_m2)
+        std.sync.Sink.close(sink2)
+        std.sync.Sink.release(move sink2)
+        let evs2 = std.sync.Channel.into_vec(move ch2)
+        std.tasks.CancelSource.close(move cs2)
+
+        let st2 = std.sync.Mutex.into_inner(move stats_m2)
+        std.sync.Shared.release_mutex(move samp_s2)
+
+        let .Ok(toks2) = toks2_res else { assert false; return }
+        assert toks2.len() == 1u64
+        assert st2.cancelled
+        assert st2.n_decode_steps == 0u32
+        // 1 PrefillDone + 1 Token + 1 Cancelled = 3 events!
+        assert evs2.len() == 3u64
+        assert evs2[2] == TokenEvent.Cancelled(1)
+    }
+}
+
+test "verify: pkg/grammar JSON Schema masking forces 100% valid JSON even under adversarial logits" {
+    // Minimal vocab containing JSON syntax tokens + adversarial non-JSON tokens + stop token!
+    let vocab: Vec<str> = [
+        "<|eos|>", "{", "}", "\"", ":", ",", "a", "b", "1", "2", "BAD_NON_JSON", "<<<",
+    ]
+    let merges: Vec<str> = []
+    let stops: Vec<u32> = [0u32]
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(vocab, merges, stops, hexnpu_tok.ChatTemplate.Raw)
+
+    let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, schema)? } {
+        .Ok(s) => s
+        .Err(_) => { hexnpu_tok.grammar_vocab_close(move gv); assert false; return }
+    }
+
+    let gs_s = std.sync.Shared.new_mutex(move gs)
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+
+    // Adversarial candidate list puts invalid tokens (`BAD_NON_JSON`=10, `<<<`=11) at highest logits (100.0)!
+    // GrammarMaskSamplerLayer MUST mask them out and emit ONLY valid JSON tokens until termination!
+    let emitted: Vec<u32> = Vec.new()
+    provide {
+        PureSamplerLayer(std.sync.Shared.share(samp_s)),
+        GrammarMaskSamplerLayer(std.sync.Shared.share(gs_s)),
+    } {
+        let step: u64 = 0u64
+        while step < 24u64 {
+            let term = std.sync.Shared.with_mutex(gs_s) { g => hexnpu_tok.grammar_session_is_terminated(g) }
+            if term { break }
+            let adv_cands: Vec<hexnpu_ir.LogitPair> = [
+                hexnpu_ir.LogitPair { id: 10u32, logit: 100.0f32 }, // BAD_NON_JSON (must be rejected!)
+                hexnpu_ir.LogitPair { id: 11u32, logit: 99.0f32 },  // <<< (must be rejected!)
+                hexnpu_ir.LogitPair { id: 0u32, logit: 10.0f32 },   // <|eos|> (must be rejected until complete!)
+                hexnpu_ir.LogitPair { id: 1u32, logit: 5.0f32 },    // {
+                hexnpu_ir.LogitPair { id: 3u32, logit: 4.5f32 },    // "
+                hexnpu_ir.LogitPair { id: 6u32, logit: 4.0f32 },    // a
+                hexnpu_ir.LogitPair { id: 4u32, logit: 3.5f32 },    // :
+                hexnpu_ir.LogitPair { id: 2u32, logit: 3.2f32 },    // } (must be rejected until integer present!)
+                hexnpu_ir.LogitPair { id: 8u32, logit: 3.0f32 },    // 1
+            ]
+            let picked = try { SamplerService.pick_and_accept(adv_cands)? } catch {
+                SamplerError.EmptyInput => 0u32
+                SamplerError.NanLogit { .. } => 0u32
+            }
+            if picked == 0u32 { break }
+            emitted.push(picked)
+            step += 1u64
+        }
+    }
+
+    std.sync.Shared.release_mutex_with(move gs_s) { move g => hexnpu_tok.grammar_session_close(move g) }
+    std.sync.Shared.release_mutex(move samp_s)
+    hexnpu_tok.grammar_vocab_close(move gv)
+
+    let out_json = hexnpu_tok.tokenizer_decode(tok, emitted, true)
+    assert out_json == "{\"a\":1}"
+    assert hexnpu_tok.grammar_validate_json_complete(std.bytes.of_str(schema), std.bytes.of_str(out_json)) == 1i32
+    assert hexnpu_tok.grammar_validate_json_complete(std.bytes.of_str(schema), std.bytes.of_str("{\"wrong\":1}")) == 0i32
+}
+
+test "verify: hexnpu diagnose QTimer bottleneck classifier, outlier audit, and pkg/trie prefix KV" {
+    // 1. Outlier audit catches NaN, Inf, and >60000 activation spikes
+    let h_bad: Vec<f32> = [1.0f32, std.f32.NAN, std.f32.INFINITY, 75000.0f32, -2.0f32]
+    let ha = audit_hidden_outliers(h_bad)
+    assert ha.nan_count == 1u32
+    assert ha.inf_count == 1u32
+    assert ha.spike_count == 1u32
+    assert ha.amax >= 75000.0f32
+
+    // 2. QTimer bottleneck classifier covers DRAM-bound, DMA-stalled, Sync-starved, LM-bound, Thermal
+    let base_p = StepProfile {
+        t_norm: 500u32, t_quant: 2000u32, t_mat: 57600u32, t_attn: 2000u32, t_swiglu: 800u32,
+        t_mat_wait: 15000u32, t_mat_hvx: 42000u32, t_first: 60u32, weight_bytes: 460000000u64,
+        n_chunks: 416u32, layers_executed: 16u32, t_dma_idle: 100u32, t_sync_wait: 200u32,
+        t_sync_job: 400u32, n_sync: 32u32, t_total: 67200u32, t_hmx: 0u32, t_pf_out: 0u32,
+    }
+    let rep_dram = classify_bottleneck(base_p, 0.7, 52i32)
+    assert rep_dram.primary.starts_with("DRAM_BANDWIDTH_BOUND")
+    assert rep_dram.dram_gbps > 150.0
+
+    let rep_therm = classify_bottleneck(base_p, 0.7, 76i32)
+    assert rep_therm.primary.starts_with("THERMAL_THROTTLE")
+
+    let rep_lm = classify_bottleneck(base_p, 4.0, 52i32)
+    assert rep_lm.primary.starts_with("LM_HEAD_BOUND")
+
+    let p_sync = StepProfile {
+        t_norm: 500u32, t_quant: 2000u32, t_mat: 57600u32, t_attn: 2000u32, t_swiglu: 800u32,
+        t_mat_wait: 15000u32, t_mat_hvx: 42000u32, t_first: 60u32, weight_bytes: 460000000u64,
+        n_chunks: 416u32, layers_executed: 16u32, t_dma_idle: 100u32, t_sync_wait: 15000u32,
+        t_sync_job: 400u32, n_sync: 32u32, t_total: 67200u32, t_hmx: 0u32, t_pf_out: 0u32,
+    }
+    let rep_sync = classify_bottleneck(p_sync, 0.7, 52i32)
+    assert rep_sync.primary.starts_with("CPU_COSTREAM_SYNC_STARVED")
+}
+
+test "verify: M4a generate_stream_spec (Suffix64) is 100% bit-exact identical to M=1 generate_stream" {
+    provide { std.tasks.PoolTasks } {
+        let dim: u64 = 16u64
+        let prompt: Vec<u32> = [10u32, 20u32, 30u32, 10u32, 20u32]
+        let n_gen: u32 = 24u32
+
+        let samp_m1 = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let cs1 = std.tasks.CancelSource.new()
+        let ct1 = cs1.token()
+        let toks_m1_r = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_m1)),
+                MockLmHead(5u32),
+                NoopTelemetry,
+            } {
+                try { generate_stream(prompt, dim, n_gen, ct1)? } catch {
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+        std.tasks.CancelSource.close(move cs1)
+        std.sync.Shared.release_mutex(move samp_m1)
+        let .Ok(toks_m1) = toks_m1_r else { assert false; return }
+
+        let samp_sp = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let cs2 = std.tasks.CancelSource.new()
+        let ct2 = cs2.token()
+        let no_stops: Vec<u32> = Vec.new()
+        let no_e3: Vec<Eagle3Drafter> = Vec.new()
+        let empty_g: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+        let sres_r = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_sp)),
+                MockLmHead(5u32),
+                NoopTelemetry,
+            } {
+                try {
+                    generate_stream_spec(
+                        prompt, dim, n_gen, 128u32, no_stops,
+                        hexnpu_ir.SpecMode.Suffix64, 4u64, mut no_e3, empty_g, ct2,
+                    )?
+                } catch {
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+        release_grammar_vec(move empty_g)
+        std.tasks.CancelSource.close(move cs2)
+        std.sync.Shared.release_mutex(move samp_sp)
+        let .Ok(sres) = sres_r else { assert false; return }
+
+        assert sres.tokens.len() == toks_m1.len()
+        let i: u64 = 0u64
+        while i < toks_m1.len() {
+            assert sres.tokens[i] == toks_m1[i]
+            i += 1u64
+        }
+    }
+}
+
+test "verify: M4a Forced-Grammar Multi-Token StepBatch(k) skips deterministic JSON keys in ONE verify step" {
+    provide { std.tasks.PoolTasks } {
+        let dim: u64 = 16u64
+        let (b2c, c2b) = hexnpu_tok.build_gpt2_byte_tables()
+        let vocab: Vec<str> = ["{", "\"", "city", ":", "Paris", "}", "<eos>"]
+        let ttype: Vec<i32> = [1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 3i32]
+        let t2id: Map<str, u32> = Map.new()
+        let i: u64 = 0u64
+        while i < vocab.len() { t2id.insert(vocab[i].clone(), i.to_u32()); i += 1u64 }
+        let tok = hexnpu_tok.BpeTokenizer {
+            arch: "llama",
+            vocab: vocab, token_type: ttype, token_to_id: t2id, merge_rank: Map.new(),
+            special_tokens: ["<eos>"], special_ids: [6u32],
+            bos_id: 6u32, eos_id: 6u32, stop_ids: [6u32], add_bos: false,
+            template: hexnpu_tok.ChatTemplate.Raw, byte_to_cp: b2c, cp_to_byte: c2b,
+        }
+        let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+        let schema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false}"
+        let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, schema)? } {
+            .Ok(g) => g
+            .Err(_) => { hexnpu_tok.grammar_vocab_close(move gv); assert false; return }
+        }
+        hexnpu_tok.grammar_vocab_close(move gv)
+
+        let gs_s = std.sync.Shared.new_mutex(move gs)
+        let opt_g: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+        opt_g.push_linear(std.sync.Shared.share(gs_s))
+        let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        let cs = std.tasks.CancelSource.new()
+        let ctok = cs.token()
+        let no_e3: Vec<Eagle3Drafter> = Vec.new()
+        let prompt: Vec<u32> = [6u32]
+
+        let sres_r = try {
+            provide {
+                MockEmbed(dim),
+                MockComputeBackend(dim),
+                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                GrammarMaskSamplerLayer(std.sync.Shared.share(gs_s)),
+                MockLmHead(4u32),
+                NoopTelemetry,
+            } {
+                try {
+                    generate_stream_spec(
+                        prompt, dim, 12u32, 128u32, [6u32],
+                        hexnpu_ir.SpecMode.None, 7u64, mut no_e3, opt_g, ctok,
+                    )?
+                } catch {
+                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                    NpuError.ServeFailed => fail NpuError.ServeFailed
+                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                }
+            }
+        }
+        release_grammar_vec(move opt_g)
+        std.sync.Shared.release_mutex_with(move gs_s) { move g => hexnpu_tok.grammar_session_close(move g) }
+        std.tasks.CancelSource.close(move cs)
+        std.sync.Shared.release_mutex(move samp_s)
+
+        let .Ok(sres) = sres_r else { assert false; return }
+        // First token `{` emitted after prefill; next SINGLE StepBatch(6) skips `"city":"` (5 forced tokens!) in ONE verify call!
+        assert sres.stats.forced_grammar_tokens >= 5u64
+        assert sres.stats.verify_calls >= 1u64
+        let out_txt = hexnpu_tok.tokenizer_decode(tok, sres.tokens, true)
+        assert out_txt.starts_with("{\"city\":\"")
+    }
+}
+
+test "verify: M4a EAGLE-3 tap_layers & d2t direct/delta decoding" {
+    let t16 = eagle3_default_tap_layers(16u32)
+    assert t16[0] == 2u32 && t16[1] == 8u32 && t16[2] == 13u32
+
+    let raw_direct: Vec<i64> = [5i64, 12i64, 100i64, 500i64]
+    match eagle3_decode_d2t_i64(raw_direct, 1000u64) {
+        .Ok((ids, was_delta)) => {
+            assert !was_delta
+            assert ids.len() == 4u64 && ids[0] == 5u32 && ids[3] == 500u32
+        }
+        .Err(_) => assert false
+    }
+
+    let raw_delta: Vec<i64> = [10i64, 10i64, 10i64, 10i64]
+    match eagle3_decode_d2t_i64(raw_delta, 1000u64) {
+        .Ok((ids, was_delta)) => {
+            assert was_delta
+            assert ids.len() == 4u64 && ids[0] == 10u32 && ids[1] == 11u32 && ids[3] == 13u32
+        }
+        .Err(_) => assert false
+    }
+
+    let raw_bad: Vec<i64> = [0i64, 2000i64]
+    assert eagle3_decode_d2t_i64(raw_bad, 1000u64) is .Err(_)
+
+    // P0-5: EAGLE-3 compatibility validator rejects mismatched target_hidden, invalid GQA, unaligned q_dim, and OOB tap_layers!
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [2u32, 8u32, 13u32]) is .Ok(_)
+    // Mismatched target_hidden != target_dim
+    assert eagle3_validate_compat(4096u64, 36u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [2u32, 18u32, 33u32]) is .Err(_)
+    // Non-divisible GQA (`n_heads % n_kv_heads != 0`)
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 10u64, 3u64, 64u64, [2u32, 8u32, 13u32]) is .Err(_)
+    // OOB tap_layers (`t2 >= target_n_layers`)
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [2u32, 8u32, 16u32]) is .Err(_)
+    // Non-monotonic tap_layers
+    assert eagle3_validate_compat(2048u64, 16u32, 2048u64, 2048u64, 8192u64, 32u64, 8u64, 64u64, [8u32, 8u32, 13u32]) is .Err(_)
+    // GQA model where q_dim != hidden_size (e.g. hidden=1024, q_dim=16*128=2048) is valid (P0-4)!
+    assert eagle3_validate_compat(1024u64, 28u32, 1024u64, 1024u64, 3072u64, 16u64, 8u64, 128u64, [2u32, 14u32, 25u32]) is .Ok(_)
+}
+
+priv fn spec_events(cancelled: bool, limit: u32, stops: [u32]) -> Vec<TokenEvent> needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<TokenEvent>(32)
+    let sink = Mutex.new(ch.sink())
+    let source = std.tasks.CancelSource.new()
+    if cancelled { source.cancel() }
+    let eagle: Vec<Eagle3Drafter> = []
+    let grammar: Vec<Shared<Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+    let result = try {
+        provide {
+            MockEmbed(16), MockComputeBackend(16),
+            PureSamplerLayer(Shared.new_mutex(sampler_new(default_greedy_params()))),
+            MockLmHead(5), ChannelTelemetry(sink),
+        } {
+            try {
+                generate_stream_spec([10, 20], 16, limit, 128, stops, .Suffix64, 4, mut eagle, grammar, source.token())?
+            } catch {
+                SamplerError.EmptyInput | SamplerError.NanLogit { .. } => fail NpuError.StepFailed(-40)
+                _ => ?
+            }
+        }
+    }
+    release_grammar_vec(move grammar)
+    std.tasks.CancelSource.close(move source)
+    let sender = Mutex.into_inner(move sink)
+    std.sync.Sink.close(sender)
+    std.sync.Sink.release(move sender)
+    let events = std.sync.Channel.into_vec(move ch)
+    assert result.is_ok()
+    events
+}
+
+test "spec cancellation emits exactly one terminal event after the prefill token" {
+    provide { std.tasks.PoolTasks } {
+        let events = spec_events(true, 8, [])
+        assert events.len() == 3
+        assert events[0] is .PrefillDone { n_prompt: 2, .. }
+        assert events[1] is .Token { step: 0, .. }
+        assert events[2] == TokenEvent.Cancelled(1)
+    }
+}
+
+test "spec completion emits one Finished for zero budget, EOS and normal generation" {
+    provide { std.tasks.PoolTasks } {
+        let empty = spec_events(false, 0, [])
+        assert empty.len() == 1 && empty[0] == TokenEvent.Finished(0)
+        let events = spec_events(false, 8, [])
+        assert events.len() == 10 && events[9] == TokenEvent.Finished(8)
+        let .Token { id, .. } = events[1] else { assert false; return }
+        let stopped = spec_events(false, 8, [id])
+        assert stopped.len() == 2 && stopped[1] == TokenEvent.Finished(0)
+    }
+}
+
+test "grammar singleton updates history without consuming a random draw" {
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "{", "}", "bad"], [], [0], .Raw)
+    let vocab = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    let grammar = try { hexnpu_tok.grammar_session_json_schema(vocab, r#"{"type":"object","properties":{},"additionalProperties":false}"#)? }
+    hexnpu_tok.grammar_vocab_close(move vocab)
+    let .Ok(gs) = grammar else { assert false; return }
+    let params = SamplerParams { temp: 0.8, repeat_penalty: 1.2, repeat_last_n: 8, ..default_greedy_params() }
+    let sampler = Shared.new_mutex(sampler_new(params))
+    let pick = try {
+        provide { PureSamplerLayer(sampler.share()), GrammarMaskSamplerLayer(Shared.new_mutex(move gs)) } {
+            SamplerService.pick_and_accept([
+                hexnpu_ir.LogitPair { id: 1, logit: 1.0 },
+                hexnpu_ir.LogitPair { id: 3, logit: 9.0 },
+            ])?
+        }
+    }
+    let baseline = sampler_new(params)
+    Shared.with_mutex(sampler) { s =>
+        assert s.ring_len == 1 && s.ring[0] == 1
+        assert s.rng_s == baseline.rng_s
+    }
+    Shared.release_mutex(move sampler)
+    assert pick is .Ok(1)
+}
+
+test "draft depth and KV rollback stop at rejected rows without additional picks" {
+    assert draft_limit(0, 64, 64, 64) == hexnpu_ir.SPEC_DEFAULT_K
+    assert draft_limit(8, 4, 5, 6) == 3
+    assert draft_limit(8, 9, 1, 5) == 0
+    assert draft_limit(8, 9, 7, 0) == 0
+    assert draft_limit(8, 9, 7, 4) == 3
+    let stats = hexnpu_ir.spec_stats_new()
+    let draft: Vec<u32> = [10, 20, 30]
+    let targets: Vec<u32> = []
+    assert record_target(mut targets, draft, [0], 10)
+    assert !record_target(mut targets, draft, [0], 21)
+    let r = commit_draft(draft, targets, [0], 5, 4, 128, false, mut stats)?
+    assert r.n_accepted == 1 && r.new_kv_len == 7
+    assert r.emitted == [10, 21]
+    targets.clear()
+    assert !record_target(mut targets, draft, [0], 0)
+    let eos = commit_draft(draft, targets, [0], 5, 4, 128, false, mut stats)?
+    assert eos.emitted.is_empty() && eos.stop == .StopToken
+    assert eos.new_kv_len == 6 && stats.accepted_tokens == 1
+}

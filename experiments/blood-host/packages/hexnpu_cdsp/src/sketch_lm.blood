@@ -81,20 +81,12 @@ pub fn blood_quant_i8(h: [f32], mut q: [i8], dim: u64) -> f32
     amax / 127.0f32
 }
 
-// Zero-copy 16-row block exact two-row INT8 LM-head kernel reading directly from `[u8]` mmap bytes!
-@inline @overflow(wrap)
-priv fn blood_lm_block16_bytes(
-    b8_blk: [u8],
-    s8_bytes: [u8],
-    a0_bcast: [i8],
-    a1_bcast: [i8],
-    s0: f32,
-    s1: f32,
-    k4: u64,
-    row_base: u64,
-    vocab_size: u64,
-    cur: BestTok,
-) -> BestTok
+// Accumulate both quantized activation rows before applying any optional bias.
+@inline(always)
+priv fn lm_block16_logits(
+    b8_blk: [u8], s8_bytes: [u8], a0_bcast: [i8], a1_bcast: [i8],
+    s0: f32, s1: f32, k4: u64, row_base: u64,
+) -> [[f32; 4]; 4]
     requires b8_blk.len >= k4 * 64u64 && a0_bcast.len >= k4 * 16u64 && a1_bcast.len >= k4 * 16u64 && s8_bytes.len >= (row_base + 16u64) * 4u64
 {
     let c0_0 = std.simd.i32x4.splat(0i32)
@@ -107,9 +99,9 @@ priv fn blood_lm_block16_bytes(
     let c1_3 = std.simd.i32x4.splat(0i32)
 
     let ki: u64 = 0u64
-    let woff: u64 = 0u64
-    let aoff: u64 = 0u64
     while ki < k4 {
+        let woff = ki * 64u64
+        let aoff = ki * 16u64
         let a0 = std.simd.i8x16.load_slice(a0_bcast, aoff)
         let a1 = std.simd.i8x16.load_slice(a1_bcast, aoff)
         let w0 = std.simd.i8x16.load(b8_blk, woff)
@@ -127,8 +119,6 @@ priv fn blood_lm_block16_bytes(
         c1_2 = std.simd.i8x16.sdot(c1_2, w2, a1)
         c1_3 = std.simd.i8x16.sdot(c1_3, w3, a1)
 
-        woff += 64u64
-        aoff += 16u64
         ki += 1u64
     }
 
@@ -145,23 +135,41 @@ priv fn blood_lm_block16_bytes(
     let l2 = std.simd.f32x4.mul(sc2, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_2), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_2), vs0)))
     let l3 = std.simd.f32x4.mul(sc3, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_3), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_3), vs0)))
 
-    let a_0 = std.simd.f32x4.to_array(l0)
-    let a_1 = std.simd.f32x4.to_array(l1)
-    let a_2 = std.simd.f32x4.to_array(l2)
-    let a_3 = std.simd.f32x4.to_array(l3)
+    [
+        std.simd.f32x4.to_array(l0), std.simd.f32x4.to_array(l1),
+        std.simd.f32x4.to_array(l2), std.simd.f32x4.to_array(l3),
+    ]
+}
 
+// Zero-copy 16-row block exact two-row INT8 LM-head kernel reading directly from `[u8]` mmap bytes!
+@inline @overflow(wrap)
+priv fn blood_lm_block16_bytes(
+    b8_blk: [u8],
+    s8_bytes: [u8],
+    a0_bcast: [i8],
+    a1_bcast: [i8],
+    s0: f32,
+    s1: f32,
+    k4: u64,
+    row_base: u64,
+    vocab_size: u64,
+    cur: BestTok,
+) -> BestTok
+    requires b8_blk.len >= k4 * 64u64 && a0_bcast.len >= k4 * 16u64 && a1_bcast.len >= k4 * 16u64 && s8_bytes.len >= (row_base + 16u64) * 4u64
+{
+    let logits = lm_block16_logits(b8_blk, s8_bytes, a0_bcast, a1_bcast, s0, s1, k4, row_base)
     let bv = cur.val
     let bi = cur.id
     let j: u64 = 0u64
     while j < 4u64 {
         let r0 = row_base + j
-        if r0 < vocab_size && (a_0[j] > bv || (a_0[j] == bv && r0.to_u32() < bi)) { bv = a_0[j]; bi = r0.to_u32() }
+        if r0 < vocab_size && (logits[0][j] > bv || (logits[0][j] == bv && r0.to_u32() < bi)) { bv = logits[0][j]; bi = r0.to_u32() }
         let r1 = row_base + 4u64 + j
-        if r1 < vocab_size && (a_1[j] > bv || (a_1[j] == bv && r1.to_u32() < bi)) { bv = a_1[j]; bi = r1.to_u32() }
+        if r1 < vocab_size && (logits[1][j] > bv || (logits[1][j] == bv && r1.to_u32() < bi)) { bv = logits[1][j]; bi = r1.to_u32() }
         let r2 = row_base + 8u64 + j
-        if r2 < vocab_size && (a_2[j] > bv || (a_2[j] == bv && r2.to_u32() < bi)) { bv = a_2[j]; bi = r2.to_u32() }
+        if r2 < vocab_size && (logits[2][j] > bv || (logits[2][j] == bv && r2.to_u32() < bi)) { bv = logits[2][j]; bi = r2.to_u32() }
         let r3 = row_base + 12u64 + j
-        if r3 < vocab_size && (a_3[j] > bv || (a_3[j] == bv && r3.to_u32() < bi)) { bv = a_3[j]; bi = r3.to_u32() }
+        if r3 < vocab_size && (logits[3][j] > bv || (logits[3][j] == bv && r3.to_u32() < bi)) { bv = logits[3][j]; bi = r3.to_u32() }
         j += 1u64
     }
     BestTok { val: bv, id: bi }
@@ -270,83 +278,32 @@ priv fn blood_lm_block16_bytes_bias(
     vocab_size: u64,
     cur: BestTok,
 ) -> BestTok
-    requires b8_blk.len >= k4 * 64u64 && a0_bcast.len >= k4 * 16u64 && a1_bcast.len >= k4 * 16u64 && s8_bytes.len >= (row_base + 16u64) * 4u64 && bias.len >= row_base + 16u64
+    requires b8_blk.len >= k4 * 64u64 && a0_bcast.len >= k4 * 16u64 && a1_bcast.len >= k4 * 16u64 && s8_bytes.len >= (row_base + 16u64) * 4u64
+        && row_base <= bias.len && bias.len - row_base >= 16u64
 {
-    let c0_0 = std.simd.i32x4.splat(0i32)
-    let c0_1 = std.simd.i32x4.splat(0i32)
-    let c0_2 = std.simd.i32x4.splat(0i32)
-    let c0_3 = std.simd.i32x4.splat(0i32)
-    let c1_0 = std.simd.i32x4.splat(0i32)
-    let c1_1 = std.simd.i32x4.splat(0i32)
-    let c1_2 = std.simd.i32x4.splat(0i32)
-    let c1_3 = std.simd.i32x4.splat(0i32)
-
-    let ki: u64 = 0u64
-    let woff: u64 = 0u64
-    let aoff: u64 = 0u64
-    while ki < k4 {
-        let a0 = std.simd.i8x16.load_slice(a0_bcast, aoff)
-        let a1 = std.simd.i8x16.load_slice(a1_bcast, aoff)
-        let w0 = std.simd.i8x16.load(b8_blk, woff)
-        let w1 = std.simd.i8x16.load(b8_blk, woff + 16u64)
-        let w2 = std.simd.i8x16.load(b8_blk, woff + 32u64)
-        let w3 = std.simd.i8x16.load(b8_blk, woff + 48u64)
-
-        c0_0 = std.simd.i8x16.sdot(c0_0, w0, a0)
-        c0_1 = std.simd.i8x16.sdot(c0_1, w1, a0)
-        c0_2 = std.simd.i8x16.sdot(c0_2, w2, a0)
-        c0_3 = std.simd.i8x16.sdot(c0_3, w3, a0)
-
-        c1_0 = std.simd.i8x16.sdot(c1_0, w0, a1)
-        c1_1 = std.simd.i8x16.sdot(c1_1, w1, a1)
-        c1_2 = std.simd.i8x16.sdot(c1_2, w2, a1)
-        c1_3 = std.simd.i8x16.sdot(c1_3, w3, a1)
-
-        woff += 64u64
-        aoff += 16u64
-        ki += 1u64
-    }
-
-    let vs0 = std.simd.f32x4.splat(s0)
-    let vs1 = std.simd.f32x4.splat(s1)
-    let sb = row_base * 4u64
-    let sc0 = std.simd.f32x4.load(s8_bytes, sb)
-    let sc1 = std.simd.f32x4.load(s8_bytes, sb + 16u64)
-    let sc2 = std.simd.f32x4.load(s8_bytes, sb + 32u64)
-    let sc3 = std.simd.f32x4.load(s8_bytes, sb + 48u64)
-
-    let l0 = std.simd.f32x4.mul(sc0, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_0), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_0), vs0)))
-    let l1 = std.simd.f32x4.mul(sc1, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_1), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_1), vs0)))
-    let l2 = std.simd.f32x4.mul(sc2, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_2), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_2), vs0)))
-    let l3 = std.simd.f32x4.mul(sc3, std.simd.f32x4.fma(std.simd.i32x4.to_f32(c1_3), vs1, std.simd.f32x4.mul(std.simd.i32x4.to_f32(c0_3), vs0)))
-
-    let a_0 = std.simd.f32x4.to_array(l0)
-    let a_1 = std.simd.f32x4.to_array(l1)
-    let a_2 = std.simd.f32x4.to_array(l2)
-    let a_3 = std.simd.f32x4.to_array(l3)
-
+    let logits = lm_block16_logits(b8_blk, s8_bytes, a0_bcast, a1_bcast, s0, s1, k4, row_base)
     let bv = cur.val
     let bi = cur.id
     let j: u64 = 0u64
     while j < 4u64 {
         let r0 = row_base + j
         if r0 < vocab_size {
-            let v0 = a_0[j] + bias[r0]
+            let v0 = logits[0][j] + bias[r0]
             if v0 > bv || (v0 == bv && r0.to_u32() < bi) { bv = v0; bi = r0.to_u32() }
         }
         let r1 = row_base + 4u64 + j
         if r1 < vocab_size {
-            let v1 = a_1[j] + bias[r1]
+            let v1 = logits[1][j] + bias[r1]
             if v1 > bv || (v1 == bv && r1.to_u32() < bi) { bv = v1; bi = r1.to_u32() }
         }
         let r2 = row_base + 8u64 + j
         if r2 < vocab_size {
-            let v2 = a_2[j] + bias[r2]
+            let v2 = logits[2][j] + bias[r2]
             if v2 > bv || (v2 == bv && r2.to_u32() < bi) { bv = v2; bi = r2.to_u32() }
         }
         let r3 = row_base + 12u64 + j
         if r3 < vocab_size {
-            let v3 = a_3[j] + bias[r3]
+            let v3 = logits[3][j] + bias[r3]
             if v3 > bv || (v3 == bv && r3.to_u32() < bi) { bv = v3; bi = r3.to_u32() }
         }
         j += 1u64
@@ -982,31 +939,13 @@ priv fn sketch_prepare(
     ex_ratio
 }
 
-// Hot inner kernel: score ONE 32-row block directly against zero-copy mmap `b8_blk0`/`b8_blk1`!
-// Explicit `g_nib` precondition + exact `line0[r*4+sub]` bounds proof eliminates inner-loop traps!
-@inline @overflow(wrap)
-pub fn sketch_score_block32(
-    w_blk: [u8],
-    tab_u8: [u8],
-    b8_blk0: [u8],
-    b8_blk1: [u8],
-    alpha_blk: [f32],
-    s8p_blk: [f32],
-    ex_line: [u64; 8],
-    ex_sub: [u64; 8],
-    ex_a: [i32; 8],
-    ex_ratio: f32,
-    g_nib: u64,
-    mut out_sc: [f32],
-) -> f32
-    requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64 && alpha_blk.len >= 32u64 && s8p_blk.len >= 32u64 && out_sc.len >= 32u64
+// Each i16 lane sums at most 128 * 255. The full sum fits in i32
+// (g_nib <= 2^20), so the wrapping adds need no per-lane overflow branches.
+@inline(always)
+priv fn sketch_code_sums(w_blk: [u8], tab_u8: [u8], g_nib: u64) -> [i32; 32]
+    requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64
 {
-    let c_acc: [i32; 32] = [
-        0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
-        0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
-        0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
-        0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
-    ]
+    let c_acc: [i32; 32] = [0i32; 32]
     let m0f = std.simd.u8x16.splat(0x0Fu8)
     let s4 = std.simd.u8x16.splat(4u8)
 
@@ -1030,13 +969,35 @@ pub fn sketch_score_block32(
         let a_hi = std.simd.i16x16.to_array(s_hi)
         let r: u64 = 0u64
         while r < 16u64 {
-            c_acc[r] += a_lo[r].to_i32()
-            c_acc[16u64 + r] += a_hi[r].to_i32()
+            c_acc[r] = c_acc[r].wrapping_add(a_lo[r].to_i32())
+            c_acc[16u64 + r] = c_acc[16u64 + r].wrapping_add(a_hi[r].to_i32())
             r += 1u64
         }
         g0 = g1
     }
+    c_acc
+}
 
+// Hot inner kernel: score ONE 32-row block directly against zero-copy mmap `b8_blk0`/`b8_blk1`!
+// Explicit `g_nib` precondition + exact `line0[r*4+sub]` bounds proof eliminates inner-loop traps!
+@inline @overflow(wrap)
+pub fn sketch_score_block32(
+    w_blk: [u8],
+    tab_u8: [u8],
+    b8_blk0: [u8],
+    b8_blk1: [u8],
+    alpha_blk: [f32],
+    s8p_blk: [f32],
+    ex_line: [u64; 8],
+    ex_sub: [u64; 8],
+    ex_a: [i32; 8],
+    ex_ratio: f32,
+    g_nib: u64,
+    mut out_sc: [f32],
+) -> f32
+    requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64 && alpha_blk.len >= 32u64 && s8p_blk.len >= 32u64 && out_sc.len >= 32u64
+{
+    let c_acc = sketch_code_sums(w_blk, tab_u8, g_nib)
     let e_acc: [i32; 32] = [
         0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
         0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
@@ -1157,6 +1118,28 @@ priv fn insert_topk_fixed(mut vals: [f32], mut ids: [u32], cnt: u64, cap: u64, v
     (cnt, vals[cap - 1u64])
 }
 
+// Merge sorted per-chunk candidates in id-range order before exact reranking.
+@inline(always)
+priv fn merge_topk_chunks(mut sk: SketchLm) -> u64 {
+    let kg = sk.k_global
+    let vals = sk.cand_v.items.slice_mut(0, sk.cand_v.len())
+    let ids = sk.top_ids.items.slice_mut(0, sk.top_ids.len())
+    let chunks = sk.chunk_res[..LMSK_N_CHUNKS]
+    let count: u64 = 0
+    let threshold: f32 = -1.0e30f32
+    for ci in 0..chunks.len() {
+        let chunk: view ChunkRes = chunks[ci]
+        for j in 0..chunk.cnt {
+            let v = chunk.vals[j]
+            if count == kg && v <= threshold { break }
+            let next = insert_topk_fixed(mut vals, mut ids, count, kg, v, chunk.ids[j])
+            count = next.0
+            threshold = next.1
+        }
+    }
+    count
+}
+
 @overflow(wrap)
 pub fn sketch_lm_topk_zerocopy(mut sk: SketchLm, b8_bytes: [u8], h: [f32]) -> u64 needs { std.tasks.Tasks } {
     let dim = sk.dim
@@ -1257,24 +1240,7 @@ pub fn sketch_lm_topk_zerocopy(mut sk: SketchLm, b8_bytes: [u8], h: [f32]) -> u6
         sl[0] = ChunkRes { cnt: cnt, vals: lvals, ids: lids }
     }
 
-    let kg = sk.k_global
-    let g_cnt: u64 = 0u64
-    let g_thr: f32 = -1.0e30f32
-    let ci: u64 = 0u64
-    while ci < LMSK_N_CHUNKS {
-        let cr_cnt = sk.chunk_res[ci].cnt
-        let j: u64 = 0u64
-        while j < cr_cnt {
-            let cv = sk.chunk_res[ci].vals[j]
-            if g_cnt == kg && cv <= g_thr { break }
-            let res_t = insert_topk_fixed(mut sk.cand_v, mut sk.top_ids, g_cnt, kg, cv, sk.chunk_res[ci].ids[j])
-            g_cnt = res_t.0
-            g_thr = res_t.1
-            j += 1u64
-        }
-        ci += 1u64
-    }
-
+    let g_cnt = merge_topk_chunks(mut sk)
     let top_ids_v = sk.top_ids.view_of()
     let q0_v = sk.q0.view_of()
     let q1_v = sk.q1.view_of()
@@ -1575,37 +1541,7 @@ pub fn sketch_score_block32_pure(
 ) -> f32
     requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64 && alpha_blk.len >= 32u64 && out_sc.len >= 32u64
 {
-    let c_acc: [i32; 32] = [0i32; 32]
-    let m0f = std.simd.u8x16.splat(0x0Fu8)
-    let s4 = std.simd.u8x16.splat(4u8)
-
-    let g0: u64 = 0u64
-    while g0 < g_nib {
-        let g1 = if g0 + 128u64 < g_nib { g0 + 128u64 } else { g_nib }
-        let s_lo = std.simd.i16x16.splat(0i16)
-        let s_hi = std.simd.i16x16.splat(0i16)
-        let g = g0
-        while g < g1 {
-            let off = g * 16u64
-            let x = std.simd.u8x16.load_slice(w_blk, off)
-            let t = std.simd.u8x16.load_slice(tab_u8, off)
-            let lo = std.simd.u8x16.swizzle(t, x & m0f)
-            let hi = std.simd.u8x16.swizzle(t, x >> s4)
-            s_lo = std.simd.i16x16.wrapping_add(s_lo, std.simd.i16x16.widen_u8(lo))
-            s_hi = std.simd.i16x16.wrapping_add(s_hi, std.simd.i16x16.widen_u8(hi))
-            g += 1u64
-        }
-        let a_lo = std.simd.i16x16.to_array(s_lo)
-        let a_hi = std.simd.i16x16.to_array(s_hi)
-        let r: u64 = 0u64
-        while r < 16u64 {
-            c_acc[r] += a_lo[r].to_i32()
-            c_acc[16u64 + r] += a_hi[r].to_i32()
-            r += 1u64
-        }
-        g0 = g1
-    }
-
+    let c_acc = sketch_code_sums(w_blk, tab_u8, g_nib)
     let vbias = std.simd.i32x4.splat((128u64 * g_nib).to_i32())
     let vmax = std.simd.f32x4.splat(-1.0e30f32)
     let g4: u64 = 0u64
@@ -1714,24 +1650,7 @@ pub fn sketch_lm_topk_from_gguf(
         sl[0] = ChunkRes { cnt: cnt, vals: lvals, ids: lids }
     }
 
-    let kg = sk.k_global
-    let g_cnt: u64 = 0u64
-    let g_thr: f32 = -1.0e30f32
-    let ci: u64 = 0u64
-    while ci < LMSK_N_CHUNKS {
-        let cr_cnt = sk.chunk_res[ci].cnt
-        let j: u64 = 0u64
-        while j < cr_cnt {
-            let cv = sk.chunk_res[ci].vals[j]
-            if g_cnt == kg && cv <= g_thr { break }
-            let res_t = insert_topk_fixed(mut sk.cand_v, mut sk.top_ids, g_cnt, kg, cv, sk.chunk_res[ci].ids[j])
-            g_cnt = res_t.0
-            g_thr = res_t.1
-            j += 1u64
-        }
-        ci += 1u64
-    }
-
+    let g_cnt = merge_topk_chunks(mut sk)
     let top_ids_v = sk.top_ids.view_of()
     let n_rr = (g_cnt + 15u64) / 16u64
     let rr_slice = sk.rerank_chunks.items.slice_mut(0u64, n_rr)

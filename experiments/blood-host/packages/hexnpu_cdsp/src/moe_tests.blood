@@ -10,7 +10,7 @@ test "verify: HEX3 ext header (128 B) and ExpertLoc (24 B) binary encoding" {
         sliding_window: 2048u32, final_logit_softcap: 20.0f32,
         ..hexnpu_ir.hex2_ext_hdr_empty()
     }
-    let bytes = encode_hex2_ext_hdr(ext)
+    let bytes = hexnpu_ir.encode_hex2_ext_hdr(ext)
     assert bytes.len() == 128u64
     // Magic "HEX3" = 0x33584548 LE -> 0x48, 0x45, 0x58, 0x33
     assert bytes[0] == 0x48u8 && bytes[1] == 0x45u8 && bytes[2] == 0x58u8 && bytes[3] == 0x33u8
@@ -20,7 +20,7 @@ test "verify: HEX3 ext header (128 B) and ExpertLoc (24 B) binary encoding" {
     assert bytes[8] == 8u8 && bytes[12] == 2u8
 
     let w = std.bytes.Writer.with_capacity(24u64)
-    push_hex2_expert_loc(mut w, hexnpu_ir.Hex2ExpertLoc {
+    hexnpu_ir.push_hex2_expert_loc(mut w, hexnpu_ir.Hex2ExpertLoc {
         gate_arena: 1u32, gate_off: 256u32, up_arena: 1u32, up_off: 512u32, down_arena: 2u32, down_off: 1024u32,
     })
     let loc_bytes = w.into_vec()

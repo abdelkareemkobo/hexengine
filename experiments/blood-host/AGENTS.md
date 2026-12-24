@@ -80,16 +80,16 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
 
 ## 4. Workflow, Verification & Hardware Safety
 
-1. **Stage `libcdsprpc.so` locally (gitignored):** `cp -L /home/kobo/hexagon/fastrpc/lib/libcdsprpc.so c_src/lib/libcdsprpc.so`
+1. **Stage `libcdsprpc.so` locally (gitignored):** `cp -L $HOME/hexagon/fastrpc/lib/libcdsprpc.so c_src/lib/libcdsprpc.so`
 2. **Inner loop & proofs:**
    - Pure/VM proofs: `blood test --engine vm`
    - Native ARM64 SIMD + `pkg/verify` (`explore`, `conform`/`Sut`, `property`, `breaks`) + `@budget(max_heap_allocs: 0)`:
-     `LD_LIBRARY_PATH=/home/kobo/hexagon/fastrpc/lib blood test --engine native --release`
+     `LD_LIBRARY_PATH=$HOME/hexagon/fastrpc/lib blood test --engine native --release`
 3. **Finish gate:** `blood check` + `blood lint` (**0 warnings on `hexnpu.*` / `src/*.blood`**) + `blood profile --prove` + `blood build hexnpu.main -o hexnpu_blood --opt 3 --lto thin`.
 4. **Hardware safety (Snapdragon X2 Elite):**
    - NEVER `kill -9` a live CDSP process; NEVER `rmmod fastrpc`; strictly ONE CDSP session at a time (`ActiveCdspSlot`).
    - Always restore `powerprofilesctl set power-saver` via shell `trap` after `performance` benchmarks.
-   - Leave `/home/kobo/Projects/hexengine-public/host/` completely untouched.
+   - Leave the repository root’s `host/` completely untouched.
 
 ---
 

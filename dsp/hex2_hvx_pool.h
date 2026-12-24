@@ -6,7 +6,7 @@
 #define HEX2_KV_TILE_POS 128U /* halve for wide KV rows to cap the double buffer */
 #define HEX2_PF_LT_BLK 16U
 
-#define HEX2_HVX_WORKERS 8U
+#define HEX2_HVX_MAX_WORKERS 8U
 #define HEX2_GEMV_MAX_ITEMS 64U  /* split-K work items per chunk */
 #define HEX2_ABLK_PER_ROW 1U     /* per-row whole-K symmetric int8 (native HMX N2X / SC / C GEMV) */
 
@@ -126,6 +126,9 @@ typedef struct {
     /* Attention */
     uint32_t        n_heads, n_kv, hd, neox, qk_norm, no_rope, non_causal, group, kv_fmt;
     uint32_t        pos0;
+    uint32_t        multi_seq, multi_seq_staged;
+    const uint32_t *seq_base;   /* [M] physical KV start row when multi_seq != 0 */
+    const uint32_t *seq_pos;    /* [M] logical RoPE / relative KV offset when multi_seq != 0 */
     const float    *rope_c;     /* [M][head_dim]: x' = x*rope_c + swap(x)*rope_s (swap = pair or half swap) */
     const float    *rope_s;
     const float    *q_gamma, *k_gamma;
@@ -134,15 +137,16 @@ typedef struct {
     hex2_kv_t       kv;
     uint32_t        append, tile_start, tile_rows;
     float          *attn_out;   /* FP32 accumulator until the final tile */
-    float           partial_ss[HEX2_HVX_WORKERS] __attribute__((aligned(64)));
+    float           partial_ss[HEX2_HVX_MAX_WORKERS] __attribute__((aligned(64)));
 
     /* Lock-free epoch dispatch + conditional futex wakeup (separate cache lines to avoid ping-pong) */
     volatile uint32_t epoch        __attribute__((aligned(64)));
     volatile uint32_t done_cnt     __attribute__((aligned(64)));
     volatile uint32_t running;
     volatile uint32_t sleeping_cnt __attribute__((aligned(64)));
+    uint32_t          n_workers;
     int               started;
-    uint32_t          tids[HEX2_HVX_WORKERS];
+    uint32_t          tids[HEX2_HVX_MAX_WORKERS];
 } hex2_hvx_pool_t;
 
 int  hex2_hvx_pool_init(hex2_hvx_pool_t *p);

@@ -406,362 +406,70 @@ priv struct OpProfPair {
     decode: Option<hexnpu_ir.OpProfile>,
 }
 
-priv fn drop_op_prof_shared(move s: std.sync.Shared<std.sync.Mutex<OpProfPair>>) {
-    std.sync.Shared.release_mutex(move s)
-}
-
-priv fn store_prefill_prof(prof_s: std.sync.Shared<std.sync.Mutex<OpProfPair>>, p: Option<hexnpu_ir.OpProfile>) {
-    std.sync.Shared.with_mutex(prof_s) { mut pp => pp.prefill = p.clone() }
-}
-
-priv fn store_decode_prof(prof_s: std.sync.Shared<std.sync.Mutex<OpProfPair>>, p: Option<hexnpu_ir.OpProfile>) {
-    std.sync.Shared.with_mutex(prof_s) { mut pp => pp.decode = p.clone() }
-}
-
-priv fn cs_prof_step_sync(
-    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
-    in_h: [f32],
-    m: u32,
-    pos0: u32,
-    flags: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cs_sess_m.with_try { mut pair =>
-        cdsp_step_sync_addr(mut pair.sess, in_h, m, pos0, flags)?
-    }
-}
-
-priv fn cs_prof_step_taps(
-    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
-    in_h: [f32],
-    m: u32,
-    pos0: u32,
-    flags: u32,
-    tap_layers: [u32; 3],
-    n_taps: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cs_sess_m.with_try { mut pair =>
-        cdsp_step_post_with_taps(mut pair.sess, in_h, m, pos0, flags, tap_layers, n_taps)?
-        cdsp_step_wait_addr(pair.sess, m)?
-    }
-}
-
-priv fn cs_prof_decode_flags(
-    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
-    sh: CostreamShared,
-    ctrl: SoCWaveControl,
-    in_h: [f32],
-    pos: u32,
-    flags: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cs_sess_m.with_try { mut pair =>
-        costream_decode_step_wave_addr_flags(mut pair.sess, sh, mut pair.cm, ctrl, in_h, pos, flags)?
-    }
-}
-
-priv fn cs_prof_batch(
-    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
-    sh: CostreamShared,
-    ctrl: SoCWaveControl,
-    in_h: [f32],
-    m: u32,
-    pos0: u32,
-    flags: u32,
-    tap_layers: [u32; 3],
-    n_taps: u32,
-) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cs_sess_m.with_try { mut pair =>
-        costream_batch_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, in_h, m, pos0, flags, tap_layers, n_taps)?
-    }
-}
-
-// Profiling `ComputeBackend` wrappers used ONLY by `diagnose --ops` (sets `HEX2_STEP_PROFILE` and captures
-// both prefill and decode `hex2_op_profile_t` snapshots; zero overhead on normal inference/serving!).
-priv layer LivePureNpuProfBackend(
-    sess_m: view std.sync.Mutex<CdspSession>,
-    move prof_s: std.sync.Shared<std.sync.Mutex<OpProfPair>>,
-): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
-    defer drop_op_prof_shared(move prof_s)
+// Prefill and decode have no flag argument on ComputeBackend. Only these
+// operations need backend-specific forwarding to the same execution helpers.
+priv layer ComputeBackend.ProfilePure(session: view Mutex<CdspSession>): ComputeBackend
+    needs { ComputeBackend, FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (dim, pf_cap) = sess_m.with { s => (s.dim, s.pf_cap) }
-        let need = n_prompt.to_u64() * dim
-        if in_h.len() < need || out_h.len() < need { fail NpuError.StepFailed { code: -5i32 } }
-        let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-        let use_pf = pf_cap > 0u32 && max_buf_m > 0u32
-        let chunk_cap: u32 = if use_pf {
-            if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-        } else {
-            1u32
-        }
-        let flags: u32 = (if use_pf { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }) | hexnpu_ir.HEX2_STEP_PROFILE
-        let tot_us: u64 = 0u64
-        let done: u32 = 0u32
-        let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-        let zi: u64 = 0u64
-        while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
-        let last_wa: u64 = 0u64
-        while done < n_prompt {
-            let rem = n_prompt - done
-            let m = if rem < chunk_cap { rem } else { chunk_cap }
-            let off = done.to_u64() * dim
-            let len = m.to_u64() * dim
-            let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
-                cdsp_step_sync_addr(mut s, in_h[off..off + len], m, done, flags)?
-            }
-            last_wa = work_addr
-            fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
-            let k: u64 = 0u64
-            while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
-            tot_us += sm.dsp_us
-            done += m
-        }
-        if last_wa != 0u64 {
-            let op_p = cdsp_read_op_profile(last_wa)
-            store_prefill_prof(prof_s, op_p)
-        }
-        StepMetrics { dsp_us: tot_us }
+        pure_prefill(session, in_h, n_prompt, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
     }
-
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
-            cdsp_step_sync_addr(mut s, in_h, 1u32, pos, hexnpu_ir.HEX2_STEP_PROFILE)?
-        }
-        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
-        let op_p = cdsp_read_op_profile(work_addr)
-        store_decode_prof(prof_s, op_p)
-        sm
+        pure_decode(session, in_h, pos, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
     }
+    ..
+}
 
+priv layer ComputeBackend.ProfileCoStream(
+    session: view Mutex<CoStreamSession>, sh: view CostreamShared, ctrl: view SoCWaveControl, pf_full: bool,
+): ComputeBackend needs { ComputeBackend, FastrpcShim, ArmOryonIsa } {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        costream_prefill(session, sh, ctrl, pf_full, in_h, n_prompt, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
+    }
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        costream_session_decode(session, sh, ctrl, in_h, pos, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
+    }
+    ..
+}
+
+// The work arena is stable for the lifetime of this session. Read each
+// snapshot after the last successful step, before the next can overwrite it.
+priv layer ComputeBackend.Capture(work: u64, profiles: view Mutex<OpProfPair>): ComputeBackend
+    needs { ComputeBackend, FastrpcShim } {
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let step = ComputeBackend.prefill(in_h, n_prompt, mut out_h)?
+        if n_prompt > 0 && work != 0 {
+            profiles.with { mut p => p.prefill = cdsp_read_op_profile(work) }
+        }
+        step
+    }
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        let step = ComputeBackend.decode_step(in_h, pos, mut out_h)?
+        profiles.with { mut p => p.decode = cdsp_read_op_profile(work) }
+        step
+    }
     fn forward_batch(
-        in_h: [f32],
-        m: u32,
-        pos0: u32,
-        flags: u32,
-        tap_layers: [u32; 3],
-        n_taps: u32,
-        mut out_h: [f32],
-        mut out_taps: [f32],
+        in_h: [f32], m: u32, pos0: u32, flags: u32, tap_layers: [u32; 3], n_taps: u32,
+        mut out_h: [f32], mut out_taps: [f32],
     ) -> StepMetrics fails { NpuError } {
-        let (dim, pf_cap) = sess_m.with { s => (s.dim, s.pf_cap) }
-        let use_pf = m >= 2u32 && pf_cap >= m
-        let f_eff = (if use_pf { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }) | hexnpu_ir.HEX2_STEP_PROFILE
-        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
-            cdsp_step_post_with_taps(mut s, in_h, m, pos0, f_eff, tap_layers, n_taps)?
-            cdsp_step_wait_addr(s, m)?
-        }
-        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
-        if n_taps > 0u32 {
-            cdsp_read_taps_from_work(work_addr, m, dim, n_taps, mut out_taps)?
-        }
-        let op_p = cdsp_read_op_profile(work_addr)
-        store_decode_prof(prof_s, op_p)
-        sm
-    }
-
-    fn max_verify_m() -> u32 {
-        sess_m.with { s =>
-            let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (s.dim * 4u64)).to_u32()
-            let cap = if s.pf_cap > 0u32 { s.pf_cap } else { s.m_cap }
-            let lim = if cap < max_buf_m { cap } else { max_buf_m }
-            if lim > 8u32 { 8u32 } else if lim > 0u32 { lim } else { 1u32 }
-        }
-    }
-
-    fn last_profile() -> StepProfile {
-        let work_addr = sess_m.with { s => s.work.addr }
-        read_step_profile(work_addr)
-    }
-}
-
-priv layer LiveCoStreamProfBackend(
-    cs_sess_m: view std.sync.Mutex<CoStreamSession>,
-    sh: view CostreamShared,
-    ctrl: view SoCWaveControl,
-    pf_full: bool,
-    move prof_s: std.sync.Shared<std.sync.Mutex<OpProfPair>>,
-): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
-    defer drop_op_prof_shared(move prof_s)
-    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let dim = sh.dim
-        let need = n_prompt.to_u64() * dim
-        if in_h.len() < need || out_h.len() < need { fail NpuError.StepFailed { code: -5i32 } }
-        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
-        let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-        let last_wa: u64 = 0u64
-        let tot_us: u64 = 0u64
-        if pf_full && pf_cap > 0u32 && max_buf_m > 0u32 {
-            let chunk_cap = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-            let done: u32 = 0u32
-            let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-            let zi: u64 = 0u64
-            while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
-            while done < n_prompt {
-                let rem = n_prompt - done
-                let m = if rem < chunk_cap { rem } else { chunk_cap }
-                let off = done.to_u64() * dim
-                let len = m.to_u64() * dim
-                let (sm, work_addr, n_f32) = cs_prof_step_sync(
-                    cs_sess_m, in_h[off..off + len], m, done, hexnpu_ir.HEX2_STEP_PREFILL | hexnpu_ir.HEX2_STEP_PROFILE,
-                )?
-                last_wa = work_addr
-                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
-                let k: u64 = 0u64
-                while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
-                tot_us += sm.dsp_us
-                done += m
-            }
-        } else if pf_cap >= 2u32 && max_buf_m >= 2u32 {
-            let cs_cap = CS_MAX_BATCH.to_u32()
-            let lim0 = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-            let chunk_cap = if lim0 < cs_cap { lim0 } else { cs_cap }
-            let done: u32 = 0u32
-            let tmp_chunk: Vec<f32> = Vec.with_capacity(chunk_cap.to_u64() * dim)
-            let zi: u64 = 0u64
-            while zi < chunk_cap.to_u64() * dim { tmp_chunk.push(0.0f32); zi += 1u64 }
-            while done < n_prompt {
-                let rem = n_prompt - done
-                let m = if rem < chunk_cap { rem } else { chunk_cap }
-                let off = done.to_u64() * dim
-                let len = m.to_u64() * dim
-                let flags = (if m >= 2u32 { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }) | hexnpu_ir.HEX2_STEP_PROFILE
-                let (sm, work_addr, n_f32) = cs_prof_batch(
-                    cs_sess_m, sh, ctrl, in_h[off..off + len], m, done, flags, [0u32, 0u32, 0u32], 0u32,
-                )?
-                last_wa = work_addr
-                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_chunk, n_f32)
-                let k: u64 = 0u64
-                while k < len { out_h[off + k] = tmp_chunk[k]; k += 1u64 }
-                tot_us += sm.dsp_us
-                done += m
-            }
-        } else {
-            let tmp_out: Vec<f32> = Vec.with_capacity(dim)
-            let di: u64 = 0u64
-            while di < dim { tmp_out.push(0.0f32); di += 1u64 }
-            let p: u32 = 0u32
-            while p < n_prompt {
-                let p_u = p.to_u64()
-                let tok_in = in_h[p_u * dim..(p_u + 1u64) * dim]
-                let (sm, work_addr, n_f32) = cs_prof_decode_flags(
-                    cs_sess_m, sh, ctrl, tok_in, p, hexnpu_ir.HEX2_STEP_PROFILE,
-                )?
-                last_wa = work_addr
-                fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut tmp_out, n_f32)
-                let d: u64 = 0u64
-                while d < dim { out_h[p_u * dim + d] = tmp_out[d]; d += 1u64 }
-                tot_us += sm.dsp_us
-                p += 1u32
-            }
-        }
-        if last_wa != 0u64 {
-            let op_p = cdsp_read_op_profile(last_wa)
-            store_prefill_prof(prof_s, op_p)
-        }
-        StepMetrics { dsp_us: tot_us }
-    }
-
-    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let (sm, work_addr, n_f32) = cs_prof_decode_flags(
-            cs_sess_m, sh, ctrl, in_h, pos, hexnpu_ir.HEX2_STEP_PROFILE,
+        let step = ComputeBackend.forward_batch(
+            in_h, m, pos0, flags | hexnpu_ir.HEX2_STEP_PROFILE, tap_layers, n_taps, mut out_h, mut out_taps,
         )?
-        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
-        let op_p = cdsp_read_op_profile(work_addr)
-        store_decode_prof(prof_s, op_p)
-        sm
+        profiles.with { mut p => p.decode = cdsp_read_op_profile(work) }
+        step
     }
-
-    fn forward_batch(
-        in_h: [f32],
-        m: u32,
-        pos0: u32,
-        flags: u32,
-        tap_layers: [u32; 3],
-        n_taps: u32,
-        mut out_h: [f32],
-        mut out_taps: [f32],
-    ) -> StepMetrics fails { NpuError } {
-        let dim = sh.dim
-        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
-        let use_pf = m >= 2u32 && pf_cap >= m
-        let f_eff = (if use_pf { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }) | hexnpu_ir.HEX2_STEP_PROFILE
-        let (sm, work_addr, n_f32) = if pf_full && use_pf {
-            cs_prof_step_taps(cs_sess_m, in_h, m, pos0, f_eff, tap_layers, n_taps)?
-        } else {
-            cs_prof_batch(cs_sess_m, sh, ctrl, in_h, m, pos0, f_eff, tap_layers, n_taps)?
-        }
-        cdsp_read_out_checked(work_addr, mut out_h, n_f32)?
-        if n_taps > 0u32 {
-            cdsp_read_taps_from_work(work_addr, m, dim, n_taps, mut out_taps)?
-        }
-        let op_p = cdsp_read_op_profile(work_addr)
-        store_decode_prof(prof_s, op_p)
-        sm
-    }
-
-    fn max_verify_m() -> u32 {
-        let dim = sh.dim
-        let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
-        let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
-        let cs_cap = CS_MAX_BATCH.to_u32()
-        if pf_cap < 2u32 { return 1u32 }
-        let lim0 = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
-        if pf_full {
-            if lim0 > 8u32 { 8u32 } else { lim0 }
-        } else {
-            if lim0 < cs_cap { lim0 } else { cs_cap }
-        }
-    }
-
-    fn last_profile() -> StepProfile {
-        let work_addr = cs_sess_m.with { pair => pair.sess.work.addr }
-        read_step_profile(work_addr)
-    }
+    ..
 }
 
-priv fn diag_run_stream_inner(
-    prompt_ids: [u32],
-    dim: u64,
-    n_steps: u32,
-    max_seq: u32,
-    no_stops: [u32],
-    use_spec: bool,
-    spec_mode: hexnpu_ir.SpecMode,
-    eff_k: u64,
-    mut opt_e3: Vec<Eagle3Drafter>,
-    ctok: std.tasks.CancelToken,
-    mut spec_st: hexnpu_ir.SpecStats,
-) -> (Vec<u32>, StepProfile) needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError } {
-    let toks = if use_spec {
-        let empty_g: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
-        let sr = try { generate_stream_spec(prompt_ids, dim, n_steps, max_seq, no_stops, spec_mode, eff_k, mut opt_e3, empty_g, ctok)? } catch {
-            NpuError.StepFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: code } }
-            NpuError.OpenFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.OpenFailed { code: code } }
-            NpuError.AllocFailed { bytes } => { release_grammar_vec(move empty_g); fail NpuError.AllocFailed { bytes: bytes } }
-            NpuError.MapFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.MapFailed { code: code } }
-            NpuError.InitFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.InitFailed { code: code } }
-            NpuError.ServeFailed => { release_grammar_vec(move empty_g); fail NpuError.ServeFailed }
-            NpuError.InvalidHex2 { code } => { release_grammar_vec(move empty_g); fail NpuError.InvalidHex2 { code: code } }
-            NpuError.GgufFailed { code } => { release_grammar_vec(move empty_g); fail NpuError.GgufFailed { code: code } }
-            SamplerError.EmptyInput => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: -40i32 } }
-            SamplerError.NanLogit { .. } => { release_grammar_vec(move empty_g); fail NpuError.StepFailed { code: -41i32 } }
-        }
-        release_grammar_vec(move empty_g)
-        spec_st = sr.stats
-        sr.tokens
-    } else {
-        try { generate_stream_with_stops(prompt_ids, dim, n_steps, no_stops, ctok)? } catch {
-            NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
-            NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
-            NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
-            NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
-            NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
-            NpuError.ServeFailed => fail NpuError.ServeFailed
-            NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
-            NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
-            SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
-            SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
-        }
-    }
-    (toks, ComputeBackend.last_profile())
+priv fn diagnose_stream(
+    prompt: [u32], dim: u64, steps: u32, max_seq: u32, cfg: SpecRunConfig, mut eagle: Vec<Eagle3Drafter>,
+    cancel: std.tasks.CancelToken, mut stats: hexnpu_ir.SpecStats, mut profile: StepProfile,
+) -> Vec<u32> needs { EmbedService, ComputeBackend, LmHeadService, TelemetrySink, std.tasks.Tasks } fails { NpuError } {
+    let grammar: Vec<Shared<Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+    defer release_grammar_vec(move grammar)
+    let result = run_generation(prompt, dim, steps, max_seq, [], cfg, mut eagle, grammar, cancel)?
+    stats = result.stats
+    profile = ComputeBackend.last_profile()
+    result.tokens
 }
 
 // Run one-command `hexnpu diagnose <path.gguf> [--ops]` through the SINGLE unified `EngineRunner`!
@@ -855,7 +563,7 @@ priv fn run_diagnose_gguf_hw(
         fail e
     }}
     let t0 = std.perf.now_ns()
-    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let profile = cdsp_chip_profile()
     let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..opts_in }
     let compiled = try { compile_gguf_to_npu_opts(gguf_path, profile, opts)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
@@ -903,7 +611,6 @@ priv fn run_diagnose_gguf_hw(
     let audit_s = std.sync.Shared.new_mutex(HiddenAuditAcc { nan_count: 0u32, inf_count: 0u32, spike_count: 0u32, max_amax: 0.0f32 })
     let cs_src = std.tasks.CancelSource.new()
     let ctok = cs_src.token()
-    let no_stops: Vec<u32> = Vec.new()
     let max_seq = sess.max_seq
     let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None
     let opt_e3: Vec<Eagle3Drafter> = Vec.new()
@@ -922,14 +629,6 @@ priv fn run_diagnose_gguf_hw(
         }}
         opt_e3.push(e3)
     }
-    let eff_k = if spec_cfg.spec_k > 0u64 {
-        spec_cfg.spec_k
-    } else if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
-        5u64
-    } else {
-        hexnpu_ir.SPEC_DEFAULT_K
-    }
-
     let cs = if cpu_r > 0u32 {
         try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
             let _ = std.sync.Mutex.into_inner(move stats_m)
@@ -949,103 +648,70 @@ priv fn run_diagnose_gguf_hw(
 
     let last_prof = empty_step_profile()
     let spec_st = hexnpu_ir.spec_stats_new()
-    let op_prof_s = std.sync.Shared.new_mutex(OpProfPair { prefill: .None, decode: .None })
-    let (run_res, sess_done): (Result<Vec<u32>, NpuError>, CdspSession) = if cpu_r > 0u32 {
-        let BloodCostream { shared: cs_sh, main: cs_main } = cs
-        let n_helpers: u64 = if cs_sh.n_workers > 1u64 { cs_sh.n_workers - 1u64 } else { 1u64 }
-        let (pool, ctrl) = soc_pool_create(n_helpers)
-        let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
+    let profiles = Mutex.new(OpProfPair { prefill: .None, decode: .None })
+    let work = sess.work.addr
+    let (run_res, sess_done): (Result<Vec<u32>, NpuError>, CdspSession) = provide {
+        LiveHex2Embed(assets_s.share()), PureSamplerLayer(samp_s.share()),
+        Sketch2BitLmHead(assets_s.share()), OracleGateLayer(assets_s.share(), mm_s.share(), false),
+        HiddenAuditLmWrap(audit_s.share()), NoopTelemetry, TelemetryStatsWrap(stats_m),
+    } {
+        if cpu_r > 0u32 {
+            let BloodCostream { shared: cs_sh, main: cs_main } = cs
+            let n_helpers: u64 = if cs_sh.n_workers > 1u64 { cs_sh.n_workers - 1u64 } else { 1u64 }
+            let (pool, ctrl) = soc_pool_create(n_helpers)
+            let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
 
-        let r = scope {
-            let workers = Vec.new_linear()
-            let wi: u64 = 0u64
-            while wi < n_helpers {
-                let w_id = wi
-                let t = fork { soc_worker_loop(w_id, cs_sh, ctrl, cs_src) }
-                workers.push_linear(move t)
-                wi += 1u64
-            }
-            let inner: Result<Vec<u32>, NpuError> = try {
-                if profile_ops {
-                    provide {
-                        LiveHex2Embed(std.sync.Shared.share(assets_s)),
-                        LiveCoStreamProfBackend(cs_sess_m, cs_sh, ctrl, pf_full, std.sync.Shared.share(op_prof_s)),
-                        PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                        Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
-                        OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
-                        HiddenAuditLmWrap(std.sync.Shared.share(audit_s)),
-                        NoopTelemetry,
-                        TelemetryStatsWrap(stats_m),
-                    } {
-                        let (toks, lp) = diag_run_stream_inner(prompt_ids, dim, n_steps, max_seq, no_stops, use_spec, spec_cfg.mode, eff_k, mut opt_e3, ctok, mut spec_st)?
-                        last_prof = lp
-                        toks
-                    }
-                } else {
-                    provide {
-                        LiveHex2Embed(std.sync.Shared.share(assets_s)),
-                        LiveCoStreamBackend(cs_sess_m, cs_sh, ctrl, pf_full),
-                        PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                        Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
-                        OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
-                        HiddenAuditLmWrap(std.sync.Shared.share(audit_s)),
-                        NoopTelemetry,
-                        TelemetryStatsWrap(stats_m),
-                    } {
-                        let (toks, lp) = diag_run_stream_inner(prompt_ids, dim, n_steps, max_seq, no_stops, use_spec, spec_cfg.mode, eff_k, mut opt_e3, ctok, mut spec_st)?
-                        last_prof = lp
-                        toks
+            let r = scope {
+                let workers = Vec.new_linear()
+                let wi: u64 = 0u64
+                while wi < n_helpers {
+                    let w_id = wi
+                    let t = fork { soc_worker_loop(w_id, cs_sh, ctrl, cs_src) }
+                    workers.push_linear(move t)
+                    wi += 1u64
+                }
+                let inner: Result<Vec<u32>, NpuError> = try {
+                    provide { LiveCoStreamBackend(cs_sess_m, cs_sh, ctrl, pf_full) } {
+                        if profile_ops {
+                            provide {
+                                ComputeBackend.ProfileCoStream(cs_sess_m, cs_sh, ctrl, pf_full),
+                                ComputeBackend.Capture(work, profiles),
+                            } {
+                                diagnose_stream(prompt_ids, dim, n_steps, max_seq, spec_cfg, mut opt_e3, ctok, mut spec_st, mut last_prof)?
+                            }
+                        } else {
+                            diagnose_stream(prompt_ids, dim, n_steps, max_seq, spec_cfg, mut opt_e3, ctok, mut spec_st, mut last_prof)?
+                        }
                     }
                 }
+                soc_wave_shutdown(ctrl)
+                workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                inner
             }
-            soc_wave_shutdown(ctrl)
-            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
-            inner
-        }
-        let CoStreamSession { sess: s_out, cm: _ } = std.sync.Mutex.into_inner(move cs_sess_m)
-        soc_pool_shutdown_and_close(move pool, move ctrl)
-        (r, s_out)
-    } else {
-        let sess_m = std.sync.Mutex.new(move sess)
-        let r: Result<Vec<u32>, NpuError> = try {
-            if profile_ops {
-                provide {
-                    LiveHex2Embed(std.sync.Shared.share(assets_s)),
-                    LivePureNpuProfBackend(sess_m, std.sync.Shared.share(op_prof_s)),
-                    PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                    Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
-                    OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
-                    HiddenAuditLmWrap(std.sync.Shared.share(audit_s)),
-                    NoopTelemetry,
-                    TelemetryStatsWrap(stats_m),
-                } {
-                    let (toks, lp) = diag_run_stream_inner(prompt_ids, dim, n_steps, max_seq, no_stops, use_spec, spec_cfg.mode, eff_k, mut opt_e3, ctok, mut spec_st)?
-                    last_prof = lp
-                    toks
-                }
-            } else {
-                provide {
-                    LiveHex2Embed(std.sync.Shared.share(assets_s)),
-                    LivePureNpuBackend(sess_m),
-                    PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                    Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
-                    OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
-                    HiddenAuditLmWrap(std.sync.Shared.share(audit_s)),
-                    NoopTelemetry,
-                    TelemetryStatsWrap(stats_m),
-                } {
-                    let (toks, lp) = diag_run_stream_inner(prompt_ids, dim, n_steps, max_seq, no_stops, use_spec, spec_cfg.mode, eff_k, mut opt_e3, ctok, mut spec_st)?
-                    last_prof = lp
-                    toks
+            let CoStreamSession { sess: s_out, cm: _ } = std.sync.Mutex.into_inner(move cs_sess_m)
+            soc_pool_shutdown_and_close(move pool, move ctrl)
+            (r, s_out)
+        } else {
+            let sess_m = std.sync.Mutex.new(move sess)
+            let r: Result<Vec<u32>, NpuError> = try {
+                provide { LivePureNpuBackend(sess_m) } {
+                    if profile_ops {
+                        provide {
+                            ComputeBackend.ProfilePure(sess_m),
+                            ComputeBackend.Capture(work, profiles),
+                        } {
+                            diagnose_stream(prompt_ids, dim, n_steps, max_seq, spec_cfg, mut opt_e3, ctok, mut spec_st, mut last_prof)?
+                        }
+                    } else {
+                        diagnose_stream(prompt_ids, dim, n_steps, max_seq, spec_cfg, mut opt_e3, ctok, mut spec_st, mut last_prof)?
+                    }
                 }
             }
+            let s_out = std.sync.Mutex.into_inner(move sess_m)
+            (r, s_out)
         }
-        let s_out = std.sync.Mutex.into_inner(move sess_m)
-        (r, s_out)
     }
-
-    let op_profs = std.sync.Shared.with_mutex(op_prof_s) { pp => OpProfPair { prefill: pp.prefill.clone(), decode: pp.decode.clone() } }
-    std.sync.Shared.release_mutex(move op_prof_s)
+    let op_profs = Mutex.into_inner(move profiles)
     let peak_temp = read_peak_npu_temp_c()
     let eff_qp = compile_opts_effective_policy(opts)
     let w_audit = compute_gguf_weight_audit(gguf_path, eff_qp, cpu_r, pf_full, hdr.n_layers, hdr.ffn_dim)

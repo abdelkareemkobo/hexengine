@@ -1,0 +1,198 @@
+namespace hexnpu_cdsp
+
+test "verify: @derive(bind.Pack) SketchCacheMeta canonical wire round-trip (100 trials)" {
+    verify.property(verify.TrialOptions { seed: 4242u64, trials: 100u64, name: "bind_pack_meta" }) { mut t =>
+        let m = hexnpu_ir.SketchCacheMeta {
+            magic: 0x534B4331u32,
+            dim: (1u64 + t.pick(32u64)) * 128u64,
+            vocab_size: 32u64 + t.pick(200000u64),
+            g_nib: (1u64 + t.pick(32u64)) * 64u64,
+            nblk: 1u64 + t.pick(8000u64),
+            k_global: 16u64 + t.pick(512u64),
+        }
+        let out: Vec<u8> = Vec.new()
+        bind.Pack.pack(m, mut out.items)
+        let bytes = out.view_of()
+        let ok = try {
+            let r = bind.reader(bytes)?
+            let dec: hexnpu_ir.SketchCacheMeta = bind.Pack.unpack(bytes, mut r)?
+            bind.finished(bytes, r)?
+            dec == m
+        } catch {
+            bind.TooLarge { .. } => false
+            std.Malformed { .. } => false
+        }
+        ok
+    }
+}
+
+test "verify: M4c zero-copy on-demand GGUF 2-bit FWHT sketch + exact FP32 rerank + raw cache round-trip" {
+    provide { std.tasks.PoolTasks } {
+        let dim: u64 = 256u64
+        let vocab: u64 = 96u64
+        let nb = dim / 32u64
+        let row_bytes = nb * 18u64 // Q4_0
+        let raw: Vec<u8> = Vec.with_capacity(vocab * row_bytes)
+        let seed: u64 = 0x9E3779B97F4A7C15u64
+        let v: u64 = 0u64
+        while v < vocab {
+            let ib: u64 = 0u64
+            while ib < nb {
+                // FP16 scale ~0.05..0.15
+                let sc_f32 = 0.05f32 + ((v + ib) % 7u64).to_f32() * 0.015f32
+                let sc_bits = std.f16.to_bits(sc_f32.to_f16())
+                raw.push((sc_bits & 0xFFu16).to_u8())
+                raw.push((sc_bits >> 8u16).to_u8())
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    seed = lcg_next(seed)
+                    raw.push(((seed >> 32u64) & 0xFFu64).to_u8())
+                    j += 1u64
+                }
+                ib += 1u64
+            }
+            v += 1u64
+        }
+
+        let sk = sketch_lm_build_from_gguf(raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, dim, vocab, 32u64)
+        assert sk.meta.magic == 0x534B4332u32
+
+        // Test raw sketch cache serialization round-trip!
+        let ser = sketch_lm_serialize_raw(sk)
+        let .Some(sk2) = sketch_lm_deserialize_raw(ser.view_of(), dim, vocab, 32u64) else { assert false; return }
+        assert sk2.codes.len() == sk.codes.len()
+        assert sk2.alpha.len() == sk.alpha.len()
+
+        // Differential proof: on-demand top-K rerank MUST match exact brute-force FP32 argmax!
+        let row_tmp: Vec<f32> = Vec.with_capacity(dim)
+        let h: Vec<f32> = Vec.with_capacity(dim)
+        let di: u64 = 0u64
+        while di < dim { row_tmp.push(0.0f32); h.push(0.0f32); di += 1u64 }
+
+        let trials: u64 = 0u64
+        while trials < 5u64 {
+            // Bias hidden state strongly toward row `target_row` plus noise so top-1 is clear and well-conditioned
+            let target_row = (trials * 19u64 + 7u64) % vocab
+            dequant_ggml_row_f32(raw.view_of(), target_row * row_bytes, hexnpu_ir.GGML_T_Q4_0, dim, mut h)
+            let k: u64 = 0u64
+            while k < dim {
+                h[k] = h[k] * 2.0f32 + ((k + trials) % 5u64).to_f32() * 0.01f32
+                k += 1u64
+            }
+
+            let exact_best_id: u32 = 0u32
+            let exact_best_val: f32 = -1.0e30f32
+            let r: u64 = 0u64
+            while r < vocab {
+                let lv = exact_row_logit_gguf_f32(raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, h.view_of(), dim, r, mut row_tmp)
+                if lv > exact_best_val {
+                    exact_best_val = lv
+                    exact_best_id = r.to_u32()
+                }
+                r += 1u64
+            }
+
+            let nc = sketch_lm_topk_from_gguf(mut sk2, raw.view_of(), 0u64, hexnpu_ir.GGML_T_Q4_0, row_bytes, h.view_of())
+            assert nc > 0u64
+            let sk_best_id: u32 = sk2.top_pairs[0].id
+            let sk_best_val: f32 = sk2.top_pairs[0].logit
+            let ci: u64 = 1u64
+            while ci < nc {
+                if sk2.top_pairs[ci].logit > sk_best_val {
+                    sk_best_val = sk2.top_pairs[ci].logit
+                    sk_best_id = sk2.top_pairs[ci].id
+                }
+                ci += 1u64
+            }
+            assert sk_best_id == exact_best_id
+            assert std.f32.abs(sk_best_val - exact_best_val) < 1.0e-4f32
+            trials += 1u64
+        }
+    }
+}
+
+test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 hardening" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CdspHw } {
+        // P0-5: `ggml_tensor_row_bytes` rejects unaligned K-quants & 0-col tensors!
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q4_K, 128u64) == 0u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q6_K, 128u64) == 0u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q4_0, 16u64) == 0u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q4_K, 256u64) == 144u64
+        assert ggml_tensor_row_bytes(hexnpu_ir.GGML_T_Q6_K, 256u64) == 210u64
+        assert !check_tensor_bounds(1000u64, 512u64, 400u64, 100u64)
+        assert check_tensor_bounds(1000u64, 512u64, 400u64, 88u64)
+
+        let td = try { std.r#test.TempDir.with_prefix("hxmf_cs_")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let path = "${td.path()}/costream.bin"
+
+        // Exact valid [cpu_r=2 x dim=256] gate/up & [dim=256 x cpu_r=2] -> use [cpu_r=32 x dim=256] Q4_0 / Q4_1 / Q4_K!
+        let dim: u64 = 256u64
+        let cpu_r: u64 = 32u64
+        let q_gu: Vec<i8> = Vec.with_capacity(cpu_r * 8u64 * 16u64)
+        let s_gu: Vec<f16> = Vec.with_capacity(cpu_r * 8u64)
+        let i: u64 = 0u64
+        while i < cpu_r * 8u64 * 16u64 { q_gu.push(((i % 13u64).to_i32() - 6i32).to_i8()); i += 1u64 }
+        i = 0u64
+        while i < cpu_r * 8u64 { s_gu.push(0.25f32.to_f16()); i += 1u64 }
+
+        let q_up: Vec<i8> = Vec.with_capacity(cpu_r * 144u64)
+        i = 0u64
+        while i < cpu_r * 144u64 { q_up.push((i % 17u64).to_i8()); i += 1u64 }
+
+        let q_dn: Vec<i8> = Vec.with_capacity(dim * 16u64)
+        let s_dn: Vec<f16> = Vec.with_capacity(dim)
+        let m_dn: Vec<f16> = Vec.with_capacity(dim)
+        i = 0u64
+        while i < dim * 16u64 { q_dn.push(((i % 9u64).to_i32() - 4i32).to_i8()); i += 1u64 }
+        i = 0u64
+        while i < dim { s_dn.push(0.125f32.to_f16()); m_dn.push(-0.5f32.to_f16()); i += 1u64 }
+
+        let m_gate = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0u64, q: q_gu, s: s_gu, m: [] }
+        let m_up = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_K, row_stride: 144u64, q: q_up, s: [], m: [] }
+        let m_down = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_1, row_stride: 0u64, q: q_dn, s: s_dn, m: m_dn }
+        let layers: Vec<Q4LayerWeights> = [Q4LayerWeights { gate: m_gate, up: m_up, down: m_down }]
+        let cs = costream_build_from_layers(move layers, 1u64, dim, 512u64, cpu_r)
+        let (saved_bytes, saved_chk) = try { costream_save_bin(cs.shared, path)? } catch { std.sys.IoError { .. } => { assert false; (0u64, 0u64) } }
+        assert saved_bytes > 1000u64 && saved_chk != 0u64
+
+        let .Some(cs2) = costream_load_bin(path, 1u64, dim, 512u64, cpu_r, saved_chk) else {
+            let closed_err = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
+            let _ = closed_err
+            assert false
+            return
+        }
+        assert cs2.shared.layers.len() == 1u64
+        assert cs2.shared.layers[0].gate.wtype == hexnpu_ir.GGML_T_Q4_0 && cs2.shared.layers[0].gate.q[3] == -3i8
+        assert cs2.shared.layers[0].up.wtype == hexnpu_ir.GGML_T_Q4_K && cs2.shared.layers[0].up.row_stride == 144u64
+        assert cs2.shared.layers[0].down.m.len() == dim
+
+        // P0-3: Wrong expected checksum rejected!
+        assert costream_load_bin(path, 1u64, dim, 512u64, cpu_r, saved_chk ^ 1u64) is .None
+
+        // P0-3: Single bit flip inside payload rejected by checksum!
+        let bad_bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+        if bad_bytes.len() > 100u64 {
+            bad_bytes[90] = bad_bytes[90] ^ 0xFFu8
+            let bad_path = "${td.path()}/costream_corrupt.bin"
+            let wr_bad = try { std.sys.Fs.write(bad_path, bad_bytes)?; true } catch { std.sys.IoError { .. } => false }
+            assert wr_bad
+            assert costream_load_bin(bad_path, 1u64, dim, 512u64, cpu_r, 0u64) is .None
+        }
+
+        // P0-3: Huge u64 overflow in s_len/m_len rejected cleanly WITHOUT trapping!
+        let ovf = std.bytes.Writer.with_capacity(88u64)
+        ovf.push_u32_le(COSTREAM_BIN_MAGIC)
+        ovf.push_u32_le(COSTREAM_BIN_VERSION)
+        ovf.push_u64_le(1u64); ovf.push_u64_le(dim); ovf.push_u64_le(512u64); ovf.push_u64_le(cpu_r)
+        ovf.push_u32_le(hexnpu_ir.GGML_T_Q4_0); ovf.push_u32_le(0u32)
+        ovf.push_u64_le(0u64); ovf.push_u64_le(0xFFFFFFFFFFFFFFF0u64); ovf.push_u64_le(0x8000000000000000u64); ovf.push_u64_le(0u64)
+        ovf.push_u64_le(0u64)
+        let ovf_path = "${td.path()}/costream_ovf.bin"
+        let wr_ovf = try { std.sys.Fs.write(ovf_path, ovf.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+        assert wr_ovf
+        assert costream_load_bin(ovf_path, 1u64, dim, 512u64, cpu_r, 0u64) is .None
+
+        let closed_ok = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
+        assert closed_ok
+    }
+}

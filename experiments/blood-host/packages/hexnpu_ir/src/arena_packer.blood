@@ -1,0 +1,56 @@
+namespace hexnpu_ir
+
+@derive(Copy, Eq, std.Show)
+pub enum ArenaError {
+    InvalidSize,
+    InvalidAlignment,
+    TooManyArenas,
+}
+
+/// Weights never straddle arenas. The fill tracks physical space, including
+/// padding and prefill-only tiles. The HEX2 header counts only decode tiles.
+pub struct ArenaPacker {
+    priv fill: Vec<u64>,
+    priv tile_bytes: u64,
+}
+
+/// Dense and ASR weights follow the metadata in arena 0. HEX3 may dedicate
+/// arena 0 to metadata and start the first weight in arena 1.
+pub fn ArenaPacker.new(first: u64, used: u64) -> ArenaPacker fails { ArenaError } {
+    if first >= HEX2_MAX_ARENAS { fail .TooManyArenas }
+    if used > HEX2_ARENA_MAX_BYTES { fail .InvalidSize }
+    let fill: Vec<u64> = Vec.with_capacity(HEX2_MAX_ARENAS)
+    for _ in 0..first { fill.push(0) }
+    fill.push(used)
+    ArenaPacker { fill, tile_bytes: 0 }
+}
+
+pub fn ArenaPacker.reserve(mut p: ArenaPacker, bytes: u64, alignment: u64) -> (u32, u64) fails { ArenaError } {
+    p.reserve_split(bytes, alignment, bytes)?
+}
+
+/// Validate before changing any counter, including on a failed rollover.
+pub fn ArenaPacker.reserve_split(
+    mut p: ArenaPacker, bytes: u64, alignment: u64, decode_bytes: u64,
+) -> (u32, u64) fails { ArenaError } {
+    if bytes > HEX2_ARENA_MAX_BYTES || decode_bytes > bytes { fail .InvalidSize }
+    if alignment != 128 && alignment != 1024 { fail .InvalidAlignment }
+    let mask = alignment - 1
+    let arena = p.fill.len() - 1
+    let off = (p.fill[arena] + mask) & ~mask
+    if off > HEX2_ARENA_MAX_BYTES - bytes {
+        if p.fill.len() >= HEX2_MAX_ARENAS { fail .TooManyArenas }
+        p.fill.push(0)
+        arena += 1
+        off = 0
+    }
+    p.fill[arena] = off + bytes
+    p.tile_bytes += decode_bytes
+    (arena.to_u32(), off)
+}
+
+/// Round each used allocation to the 64 KiB DMA granularity only once.
+pub fn ArenaPacker.finish(move p: ArenaPacker) -> (Vec<u64>, u64) {
+    for size in mut p.fill { size = (size + 65535) & ~65535u64 }
+    (p.fill, p.tile_bytes)
+}

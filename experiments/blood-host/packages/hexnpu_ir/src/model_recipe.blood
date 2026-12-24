@@ -1,0 +1,61 @@
+namespace hexnpu_ir
+
+@derive(Copy, Eq, std.Show)
+pub enum RecipeMode { Auto, Standard, Tuned }
+
+@derive(Copy, Eq, std.Show)
+pub enum ArchFamily { DenseLlama, DenseQwen2, DenseQwen3, CohereAsr, Unsupported }
+
+pub fn classify_arch_family(arch: str) -> ArchFamily {
+    match arch {
+        "llama" => .DenseLlama
+        "qwen2" => .DenseQwen2
+        "qwen3" => .DenseQwen3
+        "cohere_asr" | "cohere_v2" => .CohereAsr
+        _ => .Unsupported
+    }
+}
+
+priv fn ArchFamily.is_dense(family: ArchFamily) -> bool {
+    family is .DenseLlama | .DenseQwen2 | .DenseQwen3
+}
+
+pub fn is_supported_dense_arch(arch: str) -> bool {
+    classify_arch_family(arch).is_dense()
+}
+
+pub struct ModelRecipe {
+    pub name: str,
+    pub family: ArchFamily,
+    pub runnable_chat: bool,
+    pub runnable_asr: bool,
+    pub kv_fmt: KvFmt,
+    pub disable_costream_on_cc: bool,
+    pub quant_policy: QuantPolicy,
+    pub prefer_hmx: bool,
+}
+
+pub fn resolve_model_recipe(arch: str, ctx_len: u32, cc: u16, mode: RecipeMode) -> ModelRecipe {
+    classify_arch_family(arch).recipe(ctx_len, cc, mode)
+}
+
+pub fn ArchFamily.recipe(family: ArchFamily, ctx_len: u32, cc: u16, mode: RecipeMode) -> ModelRecipe {
+    let dense = family.is_dense()
+    let tuned = mode == .Tuned && dense
+    let q4 = tuned && (ctx_len > 8192 || (family == .DenseQwen3 && cc >= 2))
+    let (name, quant_policy) = match family {
+        .Unsupported => ("unsupported", quant_policy_from_preset(.Standard))
+        _ if mode == .Standard => ("standard", quant_policy_from_preset(.Standard))
+        .CohereAsr => ("cohere-asr-hmx", quant_policy_for_asr(true))
+        _ if mode == .Auto => ("auto", quant_policy_from_preset(.Standard))
+        .DenseQwen3 => ("qwen3-tuned", quant_policy_from_preset(.HmxA1Mixed))
+        .DenseQwen2 => ("qwen2-tuned", quant_policy_from_preset(.HmxA1))
+        .DenseLlama => ("llama-tuned", quant_policy_from_preset(.HmxA1))
+    }
+    ModelRecipe {
+        name, family, runnable_chat: dense, runnable_asr: family == .CohereAsr,
+        kv_fmt: if q4 { .Q4_0 } else { .Q8_0 },
+        disable_costream_on_cc: tuned || (dense && mode == .Auto && cc >= 2),
+        prefer_hmx: quant_policy.use_hmx, quant_policy,
+    }
+}

@@ -107,6 +107,47 @@ test "quant_policy: 100% preset compatibility, hash stability, and HmxSc divisib
     assert tf_bad_k == TileFmt.Q4_K && fl_bk == 0u16
 }
 
+// Conservative -> aggressive LLM search lattice (baseline first)
+priv fn llm_search_candidates() -> Vec<(str, QuantPolicy)> {
+    let base = quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed)
+    let ffn_all = QROLE_FFN_GATE | QROLE_FFN_UP | QROLE_FFN_DOWN
+    [
+        ("hmx_mixed", base),
+        ("sc_up_d4", quant_policy_from_preset(HxmfPolicyMode.HmxScUp)),
+        ("c_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("sc_up_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("sc_up_d1", QuantPolicy { deep_margin: 1u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("sc_gate_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
+        ("c_gate_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
+        ("sc_up_down_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP | QROLE_FFN_DOWN, ..base }),
+        ("c_up_down_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP | QROLE_FFN_DOWN, ..base }),
+        ("sc_ffn_all_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("c_ffn_all_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("sc_ffn_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
+    ]
+}
+
+// Conservative -> aggressive ASR search lattice (baseline first)
+priv fn asr_search_candidates() -> Vec<(str, QuantPolicy)> {
+    let base = quant_policy_for_asr(true)
+    let ffn_all = QROLE_FFN_GATE | QROLE_FFN_UP | QROLE_FFN_DOWN
+    [
+        ("asr_hmx", base),
+        ("asr_sc_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("asr_c_ffn_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("asr_sc_ffn_up_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("asr_sc_ffn_gate_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
+        ("asr_sc_ffn_all_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_c_ffn_all_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_sc_ffn_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_c_ffn_all_d2", QuantPolicy { use_c_2bit: true, deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_sc_ffn_conv_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW, ..base }),
+        ("asr_c_ffn_conv_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW, ..base }),
+        ("asr_sc_ffn_qkv_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW | QROLE_ATTN_QKV, ..base }),
+        ("asr_sc_enc_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_ALL_ENC, ..base }),
+    ]
+}
+
 test "quant_policy: LLM and ASR candidate lattices round-trip with distinct hashes" {
     let llm = llm_search_candidates()
     assert llm.len() == 12u64

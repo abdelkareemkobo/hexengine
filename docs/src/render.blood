@@ -1,0 +1,164 @@
+namespace hexengine_docs
+
+// Only repository-authored pages may use raw HTML (including diagram markup).
+priv fn markdown(source: str) -> str {
+    let html = md.to_html_with(source, md.Options { flavor: .Document, unsafe_html: true })
+    html.replace("<table>", "<div class=\"table\" tabindex=\"0\"><table>")
+        .replace("</table>", "</table></div>")
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// Add color after Markdown has escaped the source. Keep spaces and newlines
+// intact so selecting a command still copies the exact example.
+priv fn accent_code(html: str) -> str {
+    let opening = "<pre><code class=\"language-"
+    let blocks = html.split(opening)
+    let result = blocks[0].clone()
+    for i in 1..blocks.len() {
+        let block = blocks[i]
+        result.push(opening)
+        let start = (block.find("\">") ?? 0) + 2
+        let end = block.find("</code>") ?? 0
+        if start > end || !(block.starts_with("blood\"") || block.starts_with("sh\"")) {
+            result.push(block)
+            continue
+        }
+        result.push(block[..start])
+        accent_tokens(mut result, block[start..end])
+        result.push(block[end..])
+    }
+    result
+}
+
+priv fn accent_tokens(mut out: str, code: str) {
+    let start: u64 = 0
+    for i in 0..=code.len() {
+        if i < code.len() && !(code.byte(i) is ' ' | '\n' | '\t') { continue }
+        let word: view str = code[start..i]
+        if word.starts_with("--") || word.starts_with("@") {
+            out.push("<span class=\"option\">$word</span>")
+        } else if word is "pub" | "priv" | "linear" | "struct" | "layer" | "fn" | "let"
+            | "move" | "mut" | "errdefer" | "needs" | "fails"
+            | "blood" | "curl" | "podman" | "cmake" | "./.blood/hexnpu" {
+            out.push("<span class=\"keyword\">$word</span>")
+        } else {
+            out.push(word)
+        }
+        if i < code.len() { out.push(code[i..i + 1]) }
+        start = i + 1
+    }
+}
+
+priv fn divider() -> str {
+    """
+    <span class="divider" aria-hidden="true"><svg viewBox="0 0 96 26" fill="none">
+    <path stroke="currentColor" d="M0 13h16l6-6 7 6h6l6-5M96 13H80l-6-6-7 6h-6l-6-5M29 17l7 1 5 4m26-5-7 1-5 4"/>
+    <path fill="currentColor" d="M15 13l-7-3 3 3-3 3zm66 0 7-3-3 3 3 3zM22 10l3 3-3 3-3-3zm52 0 3 3-3 3-3-3z"/>
+    <path stroke="#ffac53" d="M48 1l9 5v10l-9 9-9-9V6z"/>
+    <path fill="#ff424f" d="M48 5l5 8-5 7-5-7z"/><path fill="#ffbb65" d="M48 5v9l-5-1z"/>
+    </svg></span>
+    """
+}
+
+// A horned crest for the five chapters. The overview carries the full banner.
+priv fn dragon() -> str {
+    """
+    <svg aria-hidden="true" class="dragon" viewBox="0 0 268 164" fill="none">
+    <defs>
+    <linearGradient id="scales" x1="0" y1="0" x2="0.9" y2="0.6">
+    <stop stop-color="#ffbc69"/><stop offset=".46" stop-color="#ff4a37"/><stop offset="1" stop-color="#9d142b"/>
+    </linearGradient>
+    </defs>
+    <g stroke="#e56638" opacity=".42">
+    <path d="M29 77h30l16-16h19M174 140h47l15-15h26M24 125h35l8-8h14M145 37h-25L96 13H60"/>
+    <path d="M69 41l51-30 53 30v60l-53 30-51-30z" opacity=".4"/>
+    <path d="M208 80h50m-42 5h27M154 114h55l17-17h32"/>
+    <circle cx="29" cy="77" r="3"/><circle cx="60" cy="13" r="3"/><circle cx="236" cy="125" r="3"/>
+    </g>
+    <g fill="url(#scales)">
+    <path d="M48 91l31-13 19-26 26-4-17-18 34 10 39-14 35-22-30 31-31 15 21 2-37 21-10 22-8-13-28 12-12 13-13-2 4-7-13 6z"/>
+    <path d="M77 111l13-3 13-12 15-4-14 15-8 14-21 9 10-13zM128 41l11-18 43-12-31 18-1 6z"/>
+    <path d="M143 75l44-24 53-6-37 14-18 15 38-6-28 21 34 4-17 10 30 24-38-9-20-19-19-7 23-7-28-3-21 11z"/>
+    <path d="M137 101l22-12 17 8-23 5 32 6 20 19-33-10-29-1-29 13zM123 131l24-11 28 5 25 29-36-19-18 1-48 16z"/>
+    </g>
+    <path fill="#300914" d="M58 92l14-5-12 10zM83 79l44-18-17 19-15-2-25 12zM115 53l-17 9 3-6z"/>
+    <path class="eye" fill="#ffdf82" d="M96 76l23-10-12 11z"/>
+    <path fill="#ffc16a" d="M44 110l-18 2 10-5zM30 97l-14 5 3-6zM17 114L4 118l8-7zM60 106l4 1-3 6zM88 103l7-8 2 3z"/>
+    </svg>
+    """
+}
+
+// Reuse the renderer's actual slugs, including its duplicate-heading suffixes.
+priv fn contents(body: str) -> str {
+    let links = ""
+    let headings = body.split("<h2 id=\"")
+    for i in 1..headings.len() {
+        let h = headings[i]
+        let quote = h.find("\">") ?? continue
+        let end = h.find("</h2>") ?? continue
+        links.push("<a href=\"#${h[..quote]}\">${h[quote + 2..end]}</a>")
+    }
+    links
+}
+
+priv fn turn(i: u64, direction: str) -> str {
+    let page = PAGES[i]
+    "<a href=\"${page.slug}.html\"><span class=\"label\">$direction</span>${escape(page.title)}</a>"
+}
+
+priv fn render(i: u64, move body: str) -> str {
+    let page = PAGES[i]
+    let title = escape(page.title)
+    let links = navigation(i)
+    let outline = contents(body)
+    let content = if i == 0 { body.replace("<!-- directory -->", directory()) } else { accent_code(body) }
+    let article = content.replace("</h2>", "${divider()}</h2>")
+    let crest = if i == 0 { "" } else { dragon() }
+    let previous = if i > 0 { turn(i - 1, "← Previous") } else { "" }
+    let next = if i + 1 < PAGES.len() { turn(i + 1, "Next →") } else { turn(0, "Back to start ↑") }
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#09070B">
+    <title>$title · HexEngine Docs</title>
+    <meta name="description" content="${escape(page.summary)}">
+    <link rel="icon" href="assets/hexengine-icon.png">
+    <link rel="stylesheet" href="style.css">
+    <script defer src="motion.js"></script>
+    </head>
+    <body id="top">
+    <div class="progress" aria-hidden="true"></div>
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="bar">
+        <a class="brand" href="index.html"><img src="assets/hexengine-icon.png" width="36" height="36" alt="">HexEngine</a>
+        <span class="product">Docs</span>
+        <a class="results" href="safety-and-credits.html#benchmarks">${icon("M2 12h5l3-8 4 16 3-8h5")}Benchmarks</a>
+        <a class="repo" href="https://github.com/abdelkareemkobo/hexengine">${icon("M8 21v-3c-3 1-4-1-5-3m13 6v-4c0-1-.4-1.5-1-2 4-.5 6-2 6-6 0-1.6-.5-2.5-1.4-3.4.3-1 .3-2.2-.1-3.3-1.4 0-2.8.7-4 1.5a14 14 0 0 0-7 0C7.3 3 6 2.3 4.5 2.3c-.4 1.1-.4 2.3-.1 3.3C3.5 6.5 3 7.4 3 9c0 4 2 5.5 6 6-.6.5-1 1-1 2v1")}GitHub <span aria-hidden="true">↗</span></a>
+      </div>
+    </header>
+    <div class="layout">
+      <aside>
+        <nav aria-label="Documentation">$links</nav>
+        <nav class="toc" aria-label="On this page"><p class="label">On this page</p>$outline</nav>
+      </aside>
+      <details class="menu">
+        <summary>${icon("M3 6h18M3 12h18M3 18h18")}Menu <span>$title</span></summary>
+        <nav aria-label="Mobile documentation">$links</nav>
+      </details>
+      <main id="main" class="${page.slug}">
+        <article>$crest$article</article>
+        <nav class="turns" aria-label="Chapter navigation">$previous$next</nav>
+      </main>
+    </div>
+    </body>
+    </html>
+    """
+}

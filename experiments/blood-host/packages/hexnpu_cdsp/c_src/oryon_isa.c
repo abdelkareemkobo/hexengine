@@ -8,7 +8,19 @@
  */
 
 #include <arm_neon.h>
+#ifndef __ANDROID__
 #include <arm_sme.h>
+#elif __ANDROID_API__ < 34
+#include <dlfcn.h>
+#include <errno.h>
+#include <spawn.h>
+
+/* Blood's process layer references this API 34 operation even for an empty cwd. */
+int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path) {
+    typeof(&posix_spawn_file_actions_addchdir_np) fn = dlsym(RTLD_NEXT, "posix_spawn_file_actions_addchdir_np");
+    return fn ? fn(actions, path) : ENOSYS;
+}
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -37,65 +49,56 @@ uint64_t oryon_qtimer_now(void) {
     return v;
 }
 
-/* 3. ARMv8.7 `wfxt` (WFET) + `lrcpc3` acquire hardware cache-line wait with QTimer deadline.
- * Fast-path polls plain `lrcpc3` acquire loads first (zero `ldaxr` interconnect contention on hot path);
- * only enters low-power hardware `WFET` sleep when the mailbox/counter does not advance promptly. */
-__attribute__((target("+rcpc3")))
-uint32_t oryon_wfet_wait_ge_seq(uint64_t addr, uint32_t want_seq, uint32_t timeout_ticks) {
-    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)addr;
+/* 3. Gen-2 uses bounded acquire polling. Only Gen-3 has LRCPC3 and WFxT. */
+#ifdef __ANDROID__
+#define ORYON_WAIT_ISA
+#else
+#define ORYON_WAIT_ISA __attribute__((target("+rcpc3")))
+#endif
+
+typedef enum { WAIT_GE_SEQ, WAIT_EQ, WAIT_NE } oryon_wait_kind;
+
+static inline bool oryon_ready(uint32_t cur, uint32_t want, oryon_wait_kind kind) {
+    if (kind == WAIT_GE_SEQ) return (int32_t)(cur - want) >= 0;
+    return kind == WAIT_EQ ? cur == want : cur != want;
+}
+
+static inline __attribute__((always_inline)) uint32_t oryon_wait_u32(
+    const volatile uint32_t *p, uint32_t want, uint32_t ticks, oryon_wait_kind kind
+) {
     for (uint32_t spin = 0; spin < 32U; ++spin) {
         const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-        if ((int32_t)(cur - want_seq) >= 0) return cur;
+        if (oryon_ready(cur, want, kind)) return cur;
         __asm__ volatile("yield" ::: "memory");
     }
-    uint32_t cur = 0;
+#ifdef __ANDROID__
+    (void)ticks; /* Blood checks the overall deadline and RPC liveness between polls. */
+#else
+    uint32_t cur;
     __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
-    if ((int32_t)(cur - want_seq) >= 0) {
+    if (oryon_ready(cur, want, kind)) {
         __asm__ volatile("clrex" ::: "memory");
         return cur;
     }
-    const uint64_t deadline = oryon_qtimer_now() + (uint64_t)timeout_ticks;
+    const uint64_t deadline = oryon_qtimer_now() + ticks;
     __asm__ volatile(".arch_extension wfxt\n\twfet %0" : : "r"(deadline) : "memory");
+#endif
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 
-__attribute__((target("+rcpc3")))
-uint32_t oryon_wfet_wait_eq(uint64_t addr, uint32_t want, uint32_t timeout_ticks) {
-    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)addr;
-    for (uint32_t spin = 0; spin < 32U; ++spin) {
-        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-        if (cur == want) return cur;
-        __asm__ volatile("yield" ::: "memory");
-    }
-    uint32_t cur = 0;
-    __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
-    if (cur == want) {
-        __asm__ volatile("clrex" ::: "memory");
-        return cur;
-    }
-    const uint64_t deadline = oryon_qtimer_now() + (uint64_t)timeout_ticks;
-    __asm__ volatile(".arch_extension wfxt\n\twfet %0" : : "r"(deadline) : "memory");
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+ORYON_WAIT_ISA uint32_t oryon_wfet_wait_ge_seq(uint64_t addr, uint32_t want, uint32_t ticks) {
+    return oryon_wait_u32((const uint32_t *)(uintptr_t)addr, want, ticks, WAIT_GE_SEQ);
 }
 
-__attribute__((target("+rcpc3")))
-uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old_val, uint32_t timeout_ticks) {
-    for (uint32_t spin = 0; spin < 32U; ++spin) {
-        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-        if (cur != old_val) return cur;
-        __asm__ volatile("yield" ::: "memory");
-    }
-    uint32_t cur = 0;
-    __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
-    if (cur != old_val) {
-        __asm__ volatile("clrex" ::: "memory");
-        return cur;
-    }
-    const uint64_t deadline = oryon_qtimer_now() + (uint64_t)timeout_ticks;
-    __asm__ volatile(".arch_extension wfxt\n\twfet %0" : : "r"(deadline) : "memory");
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+ORYON_WAIT_ISA uint32_t oryon_wfet_wait_eq(uint64_t addr, uint32_t want, uint32_t ticks) {
+    return oryon_wait_u32((const uint32_t *)(uintptr_t)addr, want, ticks, WAIT_EQ);
 }
 
+ORYON_WAIT_ISA uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old, uint32_t ticks) {
+    return oryon_wait_u32(p, old, ticks, WAIT_NE);
+}
+
+#ifndef __ANDROID__
 /* 4. Isolated 512-bit SME outer-product INT8->INT32 16x16 tile (`SVL = 64 B`, `svmopa_za32_s8_m`). */
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
@@ -138,6 +141,8 @@ void oryon_sme_fmopa_f32(
         svst1_hor_za32(0, r, pt32, c_out + (uint64_t)r * 16ULL);
     }
 }
+
+#endif
 
 /* 6. Inline `i8mm` 2x2 matrix multiply (`SMMLA` / `USMMLA`, zero streaming overhead). */
 __attribute__((target("+i8mm")))
@@ -377,6 +382,27 @@ typedef struct {
     int                 rc;
 } oryon_serve_t;
 
+static int oryon_serve_join(oryon_serve_t *s, int seconds) {
+    struct timespec deadline;
+#ifdef __ANDROID__
+    /* Bionic has no pthread_timedjoin_np. Wait for the RPC to return before joining. */
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += seconds;
+    while (__atomic_load_n(&s->alive, __ATOMIC_ACQUIRE)) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) return -1;
+        usleep(1000);
+    }
+    return pthread_join(s->th, nullptr);
+#else
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += seconds;
+    return pthread_timedjoin_np(s->th, nullptr, &deadline);
+#endif
+}
+
 static void *oryon_serve_main(void *arg) {
     oryon_serve_t *s = (oryon_serve_t *)arg;
     uint32_t steps_done = 0U;
@@ -411,10 +437,7 @@ uint64_t oryon_serve_spawn(
         usleep(50U);
     }
     oryon_store_u32_rel(mbox_addr, stop_off, 1U);
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 5;
-    if (pthread_timedjoin_np(s->th, nullptr, &ts) == 0) {
+    if (oryon_serve_join(s, 5) == 0) {
         oryon_store_u32_rel(mbox_addr, stop_off, 0U);
         free(s);
     }
@@ -431,15 +454,13 @@ int32_t oryon_serve_stop(uint64_t serve_ctx, uint64_t mbox_addr, uint64_t stop_o
     if (serve_ctx == 0ULL) return 0;
     oryon_serve_t *s = (oryon_serve_t *)(uintptr_t)serve_ctx;
     oryon_store_u32_rel(mbox_addr, stop_off, 1U);
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 15;
-    if (pthread_timedjoin_np(s->th, nullptr, &ts) != 0) return -1;
+    if (oryon_serve_join(s, 15) != 0) return -1;
     oryon_store_u32_rel(mbox_addr, stop_off, 0U);
     free(s);
     return 0;
 }
 
+#ifndef __ANDROID__
 /* ============================================================================
  * 14. Oryon Gen-3 512-bit ARM SME (`SVL = 64 B`, 4x `16x16` ZA tiles) + `rpres`
  *     Pure stateless tile kernels — safe to call concurrently from 1T, 12T, or
@@ -1548,6 +1569,8 @@ void blood_sme_q4_0_q8_0_gemm(
     }
 }
 
+#endif
+
 /* 14e. ARM `rpres` + 4x-unrolled NEON RMSNorm (`w` may be `nullptr` for unit scale).
  *      Empirically verified on Oryon Gen-3 (`qcom,glymur`):
  *      - With `FPCR.AH=1`, `FEAT_RPRES` gives 12-bit `FRSQRTE` (`3.2e-4`) -> 1 NR step reaches `2.7e-7`!
@@ -1619,6 +1642,26 @@ void blood_rmsnorm_f32_rpres(
 }
 
 /* Thin `oryon_*` aliases matching existing `package.blood` `"oryon_*"` FFI whitelist. */
+#ifdef __ANDROID__
+/* NEON fallback for the FP32 projection used by the audio frontend. */
+void oryon_sme_sgemm_f32(
+    const float *a, const float *bt, const float *bias, float *c,
+    int m, int n, int k, int relu
+) {
+    for (int i = 0; i < m; ++i, a += k) {
+        for (int j = 0; j < n; ++j) {
+            const float *b = bt + (size_t)j * k;
+            float32x4_t acc = vdupq_n_f32(0);
+            int t = 0;
+            for (; t <= k - 4; t += 4) acc = vfmaq_f32(acc, vld1q_f32(a + t), vld1q_f32(b + t));
+            float sum = vaddvq_f32(acc);
+            for (; t < k; ++t) sum += a[t] * b[t];
+            if (bias) sum += bias[j];
+            *c++ = relu && sum < 0 ? 0 : sum;
+        }
+    }
+}
+#else
 void oryon_sme_sgemm_f32_ldc(
     const float *A, const float *B_t, const float *bias, float *C,
     int M, int N, int K, int ldc, int apply_relu
@@ -1667,6 +1710,8 @@ void oryon_sme_q4_0_q8_0_gemm(
 ) {
     blood_sme_q4_0_q8_0_gemm(w_q, w_s, x_q, x_s, out, M, N, nb);
 }
+
+#endif
 
 void oryon_rmsnorm_f32_rpres(
     const float *x, const float *w, float *out, int n, float eps

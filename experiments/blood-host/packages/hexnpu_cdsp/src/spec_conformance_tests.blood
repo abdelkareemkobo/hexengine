@@ -1,0 +1,204 @@
+namespace hexnpu_cdsp
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SpecKvState {
+    kv_len: u32,
+    committed: u32,
+    pending_draft: u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum SpecKvAction {
+    Prefill { n: u32 },
+    Draft { k: u32 },
+    VerifyAccept { accepted: u32 },
+    Reset,
+}
+
+@derive(Copy)
+priv struct SpecKvModel {
+    max_seq: u32,
+    max_k: u32,
+    bug_drop_commit: bool = false,
+}
+
+impl verify.Named<SpecKvAction> for SpecKvModel {
+    fn action_name(_m: SpecKvModel, a: SpecKvAction) -> str {
+        match a {
+            .Prefill(_) => "Prefill"
+            .Draft(_) => "Draft"
+            .VerifyAccept(_) => "VerifyAccept"
+            .Reset => "Reset"
+        }
+    }
+}
+
+impl verify.Model<SpecKvState, SpecKvAction> for SpecKvModel {
+    fn init(_m: SpecKvModel, mut out: Vec<SpecKvState>) {
+        out.push(SpecKvState { kv_len: 0, committed: 0, pending_draft: 0 })
+    }
+
+    fn actions(m: SpecKvModel, s: SpecKvState, mut out: Vec<SpecKvAction>) {
+        if s.kv_len == 0 && s.pending_draft == 0 {
+            out.push(.Prefill(2))
+            out.push(.Prefill(4))
+            return
+        }
+        if s.pending_draft == 0 {
+            if s.kv_len < m.max_seq {
+                let rem = m.max_seq - s.kv_len
+                let k: u32 = 1
+                while k <= m.max_k && k < rem {
+                    out.push(.Draft(k))
+                    k += 1
+                }
+            }
+            out.push(.Reset)
+        } else {
+            let a: u32 = 0
+            while a <= s.pending_draft {
+                out.push(.VerifyAccept(a))
+                a += 1
+            }
+        }
+    }
+
+    fn step(m: SpecKvModel, s: SpecKvState, a: SpecKvAction) -> Option<SpecKvState> {
+        let next = s
+        match a {
+            .Prefill(n) => {
+                if s.kv_len != 0 || n > m.max_seq { return .None }
+                next.kv_len = n
+                next.committed = n
+            }
+            .Draft(k) => {
+                if s.pending_draft != 0 || k == 0 || k >= m.max_seq - s.kv_len { return .None }
+                next.pending_draft = k
+            }
+            .VerifyAccept(accepted) => {
+                if s.pending_draft == 0 || accepted > s.pending_draft { return .None }
+                next.committed = s.committed + accepted + 1
+                next.kv_len = s.kv_len + accepted + (if m.bug_drop_commit { 0 } else { 1 })
+                next.pending_draft = 0
+            }
+            .Reset => {
+                if s.pending_draft != 0 { return .None }
+                next.kv_len = 0
+                next.committed = 0
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: SpecKvModel, s: SpecKvState, mut broken: Vec<verify.FailureId>) {
+        if s.kv_len > m.max_seq {
+            broken.push(verify.FailureId.invariant("VerifyAccept", verify.FailureKind.Custom("kv_cache_overflow")))
+        }
+        if s.pending_draft == 0 && s.kv_len != s.committed {
+            broken.push(verify.FailureId.invariant("VerifyAccept", verify.FailureKind.Custom("kv_len_desync")))
+        }
+    }
+}
+
+// Translate model actions into real StepBatch inputs. With no stop or token
+// limit, the emitted length and the KV cursor advance by the same amount.
+// The final emission is the next input, while the previous input is in KV.
+@derive(Copy)
+priv enum SpecFault {
+    None,
+    DropCommit,
+    SkipRollback,
+    DropBonus,
+}
+
+priv struct GreedySut {
+    max_seq: u32,
+    fault: SpecFault = .None,
+    kv_len: u32 = 0,
+    committed: u32 = 0,
+    draft: Vec<u32> = [],
+}
+
+impl verify.Sut<SpecKvState, SpecKvAction> for GreedySut {
+    fn reset(mut sut: GreedySut) {
+        sut.kv_len = 0
+        sut.committed = 0
+        sut.draft.clear()
+    }
+
+    fn apply(mut sut: GreedySut, a: SpecKvAction) fails { verify.Refused } {
+        match a {
+            .Prefill(n) => {
+                sut.kv_len = n
+                sut.committed = n
+            }
+            .Draft(k) => {
+                for i in 0..k.to_u64() { sut.draft.push(i.to_u32() + 1) }
+            }
+            .VerifyAccept(accepted) => {
+                // A distinct token ends the matching prefix, either as the first
+                // mismatch or as the bonus row after a fully accepted draft.
+                let target = Vec.filled<u32>(sut.draft.len() + 1, 0)
+                for i in 0..accepted.to_u64() { target[i] = sut.draft[i] }
+                target[accepted.to_u64()] = 99
+                let stats = hexnpu_ir.spec_stats_new()
+                let result = hexnpu_ir.spec_verify_greedy(
+                    sut.draft, target, [], sut.kv_len, sut.max_seq - sut.kv_len, sut.max_seq, mut stats,
+                ) catch { _ => fail verify.Refused {} }
+                if result.stop != .None || result.n_accepted != accepted.to_u64() ||
+                    result.n_drafted != sut.draft.len() || result.emitted != target[..accepted.to_u64() + 1] {
+                    fail verify.Refused {}
+                }
+
+                sut.kv_len = result.new_kv_len
+                sut.committed += result.emitted.len().to_u32()
+                sut.draft.clear()
+
+                // Inject faults only after the production transition.
+                match sut.fault {
+                    .None => ()
+                    .DropCommit => { sut.kv_len -= 1 }
+                    .SkipRollback => { sut.kv_len += (result.n_drafted - result.n_accepted).to_u32() }
+                    .DropBonus => {
+                        if result.n_accepted == result.n_drafted { sut.committed -= 1 }
+                    }
+                }
+            }
+            .Reset => verify.Sut.reset(mut sut)
+        }
+    }
+
+    fn observe(sut: GreedySut) -> SpecKvState {
+        SpecKvState { kv_len: sut.kv_len, committed: sut.committed, pending_draft: sut.draft.len().to_u32() }
+    }
+}
+
+test "verify: Spec.conform checks spec_verify_greedy KV commits and catches rollback and bonus mutants" {
+    let model = SpecKvModel { max_seq: 10, max_k: 4 }
+    let sp = verify.spec<SpecKvModel, SpecKvState, SpecKvAction>(model)
+    let space = sp.explore(verify.ExploreOptions { name: "spec_kv_model", deadlock: true })
+    let real = GreedySut { max_seq: model.max_seq }
+    sp.conform(space, mut real, verify.ConformOptions { name: "spec_kv_conform" })
+
+    let mutants = [
+        (SpecFault.DropCommit, "drop_commit"),
+        (SpecFault.SkipRollback, "skip_kv_rollback"),
+        (SpecFault.DropBonus, "drop_bonus_token"),
+    ]
+    for pair in mutants {
+        let mutant = GreedySut { max_seq: model.max_seq, fault: pair.0 }
+        let proof = sp.try_conform(space, mut mutant, verify.ConformOptions { name: "spec_kv_mutant" })
+        verify.breaks(pair.1, proof, verify.BreakOptions {
+            op: .Some("VerifyAccept"), kind: .Some(.ConformDrift),
+        }).assert_caught()
+    }
+}
+
+test "verify: speculative model rejects a missing KV position" {
+    let buggy = SpecKvModel { max_seq: 8, max_k: 3, bug_drop_commit: true }
+    let p_bug = verify.spec<SpecKvModel, SpecKvState, SpecKvAction>(buggy)
+        .try_explore(verify.ExploreOptions { name: "mutant_drop_bonus" }).verdict
+    verify.breaks("drop_bonus_token", p_bug, verify.BreakOptions {
+        op: .Some("VerifyAccept"), kind: .Some(.Custom("kv_len_desync")),
+    }).assert_caught()
+}

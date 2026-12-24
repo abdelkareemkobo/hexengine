@@ -1,0 +1,257 @@
+namespace hexnpu_serve
+
+// --- OpenAI-Compatible Embeddings (`POST /v1/embeddings`) Helpers (Zero CDSP!) ---
+
+pub struct ParsedEmbeddingsReq {
+    pub model: str,
+    pub inputs: Vec<str>,
+    pub use_last_pooling: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum EmbeddingModelTarget {
+    ActiveModel,
+    GgufFile(str),
+}
+
+pub fn resolve_embedding_model_target(
+    req_model: str,
+    cur_has_llm: bool,
+    cur_gguf_path: str,
+    cur_model_name: str,
+    models: [DiscoveredModel],
+) -> Result<EmbeddingModelTarget, (u16, str, str)> {
+    if req_model.is_empty() || (cur_has_llm && std.text.eq_ignore_ascii_case(model_display_name(req_model), cur_model_name)) {
+        if !cur_has_llm {
+            return .Err((400u16, "invalid_request_error", "No LLM/embedding model loaded; pass a local model name in 'model'"))
+        }
+        return .Ok(.ActiveModel)
+    }
+    let .Some(resolved) = resolve_model_alias_or_path(req_model, models) else {
+        return .Err((404u16, "model_not_found", "Unknown embedding model '${req_model}'"))
+    }
+    if !ends_with_gguf_ci(resolved) {
+        return .Err((400u16, "unsupported_model", "Embeddings require a GGUF model; '${req_model}' is not a GGUF file"))
+    }
+    if cur_has_llm && resolved == cur_gguf_path {
+        return .Ok(.ActiveModel)
+    }
+    .Ok(.GgufFile(resolved))
+}
+
+pub fn parse_embeddings_request(body: [u8]) -> Result<ParsedEmbeddingsReq, str> {
+    if body.len() == 0u64 { return .Err("Empty request body") }
+    let check_cur = std.json.Cursor.new(body)
+    let doc_ok = try {
+        let doc = check_cur.next_doc()?
+        doc.is_some() && check_cur.at_end()
+    } catch { std.json.Bad { .. } => false }
+    if !doc_ok { return .Err("Malformed JSON request body") }
+
+    let root = std.json.Cursor.new(body)
+    let model = match try { root.field("model")?.as_str()? } {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let pooling = match try { root.field("pooling")?.as_str()? } {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let use_last = if pooling == "" || pooling == "mean" {
+        false
+    } else if pooling == "last" || pooling == "last_token" {
+        true
+    } else {
+        return .Err("Unsupported pooling '${pooling}' (expected mean or last)")
+    }
+
+    let inputs: Vec<str> = Vec.new()
+    match try { root.field("input")?.as_str()? } {
+        .Ok(single) => inputs.push(single)
+        .Err(_) => {
+            let too_many = false
+            let arr_ok = try {
+                let arr = root.field("input")?
+                while true {
+                    let item = arr.next_elem()?
+                    let .Some(el) = item else { break }
+                    if inputs.len() >= 256u64 {
+                        too_many = true
+                        break
+                    }
+                    inputs.push(el.as_str()?)
+                }
+                true
+            } catch { std.json.Bad { .. } => false }
+            if too_many {
+                return .Err("Too many inputs (maximum 256 per request)")
+            }
+            if !arr_ok || inputs.is_empty() {
+                return .Err("Field 'input' must be a string or non-empty array of strings")
+            }
+        }
+    }
+    .Ok(ParsedEmbeddingsReq { model: model, inputs: inputs, use_last_pooling: use_last })
+}
+
+@derive(Copy)
+priv struct GgufEmbTable {
+    emb_off: u64,
+    emb_rb: u64,
+    elem_type: u32,
+    dim: u64,
+    vocab_size: u64,
+}
+
+priv fn inspect_gguf_emb_table(gbytes: [u8]) -> Result<GgufEmbTable, str> {
+    let info = gguf.inspect(gbytes, gbytes.len())
+    if !info.is_ok() { return .Err("Invalid GGUF file") }
+    let .Some(ti_emb) = gguf.find_tensor(gbytes, info, "token_embd.weight") else {
+        return .Err("GGUF missing token_embd.weight")
+    }
+    if ti_emb.n_dims != 2u32 { return .Err("Unexpected token_embd.weight rank") }
+    let dim = ti_emb.dims[0]
+    let vocab_size = ti_emb.dims[1]
+    let emb_rb = hexnpu_cdsp.ggml_tensor_row_bytes(ti_emb.elem_type, dim)
+    if dim == 0u64 || vocab_size == 0u64 || emb_rb == 0u64 || !hexnpu_cdsp.is_supported_dequant_wtype(ti_emb.elem_type) {
+        return .Err("Unsupported token_embd.weight quantization or shape")
+    }
+    if info.data_offset > gbytes.len() || ti_emb.offset > gbytes.len() - info.data_offset {
+        return .Err("token_embd.weight offset out of bounds")
+    }
+    let emb_off = info.data_offset + ti_emb.offset
+    if vocab_size > (gbytes.len() - emb_off) / emb_rb {
+        return .Err("token_embd.weight exceeds GGUF file size")
+    }
+    .Ok(GgufEmbTable { emb_off, emb_rb, elem_type: ti_emb.elem_type, dim, vocab_size })
+}
+
+priv fn embed_token_ids_with_table(
+    gbytes: [u8],
+    tbl: GgufEmbTable,
+    token_ids: [u32],
+    use_last: bool,
+    mut row: Vec<f32>,
+    mut sums: Vec<f64>,
+) -> Result<Vec<f32>, str> {
+    if token_ids.len() == 0u64 {
+        return .Ok(Vec.filled(tbl.dim, 0.0f32))
+    }
+    let n_toks = if token_ids.len() > 4096u64 { 4096u64 } else { token_ids.len() }
+    if n_toks == 1u64 {
+        let tid = token_ids[0].to_u64()
+        if tid >= tbl.vocab_size { return .Err("Token ID ${tid} exceeds vocab size ${tbl.vocab_size}") }
+        hexnpu_cdsp.dequant_ggml_row_f32(gbytes, tbl.emb_off + tid * tbl.emb_rb, tbl.elem_type, tbl.dim, mut row)
+        return .Ok(pool_mean_l2_norm(row, 1u64, tbl.dim))
+    }
+    if use_last {
+        for i in 0..n_toks {
+            if token_ids[i].to_u64() >= tbl.vocab_size {
+                return .Err("Token ID ${token_ids[i]} exceeds vocab size ${tbl.vocab_size}")
+            }
+        }
+        let last_tid = token_ids[n_toks - 1u64].to_u64()
+        hexnpu_cdsp.dequant_ggml_row_f32(gbytes, tbl.emb_off + last_tid * tbl.emb_rb, tbl.elem_type, tbl.dim, mut row)
+        return .Ok(pool_last_token_l2_norm(row, 1u64, tbl.dim))
+    }
+    for d in 0..tbl.dim { sums[d] = 0.0f64 }
+    for i in 0..n_toks {
+        let tid = token_ids[i].to_u64()
+        if tid >= tbl.vocab_size { return .Err("Token ID ${tid} exceeds vocab size ${tbl.vocab_size}") }
+        hexnpu_cdsp.dequant_ggml_row_f32(gbytes, tbl.emb_off + tid * tbl.emb_rb, tbl.elem_type, tbl.dim, mut row)
+        for d in 0..tbl.dim { sums[d] += row[d].to_f64() }
+    }
+    .Ok(normalize_l2_f64(sums))
+}
+
+priv fn embed_texts_with_tok_from_gguf(
+    gguf_path: str,
+    tok: hexnpu_tok.BpeTokenizer,
+    inputs: [str],
+    use_last: bool,
+) -> Result<(Vec<Vec<f32>>, u64), str> needs { std.os.Libc } {
+    let gmap = try { std.os.mmap_ro(gguf_path)? } catch {
+        std.os.Errno { code } => return .Err("Failed to mmap '${gguf_path}' (errno=${code})")
+    }
+    let gbytes = gmap.view_of()
+    let tbl = match inspect_gguf_emb_table(gbytes) {
+        .Ok(t) => t
+        .Err(msg) => {
+            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
+            return .Err(msg)
+        }
+    }
+    let row = Vec.filled(tbl.dim, 0.0f32)
+    let sums = Vec.filled(tbl.dim, 0.0f64)
+    let vectors: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
+    let total_tokens: u64 = 0u64
+    let err_opt: Option<str> = for text in inputs {
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, tok.add_bos)
+        total_tokens += ids.len()
+        match embed_token_ids_with_table(gbytes, tbl, ids, use_last, mut row, mut sums) {
+            .Ok(vec) => vectors.push(vec)
+            .Err(msg) => break .Some(msg)
+        }
+    } else {
+        .None
+    }
+    let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
+    if err_opt is .Some(err_msg) { return .Err(err_msg) }
+    .Ok((vectors, total_tokens))
+}
+
+pub fn embed_texts_from_gguf_file(
+    gguf_path: str,
+    inputs: [str],
+    use_last: bool,
+) -> Result<(Vec<Vec<f32>>, u64), str> needs { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+    let tok = match try { hexnpu_cdsp.tokenizer_load_gguf(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => return .Err("Failed to load GGUF tokenizer from '${gguf_path}'")
+    }
+    embed_texts_with_tok_from_gguf(gguf_path, tok, inputs, use_last)
+}
+
+priv fn embed_texts_from_active_engine(
+    eng: hexnpu_cdsp.ActiveServerEngine,
+    tok: hexnpu_tok.BpeTokenizer,
+    inputs: [str],
+    use_last: bool,
+) -> Result<(Vec<Vec<f32>>, u64), str> {
+    let dim = hexnpu_cdsp.active_engine_dim(eng)
+    if dim == 0u64 { return .Err("Active engine has zero embedding dimension") }
+    let vectors: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
+    let total_tokens: u64 = 0u64
+    let row = Vec.filled(dim, 0.0f32)
+    let sums = Vec.filled(dim, 0.0f64)
+    for text in inputs {
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, tok.add_bos)
+        total_tokens += ids.len()
+        if ids.len() == 0u64 {
+            vectors.push(Vec.filled(dim, 0.0f32))
+            continue
+        }
+        let n_toks = if ids.len() > 4096u64 { 4096u64 } else { ids.len() }
+        if n_toks == 1u64 {
+            if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[0], mut row)? } is .Err(_) {
+                return .Err("Token ID ${ids[0]} out of vocabulary bounds")
+            }
+            vectors.push(pool_mean_l2_norm(row, 1u64, dim))
+        } else if use_last {
+            if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[n_toks - 1u64], mut row)? } is .Err(_) {
+                return .Err("Token ID ${ids[n_toks - 1u64]} out of vocabulary bounds")
+            }
+            vectors.push(pool_last_token_l2_norm(row, 1u64, dim))
+        } else {
+            for d in 0..dim { sums[d] = 0.0f64 }
+            for i in 0..n_toks {
+                if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[i], mut row)? } is .Err(_) {
+                    return .Err("Token ID ${ids[i]} out of vocabulary bounds")
+                }
+                for d in 0..dim { sums[d] += row[d].to_f64() }
+            }
+            vectors.push(normalize_l2_f64(sums))
+        }
+    }
+    .Ok((vectors, total_tokens))
+}

@@ -1,0 +1,67 @@
+namespace hexnpu_ir
+
+test "ArenaPacker matches the legacy GGUF placement sequence for all five sites" {
+    // Each layer reserves QKV, output, gate/up, decode down and prefill suffix.
+    // The reference computes alignment by division, independent of the mask.
+    let p = ArenaPacker.new(0, 94_208)?
+    let fill: u64 = 94_208
+    let arena: u32 = 0
+    let spans: [u64; 5] = [9_450_112, 16_809_984, 27_001_088, 22_476_800, 4_526_336]
+    for layer in 0..32u64 {
+        let q_align: u64 = if layer % 2 == 0 { 128 } else { 1024 }
+        let alignments: [u64; 5] = [q_align, 1024, q_align, 128, 128]
+        for i in 0..spans.len() {
+            let bytes = spans[i]
+            let alignment = alignments[i]
+            let off = ((fill + alignment - 1) / alignment) * alignment
+            if off + bytes > 268_435_456 {
+                arena += 1
+                off = 0
+            }
+            fill = off + bytes
+            let slot = match i {
+                2 => p.reserve_split(bytes, alignment, 22_474_752)?
+                4 => p.reserve_split(bytes, alignment, 0)?
+                _ => p.reserve(bytes, alignment)?
+            }
+            assert slot == (arena, off)
+        }
+    }
+    let (sizes, total) = ArenaPacker.finish(move p)
+    // Captured from the original five placement blocks, including 64 KiB rounding.
+    let expected: Vec<u64> = [
+        267190272, 267845632, 267845632, 267059200, 267845632,
+        267845632, 267059200, 267845632, 267845632, 160563200,
+    ]
+    assert sizes == expected
+    assert total == 2_278_772_736
+}
+
+test "ArenaPacker accepts an exact fit and rejects arena 25 without changing the plan" {
+    let cap = HEX2_ARENA_MAX_BYTES
+    let p = ArenaPacker.new(0, 0)?
+    for i in 0..24u32 {
+        assert p.reserve(cap, 1024)? == (i, 0u64)
+    }
+    assert (try p.reserve(128, 128)) is .Err(.TooManyArenas)
+    let (sizes, total) = ArenaPacker.finish(move p)
+    assert sizes.len() == 24 && total == cap * 24
+    for size in sizes { assert size == cap }
+}
+
+test "ArenaPacker checks capacity before addition and aligns ASR and HMX weights" {
+    let cap = HEX2_ARENA_MAX_BYTES
+    assert (try ArenaPacker.new(0, cap + 128)) is .Err(.InvalidSize)
+    assert (try ArenaPacker.new(24, 0)) is .Err(.TooManyArenas)
+    let p = ArenaPacker.new(0, 4224)?
+    assert (try p.reserve(cap + 128, 128)) is .Err(.InvalidSize)
+    assert (try p.reserve(std.u64.MAX, 128)) is .Err(.InvalidSize)
+    assert (try p.reserve(1, std.u64.MAX)) is .Err(.InvalidAlignment)
+    assert (try p.reserve_split(1024, 128, 1025)) is .Err(.InvalidSize)
+    assert p.reserve(2048, 1024)? == (0u32, 5120u64)
+    assert p.reserve(cap - 7168 - 64, 128)? == (0u32, 7168u64)
+    assert p.reserve(1024, 128)? == (1u32, 0u64)
+    let (sizes, total) = ArenaPacker.finish(move p)
+    assert sizes.len() == 2 && sizes[0] == cap && sizes[1] == 65536
+    assert total == cap - 4160
+}

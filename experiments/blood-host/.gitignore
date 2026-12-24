@@ -10,7 +10,7 @@ hexnpu_blood*
 *.profdata
 default.profraw
 
-# Host-staged Qualcomm FastRPC runtime library & SDK headers (stage from /home/kobo/hexagon/fastrpc/)
+# Host-staged Qualcomm FastRPC runtime library & SDK headers (stage from $HOME/hexagon/fastrpc/)
 c_src/lib/libcdsprpc.so
 c_src/lib/libcdsprpc.so.*
 packages/hexnpu/c_src/lib/libcdsprpc.so

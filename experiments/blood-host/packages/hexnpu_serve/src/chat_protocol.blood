@@ -1,0 +1,399 @@
+namespace hexnpu_serve
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ApiProtocol {
+    OpenAi,
+    Anthropic,
+}
+
+pub struct ParsedChatReq {
+    pub req_model: str,
+    pub msgs: Vec<hexnpu_tok.ChatMessage>,
+    pub max_tokens: u32,
+    pub temp: f32,
+    pub sampling: hexnpu_tok.SamplerConfig,
+    pub logprobs: bool,
+    pub top_logprobs: u32,
+    pub include_usage: bool,
+    pub stream: bool,
+    pub json_schema: Option<str>,
+    pub has_tools: bool,
+}
+
+@derive(Copy, std.Json)
+pub struct OpenAiUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+// Both response paths consume the same typed events. Constrained JSON is
+// literal data, even if a string in the object happens to contain a marker.
+pub struct ChatOutput {
+    priv parser: hexnpu_tok.AgentStreamParser,
+    priv schema: bool,
+    priv force_tool: bool,
+    priv include_usage: bool,
+    priv tool_json: str = "",
+    priv logprobs: bool,
+    priv logged: u64 = 0,
+    priv byte_offset: u64 = 0,
+    priv log_utf8_pending: Vec<u8>,
+    priv started: bool = false,
+    priv calls: u64 = 0,
+    priv block: str = "",
+    priv index: u64 = 0,
+}
+
+pub fn ChatOutput.new(req: ParsedChatReq) -> ChatOutput {
+    ChatOutput {
+        parser: hexnpu_tok.AgentStreamParser.new(req.logprobs),
+        logprobs: req.logprobs,
+        log_utf8_pending: [],
+        schema: req.json_schema.is_some(), force_tool: req.has_tools, include_usage: req.include_usage,
+    }
+}
+
+pub fn ChatOutput.decode(mut state: ChatOutput, piece: str, done: bool) -> Vec<hexnpu_tok.AgentDelta> {
+    if state.force_tool {
+        state.tool_json.push(piece)
+        if !done { return [] }
+        if state.tool_json.trim().starts_with("<") {
+            state.schema = false
+            let text = std.mem.replace(mut state.tool_json, "")
+            let deltas = state.parser.feed(text)
+            deltas.append_move(state.parser.finish())
+            return deltas
+        }
+        let (name, arguments) = extract_tool_call_fields(state.tool_json)
+        if !name.is_empty() { return [.ToolCall { id: "call_0", name: name, arguments: arguments }] }
+        return [.Content(std.mem.replace(mut state.tool_json, ""))]
+    }
+    if state.schema {
+        if piece.is_empty() { return [] }
+        return [.Content(piece.clone())]
+    }
+    let deltas = state.parser.feed(piece)
+    if done { deltas.append_move(state.parser.finish()) }
+    deltas
+}
+
+pub fn chat_usage(prompt: u32, generated: u32) -> OpenAiUsage {
+    OpenAiUsage { prompt_tokens: prompt, completion_tokens: generated, total_tokens: prompt + generated }
+}
+
+@derive(std.Json)
+priv struct FunctionCall {
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+priv struct ToolCall {
+    @std.Json(omit_empty: true) index: Option<u64>,
+    id: str,
+    @std.Json(rename: "type") kind: str = "function",
+    function: FunctionCall,
+}
+
+priv fn openai_call(id: str, name: str, arguments: str, index: Option<u64>) -> ToolCall {
+    ToolCall { index, id: id.clone(), function: FunctionCall { name: name.clone(), arguments: arguments.clone() } }
+}
+
+@derive(std.Json)
+priv struct OpenAiMessage {
+    role: str = "assistant",
+    content: Option<str>,
+    @std.Json(omit_empty: true) reasoning_content: str,
+    @std.Json(omit_empty: true) tool_calls: Vec<ToolCall>,
+}
+
+@derive(std.Json)
+priv struct ContentLogprobs {
+    content: Vec<TokenLogprob>,
+}
+
+@derive(std.Json)
+priv struct OpenAiChoice {
+    index: u32 = 0,
+    message: OpenAiMessage,
+    finish_reason: str,
+    @std.Json(omit_empty: true) logprobs: Option<ContentLogprobs>,
+}
+
+@derive(std.Json)
+priv struct OpenAiChatReply {
+    id: str = "hex-1",
+    object: str = "chat.completion",
+    model: str,
+    choices: Vec<OpenAiChoice>,
+    usage: OpenAiUsage,
+}
+
+priv fn openai_reply(
+    model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, move logprobs: Option<ContentLogprobs>,
+) -> OpenAiChatReply {
+    let text = ""
+    let reasoning = ""
+    let calls: Vec<ToolCall> = []
+    for d in deltas {
+        match d {
+            .Content(s) => text.push(s)
+            .Reasoning(s) => reasoning.push(s)
+            .ToolCall { id, name, arguments } => calls.push(openai_call(id, name, arguments, .None))
+        }
+    }
+    let finish_reason = if calls.is_empty() { "stop" } else { "tool_calls" }
+    let content: Option<str> = if text.is_empty() && !calls.is_empty() { .None } else { .Some(text) }
+    let message = OpenAiMessage { content, reasoning_content: reasoning, tool_calls: calls }
+    let choice = OpenAiChoice { message, finish_reason, logprobs }
+    OpenAiChatReply { model: model.clone(), choices: [choice], usage }
+}
+
+@derive(Copy, std.Json)
+priv struct AnthropicUsage {
+    input_tokens: u32,
+    output_tokens: u32,
+}
+
+@derive(std.Json)
+priv struct AnthropicBlock {
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) text: Option<str> = .None,
+    @std.Json(omit_empty: true) thinking: Option<str> = .None,
+    @std.Json(omit_empty: true) id: Option<str> = .None,
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+    @std.Json(omit_empty: true, raw: true) input: str = "",
+}
+
+@derive(std.Json)
+priv struct AnthropicMessage {
+    id: str = "msg_hex_1",
+    @std.Json(rename: "type") kind: str = "message",
+    role: str = "assistant",
+    model: str,
+    content: Vec<AnthropicBlock>,
+    stop_reason: Option<str>,
+    stop_sequence: Option<str> = .None,
+    usage: AnthropicUsage,
+}
+
+@derive(std.Json)
+priv struct ToolArguments {
+    arguments: str,
+}
+
+// Raw tool input must be exactly one valid object. Wrap other model
+// output as data so it cannot inject fields into the containing message.
+priv fn anthropic_input(arguments: str) -> str {
+    if try { std.json.Value.parse(arguments)? } is .Ok(value) {
+        if value.is_object() { return arguments.trim() }
+    }
+    std.json.encode(ToolArguments { arguments: arguments.clone() })
+}
+
+priv fn anthropic_tool(id: str, name: str, move input: str) -> AnthropicBlock {
+    AnthropicBlock { kind: "tool_use", id: .Some(id.clone()), name: .Some(name.clone()), input }
+}
+
+priv fn anthropic_reply(model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage) -> AnthropicMessage {
+    let content: Vec<AnthropicBlock> = []
+    let reason = "end_turn"
+    for d in deltas {
+        match d {
+            .Content(s) => content.push(AnthropicBlock { kind: "text", text: .Some(s.clone()) })
+            .Reasoning(s) => content.push(AnthropicBlock { kind: "thinking", thinking: .Some(s.clone()) })
+            .ToolCall { id, name, arguments } => {
+                content.push(anthropic_tool(id, name, anthropic_input(arguments)))
+                reason = "tool_use"
+            }
+        }
+    }
+    if content.is_empty() { content.push(AnthropicBlock { kind: "text", text: .Some("") }) }
+    AnthropicMessage {
+        model: model.clone(), content, stop_reason: .Some(reason),
+        usage: AnthropicUsage { input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens },
+    }
+}
+
+priv fn chat_reply(
+    mut state: ChatOutput, protocol: ApiProtocol, model: str, text: str, usage: OpenAiUsage, records: [TokenLogprob],
+) -> http.Response {
+    let deltas = state.decode(text, true)
+    if protocol == .Anthropic {
+        return http.Response.json(200u16, anthropic_reply(model, deltas, usage))
+    }
+    let spans = state.parser.take_content_spans()
+    let logs = content_logs(mut state, records, usage.completion_tokens, spans, true)
+    http.Response.json(200u16, openai_reply(model, deltas, usage, move logs))
+}
+
+priv fn sampling_number(root: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let value = root.f64_or(key, fallback) ?? fallback
+    if std.f64.is_finite(value) { value } else { fallback }
+}
+
+priv fn request_sampling(root: std.json.Cursor) -> hexnpu_tok.SamplerConfig {
+    let cfg = hexnpu_tok.SamplerConfig {}
+    cfg.temperature = std.f64.max(0.0, sampling_number(root, "temperature", cfg.temperature))
+    cfg.top_p = std.f64.clamp(sampling_number(root, "top_p", cfg.top_p), 0.0, 1.0)
+    cfg.min_p = std.f64.clamp(sampling_number(root, "min_p", cfg.min_p), 0.0, 1.0)
+    cfg.top_k = std.num.min(root.u64_or("top_k", 0) ?? 0, std.u32.MAX.to_u64()).to_u32()
+    let repeat = sampling_number(root, "repeat_penalty", cfg.repeat_penalty)
+    if repeat > 0.0 { cfg.repeat_penalty = repeat }
+    cfg.repeat_last_n = std.num.min(root.u64_or("repeat_last_n", 64) ?? 64, std.u32.MAX.to_u64()).to_u32()
+    cfg.presence_penalty = sampling_number(root, "presence_penalty", cfg.presence_penalty)
+    cfg.frequency_penalty = sampling_number(root, "frequency_penalty", cfg.frequency_penalty)
+    cfg.seed = root.u64_or("seed", cfg.seed) ?? cfg.seed
+    cfg
+}
+
+pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, hexnpu_ir.SchemaError> {
+    if body.len() == 0u64 { return .Err(hexnpu_ir.SchemaError.EmptyBody) }
+    let check_cur = std.json.Cursor.new(body)
+    let doc_ok = try {
+        let doc = check_cur.next_doc()?
+        doc.is_some() && check_cur.at_end()
+    } catch { std.json.Bad { .. } => false }
+    if !doc_ok { return .Err(hexnpu_ir.SchemaError.MalformedJson { offset: 0u64 }) }
+
+    let msgs: Vec<hexnpu_tok.ChatMessage> = Vec.new()
+    let max_tokens: u32 = 512u32
+    let json_schema: Option<str> = .None
+    let has_tools = false
+
+    let root = std.json.Cursor.new(body)
+    let req_model = match try { root.field("model")?.as_str()? } {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+
+    // Anthropic top-level `system` field
+    if protocol == ApiProtocol.Anthropic {
+        let sys_s = match try { root.field("system")?.as_str()? } {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        if sys_s.len() > 0u64 {
+            msgs.push(hexnpu_tok.ChatMessage { role: "system", content: sys_s })
+        }
+    }
+
+    let mt1 = try { root.field("max_tokens")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let mt2 = try { root.field("max_completion_tokens")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let mt = if mt1 > 0u64 { mt1 } else { mt2 }
+    if mt > 0u64 {
+        max_tokens = if mt > 2048u64 { 2048u32 } else { mt.to_u32() }
+    }
+
+    let stream = root.bool_or("stream", false) ?? false
+    let sampling = request_sampling(root)
+    let logprobs = root.bool_or("logprobs", false) ?? false
+    let top_logprobs = std.num.min(20u64, root.u64_or("top_logprobs", 0) ?? 0).to_u32()
+    let include_usage = try { root.field("stream_options")?.field("include_usage")?.as_bool()? }
+        catch { std.json.Bad { .. } => false }
+
+    // Parse `messages: [{role, content}, ...]` (supports string OR OpenAI/OpenCode content block arrays!)
+    let m_ok = try {
+        let m_cur = root.field("messages")?
+        let idx: u64 = 0u64
+        while idx < 256u64 {
+            let item = try { m_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(it) = item else { break }
+            let role = try { it.str_or("role", "user")? } catch { std.json.Bad { .. } => "user" }
+            let content = match try { it.field("content")?.as_str()? } {
+                .Ok(s) => s
+                .Err(_) => {
+                    let acc = std.bytes.Bytes.new()
+                    let _ = try {
+                        let arr = it.field("content")?
+                        let bi: u64 = 0u64
+                        while bi < 32u64 {
+                            let part = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+                            let .Some(p) = part else { break }
+                            let txt = match try { p.field("text")?.as_str()? } {
+                                .Ok(s) => s
+                                .Err(_) => ""
+                            }
+                            if txt.len() > 0u64 {
+                                if acc.len() > 0u64 { acc.push_str("\n") }
+                                acc.push_str(txt)
+                            }
+                            bi += 1u64
+                        }
+                        true
+                    } catch { std.json.Bad { .. } => false }
+                    hexnpu_tok.bytes_to_str_lossy(acc)
+                }
+            }
+            if content.len() > 0u64 {
+                msgs.push(hexnpu_tok.ChatMessage { role: role, content: content })
+            }
+            idx += 1u64
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !m_ok || msgs.len() == 0u64 {
+        return .Err(hexnpu_ir.SchemaError.EmptyMessages)
+    }
+
+    // Check OpenAI `response_format.json_schema.schema` or `response_format.type == "json_object"`
+    let rf_opt = try { root.opt_field("response_format")? } catch { std.json.Bad { .. } => .None }
+    if rf_opt is .Some(rf) {
+        let rf_ty = try { rf.field("type")?.as_str()? } catch { std.json.Bad { .. } => return .Err(hexnpu_ir.SchemaError.UnsupportedResponseFormat) }
+        if rf_ty == "json_schema" {
+            let sc_raw = match try { rf.field("json_schema")?.field("schema")?.raw()? } {
+                .Ok(r) => r
+                .Err(_) => return .Err(hexnpu_ir.SchemaError.InvalidSchema)
+            }
+            if try { hexnpu_tok.parse_json_schema_spec(sc_raw)? } is .Err(_) {
+                return .Err(hexnpu_ir.SchemaError.InvalidSchema)
+            }
+            json_schema = .Some(hexnpu_tok.slice_to_str_lossy(sc_raw))
+        } else if rf_ty == "json_object" {
+            json_schema = .Some("{\"type\":\"object\"}")
+        } else if rf_ty != "text" {
+            return .Err(hexnpu_ir.SchemaError.UnsupportedResponseFormat)
+        }
+    }
+
+    // Check OpenAI `tools` array: only force tool-call JSON Schema when `tool_choice` is required/explicit
+    // (or non-streaming explicit tool tests), so normal OpenCode chat turns stream prose cleanly!
+    let tools_present = try {
+        let tc = root.field("tools")?
+        let _ = tc.index(0u64)?
+        true
+    } catch { std.json.Bad { .. } => false }
+    let force_tool = if tools_present {
+        let tc_str = match try { root.field("tool_choice")?.as_str()? } {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        let tc_obj = try {
+            let o = root.field("tool_choice")?
+            let _ = o.field("type")?.as_str()?
+            true
+        } catch { std.json.Bad { .. } => false }
+        tc_str == "required" || tc_obj || (!stream && tc_str != "auto" && tc_str != "none")
+    } else { false }
+    if force_tool {
+        has_tools = true
+        if json_schema is .None {
+            json_schema = .Some("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}")
+        }
+    }
+
+    .Ok(ParsedChatReq {
+        req_model: req_model, msgs: msgs, max_tokens: max_tokens, temp: sampling.temperature.to_f32(),
+        sampling: sampling, logprobs: logprobs, top_logprobs: top_logprobs, include_usage: include_usage,
+        stream: stream, json_schema: json_schema, has_tools: has_tools,
+    })
+}
+
+// Extract `(tool_name, tool_arguments_json)` from a schema-constrained tool-call payload!
+pub fn extract_tool_call_fields(text: str) -> (str, str) {
+    if hexnpu_tok.parse_agent_tool_call(text, 0) is .Some(.ToolCall { name, arguments, .. }) {
+        return (name, arguments)
+    }
+    ("", text.clone())
+}

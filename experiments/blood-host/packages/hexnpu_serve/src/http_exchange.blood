@@ -1,0 +1,344 @@
+namespace hexnpu_serve
+
+@derive(std.Json)
+priv struct HealthReply {
+    status: str,
+    model: str,
+    cdsp_active: bool,
+    idle_releases: u64,
+    idle_resumes: u64,
+    prefix_entries: u64,
+    prefix_hits: u64,
+    reused_tokens: u64,
+    max_cc: u16,
+    active_flights: u64,
+    batched_steps: u64,
+    batched_rows: u64,
+}
+
+@derive(std.Json)
+priv struct LoadedModel {
+    status: str = "ok",
+    model: str,
+}
+
+pub fn flight_matches_request(fl_req_id: u64, fl_conn_id: http.ConnId, meta_req_id: u64, meta_conn_id: http.ConnId) -> bool {
+    fl_req_id == meta_req_id && fl_conn_id == meta_conn_id
+}
+
+priv fn busy_reply(message: str) -> http.Outcome {
+    let busy = hexnpu_ir.SessionError.Busy
+    http.Outcome.Reply(http.Response.error_json(
+        hexnpu_ir.session_error_http_status(busy), hexnpu_ir.session_error_code(busy), message,
+    ))
+}
+
+pub layer HexEngineHttpExchange(
+    move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
+): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+    defer drop_server_runtime_shared(move rt_s)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Get, "/v1/models", 2u32)?
+        b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
+        b.add(http.Method.Post, "/v1/messages", 4u32)?
+        b.add(http.Method.Post, "/v1/models/load", 5u32)?
+        b.add(http.Method.Post, "/v1/audio/transcriptions", 6u32)?
+        b.add(http.Method.Post, "/v1/embeddings", 7u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = meta.route_id
+        let now_ms = std.sys.Clock.now() / 1000000u64
+
+        if rid == 1u32 {
+            let h = std.sync.Shared.with_mutex(rt_s) { rt =>
+                HealthReply {
+                    status: "ok",
+                    model: rt.model_name.clone(),
+                    cdsp_active: rt.active_eng.len() > 0u64 || rt.active_asr.len() > 0u64,
+                    idle_releases: rt.idle_releases,
+                    idle_resumes: rt.idle_resumes,
+                    prefix_entries: rt.prefix_trie.len(),
+                    prefix_hits: rt.prefix_hits,
+                    reused_tokens: rt.reused_tokens,
+                    max_cc: rt.max_cc,
+                    active_flights: rt.active_flight.len(),
+                    batched_steps: rt.batched_steps,
+                    batched_rows: rt.batched_rows,
+                }
+            }
+            return http.Outcome.Reply(http.Response.json(200u16, h))
+        }
+
+        if rid == 2u32 {
+            let (active_name, model_dirs) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                (rt.model_name.clone(), rt.model_dirs.clone())
+            }
+            let models = discover_models_in_dirs(model_dirs)
+            let reply = format_openai_models_json(models, active_name)
+            return http.Outcome.Reply(http.Response.text(200u16, reply).with_content_type("application/json"))
+        }
+
+        if rid == 5u32 {
+            let raw = req.body_bytes()
+            let cur = std.json.Cursor.new(raw)
+            let target = try { cur.field("model")?.as_str()? } catch {
+                std.json.Bad { .. } => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Expected JSON {\"model\": \"<filename>.gguf\"}"))
+            }
+            let (st_c, err_c, msg_s) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                if rt.active_flight.len() > 0u64 {
+                    return (429u16, "npu_busy", "Cannot switch models while generation is active")
+                }
+                match server_switch_model(mut rt, target, now_ms) {
+                    .Ok(name) => (200u16, "", name)
+                    .Err(reason) => (400u16, "model_load_error", reason)
+                }
+            }
+            if st_c != 200u16 {
+                return http.Outcome.Reply(http.Response.error_json(st_c, err_c, msg_s))
+            }
+            return http.Outcome.Reply(http.Response.json(200u16, LoadedModel { model: msg_s }))
+        }
+
+        if rid == 3u32 || rid == 4u32 {
+            let proto = if rid == 3u32 { ApiProtocol.OpenAi } else { ApiProtocol.Anthropic }
+            let parsed = match parse_chat_request(req.body_bytes(), proto) {
+                .Ok(p) => p
+                .Err(serr) => {
+                    let st_c = hexnpu_ir.schema_error_http_status(serr)
+                    let err_msg = hexnpu_ir.schema_error_message(serr)
+                    return http.Outcome.Reply(http.Response.error_json(st_c, "invalid_request_error", err_msg))
+                }
+            }
+            return std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                let limit = if parsed.stream { rt.max_cc.to_u64() } else { 1 }
+                if rt.active_flight.len() >= limit {
+                    let message = if parsed.stream {
+                        "All Hexagon CDSP concurrency slots are currently busy"
+                    } else {
+                        "Another streaming generation is currently active on Hexagon CDSP"
+                    }
+                    return busy_reply(message)
+                }
+                try {
+                    let fl = server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)?
+                    if parsed.stream {
+                        let id = fl.flight_id
+                        rt.active_flight.push_linear(move fl)
+                        return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
+                    }
+                    let text = ""
+                    while !fl.done {
+                        let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
+                        text.push(piece)
+                    }
+                    let usage = chat_usage(fl.prompt_len, fl.step_idx)
+                    let reply = chat_reply(mut fl.output, proto, fl.model_name, text, usage, fl.sampler.records)
+                    let slot = fl.batch_slot
+                    sse_flight_close(move fl)
+                    scheduler_release_slot(mut rt.scheduler, slot)
+                    rt.last_activity_ms = std.sys.Clock.now() / 1000000
+                    http.Outcome.Reply(reply)
+                } catch {
+                    hexnpu_ir.SchemaError.EmptyBody | hexnpu_ir.SchemaError.MalformedJson { .. } | hexnpu_ir.SchemaError.EmptyMessages | hexnpu_ir.SchemaError.InvalidSchema | hexnpu_ir.SchemaError.UnsupportedResponseFormat => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid JSON schema in response_format"))
+                    hexnpu_ir.PrefillError.EmptyPrompt | hexnpu_ir.PrefillError.EmbedOutOfRange { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Empty or out-of-range prompt"))
+                    hexnpu_ir.PrefillError.ChunkCapZero | hexnpu_ir.PrefillError.PartialFailure { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "prefill_error", "Hexagon CDSP prefill failed"))
+                    hexnpu_cdsp.NpuError.OpenFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to open Hexagon CDSP session"))
+                    hexnpu_cdsp.NpuError.AllocFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon rpcmem allocation failed"))
+                    hexnpu_cdsp.NpuError.MapFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon FastRPC mmap failed"))
+                    hexnpu_cdsp.NpuError.InitFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP init failed"))
+                    hexnpu_cdsp.NpuError.ServeFailed => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP serve loop failed"))
+                    hexnpu_cdsp.NpuError.StepFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP step failed"))
+                    hexnpu_cdsp.NpuError.InvalidHex2 { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid model or schema request"))
+                    hexnpu_cdsp.NpuError.GgufFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to load GGUF model"))
+                }
+            }
+        }
+
+        if rid == 6u32 {
+            let ct = req.header("content-type") ?? ""
+            let parsed = match parse_audio_transcription_request(ct, req.query(), req.body_bytes()) {
+                .Ok(p) => p
+                .Err(msg) => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", msg))
+            }
+            return std.sync.Shared.with_mutex(rt_s) { mut rt =>
+                if rt.active_flight.len() > 0 {
+                    return busy_reply("Hexagon CDSP is busy with an active generation flight")
+                }
+                try {
+                    server_ensure_asr_active(mut rt, parsed.model, now_ms)?
+                    let asr_eng = match try { rt.active_asr.pop_linear()? } {
+                        .Ok(e) => e
+                        .Err(_) => fail hexnpu_cdsp.NpuError.InitFailed { code: -91i32 }
+                    }
+                    let tr_res = try {
+                        hexnpu_cdsp.active_asr_transcribe_bytes(
+                            mut asr_eng, parsed.wav_bytes.view_of(), parsed.language, parsed.transcript_style, 0u32,
+                        )?
+                    }
+                    rt.active_asr.push_linear(move asr_eng)
+                    rt.last_activity_ms = std.sys.Clock.now() / 1000000u64
+                    match tr_res {
+                        .Ok(res) => http.Outcome.Reply(transcription_reply(parsed.response_format, res))
+                        .Err(e) => fail e
+                    }
+                } catch {
+                    hexnpu_cdsp.NpuError.InvalidHex2 { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid WAV or FLAC audio, or the recording exceeds the encoder length limit"))
+                    hexnpu_cdsp.NpuError.GgufFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to load ASR GGUF model"))
+                    hexnpu_cdsp.NpuError.OpenFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to open Hexagon CDSP session for ASR"))
+                    hexnpu_cdsp.NpuError.AllocFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon rpcmem allocation failed for ASR"))
+                    hexnpu_cdsp.NpuError.MapFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon FastRPC mmap failed for ASR"))
+                    hexnpu_cdsp.NpuError.InitFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP ASR init failed"))
+                    hexnpu_cdsp.NpuError.ServeFailed => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP ASR serve loop failed"))
+                    hexnpu_cdsp.NpuError.StepFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP ASR step failed"))
+                }
+            }
+        }
+
+        if rid == 7u32 {
+            let parsed = match parse_embeddings_request(req.body_bytes()) {
+                .Ok(p) => p
+                .Err(msg) => return http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", msg))
+            }
+            let (cur_has_llm, cur_gguf_path, cur_model_name, model_dirs) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                (rt.has_llm, rt.gguf_path.clone(), rt.model_name.clone(), rt.model_dirs.clone())
+            }
+            let models: Vec<DiscoveredModel> = if parsed.model.is_empty() || (cur_has_llm && std.text.eq_ignore_ascii_case(model_display_name(parsed.model), cur_model_name)) {
+                []
+            } else {
+                discover_models_in_dirs(model_dirs)
+            }
+            match resolve_embedding_model_target(parsed.model, cur_has_llm, cur_gguf_path, cur_model_name, models) {
+                .Err((st_c, err_c, err_msg)) => {
+                    return http.Outcome.Reply(http.Response.error_json(st_c, err_c, err_msg))
+                }
+                .Ok(.GgufFile(resolved)) => {
+                    match embed_texts_from_gguf_file(resolved, parsed.inputs, parsed.use_last_pooling) {
+                        .Ok((vectors, prompt_tokens)) => {
+                            let body = format_openai_embeddings_json(model_display_name(resolved), vectors, prompt_tokens)
+                            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+                        }
+                        .Err(msg) => {
+                            return http.Outcome.Reply(http.Response.error_json(400u16, "embedding_error", msg))
+                        }
+                    }
+                }
+                .Ok(.ActiveModel) => ()
+            }
+            // Fast path: read token_embd rows directly from active engine's CompiledVocab (zero CDSP step!),
+            // or if idle-released, mmap GGUF directly on CPU (still zero CDSP wake-up!).
+            let (use_fallback_mmap, active_res) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                if rt.active_eng.len() > 0u64 {
+                    let ev = rt.active_eng.view_linear()
+                    (false, embed_texts_from_active_engine(ev[0], rt.tok, parsed.inputs, parsed.use_last_pooling))
+                } else {
+                    let no_eng: Result<(Vec<Vec<f32>>, u64), str> = .Err("")
+                    (true, no_eng)
+                }
+            }
+            let emb_res = if use_fallback_mmap {
+                embed_texts_from_gguf_file(cur_gguf_path, parsed.inputs, parsed.use_last_pooling)
+            } else {
+                active_res
+            }
+            match emb_res {
+                .Ok((vectors, prompt_tokens)) => {
+                    let body = format_openai_embeddings_json(cur_model_name, vectors, prompt_tokens)
+                    return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+                }
+                .Err(msg) => {
+                    return http.Outcome.Reply(http.Response.error_json(500u16, "embedding_error", msg))
+                }
+            }
+        }
+
+        http.Outcome.Reply(http.Response.error_json(404u16, "not_found", "Unknown route"))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now_ms = std.sys.Clock.now() / 1000000u64
+        let fid = flight.raw()
+        let (chunk_str, is_done, is_wait) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            if rt.max_cc > 1u16 {
+                // Extract target flight from `active_flight`; emit 1 ready token and yield via
+                // `PullStep.Wait` so all concurrent connections multiplex into ONE HMX batch wave!
+                let others: Vec<SseGenFlight> = Vec.new_linear()
+                let target: Vec<SseGenFlight> = Vec.new_linear()
+                while try { rt.active_flight.pop_linear()? } is .Ok(cand) {
+                    if cand.flight_id == fid && target.len() == 0u64 {
+                        target.push_linear(move cand)
+                    } else {
+                        others.push_linear(move cand)
+                    }
+                }
+                others.drain_with { move o => rt.active_flight.push_linear(move o) }
+                let out_s = ""
+                let out_fin = true
+                let out_wait = false
+                target.drain_with { move fl =>
+                    let (piece, fin, ready) = server_emit_ready_token_cc(rt.tok, mut fl)
+                    if !ready && !fin {
+                        out_fin = false
+                        out_wait = true
+                        rt.active_flight.push_linear(move fl)
+                    } else {
+                        out_s = flight_chunk(mut fl, piece, fin)
+                        out_fin = fin
+                        out_wait = !fin
+                        if fin {
+                            let bslot = fl.batch_slot
+                            sse_flight_close(move fl)
+                            scheduler_release_slot(mut rt.scheduler, bslot)
+                        } else {
+                            rt.active_flight.push_linear(move fl)
+                        }
+                    }
+                }
+                return (out_s, out_fin, out_wait)
+            }
+            let fl = match try { rt.active_flight.pop_linear()? } {
+                .Ok(f) => f
+                .Err(_) => return ("", true, false)
+            }
+            if fl.flight_id != fid {
+                rt.active_flight.push_linear(move fl)
+                return ("", true, false)
+            }
+            let (piece, fin) = server_advance_flight(mut rt, mut fl, now_ms)
+            let s = flight_chunk(mut fl, piece, fin)
+            if fin {
+                let bslot = fl.batch_slot
+                sse_flight_close(move fl)
+                scheduler_release_slot(mut rt.scheduler, bslot)
+            } else {
+                rt.active_flight.push_linear(move fl)
+            }
+            (s, fin, false)
+        }
+        if is_wait {
+            if !chunk_str.is_empty() { out.push_str(chunk_str) }
+            return http.PullStep.Wait
+        }
+        // PullStep.More needs bytes, even when waiting for UTF-8 or a closing tag.
+        if !is_done && chunk_str.is_empty() { out.push_str(":\n\n") } else { out.push_str(chunk_str) }
+        if is_done { http.PullStep.Done } else { http.PullStep.More }
+    }
+
+    // P0-1: Only tear down the flight owned by the closing connection/request (preserving sibling `--cc N` streams!).
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            let keep: Vec<SseGenFlight> = Vec.new_linear()
+            while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
+                if flight_matches_request(fl.request_id, fl.conn_id, meta.request_id, meta.conn_id) {
+                    let bslot = fl.batch_slot
+                    sse_flight_close(move fl)
+                    scheduler_release_slot(mut rt.scheduler, bslot)
+                } else {
+                    keep.push_linear(move fl)
+                }
+            }
+            keep.drain_with { move k => rt.active_flight.push_linear(move k) }
+        }
+    }
+}

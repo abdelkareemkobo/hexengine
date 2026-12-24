@@ -6,11 +6,7 @@ namespace hexnpu_cdsp
 //   - `ops_conv3x3_s2_planes`:    parallel HWC 3x3 stride-2 conv (`im2col` + SME SGEMM)
 //   - `ops_dw_pw_conv_4x8`:       parallel HWC 3x3 s2 SIMD depthwise + SME 1x1 pointwise
 //   - `ops_linear_dequant_tiled`: parallel 64-row tiled dequant + SME SGEMM linear
-//   - `ops_rmsnorm_rows`:         parallel row-wise RMSNorm using `oryon_rmsnorm_f32_rpres`
 // ============================================================================
-
-@inline
-pub fn ops_silu(x: f32) -> f32 { x / (1.0f32 + std.f32.exp(0.0f32 - x)) }
 
 @inline
 priv fn ops_apply_silu_inplace(mut dst: [f32]) needs { ArmOryonIsa } {
@@ -524,30 +520,5 @@ pub fn ops_linear_dequant_tiled(
                 s0 += cur_n
             }
         }
-    }
-}
-
-// Zero-alloc single-row `rpres` NEON RMSNorm (`w` optional: empty slice => unit scale; partial weights rejected).
-@inline
-pub fn ops_rmsnorm_row(
-    x: [f32], x_off: u64, w: [f32], mut dst: [f32], dst_off: u64, dim: u64, eps: f32,
-) needs { ArmOryonIsa } {
-    if dim == 0u64 || x_off > x.len() || dim > x.len() - x_off || dst_off > dst.len() || dim > dst.len() - dst_off { return }
-    if w.len() > 0u64 && w.len() < dim { return }
-    let w_eff = if w.len() >= dim { w[0u64..dim] } else { w[0u64..0u64] }
-    if !oryon_rmsnorm_f32_rpres(x[x_off..x_off + dim], w_eff, mut dst[dst_off..dst_off + dim], dim, eps) { return }
-}
-
-// Parallel row-wise RMSNorm across `[n_rows x dim]` using `oryon_rmsnorm_f32_rpres`.
-pub fn ops_rmsnorm_rows(
-    x: [f32], w: [f32], mut out: [f32], n_rows: u64, dim: u64, eps: f32,
-) needs { std.tasks.Tasks, ArmOryonIsa } {
-    if n_rows == 0u64 || dim == 0u64 { return }
-    let .Some(total) = asr_checked_mul_u64(n_rows, dim) else { return }
-    if x.len() < total || out.len() < total || (w.len() > 0u64 && w.len() < dim) { return }
-    let rows_per_chunk: u64 = if n_rows >= 64u64 { 8u64 } else { 1u64 }
-    std.tasks.par_for_chunks_mut(mut out[0u64..total], rows_per_chunk * dim) { ci, mut dst_chunk =>
-        let r0 = ci * rows_per_chunk; let nr = dst_chunk.len() / dim; let ri: u64 = 0u64
-        while ri < nr && r0 + ri < n_rows { ops_rmsnorm_row(x, (r0 + ri) * dim, w, mut dst_chunk, ri * dim, dim, eps); ri += 1u64 }
     }
 }

@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 454" width="960" height="454" role="img" aria-label="HexEngine Snapdragon Architecture: Pure-Blood Core driving Hexagon NPU, Oryon CPU, and Adreno GPU over shared LPDDR5X">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0A0E"/>
+      <stop offset="55%" stop-color="#110D12"/>
+      <stop offset="100%" stop-color="#0D0A0C"/>
+    </linearGradient>
+    <radialGradient id="glowCrimson" cx="22%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#C81E2B" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#C81E2B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowEmber" cx="82%" cy="80%" r="45%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="busGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#C81E2B"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#C81E2B"/>
+    </linearGradient>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#E11D48"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="958" height="452" rx="18" fill="url(#bg)" stroke="#2E1B20" stroke-width="1.5"/>
+  <rect x="1" y="1" width="958" height="452" rx="18" fill="url(#glowCrimson)"/>
+  <rect x="1" y="1" width="958" height="452" rx="18" fill="url(#glowEmber)"/>
+
+  <!-- Top Layer: Pure-Blood Core -->
+  <rect x="28" y="22" width="904" height="84" rx="12" fill="#151118" stroke="#C81E2B" stroke-width="1.5"/>
+  <rect x="44" y="34" width="136" height="22" rx="6" fill="#C81E2B"/>
+  <text x="112" y="49" text-anchor="middle" fill="#FFF7F5" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" letter-spacing="0.9">PURE-BLOOD CORE</text>
+  <text x="194" y="49" fill="#E7E1DC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="600">Linear DMA/CDSP lifetimes · Zero C FastRPC · 6s 0 W idle auto-release</text>
+
+  <!-- 4 Package Pills -->
+  <rect x="44" y="66" width="184" height="28" rx="7" fill="#1D1620" stroke="#3E252D"/>
+  <text x="136" y="84" text-anchor="middle" fill="#F5F0EB" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">hexnpu_ir (caps: [])</text>
+
+  <rect x="238" y="66" width="192" height="28" rx="7" fill="#1D1620" stroke="#3E252D"/>
+  <text x="334" y="84" text-anchor="middle" fill="#F5F0EB" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">hexnpu_tok (caps: [])</text>
+
+  <rect x="440" y="66" width="218" height="28" rx="7" fill="#1D1620" stroke="#3E252D"/>
+  <text x="549" y="84" text-anchor="middle" fill="#F5F0EB" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">hexnpu_cdsp + hexnpu_gpu</text>
+
+  <rect x="668" y="66" width="248" height="28" rx="7" fill="#1D1620" stroke="#3E252D"/>
+  <text x="792" y="84" text-anchor="middle" fill="#F5F0EB" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">hexnpu_serve (CLI + HTTP/SSE)</text>
+
+  <!-- Vertical Connectors: Core -> 3 Silicon Units -->
+  <line x1="214" y1="106" x2="214" y2="132" stroke="#E11D48" stroke-width="2" marker-end="url(#arrowRed)"/>
+  <line x1="546" y1="106" x2="546" y2="132" stroke="#F59E0B" stroke-width="2" marker-end="url(#arrowAmber)"/>
+  <line x1="808" y1="106" x2="808" y2="132" stroke="#E11D48" stroke-width="2" marker-end="url(#arrowRed)"/>
+
+  <!-- Unit 1: Hexagon NPU -->
+  <rect x="28" y="136" width="376" height="176" rx="12" fill="#171016" stroke="#E11D48" stroke-width="1.8"/>
+  <text x="46" y="162" fill="#FFF7F5" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" letter-spacing="0.5">HEXAGON NPU</text>
+  <rect x="294" y="146" width="94" height="22" rx="6" fill="#2A131A" stroke="#C81E2B"/>
+  <text x="341" y="161" text-anchor="middle" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">8 MiB VTCM</text>
+
+  <!-- Sub-unit cards inside Hexagon NPU -->
+  <rect x="44" y="176" width="110" height="96" rx="8" fill="#21141B" stroke="#532330"/>
+  <text x="99" y="196" text-anchor="middle" fill="#FDE68A" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">HMX Matrix</text>
+  <text x="99" y="216" text-anchor="middle" fill="#FFF7F5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">82.7 TOPS</text>
+  <text x="99" y="236" text-anchor="middle" fill="#C7BEB8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5">Prefill &amp; --cc</text>
+  <text x="99" y="252" text-anchor="middle" fill="#C7BEB8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5">2-bit weight.c</text>
+
+  <rect x="162" y="176" width="110" height="96" rx="8" fill="#21141B" stroke="#532330"/>
+  <text x="217" y="196" text-anchor="middle" fill="#FDA4AF" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">HVX Vector</text>
+  <text x="217" y="216" text-anchor="middle" fill="#FFF7F5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">6x / 8x Pool</text>
+  <text x="217" y="236" text-anchor="middle" fill="#C7BEB8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5">M=1 Decode &amp;</text>
+  <text x="217" y="252" text-anchor="middle" fill="#C7BEB8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5">KV FlashAttn</text>
+
+  <rect x="280" y="176" width="108" height="96" rx="8" fill="#21141B" stroke="#532330"/>
+  <text x="334" y="196" text-anchor="middle" fill="#FCA5A5" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">DMA64 Ring</text>
+  <text x="334" y="216" text-anchor="middle" fill="#FFF7F5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">3-Way Async</text>
+  <text x="334" y="236" text-anchor="middle" fill="#C7BEB8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5">Streams DDR</text>
+  <text x="334" y="252" text-anchor="middle" fill="#C7BEB8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5">into VTCM</text>
+
+  <text x="46" y="296" fill="#A8A29E" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11">Laptop (8x HVX) &amp; Mobile (6x HVX) · Dynamic QuRT workers</text>
+
+  <!-- Unit 2: Oryon CPU -->
+  <rect x="422" y="136" width="248" height="176" rx="12" fill="#151216" stroke="#F59E0B" stroke-width="1.5"/>
+  <text x="440" y="162" fill="#FFF7F5" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" letter-spacing="0.5">ORYON CPU</text>
+  <rect x="574" y="146" width="80" height="22" rx="6" fill="#291E10" stroke="#D97706"/>
+  <text x="614" y="161" text-anchor="middle" fill="#FDE68A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">512b SME</text>
+
+  <text x="440" y="196" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· 18-core ARMv9.2 SME leaves</text>
+  <text x="440" y="219" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· LM-head, sampling &amp; drafting</text>
+  <text x="440" y="242" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· BPE, JSON grammar &amp; mel FFT</text>
+  <text x="440" y="265" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· Bounded SLRU NVMe refills</text>
+  <text x="440" y="296" fill="#A8A29E" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11">Compute &amp; IO without DDR fighting</text>
+
+  <!-- Unit 3: Adreno GPU -->
+  <rect x="688" y="136" width="244" height="176" rx="12" fill="#141118" stroke="#9F3A48" stroke-width="1.5"/>
+  <text x="706" y="162" fill="#FFF7F5" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" letter-spacing="0.5">ADRENO GPU</text>
+  <rect x="844" y="146" width="72" height="22" rx="6" fill="#231722" stroke="#9F3A48"/>
+  <text x="880" y="161" text-anchor="middle" fill="#FBCFE8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">Vulkan</text>
+
+  <text x="706" y="196" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· dp4acc FP32 accumulation</text>
+  <text x="706" y="219" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· 34.9 GiB unified memory</text>
+  <text x="706" y="242" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· 48K context &amp; 30B streaming</text>
+  <text x="706" y="265" fill="#F5F0EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">· Zero CDSP sessions used</text>
+  <text x="706" y="296" fill="#A8A29E" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11">Overflow beyond NPU VA ceiling</text>
+
+  <!-- Bus Connectors -->
+  <line x1="214" y1="312" x2="214" y2="334" stroke="#F59E0B" stroke-width="2"/>
+  <line x1="546" y1="312" x2="546" y2="334" stroke="#F59E0B" stroke-width="2"/>
+  <line x1="808" y1="312" x2="808" y2="334" stroke="#F59E0B" stroke-width="2"/>
+
+  <!-- Shared LPDDR5X Bus -->
+  <rect x="28" y="334" width="904" height="44" rx="10" fill="#1C1314" stroke="url(#busGrad)" stroke-width="1.8"/>
+  <text x="480" y="361" text-anchor="middle" fill="#FEF3C7" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" letter-spacing="0.4">SHARED UNIFIED LPDDR5X BUS (152 GB/s)  ·  Read weights once, reuse across M=4..8 rows on HMX</text>
+
+  <!-- Decoupled Clients Strip -->
+  <rect x="28" y="396" width="214" height="36" rx="9" fill="#141118" stroke="#362229"/>
+  <text x="135" y="418" text-anchor="middle" fill="#E7E1DC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">CLI &amp; Offline Planners</text>
+
+  <rect x="258" y="396" width="214" height="36" rx="9" fill="#141118" stroke="#362229"/>
+  <text x="365" y="418" text-anchor="middle" fill="#E7E1DC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">OpenAI / Anthropic / Audio API</text>
+
+  <rect x="488" y="396" width="214" height="36" rx="9" fill="#141118" stroke="#362229"/>
+  <text x="595" y="418" text-anchor="middle" fill="#E7E1DC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">Standalone Studio UI</text>
+
+  <rect x="718" y="396" width="214" height="36" rx="9" fill="#141118" stroke="#362229"/>
+  <text x="825" y="418" text-anchor="middle" fill="#E7E1DC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">Linux · Android · C ABI Ready</text>
+</svg>

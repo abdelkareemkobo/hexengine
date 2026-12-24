@@ -1,5 +1,11 @@
 namespace hexnpu_ir
 
+priv fn SafeFile.payload(f: SafeFile, index: u64) -> Option<[u8]> {
+    let .Some(t) = f.tensors.get_view(index) else { return .None }
+    if t.offset > f.file.len() || t.bytes > f.file.len() - t.offset { return .None }
+    .Some(f.file[t.offset..t.offset + t.bytes])
+}
+
 priv fn tensor_fixture(json: str, n: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(8 + json.len() + n)
     b.push_u64_le(json.len())

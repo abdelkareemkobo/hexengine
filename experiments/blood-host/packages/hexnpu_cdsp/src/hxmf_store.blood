@@ -276,7 +276,7 @@ priv fn hxmf_save_bundle(
         costream_bytes: cs_bytes,
         costream_checksum: cs_chk,
         oracle_verified: 0u32,
-        hdr_bytes: encode_hex2_header(hdr),
+        hdr_bytes: hexnpu_ir.encode_hex2_header(hdr),
         payload_checksum: 0u64,
     }
     hexnpu_ir.hxmf_manifest_finalize(mut man)
@@ -328,7 +328,7 @@ priv fn hxmf_try_load_cached(
     let .Ok(man) = try { hexnpu_ir.hxmf_manifest_decode(man_raw.view_of())? } else { return .None }
     let .Ok(_) = try { hexnpu_ir.hxmf_manifest_validate(man, exp)? } else { return .None }
 
-    let .Some(hdr) = parse_hex2_header(man.hdr_bytes.view_of()) else { return .None }
+    let .Some(hdr) = hexnpu_ir.parse_hex2_header(man.hdr_bytes.view_of()) else { return .None }
     if !hxmf_validate_cached_hdr(hdr, opts) { return .None }
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()

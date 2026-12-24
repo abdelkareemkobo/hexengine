@@ -182,6 +182,67 @@ test "verify: M4a spec_verify_greedy proves exact M=1 greedy equivalence, bonus 
     assert stats.verify_calls == 3u64 && stats.fallback_calls == 1u64
 }
 
+// Pure lossless Leviathan rejection-sampling verifier for one draft token (`temp > 0`):
+// Given full normalized target distribution `p_target[0..n]` AND full draft distribution `q_draft[0..n]`,
+// `draft_idx`, and uniform random `u01`, `u_res` in `[0, 1)`:
+//   - Accepts if `u01 * q_draft[draft_idx] < p_target[draft_idx]`
+//   - Otherwise resamples from exact normalized residual `max(0, p_target[j] - q_draft[j])`!
+//   - Rejects NaN/non-positive `q_draft[draft_idx]` and guarantees fallback stays strictly in positive residual support.
+priv fn spec_verify_rejection_one(
+    p_target: [f32],
+    q_draft: [f32],
+    draft_idx: u64,
+    u01: f64,
+    u_res: f64,
+) -> (bool, u64) fails { SpecError } {
+    if p_target.len() == 0u64 || draft_idx >= p_target.len() {
+        fail SpecError.EmptyDraft
+    }
+    if q_draft.len() != p_target.len() {
+        fail SpecError.InvalidRowCount { got: q_draft.len(), want: p_target.len() }
+    }
+    let q_f = q_draft[draft_idx]
+    let p_f = p_target[draft_idx]
+    // Negated comparisons catch BOTH `<= 0` AND `NaN`!
+    if !(q_f > 0.0f32) || !(p_f >= 0.0f32) || !(u01 >= 0.0) || !(u_res >= 0.0) {
+        fail SpecError.InvalidDraftProb
+    }
+    let p_d = p_f.to_f64()
+    let q_d = q_f.to_f64()
+    if u01 * q_d < p_d {
+        return (true, draft_idx)
+    }
+    let sum: f64 = 0.0
+    let last_pos_idx: u64 = draft_idx
+    let has_pos = false
+    let j: u64 = 0u64
+    while j < p_target.len() {
+        let diff = p_target[j].to_f64() - q_draft[j].to_f64()
+        if diff > 0.0 {
+            sum += diff
+            last_pos_idx = j
+            has_pos = true
+        }
+        j += 1u64
+    }
+    if !has_pos || !(sum > 0.0) {
+        return (false, draft_idx)
+    }
+    let u_clamped = if u_res > 1.0 { 1.0 } else { u_res }
+    let target = u_clamped * sum
+    let acc: f64 = 0.0
+    j = 0u64
+    while j < p_target.len() {
+        let diff = p_target[j].to_f64() - q_draft[j].to_f64()
+        if diff > 0.0 {
+            acc += diff
+            if acc >= target { return (false, j) }
+        }
+        j += 1u64
+    }
+    (false, last_pos_idx)
+}
+
 test "verify: M4a P0-2 lossless Leviathan rejection sampling uses full residual max(0, p-q), rejects NaN, and bounds fallback" {
     // Exact Leviathan marginal check:
     // p = [0.2, 0.4, 0.4], q = [0.5, 0.4, 0.1]
@@ -225,52 +286,4 @@ test "verify: M4a P0-3 suffix64_propose handles small/zero window without u64 un
     let h2: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 50u32, 10u32, 20u32, 99u32, 10u32, 20u32]
     let d = suffix64_propose(Suffix64Config { min_n: 2u64, max_n: 8u64, window: 6u64 }, h2, 2u64)
     assert d.len() == 2u64 && d[0] == 99u32 && d[1] == 10u32
-}
-
-@budget(max_heap_allocs: 0)
-priv fn deferred_round(mut c: DraftController, r: SpecVerifyResult) -> DeferredRollback {
-    assert c.defer_result(r) && !c.defer_result(r)
-    let .Some(record) = c.take_rollback() else {
-        assert false
-        return DeferredRollback { accepted_len: 0, rollback_pos: 0, bonus_token: .None }
-    }
-    assert c.take_rollback().is_none()
-    record
-}
-
-test "MTP and DFlash2 defer exact corrections, bonuses and EOS once" {
-    let st = spec_stats_new()
-    let partial = spec_verify_greedy([3u32, 4], [3u32, 9, 5], [], 20, 8, 64, mut st)?
-    let full = spec_verify_greedy([3u32, 4], [3u32, 4, 0], [], 20, 8, 64, mut st)?
-    let reject = spec_verify_greedy([3u32], [9u32, 0], [], 20, 8, 64, mut st)?
-    let eos = spec_verify_greedy([3u32], [3u32, 4], [4u32], 20, 8, 64, mut st)?
-    for source in [DraftSource.Mtp, DraftSource.DFlash2] {
-        let c = DraftController { source }
-        assert deferred_round(mut c, partial) == DeferredRollback { accepted_len: 1, rollback_pos: 22, bonus_token: .Some(9) }
-        assert deferred_round(mut c, full) == DeferredRollback { accepted_len: 2, rollback_pos: 23, bonus_token: .Some(0) }
-        assert deferred_round(mut c, reject) == DeferredRollback { accepted_len: 0, rollback_pos: 21, bonus_token: .Some(9) }
-        assert deferred_round(mut c, eos) == DeferredRollback { accepted_len: 1, rollback_pos: 22, bonus_token: .None }
-    }
-}
-
-test "MTP acceptance EMA adapts bounded draft depth to yield and cost" {
-    let c = DraftController { source: .Mtp }
-    let st = spec_stats_new()
-    let good = spec_verify_greedy([1u32], [1u32, 2], [], 0, 8, 8, mut st)?
-    let bad = spec_verify_greedy([1u32], [9u32, 2], [], 0, 8, 8, mut st)?
-    assert c.depth(10, 1) == 2
-    for _ in 0..32 { let _ = deferred_round(mut c, good) }
-    assert c.depth(10, 1) == 8 && c.depth(0, 1) == 1
-    for _ in 0..32 { let _ = deferred_round(mut c, bad) }
-    assert c.depth(10, 1) == 1 && c.depth(0, 0) == 1
-}
-
-test "DFlash2 stopped verification stays within the u32 KV limit" {
-    let c = DraftController { source: .DFlash2 }
-    let st = spec_stats_new()
-    let end = spec_verify_greedy([], [1u32], [], std.u32.MAX, 3, std.u32.MAX, mut st)?
-    let r = deferred_round(mut c, end)
-    assert end.stop == .MaxSeq && r.rollback_pos == std.u32.MAX && r.bonus_token.is_none()
-    let cap = spec_verify_greedy([2u32], [2u32, 3], [], 10, 1, 20, mut st)?
-    assert cap.stop == .MaxTokens && deferred_round(mut c, cap).bonus_token.is_none()
 }

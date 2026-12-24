@@ -224,16 +224,6 @@ pub fn utf8_stream_flush(mut pending: Vec<u8>) -> str {
     s
 }
 
-// Truncate valid UTF-8 byte slice to `<= max_len` bytes WITHOUT ever splitting a multi-byte codepoint!
-pub fn utf8_truncate_char_boundary(raw: [u8], max_len: u64) -> u64 {
-    if raw.len() <= max_len { return raw.len() }
-    let n = max_len
-    while n > 0u64 && (raw[n] & 0xC0u8) == 0x80u8 {
-        n -= 1u64
-    }
-    n
-}
-
 priv fn byte_to_bpe_str(b2c: [u32], b: u8) -> str {
     let out = std.bytes.Bytes.with_capacity(4u64)
     push_utf8_cp(mut out, b2c[b.to_u64()])
@@ -263,13 +253,28 @@ priv fn read_i32_le_tok(buf: [u8], off: u64) -> i32 {
     u.to_i32()
 }
 
-priv fn push_unique_u32(mut dst: Vec<u32>, v: u32) {
-    let i: u64 = 0u64
-    while i < dst.len() {
-        if dst[i] == v { return }
-        i += 1u64
+priv fn push_unique_stop(mut dst: Vec<u32>, id: u32) {
+    if !dst.contains(id) { dst.push(id) }
+}
+
+priv fn chat_template_from_tokens(tokens: Map<str, u32>) -> ChatTemplate {
+    if tokens.contains("<|start_header_id|>") { return .Llama3 }
+    if tokens.contains("<|im_start|>") { return .Qwen3ChatMl }
+    .Raw
+}
+
+// Each format resolves its own BOS, EOS and stop policy before transferring the tables.
+priv fn finish_tokenizer(
+    move arch: str, template: ChatTemplate, move vocab: Vec<str>, move token_type: Vec<i32>,
+    move token_to_id: Map<str, u32>, move merge_rank: Map<str, u32>,
+    move special_tokens: Vec<str>, move special_ids: Vec<u32>, move stop_ids: Vec<u32>,
+    bos_id: u32, eos_id: u32, add_bos: bool, ignore_merges: bool,
+) -> BpeTokenizer {
+    let (byte_to_cp, cp_to_byte) = build_gpt2_byte_tables()
+    BpeTokenizer {
+        arch, template, vocab, token_type, token_to_id, merge_rank, special_tokens, special_ids,
+        stop_ids, bos_id, eos_id, add_bos, byte_to_cp, cp_to_byte, ignore_merges,
     }
-    dst.push(v)
 }
 
 pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir.GgufError } {
@@ -350,99 +355,16 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
     }
 
     let stop_ids: Vec<u32> = Vec.new()
-    if eos_id > 0u32 { push_unique_u32(mut stop_ids, eos_id) }
+    if eos_id > 0u32 { push_unique_stop(mut stop_ids, eos_id) }
     let known_stops: [str; 5] = ["<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>"]
-    let si: u64 = 0u64
-    while si < 5u64 {
-        if token_to_id.lookup(known_stops[si]) is .Some(id) {
-            push_unique_u32(mut stop_ids, id)
-        }
-        si += 1u64
+    for stop in known_stops {
+        if token_to_id.lookup(stop) is .Some(id) { push_unique_stop(mut stop_ids, id) }
     }
-
-    let template = if token_to_id.contains("<|start_header_id|>") {
-        ChatTemplate.Llama3
-    } else if token_to_id.contains("<|im_start|>") {
-        ChatTemplate.Qwen3ChatMl
-    } else {
-        ChatTemplate.Raw
-    }
-
-    let (b2c, c2b) = build_gpt2_byte_tables()
-    BpeTokenizer {
-        arch: arch,
-        template: template,
-        vocab: vocab,
-        token_type: token_type,
-        token_to_id: token_to_id,
-        merge_rank: merge_rank,
-        special_tokens: special_tokens,
-        special_ids: special_ids,
-        stop_ids: stop_ids,
-        bos_id: bos_id,
-        eos_id: eos_id,
-        add_bos: add_bos,
-        byte_to_cp: b2c,
-        cp_to_byte: c2b,
-    }
-}
-
-// --- Synthetic Tiny BPE Tokenizer Constructor (for fast `pkg/verify` unit/property tests) ---
-
-pub fn tokenizer_from_vocab_and_merges(
-    vocab_in: [str],
-    merges_in: [str],
-    stops_in: [u32],
-    template: ChatTemplate,
-) -> BpeTokenizer {
-    let n = vocab_in.len()
-    let vocab: Vec<str> = Vec.with_capacity(n)
-    let token_type: Vec<i32> = Vec.with_capacity(n)
-    let token_to_id: Map<str, u32> = Map.new()
-    let special_tokens: Vec<str> = Vec.new()
-    let special_ids: Vec<u32> = Vec.new()
-    let i: u64 = 0u64
-    while i < n {
-        let s = vocab_in[i].clone()
-        let is_sp = s.starts_with("<|") && s.ends_with("|>")
-        token_to_id.insert(s.clone(), i.to_u32())
-        if is_sp {
-            token_type.push(3i32)
-            special_tokens.push(s.clone())
-            special_ids.push(i.to_u32())
-        } else {
-            token_type.push(1i32)
-        }
-        vocab.push(move s)
-        i += 1u64
-    }
-    let merge_rank: Map<str, u32> = Map.new()
-    let mi: u64 = 0u64
-    while mi < merges_in.len() {
-        merge_rank.insert(merges_in[mi].clone(), mi.to_u32())
-        mi += 1u64
-    }
-    let stop_ids: Vec<u32> = Vec.with_capacity(stops_in.len())
-    let si: u64 = 0u64
-    while si < stops_in.len() { stop_ids.push(stops_in[si]); si += 1u64 }
-    let eos = if stop_ids.len() > 0u64 { stop_ids[0] } else { 0u32 }
-    let (b2c, c2b) = build_gpt2_byte_tables()
-    BpeTokenizer {
-        arch: "test",
-        template: template,
-        vocab: vocab,
-        token_type: token_type,
-        token_to_id: token_to_id,
-        merge_rank: merge_rank,
-        special_tokens: special_tokens,
-        special_ids: special_ids,
-        stop_ids: stop_ids,
-        bos_id: 0u32,
-        eos_id: eos,
-        add_bos: false,
-        byte_to_cp: b2c,
-        cp_to_byte: c2b,
-    }
+    let template = chat_template_from_tokens(token_to_id)
+    finish_tokenizer(
+        move arch, template, move vocab, move token_type, move token_to_id, move merge_rank,
+        move special_tokens, move special_ids, move stop_ids, bos_id, eos_id, add_bos, false,
+    )
 }
 
 // --- GPT-2 / Llama-3 / Qwen3 Pre-Tokenization + Rank-Ordered BPE Encoding ---
@@ -1060,16 +982,6 @@ priv fn parse_any_val_prefix(b: [u8], start: u64, depth: u32) -> (PrefixVerdict,
     (PrefixVerdict.Invalid, i)
 }
 
-// Strict RFC 8259 complete JSON object validator for HTTP request bodies!
-pub fn validate_json_value_complete(b: [u8]) -> (bool, u64) {
-    let p = skip_json_ws(b, 0u64)
-    if p >= b.len() || b[p] != 123u8 { return (false, p) }
-    let (v, endp) = parse_any_val_prefix(b, p, 0u32)
-    if v != PrefixVerdict.Complete { return (false, endp) }
-    let tail = skip_json_ws(b, endp)
-    (tail == b.len(), tail)
-}
-
 priv fn parse_typed_val_prefix(b: [u8], start: u64, kind: SchemaValKind) -> (PrefixVerdict, u64) {
     let i = skip_json_ws(b, start)
     if i >= b.len() { return (PrefixVerdict.Incomplete, i) }
@@ -1212,14 +1124,6 @@ pub fn validate_json_schema_prefix(spec: JsonSchemaSpec, b: [u8]) -> PrefixVerdi
         }
     }
     PrefixVerdict.Invalid
-}
-
-pub fn grammar_validate_json_complete(schema_bytes: [u8], candidate_bytes: [u8]) -> i32 {
-    let spec = match try { parse_json_schema_spec(schema_bytes)? } {
-        .Ok(s) => s
-        .Err(_) => return -2i32
-    }
-    if validate_json_schema_prefix(spec, candidate_bytes) == PrefixVerdict.Complete { 1i32 } else { 0i32 }
 }
 
 pub linear struct GrammarVocab {

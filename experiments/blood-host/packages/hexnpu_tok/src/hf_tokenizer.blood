@@ -59,25 +59,6 @@ priv fn hf_hex_digit(c: u8) -> i32 {
     -1i32
 }
 
-@overflow(wrap)
-priv fn hf_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
 priv fn hf_parse_u16_hex4(raw: [u8], at: u64) -> u32 fails { hexnpu_ir.GgufError } {
     if at > raw.len() || raw.len() - at < 4u64 {
         fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "truncated \\uXXXX escape" }
@@ -154,18 +135,18 @@ priv fn hf_parse_string(raw: [u8], pos_in: u64) -> (str, u64) fails { hexnpu_ir.
                         let cp2 = hf_parse_u16_hex4(raw, p + 2u64)?
                         if cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32 {
                             let combined = 0x10000u32 + ((cp1 - 0xD800u32) << 10u32) + (cp2 - 0xDC00u32)
-                            hf_push_utf8(mut out, combined)
+                            push_utf8_cp(mut out, combined)
                             p += 6u64
                         } else {
-                            hf_push_utf8(mut out, 0xFFFDu32)
+                            push_utf8_cp(mut out, 0xFFFDu32)
                         }
                     } else {
-                        hf_push_utf8(mut out, 0xFFFDu32)
+                        push_utf8_cp(mut out, 0xFFFDu32)
                     }
                 } else if cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32 {
-                    hf_push_utf8(mut out, 0xFFFDu32)
+                    push_utf8_cp(mut out, 0xFFFDu32)
                 } else {
-                    hf_push_utf8(mut out, cp1)
+                    push_utf8_cp(mut out, cp1)
                 }
             } else {
                 fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "unknown JSON escape" }
@@ -508,15 +489,6 @@ priv fn hf_parse_model_obj(
     (ignore_merges, saw_vocab, p)
 }
 
-priv fn hf_push_unique_stop(mut dst: Vec<u32>, v: u32) {
-    let i: u64 = 0u64
-    while i < dst.len() {
-        if dst[i] == v { return }
-        i += 1u64
-    }
-    dst.push(v)
-}
-
 // Primary zero-DOM streaming loader for HuggingFace `tokenizer.json` bytes (`caps: []`!)
 pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir.GgufError } {
     if raw.len() == 0u64 {
@@ -634,12 +606,8 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
                       token_to_id.contains("<|message|>") &&
                       token_to_id.contains("<|eot|>") {
         ChatTemplate.MuseGlimmer
-    } else if token_to_id.contains("<|start_header_id|>") {
-        ChatTemplate.Llama3
-    } else if token_to_id.contains("<|im_start|>") {
-        ChatTemplate.Qwen3ChatMl
     } else {
-        ChatTemplate.Raw
+        chat_template_from_tokens(token_to_id)
     }
 
     // Resolve BOS token ID & add_bos
@@ -660,11 +628,11 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
     if template == ChatTemplate.MuseGlimmer {
         if token_to_id.lookup("<|end_of_text|>") is .Some(id) {
             eos_id = id
-            hf_push_unique_stop(mut stop_ids, id)
+            push_unique_stop(mut stop_ids, id)
         }
         if token_to_id.lookup("<|eot|>") is .Some(id) {
             if eos_id == 0u32 { eos_id = id }
-            hf_push_unique_stop(mut stop_ids, id)
+            push_unique_stop(mut stop_ids, id)
         }
     } else {
         let stops: [str; 6] = [
@@ -674,7 +642,7 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
         while si < 6u64 {
             if token_to_id.lookup(stops[si]) is .Some(id) {
                 if eos_id == 0u32 { eos_id = id }
-                hf_push_unique_stop(mut stop_ids, id)
+                push_unique_stop(mut stop_ids, id)
             }
             si += 1u64
         }
@@ -687,24 +655,10 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
         ChatTemplate.Raw => "hf_bpe"
     }
 
-    let (b2c, c2b) = build_gpt2_byte_tables()
-    BpeTokenizer {
-        arch: arch,
-        template: template,
-        vocab: vocab,
-        token_type: token_type,
-        token_to_id: token_to_id,
-        merge_rank: merge_rank,
-        special_tokens: special_tokens,
-        special_ids: special_ids,
-        stop_ids: stop_ids,
-        bos_id: bos_id,
-        eos_id: eos_id,
-        add_bos: add_bos,
-        byte_to_cp: b2c,
-        cp_to_byte: c2b,
-        ignore_merges: ignore_merges,
-    }
+    finish_tokenizer(
+        move arch, template, move vocab, move token_type, move token_to_id, move merge_rank,
+        move special_tokens, move special_ids, move stop_ids, bos_id, eos_id, add_bos, ignore_merges,
+    )
 }
 
 pub fn hf_tokenizer_stats(tok: BpeTokenizer) -> HfTokenizerStats {

@@ -1,0 +1,159 @@
+namespace hexnpu_cdsp
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct CdspState {
+    opened: bool,
+    mapped: bool,
+    inited: bool,
+    serve_alive: bool,
+    stop_flag: bool,
+    go_seq: u8,
+    done_seq: u8,
+    unmapped_while_serving: bool,
+    step_overlapped: bool,
+    released_while_serving: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum CdspAction {
+    Open,
+    MapBuffers,
+    InitSession,
+    StartServe,
+    PostStep,
+    DspCompleteStep,
+    RequestStop,
+    DspExitServe,
+    ReleaseAndUnmap,
+    CloseHandle,
+}
+
+@derive(Copy)
+priv struct CdspModel {
+    max_seq: u8,
+    bug_unmap_while_serving: bool,
+    bug_overlap_step: bool,
+}
+
+impl verify.Model<CdspState, CdspAction> for CdspModel {
+    fn init(_m: CdspModel, mut out: Vec<CdspState>) {
+        out.push(CdspState {
+            opened: false, mapped: false, inited: false, serve_alive: false, stop_flag: false,
+            go_seq: 0u8, done_seq: 0u8,
+            unmapped_while_serving: false, step_overlapped: false, released_while_serving: false,
+        })
+    }
+
+    fn actions(m: CdspModel, s: CdspState, mut out: Vec<CdspAction>) {
+        if !s.opened { out.push(CdspAction.Open); return }
+        if !s.mapped { out.push(CdspAction.MapBuffers); out.push(CdspAction.CloseHandle); return }
+        if !s.inited { out.push(CdspAction.InitSession); out.push(CdspAction.ReleaseAndUnmap); return }
+        if !s.serve_alive { out.push(CdspAction.StartServe); out.push(CdspAction.ReleaseAndUnmap); return }
+        if !s.stop_flag {
+            if s.go_seq == s.done_seq && s.go_seq < m.max_seq {
+                out.push(CdspAction.PostStep)
+            } else if m.bug_overlap_step && s.go_seq != s.done_seq && s.go_seq < m.max_seq {
+                out.push(CdspAction.PostStep)
+            }
+            if s.go_seq != s.done_seq { out.push(CdspAction.DspCompleteStep) }
+            if s.go_seq == s.done_seq { out.push(CdspAction.RequestStop) }
+            if m.bug_unmap_while_serving { out.push(CdspAction.ReleaseAndUnmap) }
+        } else {
+            out.push(CdspAction.DspExitServe)
+            if m.bug_unmap_while_serving { out.push(CdspAction.ReleaseAndUnmap) }
+        }
+    }
+
+    fn step(_m: CdspModel, s: CdspState, a: CdspAction) -> Option<CdspState> {
+        let next = s
+        match a {
+            CdspAction.Open => { if s.opened { return .None }; next.opened = true }
+            CdspAction.MapBuffers => { if !s.opened || s.mapped { return .None }; next.mapped = true }
+            CdspAction.InitSession => { if !s.mapped || s.inited { return .None }; next.inited = true }
+            CdspAction.StartServe => { if !s.inited || s.serve_alive { return .None }; next.serve_alive = true; next.stop_flag = false }
+            CdspAction.PostStep => {
+                if !s.serve_alive || s.stop_flag { return .None }
+                if s.go_seq != s.done_seq { next.step_overlapped = true }
+                next.go_seq = s.go_seq + 1u8
+            }
+            CdspAction.DspCompleteStep => {
+                if !s.serve_alive || s.go_seq == s.done_seq { return .None }
+                next.done_seq = s.go_seq
+            }
+            CdspAction.RequestStop => { if !s.serve_alive || s.stop_flag { return .None }; next.stop_flag = true }
+            CdspAction.DspExitServe => {
+                if !s.serve_alive || !s.stop_flag || s.go_seq != s.done_seq { return .None }
+                next.serve_alive = false
+                next.stop_flag = false
+            }
+            CdspAction.ReleaseAndUnmap => {
+                if !s.mapped { return .None }
+                if s.serve_alive {
+                    next.unmapped_while_serving = true
+                    if s.inited { next.released_while_serving = true }
+                }
+                next.inited = false; next.mapped = false; next.go_seq = 0u8; next.done_seq = 0u8
+            }
+            CdspAction.CloseHandle => { if !s.opened || s.mapped || s.serve_alive { return .None }; next.opened = false }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: CdspModel, s: CdspState, mut broken: Vec<verify.FailureId>) {
+        if s.unmapped_while_serving {
+            broken.push(verify.FailureId.invariant("ReleaseAndUnmap", verify.FailureKind.Custom("fastrpc_unmap_while_cdsp_serving")))
+        }
+        if s.released_while_serving {
+            broken.push(verify.FailureId.invariant("ReleaseAndUnmap", verify.FailureKind.Custom("session_release_while_cdsp_serving")))
+        }
+        if s.step_overlapped {
+            broken.push(verify.FailureId.invariant("PostStep", verify.FailureKind.Custom("mailbox_go_seq_overlap")))
+        }
+        if s.done_seq > s.go_seq {
+            broken.push(verify.FailureId.invariant("DspCompleteStep", verify.FailureKind.Custom("done_seq_ahead_of_go_seq")))
+        }
+        if s.serve_alive && !s.mapped {
+            broken.push(verify.FailureId.invariant("State", verify.FailureKind.Custom("serving_without_mapped_buffers")))
+        }
+    }
+}
+
+test "verify: Hexagon CDSP mailbox & FastRPC lifecycle exhaustively proved + mutants caught" {
+    let clean = CdspModel { max_seq: 4u8, bug_unmap_while_serving: false, bug_overlap_step: false }
+    let explored = verify.spec<CdspModel, CdspState, CdspAction>(clean)
+        .try_explore(verify.ExploreOptions { name: "cdsp_lifecycle", deadlock: true })
+    explored.verdict.assert_proved()
+
+    let m1 = CdspModel { max_seq: 3u8, bug_unmap_while_serving: true, bug_overlap_step: false }
+    let p1 = verify.spec<CdspModel, CdspState, CdspAction>(m1).try_explore(verify.ExploreOptions { name: "mutant_unmap" }).verdict
+    verify.breaks("unmap_while_serving", p1, verify.BreakOptions { op: .Some("ReleaseAndUnmap") }).assert_caught()
+
+    let m2 = CdspModel { max_seq: 3u8, bug_unmap_while_serving: false, bug_overlap_step: true }
+    let p2 = verify.spec<CdspModel, CdspState, CdspAction>(m2).try_explore(verify.ExploreOptions { name: "mutant_overlap" }).verdict
+    verify.breaks("overlap_go_seq", p2, verify.BreakOptions { op: .Some("PostStep") }).assert_caught()
+}
+
+test "verify: ActiveCdspSlot enforces single live CDSP session and linear release" {
+    let slot = cdsp_slot_new()
+    let p1 = cdsp_slot_acquire(slot)?
+    let second_blocked = try {
+        let p2 = cdsp_slot_acquire(slot)?
+        cdsp_slot_release(slot, move p2)
+        false
+    } catch {
+        NpuError.OpenFailed { code } => code == -16i32
+        NpuError.AllocFailed { .. } => false
+        NpuError.MapFailed { .. } => false
+        NpuError.InitFailed { .. } => false
+        NpuError.ServeFailed => false
+        NpuError.StepFailed { .. } => false
+        NpuError.InvalidHex2 { .. } => false
+        NpuError.GgufFailed { .. } => false
+    }
+    assert second_blocked
+    cdsp_slot_release(slot, move p1)
+
+    // After linear release, acquiring again succeeds cleanly!
+    let p3 = cdsp_slot_acquire(slot)?
+    cdsp_slot_release(slot, move p3)
+}

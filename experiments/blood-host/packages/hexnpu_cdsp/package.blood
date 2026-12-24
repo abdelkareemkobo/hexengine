@@ -3,10 +3,12 @@ Package {
     deps: [
         Dep { name: "hexnpu_ir", source: .Path { path: "../hexnpu_ir" } },
         Dep { name: "hexnpu_tok", source: .Path { path: "../hexnpu_tok" } },
-        Dep { name: "abi", source: .Blood },
         Dep { name: "gguf", source: .Blood },
+        Dep { name: "audio", source: .Blood, caps: [.Fs] },
+        Dep { name: "flac", source: .Blood },
     ],
     test_deps: [
+        Dep { name: "abi", source: .Blood },
         Dep { name: "verify", source: .Blood },
     ],
     ffi: Ffi {
@@ -24,7 +26,7 @@ Package {
             "memset",
             "memcpy",
         ],
-        linux: Link {
+        common: Link {
             c_sources: [
                 "c_src/oryon_isa.c",
             ],
@@ -38,7 +40,8 @@ Package {
                 "-Wextra",
                 "-Werror",
             ],
-            libs: ["dl", "pthread", "m"],
+            libs: ["dl", "m"],
         },
+        linux: Link { libs: ["pthread"] },
     },
 }

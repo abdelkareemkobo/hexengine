@@ -1,0 +1,224 @@
+namespace hexnpu_cdsp
+
+// Live CLI workloads for bench-cc and bench-dyn.
+
+/// Live Hexagon v81 silicon proof & benchmark for multi-sequence continuous batching (`--cc N`):
+///   1. Prefills `cc` distinct prompts into disjoint KV slots `[s * slot_cap .. (s+1)*slot_cap)`
+///   2. Decodes `steps` rounds in lockstep `StepBatch(M=cc)` via `HEX2_STEP_MULTI_SEQ`
+///   3. Re-runs each prompt isolated at `M=1` and compares every token (exact parity + `M=1` vs `M=cc` aggregate tok/s!)
+pub fn run_live_multi_seq_bench(
+    slot: CdspSlot,
+    gguf_path: str,
+    opts: CompileOptions,
+    req_cc: u16,
+    steps: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let tok = match try { load_gguf_tokenizer(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => fail NpuError.GgufFailed { code: -50i32 }
+    }
+    let cache_root = resolve_hxmf_cache_root()
+    let eng = active_engine_open(slot, gguf_path, cache_root, opts.for_arch(tok.arch))?
+    let max_cc = active_engine_max_cc_m(eng)
+    let cc_u = if req_cc.to_u32() > max_cc { max_cc.to_u64() } else if req_cc < 2u16 { 2u64 } else { req_cc.to_u64() }
+    let max_seq = active_engine_max_seq(eng)
+    let slot_cap = ((max_seq / cc_u.to_u32()) / 128u32) * 128u32
+    if slot_cap < 128u32 {
+        active_engine_close(slot, move eng)
+        fail NpuError.StepFailed { code: -2i32 }
+    }
+    let dim = active_engine_dim(eng)
+    let base_prompts: Vec<str> = [
+        "Explain how a CPU cache works in two sentences.",
+        "What is the capital of France and why is it famous?",
+        "Write a short haiku about silicon chips and fire.",
+        "List three differences between TCP and UDP.",
+        "Describe how a binary search tree inserts a key.",
+        "What causes rainbows after a rainstorm?",
+        "Summarize the purpose of a virtual memory page table.",
+        "Give two tips for writing fast C code.",
+    ]
+    let prompts: Vec<Vec<u32>> = Vec.with_capacity(cc_u)
+    let s: u64 = 0u64
+    while s < cc_u {
+        let txt = base_prompts[s % base_prompts.len()].clone()
+        let msgs = [hexnpu_tok.ChatMessage { role: "user", content: txt }]
+        let ids = hexnpu_tok.tokenizer_encode_chat(tok, msgs, true)
+        prompts.push(ids)
+        s += 1u64
+    }
+
+    let step_in = Vec.filled<f32>(dim, 0.0f32)
+    let step_out = Vec.filled<f32>(dim, 0.0f32)
+    let cur_toks: Vec<u32> = Vec.with_capacity(cc_u)
+    let seq_base: Vec<u32> = Vec.with_capacity(cc_u)
+    let seq_pos: Vec<u32> = Vec.with_capacity(cc_u)
+    let batch_gen: Vec<Vec<u32>> = Vec.with_capacity(cc_u)
+    let empty_gs: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
+
+    let t_pf0 = std.perf.now_ns()
+    s = 0u64
+    while s < cc_u {
+        let kb = s.to_u32() * slot_cap
+        let p_ids = prompts[s].view_of()
+        let pf_res = try { active_engine_prefill_slot(mut eng, p_ids, 0u64, kb, mut step_in, mut step_out)? }
+        if pf_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+        let t0 = active_engine_pick_token(mut eng, step_out, mut g, mut empty_gs) ?? 0u32
+        cur_toks.push(t0)
+        seq_base.push(kb)
+        seq_pos.push(p_ids.len().to_u32())
+        let gv: Vec<u32> = Vec.with_capacity(steps.to_u64() + 1u64)
+        gv.push(t0)
+        batch_gen.push(gv)
+        s += 1u64
+    }
+    let t_pf_ms = (std.perf.now_ns() - t_pf0).to_f64() / 1.0e6
+
+    let batch_in = Vec.filled<f32>(cc_u * dim, 0.0f32)
+    let batch_out = Vec.filled<f32>(cc_u * dim, 0.0f32)
+    let t_b0 = std.perf.now_ns()
+    let st: u32 = 0u32
+    while st < steps {
+        s = 0u64
+        while s < cc_u {
+            let rd = try { active_engine_read_emb(eng, cur_toks[s], mut step_in)? }
+            if rd is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let d: u64 = 0u64
+            while d < dim { batch_in[s * dim + d] = step_in[d]; d += 1u64 }
+            s += 1u64
+        }
+        let step_res = try { active_engine_step_multi_seq(mut eng, batch_in, seq_base, seq_pos, mut batch_out)? }
+        if step_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        s = 0u64
+        while s < cc_u {
+            let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+            let nt = active_engine_pick_token(mut eng, batch_out[s * dim..(s + 1u64) * dim], mut g, mut empty_gs) ?? 0u32
+            cur_toks[s] = nt
+            seq_pos[s] = seq_pos[s] + 1u32
+            batch_gen[s].push(nt)
+            s += 1u64
+        }
+        st += 1u32
+    }
+    let t_b_ms = (std.perf.now_ns() - t_b0).to_f64() / 1.0e6
+    let agg_tps = (cc_u * steps.to_u64()).to_f64() * 1000.0 / t_b_ms
+
+    // Isolated M=1 reference parity check across ALL `cc_u` prompts!
+    let total_toks: u64 = 0u64
+    let mismatches: u64 = 0u64
+    let ref_ms_sum = 0.0f64
+    s = 0u64
+    while s < cc_u {
+        let p_ids = prompts[s].view_of()
+        let pf_res = try { active_engine_prefill_suffix(mut eng, p_ids, 0u64, mut step_in, mut step_out)? }
+        if pf_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let g0 = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+        let cur = active_engine_pick_token(mut eng, step_out, mut g0, mut empty_gs) ?? 0u32
+        total_toks += 1u64
+        if cur != batch_gen[s][0] { mismatches += 1u64 }
+        let t_r0 = std.perf.now_ns()
+        let pos = p_ids.len().to_u32()
+        st = 0u32
+        while st < steps {
+            let r_emb = try { active_engine_read_emb(eng, cur, mut step_in)? }
+            if r_emb is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let r_st = try { active_engine_step_m1(mut eng, step_in, pos, mut step_out)? }
+            if r_st is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let g1 = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+            cur = active_engine_pick_token(mut eng, step_out, mut g1, mut empty_gs) ?? 0u32
+            pos += 1u32
+            total_toks += 1u64
+            if cur != batch_gen[s][st.to_u64() + 1u64] { mismatches += 1u64 }
+            st += 1u32
+        }
+        ref_ms_sum += (std.perf.now_ns() - t_r0).to_f64() / 1.0e6
+        s += 1u64
+    }
+    let m1_tps = (cc_u * steps.to_u64()).to_f64() * 1000.0 / ref_ms_sum
+    let gain = if m1_tps > 0.0 { agg_tps / m1_tps } else { 0.0 }
+
+    empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+    active_engine_close(slot, move eng)
+    cdsp_write("=== Live Multi-Seq Continuous Batching Proof (cc=${cc_u}, slot_cap=${slot_cap}, steps=${steps}) ===\n")
+    cdsp_write("  Prefill (${cc_u} slots): ${t_pf_ms} ms\n")
+    cdsp_write("  Batched M=${cc_u} decode: ${agg_tps} tok/s aggregate (${t_b_ms / steps.to_f64()} ms/step, ${agg_tps / cc_u.to_f64()} tok/s/stream)\n")
+    cdsp_write("  Isolated M=1 decode:   ${m1_tps} tok/s (${ref_ms_sum / (cc_u * steps.to_u64()).to_f64()} ms/step)\n")
+    cdsp_write("  Aggregate speedup:     ${gain}x | Exact parity: ${mismatches}/${total_toks} token mismatches\n")
+}
+
+// Oryon scheduling on the Prime and Perf cores.
+@overflow(wrap)
+pub fn bench_oryon_par_map_dynamic(iters: u32) needs { std.sys.Stdio, std.tasks.Tasks } {
+    // Realistic heterogeneous 256-chunk FWHT-like compute workload (mirrors LM-head & GGUF tile packing!)
+    let n_chunks: u64 = 256u64
+    let work_ids: Vec<u64> = Vec.with_capacity(n_chunks)
+    let out_static: Vec<u64> = Vec.with_capacity(n_chunks)
+    let i: u64 = 0u64
+    while i < n_chunks { work_ids.push(i); out_static.push(0u64); i += 1u64 }
+
+    // Warmup
+    std.tasks.par_for_chunks_mut(mut out_static, 1u64) { cidx, mut sl =>
+        let acc: u64 = cidx + 1u64
+        let k: u64 = 0u64
+        while k < 4000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
+        sl[0] = acc
+    }
+
+    let t0 = std.perf.now_ns()
+    let it: u32 = 0u32
+    let chk_s: u64 = 0u64
+    while it < iters {
+        std.tasks.par_for_chunks_mut(mut out_static, 1u64) { cidx, mut sl =>
+            let acc: u64 = cidx + 1u64
+            let k: u64 = 0u64
+            while k < 8000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
+            sl[0] = acc
+        }
+        chk_s ^= out_static[0]
+        it += 1u32
+    }
+    let static_ms = (std.perf.now_ns() - t0).to_f64() / (iters.to_f64() * 1.0e6)
+
+    let t1 = std.perf.now_ns()
+    it = 0u32
+    let chk_d: u64 = 0u64
+    while it < iters {
+        let dyn_res = std.tasks.par_map_dynamic(work_ids, 2u64) { cidx =>
+            let acc: u64 = cidx + 1u64
+            let k: u64 = 0u64
+            while k < 8000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
+            acc
+        }
+        chk_d ^= dyn_res[0]
+        it += 1u32
+    }
+    let dyn_ms = (std.perf.now_ns() - t1).to_f64() / (iters.to_f64() * 1.0e6)
+    cdsp_write("=== Oryon Gen-3 (12P + 6E) Parallel Scheduler Paired Benchmark (${iters} iters x ${n_chunks} chunks) ===\n")
+    cdsp_write("  par_for_chunks_mut (static): ${static_ms} ms/iter (chk=${chk_s})\n")
+    cdsp_write("  par_map_dynamic (work-steal): ${dyn_ms} ms/iter (chk=${chk_d})\n")
+}

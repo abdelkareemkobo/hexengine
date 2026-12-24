@@ -109,6 +109,25 @@ priv fn read_f16_le_i8(buf: [i8], off: u64) -> f32 {
 
 // --- Activation Quantizers (Q8_0, Q8_1, Q8_K matching GGML exact math!) ---
 
+// Q8_0 and Q8_1 round the scale before taking its reciprocal. The LM
+// quantizer divides 127 by the maximum directly and can round differently.
+@inline(always)
+priv fn q8_block_scale(x: [f32], ib: u64, n: u64) -> (f32, f32)
+    requires x.len >= n && ib < n / 32u64
+{
+    let base = ib * 32u64
+    let amax: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < 32u64 {
+        let a = std.f32.abs(x[base + j])
+        if a > amax { amax = a }
+        j += 1u64
+    }
+    let d = amax / 127.0f32
+    let inv: f32 = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+    (d, inv)
+}
+
 @inline @overflow(wrap)
 pub fn blood_quant_q8_0(x: [f32], mut q: [i8], mut s: [f32], n: u64)
     requires x.len >= n && q.len >= n && s.len >= n / 32u64
@@ -117,17 +136,9 @@ pub fn blood_quant_q8_0(x: [f32], mut q: [i8], mut s: [f32], n: u64)
     let ib: u64 = 0u64
     while ib < nb {
         let base = ib * 32u64
-        let amax: f32 = 0.0f32
-        let j: u64 = 0u64
-        while j < 32u64 {
-            let a = std.f32.abs(x[base + j])
-            if a > amax { amax = a }
-            j += 1u64
-        }
-        let d = amax / 127.0f32
-        let inv: f32 = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        let (d, inv) = q8_block_scale(x, ib, n)
         s[ib] = d
-        j = 0u64
+        let j: u64 = 0
         while j < 32u64 {
             let r = std.f32.round_ties_even(x[base + j] * inv).to_i32()
             let c = if r < -127i32 { -127i32 } else if r > 127i32 { 127i32 } else { r }
@@ -146,18 +157,10 @@ pub fn blood_quant_q8_1(x: [f32], mut q: [i8], mut s: [f32], mut bsum: [f32], n:
     let ib: u64 = 0u64
     while ib < nb {
         let base = ib * 32u64
-        let amax: f32 = 0.0f32
-        let j: u64 = 0u64
-        while j < 32u64 {
-            let a = std.f32.abs(x[base + j])
-            if a > amax { amax = a }
-            j += 1u64
-        }
-        let d = amax / 127.0f32
-        let inv: f32 = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        let (d, inv) = q8_block_scale(x, ib, n)
         s[ib] = d
         let isum: i32 = 0i32
-        j = 0u64
+        let j: u64 = 0
         while j < 32u64 {
             let r = std.f32.round_ties_even(x[base + j] * inv).to_i32()
             let c = if r < -127i32 { -127i32 } else if r > 127i32 { 127i32 } else { r }
@@ -327,6 +330,48 @@ pub fn blood_dot_q8_0_q8_0(w_raw: [i8], x_q: [i8], x_s: [f32], nb: u64) -> f32
     std.simd.f32x4.reduce_add(acc)
 }
 
+@derive(Copy)
+priv struct Q4KMetadata {
+    scales: [i32; 8],
+    mins: [i32; 8],
+}
+
+// Bytes 12..15 hold the low four bits of scales 4..7 and mins 4..7.
+@inline(always) @overflow(trap)
+priv fn q4_k_metadata(w_raw: [i8], ib: u64, nb: u64) -> Q4KMetadata
+    requires ib < nb && w_raw.len >= nb * 144u64
+{
+    let bo = ib * 144u64
+    let s0 = w_raw[bo + 4u64].to_u8().to_i32()
+    let s1 = w_raw[bo + 5u64].to_u8().to_i32()
+    let s2 = w_raw[bo + 6u64].to_u8().to_i32()
+    let s3 = w_raw[bo + 7u64].to_u8().to_i32()
+    let s4 = w_raw[bo + 8u64].to_u8().to_i32()
+    let s5 = w_raw[bo + 9u64].to_u8().to_i32()
+    let s6 = w_raw[bo + 10u64].to_u8().to_i32()
+    let s7 = w_raw[bo + 11u64].to_u8().to_i32()
+    let s8 = w_raw[bo + 12u64].to_u8().to_i32()
+    let s9 = w_raw[bo + 13u64].to_u8().to_i32()
+    let s10 = w_raw[bo + 14u64].to_u8().to_i32()
+    let s11 = w_raw[bo + 15u64].to_u8().to_i32()
+    Q4KMetadata {
+        scales: [
+            s0 & 63, s1 & 63, s2 & 63, s3 & 63,
+            (s8 & 15) | ((s0 >> 6) << 4),
+            (s9 & 15) | ((s1 >> 6) << 4),
+            (s10 & 15) | ((s2 >> 6) << 4),
+            (s11 & 15) | ((s3 >> 6) << 4),
+        ],
+        mins: [
+            s4 & 63, s5 & 63, s6 & 63, s7 & 63,
+            (s8 >> 4) | ((s4 >> 6) << 4),
+            (s9 >> 4) | ((s5 >> 6) << 4),
+            (s10 >> 4) | ((s6 >> 6) << 4),
+            (s11 >> 4) | ((s7 >> 6) << 4),
+        ],
+    }
+}
+
 // Exact GGML `vec_dot_q4_K_q8_K` using ARM64 NEON `sdot`!
 @inline @overflow(wrap)
 pub fn blood_dot_q4_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], nb: u64) -> f32
@@ -346,47 +391,16 @@ pub fn blood_dot_q4_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], n
         let d = yd * read_f16_le_i8(w_raw, bo)
         let dmin = yd * read_f16_le_i8(w_raw, bo + 2u64)
 
-        // Unpack 8 x 6-bit scales and 8 x 6-bit mins from 12 bytes at bo + 4
-        let s0 = w_raw[bo + 4u64].to_u8().to_i32()
-        let s1 = w_raw[bo + 5u64].to_u8().to_i32()
-        let s2 = w_raw[bo + 6u64].to_u8().to_i32()
-        let s3 = w_raw[bo + 7u64].to_u8().to_i32()
-        let s4b = w_raw[bo + 8u64].to_u8().to_i32()
-        let s5 = w_raw[bo + 9u64].to_u8().to_i32()
-        let s6 = w_raw[bo + 10u64].to_u8().to_i32()
-        let s7 = w_raw[bo + 11u64].to_u8().to_i32()
-        let s8 = w_raw[bo + 12u64].to_u8().to_i32()
-        let s9 = w_raw[bo + 13u64].to_u8().to_i32()
-        let s10 = w_raw[bo + 14u64].to_u8().to_i32()
-        let s11 = w_raw[bo + 15u64].to_u8().to_i32()
-
-        let sc0 = s0 & 63i32
-        let sc1 = s1 & 63i32
-        let sc2 = s2 & 63i32
-        let sc3 = s3 & 63i32
-        let sc4 = (s8 & 15i32) | ((s0 >> 6i32) << 4i32)
-        let sc5 = (s9 & 15i32) | ((s1 >> 6i32) << 4i32)
-        let sc6 = (s10 & 15i32) | ((s2 >> 6i32) << 4i32)
-        let sc7 = (s11 & 15i32) | ((s3 >> 6i32) << 4i32)
-
-        let mn0 = s4b & 63i32
-        let mn1 = s5 & 63i32
-        let mn2 = s6 & 63i32
-        let mn3 = s7 & 63i32
-        let mn4 = (s8 >> 4i32) | ((s4b >> 6i32) << 4i32)
-        let mn5 = (s9 >> 4i32) | ((s5 >> 6i32) << 4i32)
-        let mn6 = (s10 >> 4i32) | ((s6 >> 6i32) << 4i32)
-        let mn7 = (s11 >> 4i32) | ((s7 >> 6i32) << 4i32)
-
+        let meta = q4_k_metadata(w_raw, ib, nb)
         let sum_m: i32 =
-            mn0 * (x_bsums[bbo + 0u64].to_i32() + x_bsums[bbo + 1u64].to_i32()) +
-            mn1 * (x_bsums[bbo + 2u64].to_i32() + x_bsums[bbo + 3u64].to_i32()) +
-            mn2 * (x_bsums[bbo + 4u64].to_i32() + x_bsums[bbo + 5u64].to_i32()) +
-            mn3 * (x_bsums[bbo + 6u64].to_i32() + x_bsums[bbo + 7u64].to_i32()) +
-            mn4 * (x_bsums[bbo + 8u64].to_i32() + x_bsums[bbo + 9u64].to_i32()) +
-            mn5 * (x_bsums[bbo + 10u64].to_i32() + x_bsums[bbo + 11u64].to_i32()) +
-            mn6 * (x_bsums[bbo + 12u64].to_i32() + x_bsums[bbo + 13u64].to_i32()) +
-            mn7 * (x_bsums[bbo + 14u64].to_i32() + x_bsums[bbo + 15u64].to_i32())
+            meta.mins[0] * (x_bsums[bbo + 0u64].to_i32() + x_bsums[bbo + 1u64].to_i32()) +
+            meta.mins[1] * (x_bsums[bbo + 2u64].to_i32() + x_bsums[bbo + 3u64].to_i32()) +
+            meta.mins[2] * (x_bsums[bbo + 4u64].to_i32() + x_bsums[bbo + 5u64].to_i32()) +
+            meta.mins[3] * (x_bsums[bbo + 6u64].to_i32() + x_bsums[bbo + 7u64].to_i32()) +
+            meta.mins[4] * (x_bsums[bbo + 8u64].to_i32() + x_bsums[bbo + 9u64].to_i32()) +
+            meta.mins[5] * (x_bsums[bbo + 10u64].to_i32() + x_bsums[bbo + 11u64].to_i32()) +
+            meta.mins[6] * (x_bsums[bbo + 12u64].to_i32() + x_bsums[bbo + 13u64].to_i32()) +
+            meta.mins[7] * (x_bsums[bbo + 14u64].to_i32() + x_bsums[bbo + 15u64].to_i32())
         sumf -= dmin * sum_m.to_f32()
 
         let qso = bo + 16u64
@@ -397,28 +411,28 @@ pub fn blood_dot_q4_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], n
         let b1 = std.simd.i8x16.load_slice(w_raw, qso + 16u64)
         let p0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, b0 & m0f, std.simd.i8x16.load_slice(x_q, xo)), b1 & m0f, std.simd.i8x16.load_slice(x_q, xo + 16u64))
         let p1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, (b0 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 32u64)), (b1 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 48u64))
-        sumi += std.simd.i32x4.reduce_add(p0) * sc0 + std.simd.i32x4.reduce_add(p1) * sc1
+        sumi += std.simd.i32x4.reduce_add(p0) * meta.scales[0] + std.simd.i32x4.reduce_add(p1) * meta.scales[1]
 
         // Chunk 1 (k = 64..127)
         let b2 = std.simd.i8x16.load_slice(w_raw, qso + 32u64)
         let b3 = std.simd.i8x16.load_slice(w_raw, qso + 48u64)
         let p2 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, b2 & m0f, std.simd.i8x16.load_slice(x_q, xo + 64u64)), b3 & m0f, std.simd.i8x16.load_slice(x_q, xo + 80u64))
         let p3 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, (b2 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 96u64)), (b3 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 112u64))
-        sumi += std.simd.i32x4.reduce_add(p2) * sc2 + std.simd.i32x4.reduce_add(p3) * sc3
+        sumi += std.simd.i32x4.reduce_add(p2) * meta.scales[2] + std.simd.i32x4.reduce_add(p3) * meta.scales[3]
 
         // Chunk 2 (k = 128..191)
         let b4 = std.simd.i8x16.load_slice(w_raw, qso + 64u64)
         let b5 = std.simd.i8x16.load_slice(w_raw, qso + 80u64)
         let p4 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, b4 & m0f, std.simd.i8x16.load_slice(x_q, xo + 128u64)), b5 & m0f, std.simd.i8x16.load_slice(x_q, xo + 144u64))
         let p5 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, (b4 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 160u64)), (b5 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 176u64))
-        sumi += std.simd.i32x4.reduce_add(p4) * sc4 + std.simd.i32x4.reduce_add(p5) * sc5
+        sumi += std.simd.i32x4.reduce_add(p4) * meta.scales[4] + std.simd.i32x4.reduce_add(p5) * meta.scales[5]
 
         // Chunk 3 (k = 192..255)
         let b6 = std.simd.i8x16.load_slice(w_raw, qso + 96u64)
         let b7 = std.simd.i8x16.load_slice(w_raw, qso + 112u64)
         let p6 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, b6 & m0f, std.simd.i8x16.load_slice(x_q, xo + 192u64)), b7 & m0f, std.simd.i8x16.load_slice(x_q, xo + 208u64))
         let p7 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, (b6 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 224u64)), (b7 >> s4) & m0f, std.simd.i8x16.load_slice(x_q, xo + 240u64))
-        sumi += std.simd.i32x4.reduce_add(p6) * sc6 + std.simd.i32x4.reduce_add(p7) * sc7
+        sumi += std.simd.i32x4.reduce_add(p6) * meta.scales[6] + std.simd.i32x4.reduce_add(p7) * meta.scales[7]
 
         sumf += d * sumi.to_f32()
         ib += 1u64
@@ -426,16 +440,46 @@ pub fn blood_dot_q4_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], n
     sumf
 }
 
-// Exact GGML `vec_dot_q6_K_q8_K` using ARM64 NEON `sdot`!
-@inline @overflow(wrap)
-pub fn blood_dot_q6_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], nb: u64) -> f32
-    requires w_raw.len >= nb * 210u64 && x_q.len >= nb * 256u64 && x_s.len >= nb && x_bsums.len >= nb * 16u64
+// Decode four vectors at a time so the batch loop can consume the low nibbles
+// before the high nibbles. Both calls read the same packed half-block.
+@inline(always) @overflow(trap)
+priv fn q6_k_lanes(w_raw: [i8], ib: u64, nb: u64, half: u64, high: bool) -> [simd<i8, 16>; 4]
+    requires ib < nb && half < 2 && w_raw.len >= nb * 210u64
 {
     let m0f = std.simd.i8x16.splat(0x0Fi8)
     let m3 = std.simd.i8x16.splat(3i8)
     let s2 = std.simd.i8x16.splat(2i8)
     let s4 = std.simd.i8x16.splat(4i8)
     let s6 = std.simd.i8x16.splat(6i8)
+    let bo = ib * 210u64
+    let qlo = bo + half * 64u64
+    let qho = bo + 128u64 + half * 32u64
+    let qh0 = std.simd.i8x16.load_slice(w_raw, qho)
+    let qh1 = std.simd.i8x16.load_slice(w_raw, qho + 16u64)
+    let ql0 = std.simd.i8x16.load_slice(w_raw, qlo)
+    let ql1 = std.simd.i8x16.load_slice(w_raw, qlo + 16u64)
+    let ql2 = std.simd.i8x16.load_slice(w_raw, qlo + 32u64)
+    let ql3 = std.simd.i8x16.load_slice(w_raw, qlo + 48u64)
+
+    if high {
+        let v4 = ((ql0 >> s4) & m0f) | (((qh0 >> s4) & m3) << s4)
+        let v5 = ((ql1 >> s4) & m0f) | (((qh1 >> s4) & m3) << s4)
+        let v6 = ((ql2 >> s4) & m0f) | (((qh0 >> s6) & m3) << s4)
+        let v7 = ((ql3 >> s4) & m0f) | (((qh1 >> s6) & m3) << s4)
+        return [v4, v5, v6, v7]
+    }
+    let v0 = (ql0 & m0f) | ((qh0 & m3) << s4)
+    let v1 = (ql1 & m0f) | ((qh1 & m3) << s4)
+    let v2 = (ql2 & m0f) | (((qh0 >> s2) & m3) << s4)
+    let v3 = (ql3 & m0f) | (((qh1 >> s2) & m3) << s4)
+    [v0, v1, v2, v3]
+}
+
+// Exact GGML `vec_dot_q6_K_q8_K` using ARM64 NEON `sdot`!
+@inline @overflow(wrap)
+pub fn blood_dot_q6_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], nb: u64) -> f32
+    requires w_raw.len >= nb * 210u64 && x_q.len >= nb * 256u64 && x_s.len >= nb && x_bsums.len >= nb * 16u64
+{
     let z4 = std.simd.i32x4.splat(0i32)
 
     let sumf: f32 = 0.0f32
@@ -457,37 +501,20 @@ pub fn blood_dot_q6_k_q8_k(w_raw: [i8], x_q: [i8], x_s: [f32], x_bsums: [i16], n
         let isum: i32 = 0i32
         let half: u64 = 0u64
         while half < 2u64 {
-            let qlo = bo + half * 64u64
-            let qho = bo + 128u64 + half * 32u64
             let hxo = xo + half * 128u64
             let hsc = sco + half * 8u64
 
-            let qh0 = std.simd.i8x16.load_slice(w_raw, qho)
-            let qh1 = std.simd.i8x16.load_slice(w_raw, qho + 16u64)
-            let ql0 = std.simd.i8x16.load_slice(w_raw, qlo)
-            let ql1 = std.simd.i8x16.load_slice(w_raw, qlo + 16u64)
-            let ql2 = std.simd.i8x16.load_slice(w_raw, qlo + 32u64)
-            let ql3 = std.simd.i8x16.load_slice(w_raw, qlo + 48u64)
+            let lo = q6_k_lanes(w_raw, ib, nb, half, false)
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[0], std.simd.i8x16.load_slice(x_q, hxo))) * w_raw[hsc + 0u64].to_i32()
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[1], std.simd.i8x16.load_slice(x_q, hxo + 16u64))) * w_raw[hsc + 1u64].to_i32()
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[2], std.simd.i8x16.load_slice(x_q, hxo + 32u64))) * w_raw[hsc + 2u64].to_i32()
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[3], std.simd.i8x16.load_slice(x_q, hxo + 48u64))) * w_raw[hsc + 3u64].to_i32()
 
-            let v0 = (ql0 & m0f) | ((qh0 & m3) << s4)
-            let v1 = (ql1 & m0f) | ((qh1 & m3) << s4)
-            let v2 = (ql2 & m0f) | (((qh0 >> s2) & m3) << s4)
-            let v3 = (ql3 & m0f) | (((qh1 >> s2) & m3) << s4)
-
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v0, std.simd.i8x16.load_slice(x_q, hxo))) * w_raw[hsc + 0u64].to_i32()
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v1, std.simd.i8x16.load_slice(x_q, hxo + 16u64))) * w_raw[hsc + 1u64].to_i32()
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v2, std.simd.i8x16.load_slice(x_q, hxo + 32u64))) * w_raw[hsc + 2u64].to_i32()
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v3, std.simd.i8x16.load_slice(x_q, hxo + 48u64))) * w_raw[hsc + 3u64].to_i32()
-
-            let v4 = ((ql0 >> s4) & m0f) | (((qh0 >> s4) & m3) << s4)
-            let v5 = ((ql1 >> s4) & m0f) | (((qh1 >> s4) & m3) << s4)
-            let v6 = ((ql2 >> s4) & m0f) | (((qh0 >> s6) & m3) << s4)
-            let v7 = ((ql3 >> s4) & m0f) | (((qh1 >> s6) & m3) << s4)
-
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v4, std.simd.i8x16.load_slice(x_q, hxo + 64u64))) * w_raw[hsc + 4u64].to_i32()
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v5, std.simd.i8x16.load_slice(x_q, hxo + 80u64))) * w_raw[hsc + 5u64].to_i32()
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v6, std.simd.i8x16.load_slice(x_q, hxo + 96u64))) * w_raw[hsc + 6u64].to_i32()
-            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v7, std.simd.i8x16.load_slice(x_q, hxo + 112u64))) * w_raw[hsc + 7u64].to_i32()
+            let hi = q6_k_lanes(w_raw, ib, nb, half, true)
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[0], std.simd.i8x16.load_slice(x_q, hxo + 64u64))) * w_raw[hsc + 4u64].to_i32()
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[1], std.simd.i8x16.load_slice(x_q, hxo + 80u64))) * w_raw[hsc + 5u64].to_i32()
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[2], std.simd.i8x16.load_slice(x_q, hxo + 96u64))) * w_raw[hsc + 6u64].to_i32()
+            isum += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[3], std.simd.i8x16.load_slice(x_q, hxo + 112u64))) * w_raw[hsc + 7u64].to_i32()
 
             half += 1u64
         }
@@ -559,37 +586,7 @@ pub fn blood_dot_q4_k_q8_k_batch(
         let d_w = read_f16_le_i8(w_raw, bo)
         let dmin_w = read_f16_le_i8(w_raw, bo + 2u64)
 
-        let s0 = w_raw[bo + 4u64].to_u8().to_i32()
-        let s1 = w_raw[bo + 5u64].to_u8().to_i32()
-        let s2 = w_raw[bo + 6u64].to_u8().to_i32()
-        let s3 = w_raw[bo + 7u64].to_u8().to_i32()
-        let s4b = w_raw[bo + 8u64].to_u8().to_i32()
-        let s5 = w_raw[bo + 9u64].to_u8().to_i32()
-        let s6 = w_raw[bo + 10u64].to_u8().to_i32()
-        let s7 = w_raw[bo + 11u64].to_u8().to_i32()
-        let s8 = w_raw[bo + 12u64].to_u8().to_i32()
-        let s9 = w_raw[bo + 13u64].to_u8().to_i32()
-        let s10 = w_raw[bo + 14u64].to_u8().to_i32()
-        let s11 = w_raw[bo + 15u64].to_u8().to_i32()
-
-        let sc0 = s0 & 63i32
-        let sc1 = s1 & 63i32
-        let sc2 = s2 & 63i32
-        let sc3 = s3 & 63i32
-        let sc4 = (s8 & 15i32) | ((s0 >> 6i32) << 4i32)
-        let sc5 = (s9 & 15i32) | ((s1 >> 6i32) << 4i32)
-        let sc6 = (s10 & 15i32) | ((s2 >> 6i32) << 4i32)
-        let sc7 = (s11 & 15i32) | ((s3 >> 6i32) << 4i32)
-
-        let mn0 = s4b & 63i32
-        let mn1 = s5 & 63i32
-        let mn2 = s6 & 63i32
-        let mn3 = s7 & 63i32
-        let mn4 = (s8 >> 4i32) | ((s4b >> 6i32) << 4i32)
-        let mn5 = (s9 >> 4i32) | ((s5 >> 6i32) << 4i32)
-        let mn6 = (s10 >> 4i32) | ((s6 >> 6i32) << 4i32)
-        let mn7 = (s11 >> 4i32) | ((s7 >> 6i32) << 4i32)
-
+        let meta = q4_k_metadata(w_raw, ib, nb)
         let sumi: [i32; 8] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
         let qso = bo + 16u64
 
@@ -604,7 +601,7 @@ pub fn blood_dot_q4_k_q8_k_batch(
             if txo <= x_q.len() && x_q.len() - txo >= 64u64 {
                 let p0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, std.simd.i8x16.load_slice(x_q, txo)), w1l, std.simd.i8x16.load_slice(x_q, txo + 16u64))
                 let p1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0h, std.simd.i8x16.load_slice(x_q, txo + 32u64)), w1h, std.simd.i8x16.load_slice(x_q, txo + 48u64))
-                sumi[t] += std.simd.i32x4.reduce_add(p0) * sc0 + std.simd.i32x4.reduce_add(p1) * sc1
+                sumi[t] += std.simd.i32x4.reduce_add(p0) * meta.scales[0] + std.simd.i32x4.reduce_add(p1) * meta.scales[1]
             }
             t += 1u64
         }
@@ -619,7 +616,7 @@ pub fn blood_dot_q4_k_q8_k_batch(
             if txo <= x_q.len() && x_q.len() - txo >= 64u64 {
                 let p2 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, std.simd.i8x16.load_slice(x_q, txo)), w3l, std.simd.i8x16.load_slice(x_q, txo + 16u64))
                 let p3 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2h, std.simd.i8x16.load_slice(x_q, txo + 32u64)), w3h, std.simd.i8x16.load_slice(x_q, txo + 48u64))
-                sumi[t] += std.simd.i32x4.reduce_add(p2) * sc2 + std.simd.i32x4.reduce_add(p3) * sc3
+                sumi[t] += std.simd.i32x4.reduce_add(p2) * meta.scales[2] + std.simd.i32x4.reduce_add(p3) * meta.scales[3]
             }
             t += 1u64
         }
@@ -634,7 +631,7 @@ pub fn blood_dot_q4_k_q8_k_batch(
             if txo <= x_q.len() && x_q.len() - txo >= 64u64 {
                 let p4 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w4l, std.simd.i8x16.load_slice(x_q, txo)), w5l, std.simd.i8x16.load_slice(x_q, txo + 16u64))
                 let p5 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w4h, std.simd.i8x16.load_slice(x_q, txo + 32u64)), w5h, std.simd.i8x16.load_slice(x_q, txo + 48u64))
-                sumi[t] += std.simd.i32x4.reduce_add(p4) * sc4 + std.simd.i32x4.reduce_add(p5) * sc5
+                sumi[t] += std.simd.i32x4.reduce_add(p4) * meta.scales[4] + std.simd.i32x4.reduce_add(p5) * meta.scales[5]
             }
             t += 1u64
         }
@@ -651,16 +648,16 @@ pub fn blood_dot_q4_k_q8_k_batch(
             if txo <= x_q.len() && x_q.len() - txo >= 64u64 && tbbo <= x_bsums.len() && x_bsums.len() - tbbo >= 16u64 && xsi < x_s.len() {
                 let p6 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w6l, std.simd.i8x16.load_slice(x_q, txo)), w7l, std.simd.i8x16.load_slice(x_q, txo + 16u64))
                 let p7 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w6h, std.simd.i8x16.load_slice(x_q, txo + 32u64)), w7h, std.simd.i8x16.load_slice(x_q, txo + 48u64))
-                let si = sumi[t] + std.simd.i32x4.reduce_add(p6) * sc6 + std.simd.i32x4.reduce_add(p7) * sc7
+                let si = sumi[t] + std.simd.i32x4.reduce_add(p6) * meta.scales[6] + std.simd.i32x4.reduce_add(p7) * meta.scales[7]
                 let sum_m: i32 =
-                    mn0 * (x_bsums[tbbo + 0u64].to_i32() + x_bsums[tbbo + 1u64].to_i32()) +
-                    mn1 * (x_bsums[tbbo + 2u64].to_i32() + x_bsums[tbbo + 3u64].to_i32()) +
-                    mn2 * (x_bsums[tbbo + 4u64].to_i32() + x_bsums[tbbo + 5u64].to_i32()) +
-                    mn3 * (x_bsums[tbbo + 6u64].to_i32() + x_bsums[tbbo + 7u64].to_i32()) +
-                    mn4 * (x_bsums[tbbo + 8u64].to_i32() + x_bsums[tbbo + 9u64].to_i32()) +
-                    mn5 * (x_bsums[tbbo + 10u64].to_i32() + x_bsums[tbbo + 11u64].to_i32()) +
-                    mn6 * (x_bsums[tbbo + 12u64].to_i32() + x_bsums[tbbo + 13u64].to_i32()) +
-                    mn7 * (x_bsums[tbbo + 14u64].to_i32() + x_bsums[tbbo + 15u64].to_i32())
+                    meta.mins[0] * (x_bsums[tbbo + 0u64].to_i32() + x_bsums[tbbo + 1u64].to_i32()) +
+                    meta.mins[1] * (x_bsums[tbbo + 2u64].to_i32() + x_bsums[tbbo + 3u64].to_i32()) +
+                    meta.mins[2] * (x_bsums[tbbo + 4u64].to_i32() + x_bsums[tbbo + 5u64].to_i32()) +
+                    meta.mins[3] * (x_bsums[tbbo + 6u64].to_i32() + x_bsums[tbbo + 7u64].to_i32()) +
+                    meta.mins[4] * (x_bsums[tbbo + 8u64].to_i32() + x_bsums[tbbo + 9u64].to_i32()) +
+                    meta.mins[5] * (x_bsums[tbbo + 10u64].to_i32() + x_bsums[tbbo + 11u64].to_i32()) +
+                    meta.mins[6] * (x_bsums[tbbo + 12u64].to_i32() + x_bsums[tbbo + 13u64].to_i32()) +
+                    meta.mins[7] * (x_bsums[tbbo + 14u64].to_i32() + x_bsums[tbbo + 15u64].to_i32())
                 acc[t] += x_s[xsi] * (d_w * si.to_f32() - dmin_w * sum_m.to_f32())
             }
             t += 1u64
@@ -677,11 +674,6 @@ pub fn blood_dot_q6_k_q8_k_batch(
 )
     requires m <= CS_MAX_BATCH && out_m.len >= m && w_raw.len >= nb * 210u64 && x_q.len >= m * nb * 256u64 && x_s.len >= m * nb && x_bsums.len >= m * nb * 16u64
 {
-    let m0f = std.simd.i8x16.splat(0x0Fi8)
-    let m3 = std.simd.i8x16.splat(3i8)
-    let s2 = std.simd.i8x16.splat(2i8)
-    let s4 = std.simd.i8x16.splat(4i8)
-    let s6 = std.simd.i8x16.splat(6i8)
     let z4 = std.simd.i32x4.splat(0i32)
     let k_len = nb * 256u64
     let n_bs = nb * 16u64
@@ -710,23 +702,10 @@ pub fn blood_dot_q6_k_q8_k_batch(
 
         let half: u64 = 0u64
         while half < 2u64 {
-            let qlo = bo + half * 64u64
-            let qho = bo + 128u64 + half * 32u64
             let hxo = xo + half * 128u64
             let hsc = sco + half * 8u64
 
-            let qh0 = std.simd.i8x16.load_slice(w_raw, qho)
-            let qh1 = std.simd.i8x16.load_slice(w_raw, qho + 16u64)
-            let ql0 = std.simd.i8x16.load_slice(w_raw, qlo)
-            let ql1 = std.simd.i8x16.load_slice(w_raw, qlo + 16u64)
-            let ql2 = std.simd.i8x16.load_slice(w_raw, qlo + 32u64)
-            let ql3 = std.simd.i8x16.load_slice(w_raw, qlo + 48u64)
-
-            let v0 = (ql0 & m0f) | ((qh0 & m3) << s4)
-            let v1 = (ql1 & m0f) | ((qh1 & m3) << s4)
-            let v2 = (ql2 & m0f) | (((qh0 >> s2) & m3) << s4)
-            let v3 = (ql3 & m0f) | (((qh1 >> s2) & m3) << s4)
-
+            let lo = q6_k_lanes(w_raw, ib, nb, half, false)
             let sc_0 = w_raw[hsc + 0u64].to_i32()
             let sc_1 = w_raw[hsc + 1u64].to_i32()
             let sc_2 = w_raw[hsc + 2u64].to_i32()
@@ -736,19 +715,15 @@ pub fn blood_dot_q6_k_q8_k_batch(
             while t < m {
                 let thxo = t * k_len + hxo
                 if thxo <= x_q.len() && x_q.len() - thxo >= 64u64 {
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v0, std.simd.i8x16.load_slice(x_q, thxo))) * sc_0
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v1, std.simd.i8x16.load_slice(x_q, thxo + 16u64))) * sc_1
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v2, std.simd.i8x16.load_slice(x_q, thxo + 32u64))) * sc_2
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v3, std.simd.i8x16.load_slice(x_q, thxo + 48u64))) * sc_3
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[0], std.simd.i8x16.load_slice(x_q, thxo))) * sc_0
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[1], std.simd.i8x16.load_slice(x_q, thxo + 16u64))) * sc_1
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[2], std.simd.i8x16.load_slice(x_q, thxo + 32u64))) * sc_2
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, lo[3], std.simd.i8x16.load_slice(x_q, thxo + 48u64))) * sc_3
                 }
                 t += 1u64
             }
 
-            let v4 = ((ql0 >> s4) & m0f) | (((qh0 >> s4) & m3) << s4)
-            let v5 = ((ql1 >> s4) & m0f) | (((qh1 >> s4) & m3) << s4)
-            let v6 = ((ql2 >> s4) & m0f) | (((qh0 >> s6) & m3) << s4)
-            let v7 = ((ql3 >> s4) & m0f) | (((qh1 >> s6) & m3) << s4)
-
+            let hi = q6_k_lanes(w_raw, ib, nb, half, true)
             let sc_4 = w_raw[hsc + 4u64].to_i32()
             let sc_5 = w_raw[hsc + 5u64].to_i32()
             let sc_6 = w_raw[hsc + 6u64].to_i32()
@@ -758,10 +733,10 @@ pub fn blood_dot_q6_k_q8_k_batch(
             while t < m {
                 let thxo = t * k_len + hxo + 64u64
                 if thxo <= x_q.len() && x_q.len() - thxo >= 64u64 {
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v4, std.simd.i8x16.load_slice(x_q, thxo))) * sc_4
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v5, std.simd.i8x16.load_slice(x_q, thxo + 16u64))) * sc_5
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v6, std.simd.i8x16.load_slice(x_q, thxo + 32u64))) * sc_6
-                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, v7, std.simd.i8x16.load_slice(x_q, thxo + 48u64))) * sc_7
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[0], std.simd.i8x16.load_slice(x_q, thxo))) * sc_4
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[1], std.simd.i8x16.load_slice(x_q, thxo + 16u64))) * sc_5
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[2], std.simd.i8x16.load_slice(x_q, thxo + 32u64))) * sc_6
+                    isum[t] += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z4, hi[3], std.simd.i8x16.load_slice(x_q, thxo + 48u64))) * sc_7
                 }
                 t += 1u64
             }
@@ -1908,7 +1883,6 @@ pub fn costream_decode_step_wave_addr(
 
 // Run ONE batched (`M = 1..8`) NPU+CPU co-stream step (HMX prefill / StepBatch(M) verify!)
 // Reads each CPU FFN weight row ONCE across all `M` tokens so Oryon stays DRAM-flat!
-@overflow(wrap)
 pub fn costream_batch_step_wave_addr(
     mut sess: CdspSession,
     sh: CostreamShared,
@@ -1924,6 +1898,37 @@ pub fn costream_batch_step_wave_addr(
     if m == 1u32 && flags == 0u32 && n_taps == 0u32 {
         return costream_decode_step_wave_addr(mut sess, sh, mut cm, ctrl, in_h, pos0)?
     }
+    let empty_u32: Vec<u32> = Vec.new()
+    costream_batch_step_wave_core(mut sess, sh, mut cm, ctrl, in_h, m, pos0, flags, tap_layers, n_taps, empty_u32, empty_u32)?
+}
+
+pub fn costream_multi_seq_step_wave_addr(
+    mut sess: CdspSession,
+    sh: CostreamShared,
+    mut cm: CostreamMain,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    seq_base: [u32],
+    seq_pos: [u32],
+    flags: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    costream_batch_step_wave_core(mut sess, sh, mut cm, ctrl, in_h, seq_base.len().to_u32(), 0u32, flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ, [0u32, 0u32, 0u32], 0u32, seq_base, seq_pos)?
+}
+
+priv fn costream_batch_step_wave_core(
+    mut sess: CdspSession,
+    sh: CostreamShared,
+    mut cm: CostreamMain,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    m: u32,
+    pos0: u32,
+    flags: u32,
+    tap_layers: [u32; 3],
+    n_taps: u32,
+    seq_base: [u32],
+    seq_pos: [u32],
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let m_u = m.to_u64()
     if m_u == 0u64 || m_u > CS_MAX_BATCH { fail NpuError.StepFailed { code: -18i32 } }
 
@@ -1952,7 +1957,12 @@ pub fn costream_batch_step_wave_addr(
 
     costream_reset_barriers(sh)
     let _ = soc_wave_wake_batch(ctrl, m)
-    if try { cdsp_step_post_with_taps(mut sess, in_h, m, pos0, flags, tap_layers, n_taps)? } is .Err(e) {
+    let post_res = if seq_base.len() > 0u64 {
+        try { cdsp_step_post_multi_seq(mut sess, in_h, seq_base, seq_pos, flags)? }
+    } else {
+        try { cdsp_step_post_with_taps(mut sess, in_h, m, pos0, flags, tap_layers, n_taps)? }
+    }
+    if post_res is .Err(e) {
         if n_layers > 0u64 {
             syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
         }
