@@ -1434,7 +1434,7 @@ priv fn active_asr_run_enc_dec(
     res
 }
 
-// Transcribe in-memory WAV bytes on a resident `ActiveAsrEngine` (ZERO recompile, ZERO temp files)!
+// Transcribe WAV or native FLAC in memory on the resident ASR engine.
 pub fn active_asr_transcribe_bytes(
     mut eng: ActiveAsrEngine,
     wav_bytes: [u8],
@@ -1531,7 +1531,7 @@ pub fn run_live_asr_gguf(
     asr_write_stdout("  Packed DSP: ${packed_mib} MiB (policy=${pol_spec})\n")
     asr_write_stdout("  Layout: arenas=${n_arenas} | SRAM=${sram_bytes / 1024u64} KiB | Audio=${r.audio_s} s (T_enc=${r.t_enc}, enc=${enc_layers}L/${enc_dim}D, dec=${dec_layers}L/${dec_dim}D)\n")
     asr_write_stdout("  Compile (GGUF->CDSP): ${compile_ms} ms\n")
-    asr_write_stdout("  Frontend (WAV->Mel->Sub): ${r.fe_ms} ms [mel=${mel_ms} ms, conv=${conv_ms} ms, lin=${linear_ms} ms]\n")
+    asr_write_stdout("  Frontend (Audio->Mel->Sub): ${r.fe_ms} ms [mel=${mel_ms} ms, conv=${conv_ms} ms, lin=${linear_ms} ms]\n")
     asr_write_stdout("  CDSP Encode (${enc_layers}L): ${r.enc_wall_ms} ms (DSP ${r.enc_dsp_ms} ms)\n")
     asr_write_stdout("  CDSP Decode (${r.n_tokens} tok): ${r.dec_wall_ms} ms (DSP ${r.dec_dsp_ms} ms)\n")
     asr_write_stdout("  Total Infer: ${total_infer_ms} ms | RTF: ${rtf} | Speed: ${x_rt}x RT\n")

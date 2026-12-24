@@ -201,7 +201,7 @@ priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
                 "--asr-model" => return .Err("--asr-model requires a GGUF path or shortcut (cohere-v2|cohere-nano|cohere-asr)")
                 "--style" => return .Err("--style requires verbatim or clean")
                 "--lang" => return .Err("--lang requires a language code argument (e.g. --lang en or --lang ar)")
-                "asr" | "--asr" => return .Err("$word requires a WAV file path argument (usage: hexnpu asr <audio.wav> [--lang <code>])")
+                "asr" | "--asr" => return .Err("$word requires a WAV or FLAC file (hexnpu asr <path> [--lang <code>])")
                 _ if i == args.len() => continue
                 _ => ()
             }

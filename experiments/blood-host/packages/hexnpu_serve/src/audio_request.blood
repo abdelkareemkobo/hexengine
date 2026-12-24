@@ -3,11 +3,12 @@ namespace hexnpu_serve
 // --- OpenAI-Compatible Audio Transcription (`POST /v1/audio/transcriptions`) Parsers & Encoders ---
 
 pub struct ParsedTranscriptionReq {
-    pub wav_bytes: Vec<u8>,
-    pub language: str,
-    pub model: str,
-    pub response_format: str,
-    pub transcript_style: str,
+    /// Original WAV or native FLAC file, including the container header.
+    pub wav_bytes: Vec<u8> = [],
+    pub language: str = "",
+    pub model: str = "",
+    pub response_format: str = "",
+    pub transcript_style: str = "",
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -135,12 +136,20 @@ pub fn parse_query_param(query: [u8], key: str) -> Option<str> {
     .None
 }
 
-priv fn validate_audio_response_format(fmt: str) -> Result<str, str> {
-    let eff = if fmt.len() == 0u64 { "json" } else { fmt.clone() }
-    if eff == "json" || eff == "text" || eff == "verbose_json" {
-        return .Ok(eff)
+// Reject unsupported containers before the server can switch resident models.
+// The decoder validates the full file, including frame sizes and checksums.
+priv fn finish_audio_request(file: [u8], move req: ParsedTranscriptionReq) -> Result<ParsedTranscriptionReq, str> {
+    if !file.starts_with(b"RIFF") && !file.starts_with(b"fLaC") {
+        return .Err("Expected a WAV or native FLAC recording")
     }
-    .Err("Unsupported response_format '${eff}' (expected json, text, or verbose_json)")
+    match req.response_format {
+        "" => req.response_format = "json"
+        "json" | "text" | "verbose_json" => ()
+        _ => return .Err("Unsupported response_format '${req.response_format}' (expected json, text, or verbose_json)")
+    }
+    if req.transcript_style.is_empty() { req.transcript_style = "verbatim" }
+    req.wav_bytes.push_bytes(file)
+    .Ok(req)
 }
 
 // RFC 2046 boundary scanner: matches `delim` (`--<boundary>`) ONLY at line start
@@ -173,11 +182,8 @@ pub fn parse_multipart_transcription(body: [u8], boundary: str) -> Result<Parsed
         return .Err("Multipart boundary not found in request body")
     }
 
-    let wav_bytes: Vec<u8> = Vec.new()
-    let language = ""
-    let model = ""
-    let response_format = ""
-    let transcript_style = ""
+    let file = body[..0]
+    let req = ParsedTranscriptionReq {}
 
     let cur = first_pos + delim.len()
     while cur < body.len() {
@@ -215,42 +221,26 @@ pub fn parse_multipart_transcription(body: [u8], boundary: str) -> Result<Parsed
         if sep_len > 0u64 {
             let hdrs = part[0u64..hdr_end]
             let payload = part[hdr_end + sep_len..part.len()]
-            let fname = extract_disposition_name(hdrs)
-            if fname == "file" {
-                wav_bytes = Vec.with_capacity(payload.len())
-                let bi: u64 = 0u64
-                while bi < payload.len() { wav_bytes.push(payload[bi]); bi += 1u64 }
-            } else if fname == "language" {
-                language = trim_bytes_to_str(payload)
-            } else if fname == "model" {
-                model = trim_bytes_to_str(payload)
-            } else if fname == "response_format" {
-                response_format = trim_bytes_to_str(payload)
-            } else if fname == "transcript_style" || fname == "style" {
-                transcript_style = trim_bytes_to_str(payload)
+            match extract_disposition_name(hdrs) {
+                "file" => file = payload
+                "language" => req.language = trim_bytes_to_str(payload)
+                "model" => req.model = trim_bytes_to_str(payload)
+                "response_format" => req.response_format = trim_bytes_to_str(payload)
+                "transcript_style" | "style" => req.transcript_style = trim_bytes_to_str(payload)
+                _ => ()
             }
         }
         cur = next_b + delim.len()
     }
 
-    if wav_bytes.len() == 0u64 {
+    if file.len() == 0 {
         return .Err("Missing required 'file' audio field in multipart/form-data")
     }
-    let eff_fmt = match validate_audio_response_format(response_format) {
-        .Ok(f) => f
-        .Err(e) => return .Err(e)
-    }
-    let eff_style = if transcript_style.len() == 0u64 { "verbatim" } else { transcript_style }
-    .Ok(ParsedTranscriptionReq {
-        wav_bytes: wav_bytes,
-        language: language,
-        model: model,
-        response_format: eff_fmt,
-        transcript_style: eff_style,
-    })
+    finish_audio_request(file, move req)
 }
 
-// Parse EITHER `multipart/form-data; boundary=...` OR raw `audio/wav` / `application/octet-stream` with query params!
+// Accept multipart files and raw audio/wav, audio/flac or octet-stream bodies.
+// The ASR frontend selects the decoder by magic, independently of MIME and filename.
 pub fn parse_audio_transcription_request(
     content_type: str,
     query: [u8],
@@ -259,31 +249,16 @@ pub fn parse_audio_transcription_request(
     if extract_multipart_boundary(content_type) is .Some(boundary) {
         return parse_multipart_transcription(body, boundary)
     }
-    if body.len() == 0u64 {
-        return .Err("Missing audio payload: upload WAV as multipart 'file' or raw audio/wav body")
+    if body.len() == 0 {
+        return .Err("Upload WAV or FLAC audio as a multipart 'file' or raw request body")
     }
-    let wav_bytes: Vec<u8> = Vec.with_capacity(body.len())
-    let i: u64 = 0u64
-    while i < body.len() { wav_bytes.push(body[i]); i += 1u64 }
-    let language = parse_query_param(query, "language") ?? ""
-    let model = parse_query_param(query, "model") ?? ""
-    let raw_fmt = parse_query_param(query, "response_format") ?? ""
-    let eff_fmt = match validate_audio_response_format(raw_fmt) {
-        .Ok(f) => f
-        .Err(e) => return .Err(e)
+    let req = ParsedTranscriptionReq {
+        language: parse_query_param(query, "language") ?? "",
+        model: parse_query_param(query, "model") ?? "",
+        response_format: parse_query_param(query, "response_format") ?? "",
+        transcript_style: parse_query_param(query, "transcript_style") ?? parse_query_param(query, "style") ?? "",
     }
-    let raw_style = match parse_query_param(query, "transcript_style") {
-        .Some(s) => s
-        .None => parse_query_param(query, "style") ?? ""
-    }
-    let eff_style = if raw_style.len() == 0u64 { "verbatim" } else { raw_style }
-    .Ok(ParsedTranscriptionReq {
-        wav_bytes: wav_bytes,
-        language: language,
-        model: model,
-        response_format: eff_fmt,
-        transcript_style: eff_style,
-    })
+    finish_audio_request(body, move req)
 }
 
 @derive(std.Json)

@@ -184,7 +184,7 @@ pub layer HexEngineHttpExchange(
                         .Err(e) => fail e
                     }
                 } catch {
-                    hexnpu_cdsp.NpuError.InvalidHex2 { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid WAV audio or exceeds encoder max length"))
+                    hexnpu_cdsp.NpuError.InvalidHex2 { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid WAV or FLAC audio, or the recording exceeds the encoder length limit"))
                     hexnpu_cdsp.NpuError.GgufFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to load ASR GGUF model"))
                     hexnpu_cdsp.NpuError.OpenFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to open Hexagon CDSP session for ASR"))
                     hexnpu_cdsp.NpuError.AllocFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon rpcmem allocation failed for ASR"))

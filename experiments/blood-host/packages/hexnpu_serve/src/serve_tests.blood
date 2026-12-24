@@ -187,9 +187,7 @@ test "verify: POST /v1/audio/transcriptions multipart WAV extraction, raw audio,
             assert p.language == "ar"
             assert p.response_format == "verbose_json"
             assert p.transcript_style == "clean"
-            assert p.wav_bytes.len() == fake_wav.len()
-            let k: u64 = 0u64
-            while k < fake_wav.len() { assert p.wav_bytes[k] == fake_wav[k]; k += 1u64 }
+            assert p.wav_bytes.view_of().eq(fake_wav)
         }
         .Err(_) => assert false
     }
@@ -202,7 +200,7 @@ test "verify: POST /v1/audio/transcriptions multipart WAV extraction, raw audio,
             assert p.language == "en"
             assert p.response_format == "text"
             assert p.transcript_style == "verbatim"
-            assert p.wav_bytes.len() == fake_wav.len()
+            assert p.wav_bytes.view_of().eq(fake_wav)
         }
         .Err(_) => assert false
     }
@@ -255,6 +253,27 @@ test "verify: POST /v1/audio/transcriptions multipart WAV extraction, raw audio,
     assert vv && vp == body_v.len()
 }
 
+test "transcriptions decode raw and multipart FLAC by magic" {
+    let fmt = flac.Format { sample_rate: 16000, channels: 1, bits_per_sample: 16 }
+    let pcm = Vec.filled(640, 0u8)
+    pcm[1] = 0x40
+    pcm[3] = 0xc0
+    let file = flac.encode(fmt, pcm)?
+    let multipart = std.bytes.Bytes.new()
+    multipart.push_str("--B42\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.flac\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    multipart.push_bytes(file)
+    multipart.push_str("\r\n--B42--\r\n")
+    for ct in ["audio/flac", "application/octet-stream", "multipart/form-data; boundary=B42"] {
+        let body = if ct.starts_with("multipart") { multipart.view_of() } else { file.view_of() }
+        let .Ok(req) = parse_audio_transcription_request(ct, [], body) else { assert false; return }
+        assert req.wav_bytes.view_of().eq(file)
+        let (samples, duration) = hexnpu_cdsp.asr_parse_wav_preemph(req.wav_bytes.view_of())?
+        assert duration == 320.0f64 / 16000.0
+        assert samples.len() == 320 && samples[0] == 0.5 && samples[1] == -0.5f32 - 0.97f32 * 0.5
+    }
+    assert parse_audio_transcription_request("audio/flac", [], []).is_err()
+}
+
 test "verify: multipart boundary scanner ignores fake --<boundary>X and mid-line matches in WAV payload" {
     // Embed three false-positive boundary sequences inside binary WAV bytes:
     //   1) mid-line `--B42\r\n` (not preceded by LF/CRLF)
@@ -278,12 +297,7 @@ test "verify: multipart boundary scanner ignores fake --<boundary>X and mid-line
     match parse_multipart_transcription(mp_vec, "B42") {
         .Ok(p) => {
             assert p.language == "en"
-            assert p.wav_bytes.len() == expected_wav.len()
-            let k: u64 = 0u64
-            while k < expected_wav.len() {
-                assert p.wav_bytes[k] == expected_wav[k]
-                k += 1u64
-            }
+            assert p.wav_bytes.view_of().eq(expected_wav)
         }
         .Err(_) => assert false
     }
@@ -844,6 +858,9 @@ priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConfli
     assert api.call(http.TestReq.post("/v1/models/load").body_json(r#"{"model":"another.gguf"}"#)).status == 429
     let audio = http.TestReq.post("/v1/audio/transcriptions").header("Content-Type", "audio/wav").body_text("RIFF....WAVE")
     assert api.call(audio).status == 429
+    let unsupported = http.TestReq.post("/v1/audio/transcriptions").header("Content-Type", "audio/flac").body_text("OggS")
+    let bad_audio = api.call(unsupported)
+    assert bad_audio.status == 400 && bad_audio.body_text()?.contains("WAV or native FLAC")
 }
 
 test "pkg/http routes, busy responses and closing one of two real exchange flights" {

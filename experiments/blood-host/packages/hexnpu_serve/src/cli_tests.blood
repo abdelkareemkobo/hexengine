@@ -112,8 +112,8 @@ test "CLI model and ASR shortcuts resolve against HOME without hardware" {
         assert asr.mode == .Asr && asr.args.lang == "ar" && asr.args.wav == "file.wav"
         assert asr.args.style == "clean" && asr.args.asr_engine == "hvx"
         assert asr.args.asr_model == "/user/.local/share/hex/models/cohere-transcribe-2.0-Q8_0.gguf"
-        let .Ok(nano) = parse_run(["--asr", "input.wav", "cohere-nano", "--asr-hvx", "--asr-hmx"]) else { assert false; return }
-        assert nano.mode == .Asr && nano.args.asr_engine == "hmx" && nano.model == cohere_paths().nano
+        let .Ok(nano) = parse_run(["--asr", "input.flac", "cohere-nano", "--asr-hvx", "--asr-hmx"]) else { assert false; return }
+        assert nano.mode == .Asr && nano.args.wav == "input.flac" && nano.args.asr_engine == "hmx" && nano.model == cohere_paths().nano
         let .Ok(cohere) = parse_run(["diagnose", "cohere-asr", "--wav", "a.wav"]) else { assert false; return }
         assert cohere.mode == .Diagnose && cohere.model.ends_with("custom/910de5c9c57f9fd8.gguf")
         std.sys.Fs.make_dir_all("/user/hexagon/models")?

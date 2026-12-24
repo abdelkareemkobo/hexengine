@@ -2,7 +2,7 @@ namespace hexnpu_cdsp
 
 // ============================================================================
 // Pure-Blood Unit Proofs for Cohere Transcribe ASR (`BLOOD_TEST_VM=1`)
-//   1. WAV loader: 16 kHz mono + pre-emphasis, stereo 24 kHz -> 16 kHz box
+//   1. WAV and FLAC loaders: 16 kHz mono + pre-emphasis, stereo 24 kHz -> 16 kHz box
 //      downmix + pre-emphasis, 8 kHz -> 16 kHz linear upsample + pre-emphasis
 //   2. 512-pt FP64 radix-2 FFT accuracy (pure sine wave at bin k = 17)
 //   3. Log-Mel spectrogram unbiased per-feature norm & zeroed trailing frame
@@ -24,52 +24,11 @@ priv fn asr_can_pack_hmx_n2x(use_hmx: bool, n_u: u64, k_u: u64, elem_type: u32) 
     use_hmx && (n_u % 64u64) == 0u64 && (k_u % 128u64) == 0u64 && is_supported_dequant_wtype(elem_type)
 }
 
-priv fn push_wav_u16(mut dst: Vec<u8>, v: u16) {
-    dst.push((v & 0xFFu16).to_u8())
-    dst.push((v >> 8u16).to_u8())
-}
-
-priv fn push_wav_u32(mut dst: Vec<u8>, v: u32) {
-    dst.push((v & 0xFFu32).to_u8())
-    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
-    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
-    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
-}
-
-priv fn build_synthetic_wav(sr: u32, ch: u16, samples: [i16]) -> Vec<u8> {
-    let data_bytes = (samples.len() * 2u64).to_u32()
-    let riff_size = 36u32 + data_bytes
-    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
-    // "RIFF"
-    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
-    push_wav_u32(mut out, riff_size)
-    // "WAVE"
-    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
-    // "fmt "
-    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
-    push_wav_u32(mut out, 16u32)
-    push_wav_u16(mut out, 1u16) // PCM
-    push_wav_u16(mut out, ch)
-    push_wav_u32(mut out, sr)
-    push_wav_u32(mut out, sr * ch.to_u32() * 2u32)
-    push_wav_u16(mut out, ch * 2u16)
-    push_wav_u16(mut out, 16u16)
-    // "data"
-    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
-    push_wav_u32(mut out, data_bytes)
-    let i: u64 = 0u64
-    while i < samples.len() {
-        push_wav_u16(mut out, samples[i].to_u16())
-        i += 1u64
-    }
-    out
-}
-
 test "verify: WAV loader mono + stereo 24k->16k box resample + 8k->16k linear + pre-emphasis" {
     // 1. 16 kHz mono: [16384, 16384, 0, -16384] -> raw [0.5, 0.5, 0.0, -0.5]
     //    preemph: [0.5, 0.5 - 0.97*0.5 = 0.015, 0 - 0.97*0.5 = -0.485, -0.5 - 0 = -0.5]
     let mono_s: Vec<i16> = [16384i16, 16384i16, 0i16, -16384i16]
-    let w_mono = build_synthetic_wav(16000u32, 1u16, mono_s)
+    let w_mono = audio.encode_wav_pcm16(mono_s, 16000, 1)?
     let res1 = try { asr_parse_wav_preemph(w_mono)? }
     assert res1 is .Ok(_)
     if res1 is .Ok((wav, dur)) {
@@ -90,7 +49,7 @@ test "verify: WAV loader mono + stereo 24k->16k box resample + 8k->16k linear + 
         st_s.push(16384i16)
         i += 1u64
     }
-    let w_st = build_synthetic_wav(24000u32, 2u16, st_s)
+    let w_st = audio.encode_wav_pcm16(st_s, 24000, 2)?
     let res2 = try { asr_parse_wav_preemph(w_st)? }
     assert res2 is .Ok(_)
     if res2 is .Ok((wav2, dur2)) {
@@ -102,7 +61,7 @@ test "verify: WAV loader mono + stereo 24k->16k box resample + 8k->16k linear + 
 
     // 3. Mono 8 kHz ramp -> linear upsample to 16 kHz (2x samples)
     let up_s: Vec<i16> = [0i16, 16384i16, 32767i16, 16384i16]
-    let w_up = build_synthetic_wav(8000u32, 1u16, up_s)
+    let w_up = audio.encode_wav_pcm16(up_s, 8000, 1)?
     let res3 = try { asr_parse_wav_preemph(w_up)? }
     assert res3 is .Ok(_)
     if res3 is .Ok((wav3, _)) {
@@ -111,6 +70,118 @@ test "verify: WAV loader mono + stereo 24k->16k box resample + 8k->16k linear + 
         assert std.f32.abs(wav3[0] - 0.0f32) < 1.0e-5f32
         assert std.f32.abs(wav3[1] - 0.25f32) < 1.0e-4f32
         assert std.f32.abs(wav3[2] - (0.5f32 - 0.97f32 * 0.25f32)) < 1.0e-4f32
+    }
+}
+
+// The reference vector is mono at 16 kHz, before pre-emphasis.
+priv fn assert_asr_samples(bytes: [u8], mono: [f32]) fails { NpuError } {
+    let (samples, duration) = asr_parse_wav_preemph(bytes)?
+    assert duration == mono.len().to_f64() / 16000.0
+    assert samples.len() == mono.len()
+    for i in 0..mono.len() {
+        let expected = if i == 0 { mono[0] } else { mono[i] - 0.97 * mono[i - 1] }
+        assert samples[i].to_bits() == expected.to_bits()
+    }
+}
+
+test "ASR PCM16 preserves multichannel rounding and fractional box boundaries" {
+    // The original loader multiplied the integer sum by an f32 reciprocal.
+    let three = audio.encode_wav_pcm16([2, 2, 1, -2, -2, -1], ASR_SR, 3)?
+    let scale = 1.0f32 / (3.0f32 * 32768.0f32)
+    assert_asr_samples(three, [5.0 * scale, -5.0 * scale])?
+
+    // At 24 kHz the four output boxes span 1, 2, 1 and 2 stereo frames.
+    let stereo = audio.encode_wav_pcm16([
+        32767, -32768, 16384, 0, 0, 0, -16384, 0, 16384, 16384, 16384, 0,
+    ], 24000, 2)?
+    let mono: [f32; 4] = [-1.0f32 / 65536.0, 0.125, -0.25, 0.375]
+    let fmt = flac.Format { sample_rate: 24000, channels: 2, bits_per_sample: 16 }
+    assert_asr_samples(stereo, mono)?
+    assert_asr_samples(flac.encode(fmt, stereo[44..])?, mono)?
+}
+
+test "ASR 16 kHz mono PCM16 WAV and FLAC match across a FLAC block boundary" {
+    let pcm: Vec<i16> = Vec.from_fn(4097) { i => (i * 731 + 32768).to_i16() }
+    let wav = audio.encode_wav_pcm16(pcm, ASR_SR, 1)?
+    let fmt = flac.Format { sample_rate: ASR_SR, channels: 1, bits_per_sample: 16 }
+    let encoded = flac.encode(fmt, wav[44..])?
+    assert encoded.view_of().starts_with(b"fLaC")
+    let mono = pcm.map { s => s.to_f32() / 32768.0 }
+    assert_asr_samples(wav, mono)?
+    assert_asr_samples(encoded, mono)?
+}
+
+test "ASR 16 kHz PCM24 WAV and FLAC preserve low bits and ignore the WAV pad" {
+    // The encoder dithers PCM24. Use the actual signed words as the reference.
+    let wav = audio.encode_wav_mono_i24([0.5, -0.25, 0.123456], ASR_SR)?
+    let pcm = wav[44..53]
+    let mono = Vec.from_fn(3) { i => std.bytes.load_i24_le(pcm, i * 3).to_f32() / 8388608.0 }
+    let fmt = flac.Format { sample_rate: ASR_SR, channels: 1, bits_per_sample: 24 }
+    assert_asr_samples(wav, mono)?
+    assert_asr_samples(flac.encode(fmt, pcm)?, mono)?
+}
+
+test "ASR 8 kHz stereo FLAC downmixes signed PCM24 before linear upsampling" {
+    let fmt = flac.Format { sample_rate: 8000, channels: 2, bits_per_sample: 24 }
+    // Left and right are (-1, 0) and (0.25, 0.75).
+    let pcm = b"\x00\x00\x80\x00\x00\x00\x00\x00\x20\x00\x00\x60"
+    assert_asr_samples(flac.encode(fmt, pcm)?, [-0.5, 0.0, 0.5, 0.5])?
+}
+
+test "ASR 16 kHz IEEE float WAV preserves headroom and rejects NaN and overflow" {
+    let mono: [f32; 4] = [1.125, -0.25, 0.123456, 0.0]
+    let wav = audio.encode_wav_mono_f32(mono, ASR_SR)?
+    assert_asr_samples(wav, mono)?
+    wav[46] = 0xc0
+    wav[47] = 0x7f
+    assert (try asr_parse_wav_preemph(wav)).is_err()
+    let huge = audio.encode_wav_mono_f32([std.f32.MAX, -std.f32.MAX], ASR_SR)?
+    assert (try asr_parse_wav_preemph(huge)).is_err()
+}
+
+test "ASR rejects empty WAV, excessive channels and out-of-range WAV and FLAC rates" {
+    let empty = audio.encode_wav_pcm16([], ASR_SR, 1)?
+    assert (try asr_parse_wav_preemph(empty)).is_err()
+    let many = audio.encode_wav_pcm16([0i16; 9], ASR_SR, 9)?
+    assert (try asr_parse_wav_preemph(many)).is_err()
+    for sr in [7999u32, 192001u32] {
+        let wav = audio.encode_wav_pcm16([1], sr, 1)?
+        let fmt = flac.Format { sample_rate: sr, channels: 1, bits_per_sample: 16 }
+        let encoded = flac.encode(fmt, wav[44..])?
+        assert (try asr_parse_wav_preemph(wav)).is_err()
+        assert (try asr_parse_wav_preemph(encoded)).is_err()
+    }
+}
+
+test "ASR rejects truncated, corrupt and oversized FLAC streams" {
+    let fmt = flac.Format { sample_rate: ASR_SR, channels: 1, bits_per_sample: 16 }
+    let encoded = flac.encode(fmt, [1, 0, 2, 0])?
+    let last = encoded.len() - 1
+    assert (try asr_parse_wav_preemph(b"fLaC")).is_err()
+    assert (try asr_parse_wav_preemph(encoded[..last])).is_err()
+    encoded[last] ^= 1
+    assert (try asr_parse_wav_preemph(encoded)).is_err()
+    encoded[last] ^= 1
+    encoded[22] = 8 // STREAMINFO sample count now exceeds the 256 MiB PCM limit.
+    assert (try asr_parse_wav_preemph(encoded)) is .Err(.InvalidHex2(-74))
+}
+
+test "ASR applies the encoder limit after resampling even with an unknown FLAC sample count" {
+    // One encoder step fits up to 1279 resampled samples, including mel padding.
+    let fmt = flac.Format { sample_rate: 8000, channels: 1, bits_per_sample: 16 }
+    for frames in [639u64, 640, 641] {
+        let wav = audio.encode_wav_pcm16(Vec.filled(frames, 123i16), fmt.sample_rate, 1)?
+        let encoded = flac.encode(fmt, wav[44..])?
+        encoded[24] = 0
+        encoded[25] = 0
+        assert flac.probe(encoded)?.samples_per_channel == 0
+        if frames == 639 {
+            let (samples, seconds) = asr_parse_wav_preemph(encoded, 1)?
+            assert samples.len() == 1278 && seconds == 1278.0f64 / 16000.0
+        } else {
+            assert (try asr_parse_wav_preemph(wav, 1)) is .Err(.InvalidHex2(-74))
+            assert (try asr_parse_wav_preemph(encoded, 1)) is .Err(.InvalidHex2(-74))
+        }
     }
 }
 
@@ -363,38 +434,13 @@ test "verify: Arabic and English ASR detokenizer (<0xHH> UTF-8 + U+2581 spacing 
     assert got == want
 }
 
-priv fn build_synthetic_wav_data_before_fmt(sr: u32, ch: u16, samples: [i16]) -> Vec<u8> {
-    let data_bytes = (samples.len() * 2u64).to_u32()
-    let riff_size = 36u32 + data_bytes
-    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
-    // "RIFF"
-    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
-    push_wav_u32(mut out, riff_size)
-    // "WAVE"
-    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
-    // "data" BEFORE "fmt "
-    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
-    push_wav_u32(mut out, data_bytes)
-    let i: u64 = 0u64
-    while i < samples.len() {
-        push_wav_u16(mut out, samples[i].to_u16())
-        i += 1u64
-    }
-    // "fmt "
-    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
-    push_wav_u32(mut out, 16u32)
-    push_wav_u16(mut out, 1u16)
-    push_wav_u16(mut out, ch)
-    push_wav_u32(mut out, sr)
-    push_wav_u32(mut out, sr * ch.to_u32() * 2u32)
-    push_wav_u16(mut out, ch * 2u16)
-    push_wav_u16(mut out, 16u16)
-    out
-}
-
 test "verify: WAV data-before-fmt chunk ordering and truncated WAV rejection" {
     let mono_s: Vec<i16> = [16384i16, 16384i16, 0i16, -16384i16]
-    let w_rev = build_synthetic_wav_data_before_fmt(16000u32, 1u16, mono_s)
+    let wav = audio.encode_wav_pcm16(mono_s, ASR_SR, 1)?
+    let w_rev: Vec<u8> = Vec.with_capacity(wav.len())
+    w_rev.push_bytes(wav[..12])
+    w_rev.push_bytes(wav[36..]) // data
+    w_rev.push_bytes(wav[12..36]) // fmt
     let res = try { asr_parse_wav_preemph(w_rev)? }
     assert res is .Ok(_)
     if res is .Ok((wav, dur)) {
@@ -758,7 +804,7 @@ test "verify: parallel Mel + Conv0 + 4ch-tiled DW/PW + 4row-tiled LinearOut FP32
         let v = std.f64.cos((i + 9u64).to_f64() * 0.13f64).to_f32() * 0.25f32
         w_f32.push(v)
         let bits = std.f32.to_bits(v)
-        push_wav_u32(mut w_bytes, bits)
+        w_bytes.push_u32_le(bits)
         i += 1u64
     }
     let out_b: Vec<f32> = Vec.with_capacity(enc_d)
@@ -1111,21 +1157,22 @@ test "verify: Oryon 512-bit SME SGEMM (dense + strided ldc), rpres RMSNorm, and 
 
 test "verify: randomized malformed-WAV robustness fuzz test (300 trials)" {
     // Explicit adversarial boundary cases: 0 channels, 0xFFFFFFFF chunk size wrap, odd chunk padding, unsupported fmt
-    let adv_zero_ch = build_synthetic_wav(16000u32, 0u16, [100i16, 200i16])
+    let adv_zero_ch = audio.encode_wav_pcm16([100, 200], ASR_SR, 1)?
+    adv_zero_ch[22] = 0
     assert (try { asr_parse_wav_preemph(adv_zero_ch)? }) is .Err(_)
 
     let adv_huge_csz: Vec<u8> = Vec.with_capacity(64u64)
     adv_huge_csz.push(82u8); adv_huge_csz.push(73u8); adv_huge_csz.push(70u8); adv_huge_csz.push(70u8)
-    push_wav_u32(mut adv_huge_csz, 56u32)
+    adv_huge_csz.push_u32_le(56u32)
     adv_huge_csz.push(87u8); adv_huge_csz.push(65u8); adv_huge_csz.push(86u8); adv_huge_csz.push(69u8)
     adv_huge_csz.push(74u8); adv_huge_csz.push(85u8); adv_huge_csz.push(78u8); adv_huge_csz.push(75u8) // "JUNK"
-    push_wav_u32(mut adv_huge_csz, 0xFFFFFFFFu32)
+    adv_huge_csz.push_u32_le(0xFFFFFFFFu32)
     let zi: u64 = 0u64
     while zi < 44u64 { adv_huge_csz.push(0u8); zi += 1u64 }
     assert (try { asr_parse_wav_preemph(adv_huge_csz)? }) is .Err(_)
 
     // Seeded valid WAV template for byte-mutation & truncation fuzzing
-    let seed_wav = build_synthetic_wav(24000u32, 2u16, [1024i16, -1024i16, 2048i16, -2048i16, 512i16, -512i16])
+    let seed_wav = audio.encode_wav_pcm16([1024i16, -1024i16, 2048i16, -2048i16, 512i16, -512i16], 24000, 2)?
 
     verify.property(verify.TrialOptions { seed: 4242u64, trials: 300u64, name: "wav_malformed_fuzz" }) { mut t =>
         let mode = t.pick(3u64)
@@ -1138,7 +1185,7 @@ test "verify: randomized malformed-WAV robustness fuzz test (300 trials)" {
         } else if mode == 1u64 {
             // Valid RIFF/WAVE header + randomized chunk IDs, sizes, and fields
             buf.push(82u8); buf.push(73u8); buf.push(70u8); buf.push(70u8)
-            push_wav_u32(mut buf, t.pick(512u64).to_u32())
+            buf.push_u32_le(t.pick(512u64).to_u32())
             buf.push(87u8); buf.push(65u8); buf.push(86u8); buf.push(69u8)
             let n_chunks = t.pick(4u64)
             let c: u64 = 0u64
@@ -1159,7 +1206,7 @@ test "verify: randomized malformed-WAV robustness fuzz test (300 trials)" {
                     else if csz_kind == 1u64 { 0x80000001u32 }
                     else if csz_kind == 2u64 { 16u32 }
                     else { t.pick(40u64).to_u32() }
-                push_wav_u32(mut buf, csz)
+                buf.push_u32_le(csz)
                 let body_len = t.pick(28u64)
                 let bi: u64 = 0u64
                 while bi < body_len { buf.push(t.pick(256u64).to_u8()); bi += 1u64 }

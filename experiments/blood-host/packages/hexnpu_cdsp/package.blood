@@ -4,6 +4,8 @@ Package {
         Dep { name: "hexnpu_ir", source: .Path { path: "../hexnpu_ir" } },
         Dep { name: "hexnpu_tok", source: .Path { path: "../hexnpu_tok" } },
         Dep { name: "gguf", source: .Blood },
+        Dep { name: "audio", source: .Blood, caps: [.Fs] },
+        Dep { name: "flac", source: .Blood },
     ],
     test_deps: [
         Dep { name: "abi", source: .Blood },

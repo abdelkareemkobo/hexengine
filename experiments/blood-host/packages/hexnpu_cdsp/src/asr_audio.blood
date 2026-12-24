@@ -2,7 +2,7 @@ namespace hexnpu_cdsp
 
 // ============================================================================
 // Pure-Blood Zero-Python Cohere Transcribe ASR Audio Frontend & Tokenizer
-//   - 16-bit PCM RIFF/WAVE loader + multi-channel downmix + 16 kHz resampler
+//   - WAV and native FLAC decoding, mono downmix and 16 kHz resampling
 //     (box average for sr > 16 kHz, linear interpolation for sr < 16 kHz)
 //     + 0.97 pre-emphasis
 //   - Exact 512-pt FP64 radix-2 Cooley-Tukey FFT + 128-bin log-Mel spectrogram
@@ -26,166 +26,113 @@ pub const ASR_FREQ: u64 = 257u64
 pub const ASR_PI: f64 = 3.14159265358979323846f64
 pub const ASR_LOG_GUARD: f64 = 5.9604644775390625e-8f64 // 2^-24
 
-@inline
-priv fn asr_read_u16_le(b: [u8], off: u64) -> u16 {
-    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+priv const ASR_MAX_PCM_BYTES: u64 = 256 * 1024 * 1024
+
+priv fn asr_validate_rate(sr: u32) fails { NpuError } {
+    if sr < 8000 || sr > 192000 { fail .InvalidHex2(-72) }
 }
 
-@inline
-priv fn asr_read_i16_le(b: [u8], off: u64) -> i16 {
-    asr_read_u16_le(b, off).to_i16()
-}
+priv fn asr_decode_wav(bytes: [u8]) -> (Vec<f32>, u32) fails { NpuError } {
+    if bytes.len() < 44 { fail .InvalidHex2(-70) }
+    if !bytes.starts_with(b"RIFF") || !bytes[8..].starts_with(b"WAVE") { fail .InvalidHex2(-71) }
+    if bytes.len() - 44 > ASR_MAX_PCM_BYTES { fail .InvalidHex2(-72) }
+    let audio.WavClip { sample_rate, source_channels, bits_per_sample, samples } =
+        audio.decode_wav_mono(bytes) catch { audio.Error { .. } => fail .InvalidHex2(-72) }
+    asr_validate_rate(sample_rate)?
+    if source_channels > 8 || samples.is_empty() { fail .InvalidHex2(-72) }
 
-@inline
-priv fn asr_read_u32_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32() |
-    (b[off + 1u64].to_u32() << 8u32) |
-    (b[off + 2u64].to_u32() << 16u32) |
-    (b[off + 3u64].to_u32() << 24u32)
-}
-
-@inline
-priv fn asr_tag4_eq(b: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
-    b[off] == c0 && b[off + 1u64] == c1 && b[off + 2u64] == c2 && b[off + 3u64] == c3
-}
-
-// Parse a 16-bit PCM RIFF/WAVE byte buffer -> 16 kHz mono FP32 with 0.97 pre-emphasis applied.
-@overflow(wrap)
-pub fn asr_parse_wav_preemph(bytes: [u8]) -> (Vec<f32>, f64) fails { NpuError } {
-    if bytes.len() < 44u64 { fail NpuError.InvalidHex2 { code: -70i32 } }
-    // "RIFF" ... "WAVE"
-    if !asr_tag4_eq(bytes, 0u64, 82u8, 73u8, 70u8, 70u8) ||
-       !asr_tag4_eq(bytes, 8u64, 87u8, 65u8, 86u8, 69u8) {
-        fail NpuError.InvalidHex2 { code: -71i32 }
+    // For non-power-of-two channel counts, preserve the original PCM16
+    // reciprocal multiply. The integer sum (at most 8 * 32768) is recoverable exactly.
+    if bits_per_sample == 16 && (source_channels & (source_channels - 1)) != 0 {
+        let scale = source_channels.to_f32() * 32768.0
+        let inv = 1.0f32 / scale
+        for x in mut samples { x = (x * scale).round() * inv }
+    } else if bits_per_sample == 32 {
+        // Finite float WAV values can still overflow the f32 power spectrum.
+        // Allow for pre-emphasis gain (<2) and a full window of aligned samples.
+        let peak = std.f32.sqrt(std.f32.MAX) / (2.0 * ASR_N_FFT.to_f32())
+        for x in samples {
+            if x.abs() > peak { fail .InvalidHex2(-72) }
+        }
     }
+    (samples, sample_rate)
+}
 
-    let fmt_tag: u16 = 0u16
-    let ch: u16 = 0u16
-    let sr: u32 = 0u32
-    let bps: u16 = 0u16
-    let data_off: u64 = 0u64
-    let data_bytes: u32 = 0u32
-    let found_fmt = false
-    let found_data = false
+priv fn asr_decode_flac(bytes: [u8], sample_limit: u64) -> (Vec<f32>, u32) fails { NpuError } {
+    // Bound decompression by the encoder window, even for streams that
+    // omit the sample count. The HTTP limit only bounds compressed bytes.
+    let info = flac.probe(bytes) catch { _ => fail .InvalidHex2(-72) }
+    let fmt = info.format
+    asr_validate_rate(fmt.sample_rate)?
+    let width = fmt.bits_per_sample.to_u64() / 8
+    let channels = fmt.channels.to_u64()
+    let stride = width * channels
+    let frames = sample_limit * fmt.sample_rate.to_u64() / ASR_SR.to_u64()
+    let limit = std.num.min(ASR_MAX_PCM_BYTES, frames * stride)
+    let pcm: Vec<u8> = []
+    let _ = flac.decode_into(bytes, limit, mut pcm) catch {
+        flac.Error.OutputTooLarge => fail .InvalidHex2(-74)
+        _ => fail .InvalidHex2(-72)
+    }
+    // The codec returns signed, interleaved 16- or 24-bit mono/stereo PCM.
+    // The stereo sum fits exactly in f32 even at negative full scale.
+    let scale = if width == 2 { 32768.0f32 } else { 8388608.0f32 }
+    let inv = 1.0f32 / (channels.to_f32() * scale)
+    let samples: Vec<f32> = Vec.with_capacity(pcm.len() / stride)
+    for i in 0..pcm.len() / stride {
+        let sum: i32 = 0
+        for c in 0..channels {
+            let at = i * stride + c * width
+            sum += if width == 2 { std.bytes.load_i16_le(pcm, at).to_i32() } else { std.bytes.load_i24_le(pcm, at) }
+        }
+        samples.push(sum.to_f32() * inv)
+    }
+    (samples, fmt.sample_rate)
+}
 
-    let pos: u64 = 12u64
-    while pos + 8u64 <= bytes.len() {
-        let csz = asr_read_u32_le(bytes, pos + 4u64)
-        let body = pos + 8u64
-        let padded = ((csz.to_u64() + 1u64) / 2u64) * 2u64
-        if asr_tag4_eq(bytes, pos, 102u8, 109u8, 116u8, 32u8) && csz >= 16u32 { // "fmt "
-            if body + 16u64 > bytes.len() { break }
-            fmt_tag = asr_read_u16_le(bytes, body)
-            ch = asr_read_u16_le(bytes, body + 2u64)
-            sr = asr_read_u32_le(bytes, body + 4u64)
-            bps = asr_read_u16_le(bytes, body + 14u64)
-            found_fmt = true
-            if found_fmt && found_data { break }
-            if padded > bytes.len() - body { break }
-            pos = body + padded
-        } else if asr_tag4_eq(bytes, pos, 100u8, 97u8, 116u8, 97u8) { // "data"
-            data_off = body
-            data_bytes = csz
-            found_data = true
-            if found_fmt && found_data { break }
-            if padded > bytes.len() - body { break }
-            pos = body + padded
+// Keep the original box downsampling and linear upsampling, including
+// the repeated last sample at the right edge.
+priv fn asr_resample(src: [f32], ratio: f64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for k in 0..n {
+        let pos = k.to_f64() * ratio
+        let a = std.num.min(pos.to_u64(), src.len() - 1)
+        if ratio > 1.0 {
+            let b = std.num.min(((k + 1).to_f64() * ratio).to_u64(), src.len())
+            let sum: f32 = 0.0
+            for j in a..b { sum += src[j] }
+            out.push(sum / (b - a).to_f32())
         } else {
-            if padded > bytes.len() - body { break }
-            pos = body + padded
+            let b = std.num.min(a + 1, src.len() - 1)
+            let frac = (pos - a.to_f64()).to_f32()
+            out.push(src[a] * (1.0 - frac) + src[b] * frac)
         }
     }
+    out
+}
 
-    let frame_bytes = 2u32 * ch.to_u32()
-    if !found_fmt || !found_data || fmt_tag != 1u16 || sr < 8000u32 || sr > 192000u32 ||
-       ch < 1u16 || ch > 8u16 || bps != 16u16 ||
-       data_bytes < frame_bytes || (data_bytes % frame_bytes) != 0u32 ||
-       data_bytes > 268435456u32 || data_off > bytes.len() ||
-       data_bytes.to_u64() > bytes.len() - data_off {
-        fail NpuError.InvalidHex2 { code: -72i32 }
-    }
-
-    let n_in = (data_bytes / frame_bytes).to_u64()
-    if sr == ASR_SR && ch == 1u16 {
-        let wav: Vec<f32> = Vec.with_capacity(n_in)
-        let prev = asr_read_i16_le(bytes, data_off).to_f32() / 32768.0f32
-        wav.push(prev)
-        let i: u64 = 1u64
-        while i < n_in {
-            let cur = asr_read_i16_le(bytes, data_off + i * 2u64).to_f32() / 32768.0f32
-            wav.push(cur - 0.97f32 * prev)
-            prev = cur
-            i += 1u64
-        }
-        return (wav, n_in.to_f64() / ASR_SR.to_f64())
-    }
-
-    // Multi-channel downmix to mono [-1, 1)
-    let ch_u = ch.to_u64()
-    let inv_ch = 1.0f32 / (ch.to_f32() * 32768.0f32)
-    let src: Vec<f32> = Vec.with_capacity(n_in)
-    let i: u64 = 0u64
-    while i < n_in {
-        let acc = 0.0f32
-        let base = data_off + i * ch_u * 2u64
-        let c: u64 = 0u64
-        while c < ch_u {
-            acc += asr_read_i16_le(bytes, base + c * 2u64).to_f32()
-            c += 1u64
-        }
-        src.push(acc * inv_ch)
-        i += 1u64
-    }
-
-    // Resample to 16000 Hz if needed
-    let wav: Vec<f32> = if sr == ASR_SR {
-        src
+/// Decode WAV or native FLAC by magic, returning pre-emphasized mono samples
+/// at 16 kHz and their duration in seconds.
+pub fn asr_parse_wav_preemph(bytes: [u8], max_enc_len: u32 = std.u32.MAX) -> (Vec<f32>, f64) fails { NpuError } {
+    // The padded mel frame and three stride-2 convolutions give
+    // floor(n / (8 * ASR_HOP)) + 1 encoder steps.
+    let sample_limit = max_enc_len.to_u64() * 8 * ASR_HOP
+    let (src, sr) = if bytes.starts_with(b"fLaC") {
+        asr_decode_flac(bytes, sample_limit)?
     } else {
-        let ratio = sr.to_f64() / ASR_SR.to_f64()
-        let raw_n = (n_in.to_f64() / ratio).to_u64()
-        let n_samp = if raw_n < 1u64 { 1u64 } else { raw_n }
-        let rs: Vec<f32> = Vec.with_capacity(n_samp)
-        if sr > ASR_SR {
-            let k: u64 = 0u64
-            while k < n_samp {
-                let a = (k.to_f64() * ratio).to_u64()
-                let b0 = ((k + 1u64).to_f64() * ratio).to_u64()
-                let b1 = if b0 <= a { a + 1u64 } else { b0 }
-                let b = if b1 > n_in { n_in } else { b1 }
-                let acc = 0.0f32
-                let j = a
-                while j < b {
-                    acc += src[j]
-                    j += 1u64
-                }
-                rs.push(acc / (b - a).to_f32())
-                k += 1u64
-            }
-        } else {
-            let k: u64 = 0u64
-            while k < n_samp {
-                let pos_f = k.to_f64() * ratio
-                let i0 = pos_f.to_u64()
-                let i0c = if i0 < n_in { i0 } else { n_in - 1u64 }
-                let i1 = if i0c + 1u64 < n_in { i0c + 1u64 } else { n_in - 1u64 }
-                let frac = (pos_f - i0c.to_f64()).to_f32()
-                rs.push(src[i0c] * (1.0f32 - frac) + src[i1] * frac)
-                k += 1u64
-            }
-        }
-        rs
+        asr_decode_wav(bytes)?
     }
-
-    // In-place backward pre-emphasis: wav[i] -= 0.97f32 * wav[i - 1]
-    let n_samp = wav.len()
-    if n_samp > 1u64 {
-        let idx = n_samp - 1u64
-        while idx >= 1u64 {
-            wav[idx] = wav[idx] - 0.97f32 * wav[idx - 1u64]
-            idx -= 1u64
-        }
+    let ratio = sr.to_f64() / ASR_SR.to_f64()
+    let n = std.num.max(1, (src.len().to_f64() / ratio).to_u64())
+    if n >= sample_limit { fail .InvalidHex2(-74) }
+    let wav = if sr == ASR_SR { src } else { asr_resample(src, ratio, n) }
+    // Walk backwards so the previous sample is still unfiltered.
+    let i = n - 1
+    while i > 0 {
+        wav[i] = wav[i] - 0.97 * wav[i - 1]
+        i -= 1
     }
-    (wav, n_samp.to_f64() / ASR_SR.to_f64())
+    (wav, n.to_f64() / ASR_SR.to_f64())
 }
 
 priv fn asr_fft512_twiddles() -> (Vec<f64>, Vec<f64>) {
@@ -534,17 +481,16 @@ pub struct AsrFrontendOut {
     pub linear_ms: f64,
 }
 
-// End-to-end pure-Blood ASR audio frontend directly from in-memory WAV bytes (ZERO temp files!):
-//   WAV bytes -> 16 kHz mono + pre-emphasis -> [T_mel x 128] log-Mel -> 8x Conv2D subsampling -> [T_enc x enc_d] FP32
+// In-memory WAV or FLAC -> 16 kHz mono + pre-emphasis -> [T_mel x 128] log-Mel -> 8x Conv2D subsampling -> [T_enc x enc_d] FP32
 pub fn asr_run_frontend_bytes(
     gbytes: [u8],
     info: gguf.Info,
     t_map: Map<str, gguf.TensorInfo>,
-    wav_bytes: [u8],
+    audio_bytes: [u8],
     max_enc_len: u32,
     use_silu: bool,
 ) -> AsrFrontendOut needs { std.tasks.Tasks, ArmOryonIsa } fails { NpuError } {
-    let (wav, audio_s) = asr_parse_wav_preemph(wav_bytes)?
+    let (wav, audio_s) = asr_parse_wav_preemph(audio_bytes, max_enc_len)?
 
     let fb = asr_load_tensor_f32(gbytes, info, t_map, "frontend.mel_filterbank")?
     let win400 = asr_load_tensor_f32(gbytes, info, t_map, "frontend.window")?
@@ -670,7 +616,7 @@ pub fn asr_run_frontend_bytes(
     }
 }
 
-// Thin `mmap_ro` wrapper around `asr_run_frontend_bytes` for CLI WAV paths.
+// Thin `mmap_ro` wrapper around `asr_run_frontend_bytes` for CLI audio paths.
 pub fn asr_run_frontend(
     gbytes: [u8],
     info: gguf.Info,
@@ -755,7 +701,7 @@ priv fn asr_read_gguf_u32_array(gbytes: [u8], key: str) -> Option<Vec<u32>> {
     let out: Vec<u32> = Vec.with_capacity(arr.count)
     let i: u64 = 0u64
     while i < arr.count {
-        out.push(asr_read_u32_le(gbytes, arr.data_offset + i * 4u64))
+        out.push(std.bytes.load_u32_le(gbytes, arr.data_offset + i * 4u64))
         i += 1u64
     }
     .Some(out)

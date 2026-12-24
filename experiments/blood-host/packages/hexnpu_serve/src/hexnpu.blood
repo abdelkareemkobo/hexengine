@@ -330,7 +330,7 @@ priv fn execute_run(
             return run_embed_cli_texts(opts.model, [opts.args.prompt.clone()], false)
         }
         if opts.backend == .AsrNpu && opts.args.wav.is_empty() {
-            return cli_error("ASR model requires --wav <audio.wav> (or use `hexnpu asr <audio.wav>`)")
+            return cli_error("ASR requires a WAV or FLAC file via --wav <path> or `hexnpu asr <path>`")
         }
     }
     if opts.mode == .EmitAbi {

@@ -25,11 +25,19 @@ Blood enforces strict capability isolation across 4 workspace members:
 | **`packages/hexnpu_cdsp`** | `Ffi` (`fshim_*`, `oryon_*`) | Sole owner of hardware boundaries and C leaves (`422` LOC total): linear `CdspSession`/`MappedArena`/`ProcessCdspGuard`/`ActiveCdspSlot`, direct `.gguf -> NPU` compiler (`Q4_0`/`Q4_1`/`Q4_K`/`Q6_K`/`Q8_0` + `--hxmf-mixed`), zero-copy `GgufVocabSource` + 2-bit FWHT-128 `SketchLm`, `HxmfV2` shader-cache store, adaptive 12P/17C `SoCWorkerPool` co-stream, pure-Blood `EAGLE-3` drafter, composable `service`/`layer` `EngineRunner`, and `hexnpu diagnose`. |
 | **`packages/hexnpu_serve`** | `.Net`, `.Clock` | CLI entrypoint (`hexnpu_blood`), `pkg/http` OpenAI `/v1/chat/completions` & Anthropic `/v1/messages` SSE server, `pkg/trie` prefix KV reuse, `6s` idle CDSP release/resume, and deterministic `SimClock` server proofs. Zero FFI, zero `@export` symbols. |
 
+### Audio transcription
+
+`POST /v1/audio/transcriptions` accepts a multipart `file` or a raw WAV or FLAC body.
+The CLI uses the same decoder for `hexnpu asr <path>`. The file signature selects
+`pkg/audio` for WAV (up to eight channels) or `pkg/flac` for native 16- or 24-bit
+mono or stereo FLAC. Both paths downmix to mono, resample 8–192 kHz input to
+16 kHz, then apply 0.97 pre-emphasis before the FP64 FFT.
+
 ### Minimal C / ISA Boundary (`packages/hexnpu_cdsp/c_src/`)
 Every C file is audited with `hwkb audit --strict` (`0` issues):
 - **`fastrpc_shim.c` (`~191` LOC):** Stateless FastRPC/rpcmem/cache-maintenance shim (`#include`s generated `hex2_blood_abi.h`), process-wide atomic CDSP guard, and persistent `serve()` worker thread.
 - **`oryon_isa.c` (`~231` LOC):** Narrow ARM64 micro-leaves (`madv_dontneed`, `SME` `smopa`/`fmopa` with `__arm_locally_streaming`, `i8mm` `SMMLA`/`USMMLA`, `bf16` `BFDOT`, `fcma` RoPE, `rpres` `rsqrt`/`recpe`), each paired with a pure-Blood `Reference` and `pkg/verify.compare` differential proof.
-- **FastRPC SDK headers & `libcdsprpc.so`:** Staged locally from `/home/kobo/hexagon/fastrpc/` into gitignored `c_src/fastrpc/` and `c_src/lib/` — never duplicated in git.
+- **FastRPC SDK headers & `libcdsprpc.so`:** Staged locally from `$HOME/hexagon/fastrpc/` into gitignored `c_src/fastrpc/` and `c_src/lib/` — never duplicated in git.
 
 ---
 
@@ -102,7 +110,7 @@ Exploits HMX's flat `M=4..64` compute wall with exact KV position commit/rollbac
    - Blood already verified compiling cleanly to `elf32-hexagon` VLIW hardware loops (`--target wasm32-unknown-unknown --emit ir` -> `hexagon-clang -mv81 -mhvx -O3`). Sharing `vm_core.blood` across Host+DSP deletes `host/hex2_ref_vm.c`, enforces linear `VtcmLease`/`DmaInFlight` (`DMA64_BYPASS_CACHES=1`), and unlocks native HMX `weight.n:2x` (`row-sc + FWHT + <0.1%` outliers) + `weight.f8` + `weight.c` to break the `~35 tok/s` HVX ceiling (`>= 42–50 tok/s` `M=1` on 8B).
    - Guided by Unsloth Dynamic 2.0/3.0's KLD sensitivity findings (see Section 7), **invert** `--hxmf-mixed` in M5a: pack robust `ffn_gate`/`ffn_up` (2/3 of FFN bytes) into `weight.n:2x`/`weight.c`, protect sensitive `o_proj`/`ffn_down`/`attn_v` in `weight.f8`, map Unsloth `UD-*` GGUF tensor tiers directly, and upgrade `SafeOracle` to KLD + top-1 flip evaluation on chat/code calibration.
 4. **M5b — Zero-C `/dev/fastrpc-cdsp` (`pkg/fastrpc-blood`), Native Multimodal & SoC Studio:**
-   - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s; add `pkg/audio` + `pkg/flac` (`Cohere Transcribe 2.0` Arabic/English ASR on live DSP opcodes `OP_CONV_DW`/`OP_REL_POS_ATTN`/`OP_CROSS_ATTN` + `POST /v1/audio/transcriptions`), `pkg/image` VLMs, and upgrade `experiments/blood-studio` into a live `19.2 MHz` QTimer Tri-Unit SoC Studio.
+   - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s. Add `pkg/image` VLMs and upgrade `experiments/blood-studio` into a live `19.2 MHz` QTimer Tri-Unit SoC Studio.
 5. **M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`:**
    - Tag `v0.3-c` in git history and promote the pure-Blood workspace to repo root.
 
@@ -116,7 +124,6 @@ Hardware-grounded multipliers on Snapdragon X2 Elite (`qcom,glymur`) and OnePlus
 2. **Zero-Copy `dma-buf` NPU ↔ GPU Handoff:** Combine verified `VK_EXT_external_memory_dma_buf` + `VK_KHR_external_semaphore_fd` with FastRPC `rpcmem` under a Blood linear typestate (`SharedDmaBuf<OwnedByNpu>` -> `handoff_to_gpu(fence)` -> `SharedDmaBuf<OwnedByGpu>`) for zero-`memcpy` encoder→decoder pipelines (e.g., Hexagon vision/audio encoder feeding Adreno 30B decoder).
 3. **Untapped Adreno X2-90 Accelerators (`hwkb card adreno`):** Wire **`21 MiB` on-chip GMEM** (`873–1,281 GB/s` via `VK_KHR_dynamic_rendering_local_read`) into SWA-2048 KV attention, test **`TP-256` Texture VLUT** (`206.4 GB/s`, `0` ALU mul) vs raw SSBO (`142 GB/s`), and use **`UBWC v6`** (`365–710 GB/s`) strictly for `>= 75%` zero block-sparse KV or MoE deltas.
 4. **First-Party Blood Packages (`0` Python):**
-   - `pkg/audio` + `pkg/flac`: Native `.wav`/`.flac` + SIMD log-mel for `Cohere Transcribe 2.0`.
    - `pkg/image`: Native image preprocessing for `Muse-Glimmer-1.5-30B`'s 50-layer vision tower.
    - `pkg/grammar`: Regex + EBNF + JSON Schema wired into forced-grammar `StepBatch(k)` skipping.
    - `pkg/kv` / `pkg/bsqlite` + `pkg/arrow`: Persistent on-disk Prefix KV snapshots (surviving restarts) + local vector RAG with `Qwen3-Embedding-0.6B`.
