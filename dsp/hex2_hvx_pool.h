@@ -126,6 +126,9 @@ typedef struct {
     /* Attention */
     uint32_t        n_heads, n_kv, hd, neox, qk_norm, no_rope, non_causal, group, kv_fmt;
     uint32_t        pos0;
+    uint32_t        multi_seq, multi_seq_staged;
+    const uint32_t *seq_base;   /* [M] physical KV start row when multi_seq != 0 */
+    const uint32_t *seq_pos;    /* [M] logical RoPE / relative KV offset when multi_seq != 0 */
     const float    *rope_c;     /* [M][head_dim]: x' = x*rope_c + swap(x)*rope_s (swap = pair or half swap) */
     const float    *rope_s;
     const float    *q_gamma, *k_gamma;

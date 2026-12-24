@@ -356,6 +356,8 @@ pub fn main() -> u8 {
         let hmx_sc = false
         let hmx_sc_full = false
         let do_test_moe = false
+        let do_bench_cc = false
+        let do_bench_slru_moe = false
         let req_backend = TargetBackend.Npu
         let backend_explicit = false
         let safetensors_dir = ""
@@ -375,6 +377,8 @@ pub fn main() -> u8 {
             if a == "emit-abi" { do_emit_abi = true; handled = true }
             if a == "bench-dyn" { do_bench_dyn = true; handled = true }
             if a == "test-moe" { do_test_moe = true; handled = true }
+            if a == "bench-cc" || a == "--bench-cc" { do_bench_cc = true; handled = true }
+            if a == "bench-slru-moe" || a == "--bench-slru-moe" { do_bench_slru_moe = true; handled = true }
             if a == "diagnose" {
                 do_diagnose = true
                 handled = true
@@ -724,8 +728,8 @@ pub fn main() -> u8 {
             }
             i += 1u64
         }
-        if serve_cc != 0 && (!do_serve || serve_cc != 1) {
-            write_line("The live server supports --cc 1 with its single KV cursor. Use plan-batch <trace.json> --cc N for multi-request planning.\n")
+        if serve_cc != 0 && !do_serve && !do_bench_cc {
+            write_line("Use --cc N with --serve or bench-cc (or plan-batch <trace.json> --cc N).\n")
             return 1u8
         }
         let use_gpu_backend = req_backend == TargetBackend.Gpu
@@ -919,15 +923,21 @@ pub fn main() -> u8 {
                         })?
                     } else if do_test_moe {
                         hexnpu_cdsp.run_live_moe_parity_proof(slot)?
+                    } else if do_bench_slru_moe {
+                        hexnpu_cdsp.run_live_slru_moe_proof(slot, if gguf_explicit { gguf_target.clone() } else { "" })?
+                    } else if do_bench_cc {
+                        let cc_n = if serve_cc == 0u16 { 4u16 } else { serve_cc }
+                        hexnpu_cdsp.run_live_multi_seq_bench(slot, gguf_target, compile_opts, cc_n, n_gen)?
                     } else if do_serve {
                         let serve_primary = if !gguf_explicit && asr_model_override.len() > 0u64 {
                             ""
                         } else {
                             gguf_target.clone()
                         }
+                        let eff_cc = if serve_cc == 0u16 { 1u16 } else { serve_cc }
                         run_http_server(
                             serve_primary, asr_model_override, asr_use_hmx, serve_port,
-                            compile_opts, serve_idle_ms, spec_mode, spec_k,
+                            compile_opts, serve_idle_ms, spec_mode, spec_k, eff_cc,
                         )?
                     } else {
                         hexnpu_cdsp.run_live_npu_gguf(slot, gguf_target, empty_prompt, prompt_text, lm_mode, spec_cfg, compile_opts, n_gen)?

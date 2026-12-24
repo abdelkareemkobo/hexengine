@@ -2312,7 +2312,7 @@ static void attn_prep(hex2_hvx_pool_t *p, uint32_t tid) {
                     for (uint32_t v = 0U; v < nv; ++v) xv[v] = out[v];
                 } else {
                     const uint32_t line = item - n_heads;
-                    const uint32_t pos = p->append + r;
+                    const uint32_t pos = p->multi_seq ? (p->multi_seq_staged ? (p->seq_base[r] + p->seq_pos[r]) : r) : (p->append + r);
                     const uint32_t off = pos * kv_dim + line * 256U;
                     const uint32_t s_off = off >> 5;
                     HVX_Vector kb[4], vb[4];
@@ -2352,7 +2352,7 @@ static void attn_prep(hex2_hvx_pool_t *p, uint32_t tid) {
                 const uint32_t hpc = 128U / hd;
                 const HVX_VectorPred p64 = Q6_Q_vsetq_R(64);
                 for (uint32_t r = 0U; r < p->M; ++r) {
-                    const uint32_t pos = p->append + r;
+                    const uint32_t pos = p->multi_seq ? (p->multi_seq_staged ? (p->seq_base[r] + p->seq_pos[r]) : r) : (p->append + r);
                     const HVX_Vector *C = (const HVX_Vector *)(p->rope_c + (size_t)r * hd);
                     const HVX_Vector *S = (const HVX_Vector *)(p->rope_s + (size_t)r * hd);
                     for (uint32_t c = 0U; c < n_c128; ++c) {
@@ -2392,7 +2392,7 @@ static void attn_prep(hex2_hvx_pool_t *p, uint32_t tid) {
         return;
     }
     for (uint32_t r = 0U; r < p->M; ++r) {
-        const uint32_t pos = p->append + r;
+        const uint32_t pos = p->multi_seq ? (p->multi_seq_staged ? (p->seq_base[r] + p->seq_pos[r]) : r) : (p->append + r);
         const HVX_Vector *C = (const HVX_Vector *)(p->rope_c + (size_t)r * hd);
         const HVX_Vector *S = (const HVX_Vector *)(p->rope_s + (size_t)r * hd);
         for (uint32_t h = tid; h < n_heads + n_kv; h += HEX2_HVX_WORKERS) {
@@ -2463,9 +2463,13 @@ static inline float online_max(float *state, float mx, uint32_t first) {
 static inline __attribute__((always_inline))
 void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
                 const uint32_t G, const uint32_t NV, const uint32_t KV_FMT) {
-    const uint32_t len = p->non_causal ? p->kv_len : (p->pos0 + r + 1U), stride = p->n_kv * p->hd, head = r * p->n_heads + h0;
+    const uint32_t row_base = p->multi_seq ? p->seq_base[r] : 0U;
+    const uint32_t len = p->multi_seq ? (row_base + p->seq_pos[r] + 1U)
+                       : (p->non_causal ? p->kv_len : (p->pos0 + r + 1U));
+    const uint32_t stride = p->n_kv * p->hd, head = r * p->n_heads + h0;
     const uint32_t start = p->tile_start, end = start + p->tile_rows;
-    if (start >= len) return;
+    const uint32_t lo = start > row_base ? start : row_base;
+    if (lo >= len || lo >= end) return;
     if (p->non_causal && p->qk_norm && start == 0U) {
         for (uint32_t g = 0; g < G; ++g)
             head_rmsnorm(p->q_buf + (size_t)(head + g) * p->hd, p->hd, p->q_gamma, p->eps);
@@ -2477,9 +2481,10 @@ void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
     #pragma unroll
     for (uint32_t g = 0; g < G; ++g)
         for (uint32_t v = 0; v < NV; ++v) q[g][v] = VMPY(src[g * NV + v], scale);
-    for (uint32_t t0 = start; t0 < end && t0 < len; t0 += T_TILE) {
+    for (uint32_t t0 = lo; t0 < end && t0 < len; t0 += T_TILE) {
         const uint32_t rem = (end < len ? end : len) - t0, n = rem < T_TILE ? rem : T_TILE;
         const uint32_t base = (t0 - start) * stride + kh * p->hd;
+        const uint32_t is_first = (t0 == row_base);
         HVX_Vector sc[T_TILE / 32U][4], acc[4][4];
         for (uint32_t t = 0; t < n; t += 32)
             qk32(p, base + t * stride, stride, q, sc[t / 32U], G, NV, KV_FMT);
@@ -2493,7 +2498,7 @@ void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
                 if (n - t < 32U) *s = Q6_V_vmux_QVV(Q6_Q_vsetq_R((n-t)*4U), *s, splat_f32(-1e30f));
                 mx = Q6_Vsf_vmax_VsfVsf(mx, *s);
             }
-            const float alpha = online_max(st, hmax_f32_vec(mx), !t0);
+            const float alpha = online_max(st, hmax_f32_vec(mx), is_first);
             HVX_Vector sum = Q6_V_vzero(), m = splat_f32(st[0]);
             for (uint32_t t = 0; t < n; t += 32) {
                 HVX_Vector *s = &sc[t / 32U][g];
@@ -2501,11 +2506,11 @@ void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
                 if (n - t < 32U) *s = Q6_V_vmux_QVV(Q6_Q_vsetq_R((n-t)*4U), *s, Q6_V_vzero());
                 sum = VADD(sum, *s);
             }
-            st[1] = (t0 ? st[1] * alpha : 0.0f) + hsum_f32_vec(sum);
+            st[1] = (!is_first ? st[1] * alpha : 0.0f) + hsum_f32_vec(sum);
             inv[g] = t0 + n == len ? 1.0f / st[1] : 1.0f;
             #pragma unroll
             for (uint32_t v = 0; v < NV; ++v)
-                acc[g][v] = t0 ? VMPY(out[g * NV + v], splat_f32(alpha)) : Q6_V_vzero();
+                acc[g][v] = !is_first ? VMPY(out[g * NV + v], splat_f32(alpha)) : Q6_V_vzero();
         }
         for (uint32_t t = 0; t < n; ++t) {
             HVX_Vector w[4];

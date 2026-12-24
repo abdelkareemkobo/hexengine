@@ -1908,7 +1908,6 @@ pub fn costream_decode_step_wave_addr(
 
 // Run ONE batched (`M = 1..8`) NPU+CPU co-stream step (HMX prefill / StepBatch(M) verify!)
 // Reads each CPU FFN weight row ONCE across all `M` tokens so Oryon stays DRAM-flat!
-@overflow(wrap)
 pub fn costream_batch_step_wave_addr(
     mut sess: CdspSession,
     sh: CostreamShared,
@@ -1924,6 +1923,37 @@ pub fn costream_batch_step_wave_addr(
     if m == 1u32 && flags == 0u32 && n_taps == 0u32 {
         return costream_decode_step_wave_addr(mut sess, sh, mut cm, ctrl, in_h, pos0)?
     }
+    let empty_u32: Vec<u32> = Vec.new()
+    costream_batch_step_wave_core(mut sess, sh, mut cm, ctrl, in_h, m, pos0, flags, tap_layers, n_taps, empty_u32, empty_u32)?
+}
+
+pub fn costream_multi_seq_step_wave_addr(
+    mut sess: CdspSession,
+    sh: CostreamShared,
+    mut cm: CostreamMain,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    seq_base: [u32],
+    seq_pos: [u32],
+    flags: u32,
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    costream_batch_step_wave_core(mut sess, sh, mut cm, ctrl, in_h, seq_base.len().to_u32(), 0u32, flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ, [0u32, 0u32, 0u32], 0u32, seq_base, seq_pos)?
+}
+
+priv fn costream_batch_step_wave_core(
+    mut sess: CdspSession,
+    sh: CostreamShared,
+    mut cm: CostreamMain,
+    ctrl: SoCWaveControl,
+    in_h: [f32],
+    m: u32,
+    pos0: u32,
+    flags: u32,
+    tap_layers: [u32; 3],
+    n_taps: u32,
+    seq_base: [u32],
+    seq_pos: [u32],
+) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let m_u = m.to_u64()
     if m_u == 0u64 || m_u > CS_MAX_BATCH { fail NpuError.StepFailed { code: -18i32 } }
 
@@ -1952,7 +1982,12 @@ pub fn costream_batch_step_wave_addr(
 
     costream_reset_barriers(sh)
     let _ = soc_wave_wake_batch(ctrl, m)
-    if try { cdsp_step_post_with_taps(mut sess, in_h, m, pos0, flags, tap_layers, n_taps)? } is .Err(e) {
+    let post_res = if seq_base.len() > 0u64 {
+        try { cdsp_step_post_multi_seq(mut sess, in_h, seq_base, seq_pos, flags)? }
+    } else {
+        try { cdsp_step_post_with_taps(mut sess, in_h, m, pos0, flags, tap_layers, n_taps)? }
+    }
+    if post_res is .Err(e) {
         if n_layers > 0u64 {
             syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
         }

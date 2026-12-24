@@ -302,6 +302,7 @@ typedef struct {
  */
 #define HEX2_WORK_ROWS_BYTES (2U * 1024U * 1024U)
 #define HEX2_WORK_STEP_OFF    0U                  /* hex2_step_desc_t */
+#define HEX2_WORK_SEQ_OFF     128U                /* hex2_seq_table_t (512 B, when HEX2_STEP_MULTI_SEQ) */
 #define HEX2_WORK_OP_PROF_OFF 1024U               /* hex2_op_profile_t (inside [0..4096) step page & VTCM ctx->step) */
 #define HEX2_WORK_MBOX_OFF    4096U               /* hex2_mbox_t */
 #define HEX2_WORK_ARENA_OFF 8192U                 /* hex2_arena_table_t */
@@ -386,6 +387,14 @@ static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
 #define HEX2_STEP_ENCODE     (1U << 2)  /* Track C ASR: run encoder program on [enc_len x enc_dim] input & populate cross_kv */
 #define HEX2_STEP_TAP_HIDDEN (1U << 3)  /* DMA SLOT_X at input to layers tap_layers[0..2] into HEX2_WORK_TAP_OFF */
 #define HEX2_STEP_PROFILE    (1U << 4)  /* opt-in per-op & per-wfmt roofline profile at HEX2_WORK_OP_PROF_OFF */
+#define HEX2_STEP_MULTI_SEQ  (1U << 5)  /* per-row (kv_base[r], kv_pos[r]) inside hex2_seq_table_t at HEX2_WORK_SEQ_OFF */
+
+#define HEX2_MAX_SEQ_BATCH   64U
+
+typedef struct {
+    uint32_t kv_base[HEX2_MAX_SEQ_BATCH]; /* physical KV start row in [0..max_seq) for row r */
+    uint32_t kv_pos[HEX2_MAX_SEQ_BATCH];  /* logical RoPE & relative KV offset for row r (writes kv_base[r]+kv_pos[r]) */
+} hex2_seq_table_t;
 
 #define HEX2_OP_PROF_MAGIC          0x504F3248U /* "H2OP" */
 #define HEX2_OP_PROF_OPS            16U         /* [0..11]=hex2_vm_op_t, 12=QUANT, 13=PF_OUT, 14=SYNC_WAIT, 15=OTHER */
@@ -448,6 +457,12 @@ _Static_assert(sizeof(hex2_step_desc_t) <= HEX2_WORK_MBOX_OFF,
                "hex2_step_desc_t overlaps HEX2_WORK_MBOX_OFF");
 _Static_assert(sizeof(hex2_op_profile_t) == 1024U,
                "hex2_op_profile_t must be 1024 B");
+_Static_assert(sizeof(hex2_seq_table_t) == 512U,
+               "hex2_seq_table_t must be 512 B");
+_Static_assert(HEX2_WORK_SEQ_OFF >= sizeof(hex2_step_desc_t),
+               "seq_table overlaps step_desc");
+_Static_assert(HEX2_WORK_SEQ_OFF + sizeof(hex2_seq_table_t) <= HEX2_WORK_OP_PROF_OFF,
+               "seq_table overlaps op_prof");
 _Static_assert(HEX2_WORK_OP_PROF_OFF >= sizeof(hex2_step_desc_t),
                "op_prof overlaps step_desc");
 _Static_assert(HEX2_WORK_OP_PROF_OFF + sizeof(hex2_op_profile_t) <= HEX2_WORK_MBOX_OFF,

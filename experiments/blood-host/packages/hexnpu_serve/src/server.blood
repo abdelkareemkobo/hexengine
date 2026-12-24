@@ -22,6 +22,10 @@ priv struct HealthReply {
     prefix_entries: u64,
     prefix_hits: u64,
     reused_tokens: u64,
+    max_cc: u16,
+    active_flights: u64,
+    batched_steps: u64,
+    batched_rows: u64,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -39,10 +43,16 @@ pub linear struct SseGenFlight {
     pub conn_id: http.ConnId,
     pub protocol: ApiProtocol,
     pub model_name: str,
+    pub kv_slot: u32,
+    pub kv_base: u32,
+    pub kv_cap: u32,
+    pub kv_pos: u32,
+    pub batch_slot: RequestSlot,
     pub prompt_len: u32,
     pub max_tokens: u32,
     pub step_idx: u32,
     pub next_tok: u32,
+    pub last_emitted_tok: u32,
     pub has_next_tok: bool,
     pub queued_toks: Vec<u32>,
     pub queued_pos: u64,
@@ -59,8 +69,10 @@ pub linear struct SseGenFlight {
 
 priv fn sse_flight_close(move fl: SseGenFlight) {
     let SseGenFlight {
-        flight_id: _, request_id: _, conn_id: _, protocol: _, model_name: _, prompt_len: _, max_tokens: _,
-        step_idx: _, next_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, stop_after_queue: _,
+        flight_id: _, request_id: _, conn_id: _, protocol: _, model_name: _,
+        kv_slot: _, kv_base: _, kv_cap: _, kv_pos: _, batch_slot: _,
+        prompt_len: _, max_tokens: _,
+        step_idx: _, next_tok: _, last_emitted_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, stop_after_queue: _,
         done: _, output: _, pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
     grammar_list.drain_with { move gs => hexnpu_tok.grammar_session_close(move gs) }
@@ -106,6 +118,12 @@ pub linear struct ServerRuntime {
     pub model_dirs: Vec<str>,
     pub model_name: str,
     pub max_ctx_len: u32,
+    pub max_cc: u16,
+    pub slot_cap: u32,
+    pub scheduler: BatchScheduler,
+    pub slot_kv_tokens: Vec<Vec<u32>>,
+    pub batched_steps: u64,
+    pub batched_rows: u64,
     pub compile_opts: hexnpu_cdsp.CompileOptions,
     pub idle_timeout_ms: u64,
     pub spec_mode: hexnpu_ir.SpecMode,
@@ -128,7 +146,9 @@ pub linear struct ServerRuntime {
 
 pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
     let ServerRuntime {
-        has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _, compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
+        has_llm: _, gguf_path: _, asr_gguf_path: _, asr_use_hmx: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _,
+        max_cc: _, slot_cap: _, scheduler: _, slot_kv_tokens: _, batched_steps: _, batched_rows: _,
+        compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
         tok: _, gv_list, slot, active_eng, active_asr, active_flight,
         last_activity_ms: _, idle_releases: _, idle_resumes: _,
         prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
@@ -137,6 +157,13 @@ pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw }
     active_eng.drain_with { move eng => hexnpu_cdsp.active_engine_close(slot, move eng) }
     active_asr.drain_with { move aeng => hexnpu_cdsp.active_asr_close(slot, move aeng) }
     gv_list.drain_with { move gv => hexnpu_tok.grammar_vocab_close(move gv) }
+}
+
+pub fn compute_slot_cap(max_seq: u32, cc: u16) -> u32 {
+    if cc <= 1u16 { return max_seq }
+    let raw = max_seq / cc.to_u32()
+    let aligned = (raw / 128u32) * 128u32
+    if aligned >= 128u32 { aligned } else { raw }
 }
 
 // --- Prefix KV Helpers (`pkg/trie` RadixMap) ---
@@ -1224,6 +1251,18 @@ priv fn server_pick_token(
     .Some(id)
 }
 
+priv fn scheduler_release_slot(mut s: BatchScheduler, h: RequestSlot) {
+    let _ = try { s.complete(h)?; true } catch {
+        BatchError.InvalidCapacity | BatchError.Full | BatchError.DuplicateRequest | BatchError.InvalidTransition | BatchError.InvalidBatch | BatchError.StaleCheckpoint => false
+    }
+}
+
+priv fn scheduler_mark_prefilled(mut s: BatchScheduler, h: RequestSlot, pos: u32, tok: u32) {
+    let _ = try { s.prefilled(h, pos, tok)?; true } catch {
+        BatchError.InvalidCapacity | BatchError.Full | BatchError.DuplicateRequest | BatchError.InvalidTransition | BatchError.InvalidBatch | BatchError.StaleCheckpoint => false
+    }
+}
+
 priv fn server_begin_flight(
     mut rt: ServerRuntime,
     req: ParsedChatReq,
@@ -1242,43 +1281,85 @@ priv fn server_begin_flight(
     let prompt_ids = hexnpu_tok.tokenizer_encode_chat(rt.tok, req.msgs, true)
     if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
 
-    let reuse_n = compute_reusable_prefix(rt.prefix_trie, rt.active_kv_tokens, prompt_ids)
+    let eng = match try { rt.active_eng.pop_linear()? } {
+        .Ok(e) => e
+        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0u32, total: prompt_ids.len().to_u32() }
+    }
+    let eff_max_seq = hexnpu_cdsp.active_engine_max_seq(eng)
+    rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)
+
+    let batch_slot = match try { rt.scheduler.admit(request_id)? } {
+        .Ok(h) => h
+        .Err(_) => {
+            rt.active_eng.push_linear(move eng)
+            fail hexnpu_ir.PrefillError.PartialFailure { completed: 0u32, total: prompt_ids.len().to_u32() }
+        }
+    }
+    let kv_slot = batch_slot.index.to_u32()
+    let kv_base = kv_slot * rt.slot_cap
+    let kv_cap = rt.slot_cap
+    if prompt_ids.len() >= kv_cap.to_u64() {
+        scheduler_release_slot(mut rt.scheduler, batch_slot)
+        rt.active_eng.push_linear(move eng)
+        fail hexnpu_ir.PrefillError.EmbedOutOfRange { tok_id: prompt_ids.len().to_u32(), vocab_size: kv_cap }
+    }
+
+    let reuse_n = if rt.max_cc <= 1u16 {
+        compute_reusable_prefix(rt.prefix_trie, rt.active_kv_tokens, prompt_ids)
+    } else if batch_slot.index < rt.slot_kv_tokens.len() {
+        // Per-slot prefix reuse for multi-sequence continuous batching!
+        let prev = rt.slot_kv_tokens[batch_slot.index].view_of()
+        let lim = if prev.len() < prompt_ids.len() - 1u64 { prev.len() } else { prompt_ids.len() - 1u64 }
+        let c: u64 = 0u64
+        while c < lim && prev[c] == prompt_ids[c] { c += 1u64 }
+        c
+    } else {
+        0u64
+    }
     if reuse_n > 0u64 {
         rt.prefix_hits += 1u64
         rt.reused_tokens += reuse_n
     }
 
-    let eng = match try { rt.active_eng.pop_linear()? } {
-        .Ok(e) => e
-        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0u32, total: prompt_ids.len().to_u32() }
-    }
     let dim = hexnpu_cdsp.active_engine_dim(eng)
     let step_in: Vec<f32> = Vec.with_capacity(dim)
     let step_out: Vec<f32> = Vec.with_capacity(dim)
     let di: u64 = 0u64
     while di < dim { step_in.push(0.0f32); step_out.push(0.0f32); di += 1u64 }
 
-    let pf_res = try { hexnpu_cdsp.active_engine_prefill_suffix(mut eng, prompt_ids, reuse_n, mut step_in, mut step_out)? }
+    let pf_res = try { hexnpu_cdsp.active_engine_prefill_slot(mut eng, prompt_ids, reuse_n, kv_base, mut step_in, mut step_out)? }
     if pf_res is .Err(e) {
-        rt.active_kv_tokens.clear()
+        if rt.max_cc <= 1u16 {
+            rt.active_kv_tokens.clear()
+        } else if batch_slot.index < rt.slot_kv_tokens.len() {
+            rt.slot_kv_tokens[batch_slot.index].clear()
+        }
+        scheduler_release_slot(mut rt.scheduler, batch_slot)
         rt.active_eng.push_linear(move eng)
         fail e
     }
 
-    if rt.prefix_trie.len() >= 256u64 {
-        rt.prefix_trie = trie.RadixMap.new()
-    }
-    let key = encode_token_prefix_key(prompt_ids)
-    rt.prefix_trie.insert(key, prompt_ids.len().to_u32())
+    if rt.max_cc <= 1u16 {
+        if rt.prefix_trie.len() >= 256u64 {
+            rt.prefix_trie = trie.RadixMap.new()
+        }
+        let key = encode_token_prefix_key(prompt_ids)
+        rt.prefix_trie.insert(key, prompt_ids.len().to_u32())
 
-    rt.active_kv_tokens.clear()
-    let pi: u64 = 0u64
-    while pi < prompt_ids.len() { rt.active_kv_tokens.push(prompt_ids[pi]); pi += 1u64 }
+        rt.active_kv_tokens.clear()
+        let pi: u64 = 0u64
+        while pi < prompt_ids.len() { rt.active_kv_tokens.push(prompt_ids[pi]); pi += 1u64 }
+    } else if batch_slot.index < rt.slot_kv_tokens.len() {
+        rt.slot_kv_tokens[batch_slot.index].clear()
+        let pi: u64 = 0u64
+        while pi < prompt_ids.len() { rt.slot_kv_tokens[batch_slot.index].push(prompt_ids[pi]); pi += 1u64 }
+    }
 
     let gs_list: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
     if req.json_schema is .Some(schema_str) {
         if rt.gv_list.len() == 0u64 {
             gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            scheduler_release_slot(mut rt.scheduler, batch_slot)
             rt.active_eng.push_linear(move eng)
             fail hexnpu_ir.SchemaError.InvalidSchema
         }
@@ -1287,6 +1368,7 @@ priv fn server_begin_flight(
             .Ok(gs) => gs_list.push_linear(move gs)
             .Err(se) => {
                 gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                scheduler_release_slot(mut rt.scheduler, batch_slot)
                 rt.active_eng.push_linear(move eng)
                 fail se
             }
@@ -1299,6 +1381,12 @@ priv fn server_begin_flight(
         .None => (0u32, false)
     }
 
+    if has_first {
+        scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_ids.len().to_u32(), first_tok)
+    } else {
+        scheduler_release_slot(mut rt.scheduler, batch_slot)
+    }
+
     rt.active_eng.push_linear(move eng)
     rt.next_flight_id += 1u64
 
@@ -1308,10 +1396,16 @@ priv fn server_begin_flight(
         conn_id: conn_id,
         protocol: protocol,
         model_name: rt.model_name.clone(),
+        kv_slot: kv_slot,
+        kv_base: kv_base,
+        kv_cap: kv_cap,
+        kv_pos: prompt_ids.len().to_u32(),
+        batch_slot: batch_slot,
         prompt_len: prompt_ids.len().to_u32(),
         max_tokens: req.max_tokens,
         step_idx: 0u32,
         next_tok: first_tok,
+        last_emitted_tok: first_tok,
         has_next_tok: has_first,
         queued_toks: Vec.new(),
         queued_pos: 0u64,
@@ -1333,6 +1427,157 @@ priv fn agent_marker(tok: hexnpu_tok.BpeTokenizer, id: u32) -> bool {
     if i >= tok.vocab.len() { return false }
     let s = tok.vocab[i]
     s == "<think>" || s == "</think>" || s == "<tool_call>" || s == "</tool_call>"
+}
+
+priv fn flight_needs_batched_step(fl: SseGenFlight) -> bool {
+    if fl.done || fl.has_next_tok || fl.stop_after_queue { return false }
+    if fl.step_idx >= fl.max_tokens || fl.kv_pos >= fl.kv_cap { return false }
+    if fl.grammar_list.len() > 0u64 {
+        let gv = fl.grammar_list.view_linear()
+        if hexnpu_tok.grammar_session_is_terminated(gv[0]) { return false }
+    }
+    true
+}
+
+/// True live continuous batching (`--cc N`): executes ONE `HEX2_STEP_MULTI_SEQ` HMX step
+/// across all active flights waiting (`!has_next_tok`) for their next token, populating
+/// each flight's `next_tok` and returning `true` when any flight should be woken!
+priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool needs { std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+    if rt.active_flight.len() == 0u64 || rt.active_eng.len() == 0u64 { return false }
+    let eng = match try { rt.active_eng.pop_linear()? } {
+        .Ok(e) => e
+        .Err(_) => return false
+    }
+    let dim = hexnpu_cdsp.active_engine_dim(eng)
+    let ready_fl: Vec<SseGenFlight> = Vec.new_linear()
+    let keep_fl: Vec<SseGenFlight> = Vec.new_linear()
+    let max_m = hexnpu_cdsp.active_engine_max_cc_m(eng).to_u64()
+
+    while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
+        if ready_fl.len() < max_m && flight_needs_batched_step(fl) {
+            ready_fl.push_linear(move fl)
+        } else {
+            keep_fl.push_linear(move fl)
+        }
+    }
+
+    let m_u = ready_fl.len()
+    if m_u == 0u64 {
+        ready_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
+        keep_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
+        rt.active_eng.push_linear(move eng)
+        return false
+    }
+    rt.last_activity_ms = now_ms
+
+    let batch_in = Vec.filled<f32>(m_u * dim, 0.0f32)
+    let batch_out = Vec.filled<f32>(m_u * dim, 0.0f32)
+    let seq_base: Vec<u32> = Vec.with_capacity(m_u)
+    let seq_pos: Vec<u32> = Vec.with_capacity(m_u)
+    let ordered: Vec<SseGenFlight> = Vec.new_linear()
+    let emb_ok = true
+    let r: u64 = 0u64
+    ready_fl.drain_with { move fl =>
+        if emb_ok {
+            let rd = try { hexnpu_cdsp.active_engine_read_emb(eng, fl.last_emitted_tok, mut fl.step_in)? }
+            if rd is .Ok(_) {
+                let d: u64 = 0u64
+                while d < dim { batch_in[r * dim + d] = fl.step_in[d]; d += 1u64 }
+                seq_base.push(fl.kv_base)
+                seq_pos.push(fl.kv_pos)
+                r += 1u64
+            } else {
+                emb_ok = false
+            }
+        }
+        ordered.push_linear(move fl)
+    }
+
+    let step_ok = if emb_ok && r == m_u {
+        try { hexnpu_cdsp.active_engine_step_multi_seq(mut eng, batch_in, seq_base, seq_pos, mut batch_out)? } is .Ok(_)
+    } else {
+        false
+    }
+
+    if step_ok {
+        rt.batched_steps += 1u64
+        rt.batched_rows += m_u
+    }
+
+    // `drain_with` visits elements in index order `0..m_u-1`, matching `batch_out` rows directly!
+    let idx: u64 = 0u64
+    ordered.drain_with { move fl =>
+        if step_ok {
+            let slot_idx = fl.kv_slot.to_u64()
+            if slot_idx < rt.slot_kv_tokens.len() {
+                rt.slot_kv_tokens[slot_idx].push(fl.last_emitted_tok)
+            }
+            fl.kv_pos += 1u32
+            let row_slice = batch_out[idx * dim..(idx + 1u64) * dim]
+            match server_pick_token(mut eng, row_slice, mut fl.sampler, mut fl.grammar_list, rt.tok) {
+                .Some(nt) => {
+                    fl.next_tok = nt
+                    fl.has_next_tok = true
+                }
+                .None => {
+                    fl.has_next_tok = false
+                    fl.done = true
+                }
+            }
+        } else {
+            fl.has_next_tok = false
+            fl.done = true
+        }
+        idx += 1u64
+        rt.active_flight.push_linear(move fl)
+    }
+    keep_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
+    rt.active_eng.push_linear(move eng)
+    true
+}
+
+priv fn server_emit_ready_token_cc(
+    tok: hexnpu_tok.BpeTokenizer,
+    mut fl: SseGenFlight,
+) -> (str, bool, bool) {
+    // Returns `(piece, is_done, did_emit_or_wait)`.
+    if fl.done {
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
+        return (tail, true, true)
+    }
+    if !fl.has_next_tok {
+        return ("", false, false)
+    }
+    let cur_tok = fl.next_tok
+    if hexnpu_tok.tokenizer_is_stop(tok, cur_tok) {
+        fl.done = true
+        fl.has_next_tok = false
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
+        return (tail, true, true)
+    }
+    let gram_term = if fl.grammar_list.len() > 0u64 {
+        let gv = fl.grammar_list.view_linear()
+        hexnpu_tok.grammar_session_is_terminated(gv[0])
+    } else {
+        false
+    }
+    let raw_tok = std.bytes.Bytes.new()
+    let skip_special = !agent_marker(tok, cur_tok)
+    hexnpu_tok.tokenizer_token_raw_bytes(tok, cur_tok, skip_special, mut raw_tok)
+    let raw_vec = std.bytes.Bytes.into_vec(move raw_tok)
+    let piece = hexnpu_tok.utf8_stream_push_bytes(mut fl.pending_utf8, raw_vec)
+    fl.emitted_ids.push(cur_tok)
+    fl.last_emitted_tok = cur_tok
+    fl.has_next_tok = false
+    fl.step_idx += 1u32
+
+    if fl.step_idx >= fl.max_tokens || fl.kv_pos >= fl.kv_cap || gram_term || fl.stop_after_queue {
+        fl.done = true
+        let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
+        let full_piece = if tail.len() > 0u64 { "${piece}${tail}" } else { piece }
+        return (full_piece, true, true)
+    }
+    (piece, false, true)
 }
 
 priv fn server_advance_flight(
@@ -2027,6 +2272,10 @@ pub layer HexEngineHttpExchange(
                     prefix_entries: rt.prefix_trie.len(),
                     prefix_hits: rt.prefix_hits,
                     reused_tokens: rt.reused_tokens,
+                    max_cc: rt.max_cc,
+                    active_flights: rt.active_flight.len(),
+                    batched_steps: rt.batched_steps,
+                    batched_rows: rt.batched_rows,
                 }
             }
             return http.Outcome.Reply(http.Response.text(200u16, std.json.encode(h)).with_content_type("application/json"))
@@ -2075,11 +2324,11 @@ pub layer HexEngineHttpExchange(
             let is_stream = parsed.stream
 
             if is_stream {
-                // P0-1: Reject concurrent requests cleanly with typed `SessionError.Busy` (429)!
+                // Reject only when all `max_cc` KV slots are busy!
                 let (status_code, err_code, err_msg, fid) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-                    if rt.active_flight.len() > 0u64 {
+                    if rt.active_flight.len() >= rt.max_cc.to_u64() {
                         let se = hexnpu_ir.SessionError.Busy
-                        return (hexnpu_ir.session_error_http_status(se), hexnpu_ir.session_error_code(se), "Another streaming generation is currently active on Hexagon CDSP", 0u64)
+                        return (hexnpu_ir.session_error_http_status(se), hexnpu_ir.session_error_code(se), "All Hexagon CDSP concurrency slots are currently busy", 0u64)
                     }
                     try {
                         let fl = server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)?
@@ -2121,7 +2370,9 @@ pub layer HexEngineHttpExchange(
                     }
                     let usage = chat_usage(fl.prompt_len, fl.step_idx)
                     let body_s = fl.output.reply(proto, fl.model_name, text, usage, fl.sampler.records)
+                    let bslot = fl.batch_slot
                     sse_flight_close(move fl)
+                    scheduler_release_slot(mut rt.scheduler, bslot)
                     rt.last_activity_ms = std.sys.Clock.now() / 1000000u64
                     (200u16, "", "", body_s)
                 } catch {
@@ -2260,14 +2511,57 @@ pub layer HexEngineHttpExchange(
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let now_ms = std.sys.Clock.now() / 1000000u64
         let fid = flight.raw()
-        let (chunk_str, is_done) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+        let (chunk_str, is_done, is_wait) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            if rt.max_cc > 1u16 {
+                // Extract target flight from `active_flight`; emit 1 ready token and yield via
+                // `PullStep.Wait` so all concurrent connections multiplex into ONE HMX batch wave!
+                let others: Vec<SseGenFlight> = Vec.new_linear()
+                let target: Vec<SseGenFlight> = Vec.new_linear()
+                while try { rt.active_flight.pop_linear()? } is .Ok(cand) {
+                    if cand.flight_id == fid && target.len() == 0u64 {
+                        target.push_linear(move cand)
+                    } else {
+                        others.push_linear(move cand)
+                    }
+                }
+                others.drain_with { move o => rt.active_flight.push_linear(move o) }
+                let out_s = ""
+                let out_fin = true
+                let out_wait = false
+                target.drain_with { move fl =>
+                    let (piece, fin, ready) = server_emit_ready_token_cc(rt.tok, mut fl)
+                    if !ready && !fin {
+                        out_fin = false
+                        out_wait = true
+                        rt.active_flight.push_linear(move fl)
+                    } else {
+                        let usage = chat_usage(fl.prompt_len, fl.step_idx)
+                        let deltas = fl.output.decode(piece, fin)
+                        out_s = if fl.protocol == ApiProtocol.OpenAi {
+                            fl.output.openai_sse(fl.model_name, deltas, usage, fin, fl.sampler.records)
+                        } else {
+                            fl.output.anthropic_sse(fl.model_name, deltas, usage, fin)
+                        }
+                        out_fin = fin
+                        out_wait = !fin
+                        if fin {
+                            let bslot = fl.batch_slot
+                            sse_flight_close(move fl)
+                            scheduler_release_slot(mut rt.scheduler, bslot)
+                        } else {
+                            rt.active_flight.push_linear(move fl)
+                        }
+                    }
+                }
+                return (out_s, out_fin, out_wait)
+            }
             let fl = match try { rt.active_flight.pop_linear()? } {
                 .Ok(f) => f
-                .Err(_) => return ("", true)
+                .Err(_) => return ("", true, false)
             }
             if fl.flight_id != fid {
                 rt.active_flight.push_linear(move fl)
-                return ("", true)
+                return ("", true, false)
             }
             let (piece, fin) = server_advance_flight(mut rt, mut fl, now_ms)
             let usage = chat_usage(fl.prompt_len, fl.step_idx)
@@ -2278,27 +2572,37 @@ pub layer HexEngineHttpExchange(
                 fl.output.anthropic_sse(fl.model_name, deltas, usage, fin)
             }
             if fin {
+                let bslot = fl.batch_slot
                 sse_flight_close(move fl)
+                scheduler_release_slot(mut rt.scheduler, bslot)
             } else {
                 rt.active_flight.push_linear(move fl)
             }
-            (s, fin)
+            (s, fin, false)
+        }
+        if is_wait {
+            if !chunk_str.is_empty() { out.push_str(chunk_str) }
+            return http.PullStep.Wait
         }
         // PullStep.More needs bytes, even when waiting for UTF-8 or a closing tag.
         if !is_done && chunk_str.is_empty() { out.push_str(":\n\n") } else { out.push_str(chunk_str) }
         if is_done { http.PullStep.Done } else { http.PullStep.More }
     }
 
-    // P0-1: Only tear down `active_flight` if the closing connection/request OWNS that flight!
+    // P0-1: Only tear down the flight owned by the closing connection/request (preserving sibling `--cc N` streams!).
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            if try { rt.active_flight.pop_linear()? } is .Ok(fl) {
+            let keep: Vec<SseGenFlight> = Vec.new_linear()
+            while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
                 if flight_matches_request(fl.request_id, fl.conn_id, meta.request_id, meta.conn_id) {
+                    let bslot = fl.batch_slot
                     sse_flight_close(move fl)
+                    scheduler_release_slot(mut rt.scheduler, bslot)
                 } else {
-                    rt.active_flight.push_linear(move fl)
+                    keep.push_linear(move fl)
                 }
             }
+            keep.drain_with { move k => rt.active_flight.push_linear(move k) }
         }
     }
 }
@@ -2321,13 +2625,26 @@ pub fn should_release_idle_cdsp(
     state == CdspIdleState.IdleActive && now_ms >= last_activity_ms && (now_ms - last_activity_ms) >= idle_timeout_ms
 }
 
-// 6-Second Idle CDSP Release Ticker (`http.Ticker`)!
+priv fn drop_ticker_state(
+    move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
+    move wake_h: http.ServerHandle,
+) needs { hexnpu_cdsp.CdspHw } {
+    wake_h.release()
+    drop_server_runtime_shared(move rt_s)
+}
+
+// Continuous-Batching Wave + 6-Second Idle CDSP Release Ticker (`http.Ticker`)!
 pub layer IdleReleaseTicker(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-): http.Ticker needs { std.sys.Stdio, hexnpu_cdsp.CdspHw } {
-    defer drop_server_runtime_shared(move rt_s)
+    move wake_h: http.ServerHandle,
+): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+    defer drop_ticker_state(move rt_s, move wake_h)
     fn on_tick(now_ms: u64) -> http.TickAction {
-        let released = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+        let (woke_batch, released) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            if rt.max_cc > 1u16 && rt.active_flight.len() > 0u64 {
+                let did_step = server_step_multi_seq_wave(mut rt, now_ms)
+                return (did_step, false)
+            }
             let has_active = rt.active_eng.len() > 0u64 || rt.active_asr.len() > 0u64
             let st = if !has_active {
                 CdspIdleState.Inactive
@@ -2341,6 +2658,8 @@ pub layer IdleReleaseTicker(
                 if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
                     hexnpu_cdsp.active_engine_close(rt.slot, move eng)
                     rt.active_kv_tokens.clear()
+                    let si: u64 = 0u64
+                    while si < rt.slot_kv_tokens.len() { rt.slot_kv_tokens[si].clear(); si += 1u64 }
                     rt.prefix_trie = trie.RadixMap.new()
                     did_rel = true
                 }
@@ -2350,10 +2669,13 @@ pub layer IdleReleaseTicker(
                 }
                 if did_rel {
                     rt.idle_releases += 1u64
-                    return true
+                    return (false, true)
                 }
             }
-            false
+            (false, false)
+        }
+        if woke_batch {
+            wake_h.wake()
         }
         if released {
             server_log("[hexnpu-server] Idle >=6s -> released Hexagon CDSP & ActiveCdspSlot (0 W idle)\n")
@@ -2390,9 +2712,18 @@ pub fn run_http_server(
     idle_ms: u64,
     spec_mode: hexnpu_ir.SpecMode,
     spec_k: u64,
+    max_cc_req: u16,
 ) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.CdspHw,
 } fails { hexnpu_cdsp.NpuError } {
+    let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
+    let sched = match try { BatchScheduler.new(eff_cc)? } {
+        .Ok(s) => s
+        .Err(_) => fail hexnpu_cdsp.NpuError.InitFailed { code: -22i32 }
+    }
+    let slot_kv: Vec<Vec<u32>> = Vec.with_capacity(eff_cc.to_u64())
+    let ski: u64 = 0u64
+    while ski < eff_cc.to_u64() { slot_kv.push(Vec.new()); ski += 1u64 }
     let start_as_asr = gguf_path.len() == 0u64 || hexnpu_cdsp.gguf_is_asr_arch(gguf_path)
     let eff_asr_path = if asr_gguf_path.len() > 0u64 {
         asr_gguf_path.clone()
@@ -2427,6 +2758,12 @@ pub fn run_http_server(
         model_dirs: model_dirs,
         model_name: model_name,
         max_ctx_len: compile_opts.ctx_len,
+        max_cc: eff_cc,
+        slot_cap: compute_slot_cap(compile_opts.ctx_len, eff_cc),
+        scheduler: sched,
+        slot_kv_tokens: slot_kv,
+        batched_steps: 0u64,
+        batched_rows: 0u64,
         compile_opts: compile_opts,
         idle_timeout_ms: idle_ms,
         spec_mode: spec_mode,
@@ -2463,20 +2800,22 @@ pub fn run_http_server(
     let _ = warm_ok
 
     let rt_s = std.sync.Shared.new_mutex(move rt)
+    let tick_interval: u64 = if eff_cc > 1u16 { 4u64 } else { 1000u64 }
     let cfg = http.ServerConfig {
         addr: http.LOOPBACK,
         port: port,
         config: http.Config { max_body: 32u64 * 1024u64 * 1024u64 },
-        tick_ms: .Some(1000u64),
+        tick_ms: .Some(tick_interval),
     }
     let bind_res = try { http.BoundServer.bind(move cfg)? }
     match bind_res {
         .Ok((server, handle)) => {
             let bound_port = server.port()
-            server_log("=== HexEngine-Blood HTTP/SSE Server listening on http://127.0.0.1:${bound_port} (idle release=${idle_ms} ms) ===\n")
+            let wake_h = handle.share()
+            server_log("=== HexEngine-Blood HTTP/SSE Server listening on http://127.0.0.1:${bound_port} (cc=${eff_cc}, idle release=${idle_ms} ms) ===\n")
             let _ = provide {
                 HexEngineHttpExchange(std.sync.Shared.share(rt_s)),
-                IdleReleaseTicker(std.sync.Shared.share(rt_s)),
+                IdleReleaseTicker(std.sync.Shared.share(rt_s), move wake_h),
                 http.SseHub.None,
                 http.WorkerLane.None,
                 http.PipeLane.None,

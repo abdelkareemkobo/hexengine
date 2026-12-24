@@ -30,10 +30,322 @@ pub linear struct ActiveServerEngine {
     pub cs: BloodCostream,
     pub cpu_r: u32,
     pub pf_full: bool,
+    pub has_native_hmx: bool,
 }
 
 pub fn active_engine_dim(eng: ActiveServerEngine) -> u64 {
     eng.vocab.hdr.dim.to_u64()
+}
+
+pub fn active_engine_max_seq(eng: ActiveServerEngine) -> u32 {
+    eng.sess.max_seq
+}
+
+pub fn active_engine_max_cc_m(eng: ActiveServerEngine) -> u32 {
+    let dim = eng.vocab.hdr.dim.to_u64()
+    let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+    let use_hmx = eng.sess.pf_cap >= 2u32 && eng.has_native_hmx && (eng.cpu_r == 0u32 || eng.pf_full)
+    let dsp_cap = if use_hmx { eng.sess.pf_cap } else { eng.sess.m_cap }
+    let lim = if dsp_cap < max_buf_m { dsp_cap } else { max_buf_m }
+    let lim2 = if lim > hexnpu_ir.HEX2_MAX_SEQ_BATCH.to_u32() { hexnpu_ir.HEX2_MAX_SEQ_BATCH.to_u32() } else { lim }
+    if eng.cpu_r == 0u32 || use_hmx {
+        lim2
+    } else {
+        let cs_cap = CS_MAX_BATCH.to_u32()
+        if lim2 < cs_cap { lim2 } else { cs_cap }
+    }
+}
+
+pub fn active_engine_step_multi_seq(
+    mut eng: ActiveServerEngine,
+    in_h: [f32],
+    seq_base: [u32],
+    seq_pos: [u32],
+    mut out_h: [f32],
+) needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let m = seq_base.len().to_u32()
+    if m == 0u32 { fail NpuError.StepFailed { code: -1i32 } }
+    // Use 82.7 TOPS HMX path when native HMX (`pf_full`) is active and M >= 2 (or single-slot prefill);
+    // fall back to HVX decode path for M == 1 or legacy Q4_0/Q4_K models.
+    let single_slot = if m > 1u32 {
+        let b0 = seq_base[0]
+        let p0 = seq_pos[0]
+        let ok = true
+        let r: u64 = 1u64
+        while r < seq_base.len() {
+            if seq_base[r] != b0 || seq_pos[r] != p0 + r.to_u32() { ok = false; break }
+            r += 1u64
+        }
+        ok
+    } else {
+        false
+    }
+    let use_hmx = (m >= 2u32 && eng.sess.pf_cap >= m) && (single_slot || (eng.has_native_hmx && (eng.cpu_r == 0u32 || eng.pf_full)))
+    let flags = if use_hmx { hexnpu_ir.HEX2_STEP_PREFILL | hexnpu_ir.HEX2_STEP_MULTI_SEQ } else { hexnpu_ir.HEX2_STEP_MULTI_SEQ }
+    if eng.cpu_r == 0u32 || (use_hmx && eng.pf_full) {
+        let (_, wa, nf) = cdsp_step_sync_multi_seq_addr(mut eng.sess, in_h, seq_base, seq_pos, flags)?
+        cdsp_read_out_checked(wa, mut out_h, nf)?
+        return
+    }
+    let sh = eng.cs.shared
+    let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
+    let (pool, ctrl) = soc_pool_create(n_helpers)
+    let cancel_src = std.tasks.CancelSource.new()
+
+    let res: Result<(u64, u64), NpuError> = scope {
+        let workers = Vec.new_linear()
+        let wi: u64 = 0u64
+        while wi < n_helpers {
+            let w_id = wi
+            let t = fork { soc_worker_loop(w_id, sh, ctrl, cancel_src) }
+            workers.push_linear(move t)
+            wi += 1u64
+        }
+        let r = try {
+            let (_, wa, nf) = costream_multi_seq_step_wave_addr(
+                mut eng.sess, sh, mut eng.cs.main, ctrl, in_h, seq_base, seq_pos, flags,
+            )?
+            (wa, nf)
+        }
+        soc_wave_shutdown(ctrl)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        r
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    soc_pool_shutdown_and_close(move pool, move ctrl)
+
+    match res {
+        .Ok((wa, nf)) => cdsp_read_out_checked(wa, mut out_h, nf)?
+        .Err(e) => fail e
+    }
+}
+
+pub fn active_engine_prefill_slot(
+    mut eng: ActiveServerEngine,
+    prompt_ids: [u32],
+    reuse_n: u64,
+    kv_base: u32,
+    mut step_in: [f32],
+    mut step_out: [f32],
+) needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    if kv_base == 0u32 {
+        active_engine_prefill_suffix(mut eng, prompt_ids, reuse_n, mut step_in, mut step_out)?
+        return
+    }
+    let dim = eng.vocab.hdr.dim.to_u64()
+    let n_new = prompt_ids.len() - reuse_n
+    let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+    let can_pf_batch = eng.sess.pf_cap >= 2u32 && max_buf_m >= 2u32
+    let chunk_cap = if can_pf_batch {
+        let lim0 = if eng.sess.pf_cap < max_buf_m { eng.sess.pf_cap } else { max_buf_m }
+        let lim1 = if lim0 > hexnpu_ir.HEX2_MAX_SEQ_BATCH.to_u32() { hexnpu_ir.HEX2_MAX_SEQ_BATCH.to_u32() } else { lim0 }
+        if eng.cpu_r == 0u32 || eng.pf_full {
+            lim1
+        } else {
+            let cs_cap = CS_MAX_BATCH.to_u32()
+            if lim1 < cs_cap { lim1 } else { cs_cap }
+        }
+    } else {
+        1u32
+    }
+    let chunk_u = chunk_cap.to_u64()
+    let in_h = Vec.filled<f32>(chunk_u * dim, 0.0f32)
+    let out_h = Vec.filled<f32>(chunk_u * dim, 0.0f32)
+    let sbase: Vec<u32> = Vec.with_capacity(chunk_u)
+    let spos: Vec<u32> = Vec.with_capacity(chunk_u)
+    let done: u64 = 0u64
+    while done < n_new {
+        let rem = n_new - done
+        let m_u = if rem < chunk_u { rem } else { chunk_u }
+        sbase.clear()
+        spos.clear()
+        let k: u64 = 0u64
+        while k < m_u {
+            compiled_vocab_read_emb(eng.vocab, prompt_ids[reuse_n + done + k], mut step_in)?
+            let d: u64 = 0u64
+            while d < dim { in_h[k * dim + d] = step_in[d]; d += 1u64 }
+            sbase.push(kv_base)
+            spos.push((reuse_n + done + k).to_u32())
+            k += 1u64
+        }
+        let len = m_u * dim
+        active_engine_step_multi_seq(mut eng, in_h[0u64..len], sbase, spos, mut out_h[0u64..len])?
+        if done + m_u == n_new {
+            let lo = (m_u - 1u64) * dim
+            let d: u64 = 0u64
+            while d < dim { step_out[d] = out_h[lo + d]; d += 1u64 }
+        }
+        done += m_u
+    }
+}
+
+/// Live Hexagon v81 silicon proof & benchmark for multi-sequence continuous batching (`--cc N`):
+///   1. Prefills `cc` distinct prompts into disjoint KV slots `[s * slot_cap .. (s+1)*slot_cap)`
+///   2. Decodes `steps` rounds in lockstep `StepBatch(M=cc)` via `HEX2_STEP_MULTI_SEQ`
+///   3. Re-runs each prompt isolated at `M=1` and compares every token (exact parity + `M=1` vs `M=cc` aggregate tok/s!)
+pub fn run_live_multi_seq_bench(
+    slot: CdspSlot,
+    gguf_path: str,
+    opts: CompileOptions,
+    req_cc: u16,
+    steps: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let tok = match try { load_gguf_tokenizer(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => fail NpuError.GgufFailed { code: -50i32 }
+    }
+    let cache_root = resolve_hxmf_cache_root()
+    let eng = active_engine_open(slot, gguf_path, cache_root, opts)?
+    let max_cc = active_engine_max_cc_m(eng)
+    let cc_u = if req_cc.to_u32() > max_cc { max_cc.to_u64() } else if req_cc < 2u16 { 2u64 } else { req_cc.to_u64() }
+    let max_seq = active_engine_max_seq(eng)
+    let slot_cap = ((max_seq / cc_u.to_u32()) / 128u32) * 128u32
+    if slot_cap < 128u32 {
+        active_engine_close(slot, move eng)
+        fail NpuError.StepFailed { code: -2i32 }
+    }
+    let dim = active_engine_dim(eng)
+    let base_prompts: Vec<str> = [
+        "Explain how a CPU cache works in two sentences.",
+        "What is the capital of France and why is it famous?",
+        "Write a short haiku about silicon chips and fire.",
+        "List three differences between TCP and UDP.",
+        "Describe how a binary search tree inserts a key.",
+        "What causes rainbows after a rainstorm?",
+        "Summarize the purpose of a virtual memory page table.",
+        "Give two tips for writing fast C code.",
+    ]
+    let prompts: Vec<Vec<u32>> = Vec.with_capacity(cc_u)
+    let s: u64 = 0u64
+    while s < cc_u {
+        let txt = base_prompts[s % base_prompts.len()].clone()
+        let msgs = [hexnpu_tok.ChatMessage { role: "user", content: txt }]
+        let ids = hexnpu_tok.tokenizer_encode_chat(tok, msgs, true)
+        prompts.push(ids)
+        s += 1u64
+    }
+
+    let step_in = Vec.filled<f32>(dim, 0.0f32)
+    let step_out = Vec.filled<f32>(dim, 0.0f32)
+    let cur_toks: Vec<u32> = Vec.with_capacity(cc_u)
+    let seq_base: Vec<u32> = Vec.with_capacity(cc_u)
+    let seq_pos: Vec<u32> = Vec.with_capacity(cc_u)
+    let batch_gen: Vec<Vec<u32>> = Vec.with_capacity(cc_u)
+    let empty_gs: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
+
+    let t_pf0 = std.perf.now_ns()
+    s = 0u64
+    while s < cc_u {
+        let kb = s.to_u32() * slot_cap
+        let p_ids = prompts[s].view_of()
+        let pf_res = try { active_engine_prefill_slot(mut eng, p_ids, 0u64, kb, mut step_in, mut step_out)? }
+        if pf_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+        let t0 = active_engine_pick_token(mut eng, step_out, mut g, mut empty_gs) ?? 0u32
+        cur_toks.push(t0)
+        seq_base.push(kb)
+        seq_pos.push(p_ids.len().to_u32())
+        let gv: Vec<u32> = Vec.with_capacity(steps.to_u64() + 1u64)
+        gv.push(t0)
+        batch_gen.push(gv)
+        s += 1u64
+    }
+    let t_pf_ms = (std.perf.now_ns() - t_pf0).to_f64() / 1.0e6
+
+    let batch_in = Vec.filled<f32>(cc_u * dim, 0.0f32)
+    let batch_out = Vec.filled<f32>(cc_u * dim, 0.0f32)
+    let t_b0 = std.perf.now_ns()
+    let st: u32 = 0u32
+    while st < steps {
+        s = 0u64
+        while s < cc_u {
+            let rd = try { active_engine_read_emb(eng, cur_toks[s], mut step_in)? }
+            if rd is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let d: u64 = 0u64
+            while d < dim { batch_in[s * dim + d] = step_in[d]; d += 1u64 }
+            s += 1u64
+        }
+        let step_res = try { active_engine_step_multi_seq(mut eng, batch_in, seq_base, seq_pos, mut batch_out)? }
+        if step_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        s = 0u64
+        while s < cc_u {
+            let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+            let nt = active_engine_pick_token(mut eng, batch_out[s * dim..(s + 1u64) * dim], mut g, mut empty_gs) ?? 0u32
+            cur_toks[s] = nt
+            seq_pos[s] = seq_pos[s] + 1u32
+            batch_gen[s].push(nt)
+            s += 1u64
+        }
+        st += 1u32
+    }
+    let t_b_ms = (std.perf.now_ns() - t_b0).to_f64() / 1.0e6
+    let agg_tps = (cc_u * steps.to_u64()).to_f64() * 1000.0 / t_b_ms
+
+    // Isolated M=1 reference parity check across ALL `cc_u` prompts!
+    let total_toks: u64 = 0u64
+    let mismatches: u64 = 0u64
+    let ref_ms_sum = 0.0f64
+    s = 0u64
+    while s < cc_u {
+        let p_ids = prompts[s].view_of()
+        let pf_res = try { active_engine_prefill_suffix(mut eng, p_ids, 0u64, mut step_in, mut step_out)? }
+        if pf_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let g0 = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+        let cur = active_engine_pick_token(mut eng, step_out, mut g0, mut empty_gs) ?? 0u32
+        total_toks += 1u64
+        if cur != batch_gen[s][0] { mismatches += 1u64 }
+        let t_r0 = std.perf.now_ns()
+        let pos = p_ids.len().to_u32()
+        st = 0u32
+        while st < steps {
+            let r_emb = try { active_engine_read_emb(eng, cur, mut step_in)? }
+            if r_emb is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let r_st = try { active_engine_step_m1(mut eng, step_in, pos, mut step_out)? }
+            if r_st is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let g1 = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+            cur = active_engine_pick_token(mut eng, step_out, mut g1, mut empty_gs) ?? 0u32
+            pos += 1u32
+            total_toks += 1u64
+            if cur != batch_gen[s][st.to_u64() + 1u64] { mismatches += 1u64 }
+            st += 1u32
+        }
+        ref_ms_sum += (std.perf.now_ns() - t_r0).to_f64() / 1.0e6
+        s += 1u64
+    }
+    let m1_tps = (cc_u * steps.to_u64()).to_f64() * 1000.0 / ref_ms_sum
+    let gain = if m1_tps > 0.0 { agg_tps / m1_tps } else { 0.0 }
+
+    empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+    active_engine_close(slot, move eng)
+    cdsp_write("=== Live Multi-Seq Continuous Batching Proof (cc=${cc_u}, slot_cap=${slot_cap}, steps=${steps}) ===\n")
+    cdsp_write("  Prefill (${cc_u} slots): ${t_pf_ms} ms\n")
+    cdsp_write("  Batched M=${cc_u} decode: ${agg_tps} tok/s aggregate (${t_b_ms / steps.to_f64()} ms/step, ${agg_tps / cc_u.to_f64()} tok/s/stream)\n")
+    cdsp_write("  Isolated M=1 decode:   ${m1_tps} tok/s (${ref_ms_sum / (cc_u * steps.to_u64()).to_f64()} ms/step)\n")
+    cdsp_write("  Aggregate speedup:     ${gain}x | Exact parity: ${mismatches}/${total_toks} token mismatches\n")
 }
 
 pub fn active_engine_open(
@@ -57,16 +369,18 @@ pub fn active_engine_open(
         sess, vocab, sk, cs, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _,
         cache_hit: _, cache_saved: _, sketch_codec: _, sketch_disk_bytes: _, sketch_raw_bytes: _,
         mixed_tensors: _, mixed_saved_bytes: _,
-        hmx_n2x_tensors: _, hmx_sc_tensors: _, hmx_c_tensors: _, hmx_saved_bytes: _,
+        hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes: _,
         load_ms: _, sketch_ms: _, costream_ms: _,
     } = bundle
+    let has_native_hmx = hmx_n2x_tensors > 0u64 || hmx_sc_tensors > 0u64 || hmx_c_tensors > 0u64
     ActiveServerEngine {
-        proc_guard: proc_guard, permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
+        proc_guard: proc_guard, permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs,
+        cpu_r: cpu_r, pf_full: pf_full, has_native_hmx: has_native_hmx,
     }
 }
 
 pub fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs { CdspHw } {
-    let ActiveServerEngine { proc_guard, permit, sess, vocab, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
+    let ActiveServerEngine { proc_guard, permit, sess, vocab, sk: _, cs: _, cpu_r: _, pf_full: _, has_native_hmx: _ } = eng
     compiled_vocab_close(move vocab)
     let _ = cdsp_session_close(move sess)
     cdsp_slot_release(slot, move permit)
