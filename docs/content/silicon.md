@@ -2,7 +2,7 @@
 
 Hexagon is the dragon’s heart. It can feed eight streams from one weight read on the shared 152 GB/s bus.
 
-<figure>
+<figure class="figure-card">
 <div class="fighead"><b>Fig. 01</b> The dragon’s lifeblood <span>X2E-96-100</span></div>
 <svg class="diagram die" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 377" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="die-title die-desc">
 <title id="die-title">Snapdragon X2 Elite shared memory map</title>
@@ -17,9 +17,9 @@ Hexagon is the dragon’s heart. It can feed eight streams from one weight read 
 </defs>
 <g class="canvas">
 <g class="wide">
-<path class="wire red" d="M175 268v43m-6-43v43m12-43v43"/>
-<path class="wire gold" d="M385 64h-16v222h55v25"/>
-<path class="wire lilac" d="M550 268v43m6-43v43"/>
+<path class="wire red" pathLength="300" d="M175 268v43m-6-43v43m12-43v43"/>
+<path class="wire gold" pathLength="100" d="M385 64h-16v222h55v25"/>
+<path class="wire lilac" pathLength="200" d="M550 268v43m6-43v43"/>
 <path class="spark" pathLength="100" d="M175 311V268"/>
 <path class="spark ember" pathLength="100" d="M385 64h-16v222h55v25"/>
 <path class="spark" pathLength="100" d="M550 311V268"/>
@@ -29,7 +29,7 @@ Hexagon is the dragon’s heart. It can feed eight streams from one weight read 
 <text x="20" y="34" class="heading">Hexagon v81</text><text x="330" y="34" class="tag red end">HEART · NPU</text>
 <text x="20" y="58">Matrix tiles and vector operations</text>
 <g transform="translate(18 76)">
-<rect width="151" height="82" rx="6" class="tile"/><path class="wire red" d="M14 13h36m-36 6h36m-36 6h36m-36 6h36M57 13h36m-36 6h36m-36 6h36m-36 6h36"/>
+<rect width="151" height="82" rx="6" class="tile"/><path class="wire red" pathLength="800" d="M14 13h36m-36 6h36m-36 6h36m-36 6h36M57 13h36m-36 6h36m-36 6h36m-36 6h36"/>
 <text x="13" y="52" class="strong">8× HVX128</text><text class="small" x="13" y="71">Vector workers</text>
 </g>
 <g transform="translate(181 76)">
@@ -37,14 +37,14 @@ Hexagon is the dragon’s heart. It can feed eight streams from one weight read 
 <text x="13" y="52" class="strong">HMX</text><text class="small" x="13" y="71">82.7 TOPS</text>
 </g>
 <g transform="translate(18 169)">
-<rect width="151" height="82" rx="6" class="tile"/><path class="wire red" d="M14 22h63m-9-8 9 8-9 8m-30-16 9 8-9 8m-15-16 9 8-9 8"/>
+<rect width="151" height="82" rx="6" class="tile"/><path class="wire red" pathLength="100" d="M14 22h63m-9-8 9 8-9 8m-30-16 9 8-9 8m-15-16 9 8-9 8"/>
 <text x="13" y="52" class="strong">DMA64</text><text class="small" x="13" y="71">Async transfers</text>
 </g>
 <g transform="translate(181 169)">
-<rect width="151" height="82" rx="6" class="hearth"/><path class="wire gold" d="M14 13h72v18H14zm9 0v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18"/>
+<rect width="151" height="82" rx="6" class="hearth"/><path class="wire gold" pathLength="100" d="M14 13h72v18H14zm9 0v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18m9-18v18"/>
 <text x="13" y="52" class="strong">8 MiB VTCM</text><text class="small" x="13" y="71">On-chip SRAM</text>
 </g>
-<path class="trace" d="M103 191h92m72 0h38v-77l-6-6h-32"/>
+<path class="trace" pathLength="100" d="M103 191h92m72 0h38v-77l-6-6h-32"/>
 <path class="spark" pathLength="100" d="M103 191h92"/>
 <path class="spark ember" pathLength="100" d="M267 191h38v-77l-6-6h-32"/>
 </g>
@@ -61,18 +61,18 @@ Hexagon is the dragon’s heart. It can feed eight streams from one weight read 
 <path d="M264 58h61l-15 38h-61z" fill="url(#lanes)"/>
 </g>
 <g class="wide">
-<rect class="bus" x="2" y="311" rx="8" width="716" height="64"/>
-<text x="25" y="350" class="strong">LPDDR5X</text><path class="artery" d="M145 343h395m-10-8 10 8-10 8m-375-16-10 8 10 8"/>
+<rect class="bus" pathLength="100" x="2" y="311" rx="8" width="716" height="64"/>
+<text x="25" y="350" class="strong">LPDDR5X</text><path class="artery" pathLength="100" d="M145 343h395m-10-8 10 8-10 8m-375-16-10 8 10 8"/>
 <path class="spark" pathLength="100" d="M145 343h395"/>
 <path class="spark ember" pathLength="100" d="M540 343H145"/>
 <text x="694" y="350" class="heading gold end">152 GB/s</text>
 </g>
 <g class="compact">
-<path class="wire gold" d="M347 140h10v481h-24m24-259h-14m14 146h-14"/>
+<path class="wire gold" pathLength="100" d="M347 140h10v481h-24m24-259h-14m14 146h-14"/>
 <path class="spark ember" pathLength="100" d="M343 621h14V140h-10"/>
-<rect x="2" y="590" width="341" height="62" rx="8" class="bus"/>
+<rect x="2" y="590" width="341" height="62" rx="8" class="bus" pathLength="100"/>
 <text x="19" y="628" class="strong">LPDDR5X</text><text x="321" y="628" class="heading gold end">152 GB/s</text>
-<path class="artery" d="M118 621h84m-6-6 6 6-6 6m-72-12-6 6 6 6"/>
+<path class="artery" pathLength="100" d="M118 621h84m-6-6 6 6-6 6m-72-12-6 6 6 6"/>
 <path class="spark" pathLength="100" d="M118 621h84"/>
 </g>
 </g>
@@ -90,7 +90,7 @@ Imagine the NPU streaming weights while the GPU scans a second, equally large se
 
 In single-stream decode each step has one new token. Call the number of independent input rows `M`. With `M = 1`, moving 4.5 GiB of weights over a 152 GB/s bus takes about **32 ms** even at full bandwidth. The HMX matrix engine has little arithmetic to do for each byte it receives.
 
-<figure>
+<figure class="figure-card">
 <div class="fighead"><b>Fig. 02</b> Weight reuse <span>Qwen3-8B · HMX</span></div>
 <svg class="diagram rows" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 274" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="rows-title rows-desc">
 <title id="rows-title">Arithmetic intensity and aggregate decode speed</title>
@@ -101,19 +101,19 @@ In single-stream decode each step has one new token. Call the number of independ
 <path class="gridline" d="M383 32v34m0 47v34m0 47v34M483 32v34m0 47v34m0 47v34M583 32v34m0 47v34m0 47v34M683 32v34m0 47v34m0 47v34"/>
 </g>
 <g class="row1">
-<text class="strong" x="4" y="30">M = 1</text><path class="wire ash" d="M88 23h100"/>
+<text class="strong" x="4" y="30">M = 1</text><path class="wire ash" pathLength="100" d="M88 23h100"/>
 <path class="spark ember" pathLength="100" d="M88 23h100"/>
 <g class="read"><rect class="tile" width="158" height="48" rx="6"/><text class="center" x="79" y="30">4.5 GiB · ≈32 ms</text></g>
 <g class="throughput"><rect class="ash" width="66" height="10" rx="3"/><text class="strong" y="37">31.01 tok/s</text><text class="end" x="318" y="37">1.00×</text></g>
 </g>
 <g class="row4">
-<text class="strong" x="4" y="30">M = 4</text><path class="wire red" d="M88 14h100m-100 6h100m-100 6h100m-100 6h100"/>
+<text class="strong" x="4" y="30">M = 4</text><path class="wire red" pathLength="400" d="M88 14h100m-100 6h100m-100 6h100m-100 6h100"/>
 <path class="spark" pathLength="100" d="M88 20h100"/>
 <g class="read"><rect class="tile" width="158" height="48" rx="6"/><text class="center" x="79" y="30">4.5 GiB · ≈32 ms</text></g>
 <g class="throughput"><rect class="red" width="192" height="10" rx="3"/><text class="strong" y="37">89.93 tok/s</text><text class="red end" x="318" y="37">2.91×</text></g>
 </g>
 <g class="row8">
-<text class="strong" x="4" y="30">M = 8</text><path class="wire gold" d="M88 2h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100"/>
+<text class="strong" x="4" y="30">M = 8</text><path class="wire gold" pathLength="800" d="M88 2h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100m-100 6h100"/>
 <path class="spark ember" pathLength="100" d="M88 32h100"/>
 <g class="read"><rect class="tile" width="158" height="48" rx="6"/><text class="center" x="79" y="30">4.5 GiB · ≈32 ms</text></g>
 <g class="throughput"><rect class="gold" width="300" height="10" rx="3"/><text class="strong" y="37">140.59 tok/s</text><text class="gold end" x="318" y="37">4.53×</text></g>
@@ -131,7 +131,7 @@ The live `--cc 4` run reached **89.93 tok/s** (2.91×). With `--cc 8` the same t
 
 An 8 MiB scratchpad cannot hold a 4.5 GiB model. It can hold the tiles needed for the next few operations. DMA64 moves the weights, HMX multiplies tiles and HVX applies scales and finishes the output.
 
-<figure>
+<figure class="figure-card">
 <div class="fighead"><b>Fig. 03</b> Ping-pong pipeline <span>8 MiB VTCM</span></div>
 <svg class="diagram pipeline" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 266" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="pipe-title pipe-desc">
 <title id="pipe-title">Overlapping DMA64, HMX and HVX inside VTCM</title>
@@ -143,9 +143,9 @@ An 8 MiB scratchpad cannot hold a 4.5 GiB model. It can hold the tiles needed fo
 <path class="gridline" d="M160 34v222m186-222v222m188-222v222"/>
 </g>
 <g class="now">
-<path class="trace wide" d="M82 102v17m0 54v17"/><path class="spark wide" pathLength="100" d="M82 102v17"/>
+<path class="trace wide" pathLength="200" d="M82 102v17m0 54v17"/><path class="spark wide" pathLength="100" d="M82 102v17"/>
 <path class="spark wide ember" pathLength="100" d="M82 173v17"/>
-<path class="trace compact" d="M82 64v21m0 54v21"/><path class="spark compact" pathLength="100" d="M82 64v21"/>
+<path class="trace compact" pathLength="200" d="M82 64v21m0 54v21"/><path class="spark compact" pathLength="100" d="M82 64v21"/>
 <path class="spark compact ember" pathLength="100" d="M82 139v21"/>
 </g>
 <g class="dma">
@@ -175,8 +175,8 @@ The weight ring and the two output buffers solve different problems. Three weigh
 The DSP asks `qurt_hvx_get_units()` how many HVX workers to start. A hard-coded pool of eight would oversubscribe the tablet.
 
 <div class="devices">
-<section><span class="label">Hexagon v81 · Linux</span><h3>Snapdragon X2 Elite</h3><p>8× HVX workers. The VM checks for <code>HMX_LOCK4</code> at runtime and falls back to the standard HMX lock when necessary. It first requests an 8 MiB VTCM page.</p></section>
-<section><span class="label">Hexagon v79 · Android 17</span><h3>OnePlus Pad 3</h3><p>6× HVX workers on <code>SM8750P</code>. The older shell uses <code>compute_resource_attr_init</code>. The skeleton links v79 <code>libgcc.a</code> statically for half-float conversion.</p></section>
+<section class="card"><span class="label">Hexagon v81 · Linux</span><h3>Snapdragon X2 Elite</h3><p>8× HVX workers. The VM checks for <code>HMX_LOCK4</code> at runtime and falls back to the standard HMX lock when necessary. It first requests an 8 MiB VTCM page.</p></section>
+<section class="card"><span class="label">Hexagon v79 · Android 17</span><h3>OnePlus Pad 3</h3><p>6× HVX workers on <code>SM8750P</code>. The older shell uses <code>compute_resource_attr_init</code>. The skeleton links v79 <code>libgcc.a</code> statically for half-float conversion.</p></section>
 </div>
 
 On the tablet, HVX reached **99.77 GB/s**, HMX reached **20.48 TFLOP/s** and the NPU peaked at **28.4 °C**. The Blood loader includes an Android fallback at `/vendor/lib64/libcdsprpc.so`. [See the test scope](safety-and-credits.html#oneplus-pad-3) before planning an Android build.

@@ -87,7 +87,7 @@ priv fn directory() -> str {
 
 priv fn card(page: Page, anchor: str) -> str {
     """
-    <a href="${page.slug}.html$anchor">${icon(page.icon)}<strong>${escape(page.title)}</strong>
+    <a href="${page.slug}.html$anchor" class="card">${icon(page.icon)}<strong>${escape(page.title)}</strong>
     <span>${escape(page.summary)}</span></a>
     """
 }

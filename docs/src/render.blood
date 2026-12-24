@@ -131,8 +131,10 @@ priv fn render(i: u64, move body: str) -> str {
     <meta name="description" content="${escape(page.summary)}">
     <link rel="icon" href="assets/hexengine-icon.png">
     <link rel="stylesheet" href="style.css">
+    <script defer src="motion.js"></script>
     </head>
     <body id="top">
+    <div class="progress" aria-hidden="true"></div>
     <a class="skip" href="#main">Skip to content</a>
     <header>
       <div class="bar">

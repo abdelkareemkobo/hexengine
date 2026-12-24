@@ -13,6 +13,7 @@ priv fn generate(out: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Mal
         copy_file(std.path.join("../assets", image), std.path.join(assets, image))?
     }
     copy_file("static/style.css", std.path.join(out, "style.css"))?
+    copy_file("static/motion.js", std.path.join(out, "motion.js"))?
     std.sys.write_text(std.path.join(out, ".nojekyll"), "")?
     for i in 0..PAGES.len() {
         let slug = PAGES[i].slug

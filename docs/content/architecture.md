@@ -4,16 +4,16 @@ Which parts of the Blood host can wake the dragon? Start with the tokenizer. Its
 
 ## Five packages
 
-<figure>
+<figure class="figure-card">
 <div class="fighead"><b>Fig. 04</b> Capability boundaries <span>Blood host</span></div>
 <svg class="diagram packages" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 435" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="pkg-title pkg-desc">
 <title id="pkg-title">The five host packages and the separate Studio client</title>
 <desc id="pkg-desc">IR and tokenizer need no host capabilities. CDSP and GPU provide different backends. The server exposes them to applications across an HTTP and SSE boundary.</desc>
 <g class="canvas">
 <g class="wide">
-<path class="wire red" d="M112 90v26m-6-8 6 8 6-8M220 50h22v108h28M242 50h28M220 158h22M462 50h21v108h-21M483 104h23"/>
+<path class="wire red" pathLength="100" d="M112 90v26m-6-8 6 8 6-8M220 50h22v108h28M242 50h28M220 158h22M462 50h21v108h-21M483 104h23"/>
 <path class="red" d="M261 45l10 5-10 5zm0 108 10 5-10 5zm236-54 10 5-10 5z"/>
-<path class="wire gold" d="M610 161v194m-6-184 6-10 6 10m-12 174 6 10 6-10"/>
+<path class="wire gold" pathLength="100" d="M610 161v194m-6-184 6-10 6 10m-12 174 6 10 6-10"/>
 <path class="gridline" d="M8 263h700"/>
 <path class="spark" pathLength="100" d="M219 158h23V50h28"/>
 <path class="spark" pathLength="100" d="M461 50h22v54h23"/>
@@ -25,8 +25,8 @@ Which parts of the Blood host can wake the dragon? Start with the tokenizer. Its
 <text x="10" y="398">rebuilding the engine or linking a driver.</text>
 </g>
 <g class="compact">
-<path class="wire red" d="M180 80v19m-6-8 6 8 6-8M180 181v16m-6-8 6 8 6-8M15 141H5v197h10m-7-6 7 6-7 6M342 238h10v207h-10m7-6-7 6 7 6M180 379v24m-6-8 6 8 6-8"/>
-<path class="wire gold" d="M180 491v72m-6-62 6-10 6 10m-12 52 6 10 6-10"/>
+<path class="wire red" pathLength="100" d="M180 80v19m-6-8 6 8 6-8M180 181v16m-6-8 6 8 6-8M15 141H5v197h10m-7-6 7 6-7 6M342 238h10v207h-10m7-6-7 6 7 6M180 379v24m-6-8 6 8 6-8"/>
+<path class="wire gold" pathLength="100" d="M180 491v72m-6-62 6-10 6 10m-12 52 6 10 6-10"/>
 <path class="spark" pathLength="100" d="M15 141H5v197h10"/>
 <path class="spark" pathLength="100" d="M342 238h10v207h-10"/>
 <path class="spark ember" pathLength="100" d="M180 491v72"/>

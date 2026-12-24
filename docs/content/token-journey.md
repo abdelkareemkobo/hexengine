@@ -4,7 +4,7 @@ Ask “Why is the sky blue?” twice. Trace the first request through the heart 
 
 ## From request to reply
 
-<figure>
+<figure class="figure-card">
 <div class="fighead"><b>Fig. 05</b> The token path <span>HTTP → NPU → SSE</span></div>
 <svg class="diagram journey" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 351" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="flow-title flow-desc">
 <title id="flow-title">Nine steps from an HTTP request to zero-watt NPU idle</title>
@@ -30,8 +30,8 @@ Ask “Why is the sky blue?” twice. Trace the first request through the heart 
 <use class="spark" href="#token-route"/>
 </g>
 <g class="compact">
-<path class="trace" d="M321 33v911"/>
-<path class="wire gold" d="M315 100l6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6"/>
+<path class="trace" pathLength="100" d="M321 33v911"/>
+<path class="wire gold" pathLength="100" d="M315 100l6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6m-12 110 6 6 6-6"/>
 <path class="spark" pathLength="100" d="M321 33v911"/>
 </g>
 </g>
@@ -62,7 +62,7 @@ The default idle timeout is **6 seconds**. Once no request owns the device, the 
 
 A mixture-of-experts (MoE) router selects a few experts at each layer. Inkling-2-Mini has 24 layers with 128 experts per layer. Top-8 routing needs eight of those experts for a token at each layer. That makes the active set much smaller than the 12 GiB file.
 
-<figure>
+<figure class="figure-card">
 <div class="fighead"><b>Fig. 06</b> Bounded SLRU slab pool <span>Inkling-2-Mini</span></div>
 <svg class="diagram slabs" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 370" preserveAspectRatio="xMinYMin meet" role="img" aria-labelledby="pool-title pool-desc">
 <title id="pool-title">Segmented least recently used expert storage</title>
@@ -70,7 +70,7 @@ A mixture-of-experts (MoE) router selects a few experts at each layer. Inkling-2
 <defs><pattern id="slab-slot" width="34" height="29" patternUnits="userSpaceOnUse"><rect x="2" y="1" width="28" height="26" rx="3" class="tile"/></pattern></defs>
 <g class="canvas">
 <g class="wide">
-<path class="wire gold" d="M173 96v51m-6-9 6 9 6-9M345 207h30m-9-6 9 6-9 6M173 263v44m375-44v44"/>
+<path class="wire gold" pathLength="100" d="M173 96v51m-6-9 6 9 6-9M345 207h30m-9-6 9 6-9 6M173 263v44m375-44v44"/>
 <path class="spark" pathLength="100" d="M173 96v51"/>
 <path class="spark ember" pathLength="100" d="M345 207h30"/>
 <path class="spark" pathLength="100" d="M548 263v44"/>
@@ -79,7 +79,7 @@ A mixture-of-experts (MoE) router selects a few experts at each layer. Inkling-2
 <text x="20" y="344" class="mono">Hex2ExpertLoc</text><text class="end" x="697" y="344">DSP L2 · dc_inv_range before lookup</text>
 </g>
 <g class="compact">
-<path class="wire gold" d="M175 96v42m-6-9 6 9 6-9M175 254v42m-6-9 6 9 6-9M175 413v41m-6-9 6 9 6-9"/>
+<path class="wire gold" pathLength="100" d="M175 96v42m-6-9 6 9 6-9M175 254v42m-6-9 6 9 6-9M175 413v41m-6-9 6 9 6-9"/>
 <path class="spark" pathLength="100" d="M175 96v42"/>
 <path class="spark ember" pathLength="100" d="M175 254v42"/>
 <path class="spark" pathLength="100" d="M175 413v41"/>

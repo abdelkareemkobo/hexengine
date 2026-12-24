@@ -20,6 +20,7 @@
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --bar: 70px;
   --gutter: clamp(24px, 3.4vw, 52px);
+  --spring: cubic-bezier(0.22, 1, 0.36, 1);
   font: 17px/1.7 var(--sans);
   background: var(--ink);
   color: var(--text);
@@ -103,14 +104,14 @@ aside a, .menu a {
 nav a .icon { color: var(--ash); }
 aside a:hover, .menu a:hover { background: var(--panel); }
 nav a:hover .icon { color: var(--rose); }
-nav a[aria-current] {
+nav a[aria-current="page"] {
   position: relative;
   color: #ffe4ce;
   font-weight: 620;
   background: linear-gradient(105deg, #611527, #42111c 52%, #381d0c);
   box-shadow: inset 0 0 0 1px #ff704c42;
 }
-nav a[aria-current]::before {
+nav a[aria-current="page"]::before {
   content: "";
   position: absolute;
   inset: 5px auto 5px 0;
@@ -118,7 +119,7 @@ nav a[aria-current]::before {
   background: linear-gradient(var(--amber), #ff5530, var(--blood));
   box-shadow: 0 0 12px var(--crimson);
 }
-nav a[aria-current] .icon { color: var(--ember); }
+nav a[aria-current="page"] .icon { color: var(--ember); }
 aside .label, .menu .label { color: #d2b1a3; }
 .toc a::before {
   content: "";
@@ -132,6 +133,12 @@ aside .label, .menu .label { color: #d2b1a3; }
 .toc .label { margin-left: 0; }
 .toc a { color: var(--ash); font-size: 14px; padding: 7px 0; }
 .toc a:hover { color: var(--bone); background: none; }
+.toc a[aria-current] { color: #ffd19a; }
+.toc a[aria-current]::before {
+  background: var(--ember);
+  box-shadow: 0 0 5px #ff9a37, 0 0 11px #ff4833;
+  transform: rotate(45deg) scale(1.35);
+}
 main { min-width: 0; padding: 41px var(--gutter) 64px clamp(36px, 5vw, 80px); }
 article { position: relative; max-width: 920px; margin-inline: auto; overflow-wrap: anywhere; container-type: inline-size; }
 article > :where(p, ul, ol, blockquote, pre, .warning) { max-width: 68ch; margin: 1.05em 0; }
@@ -314,7 +321,7 @@ section p, .warning p { margin-top: .55em; }
   border-radius: 4px 12px;
 }
 .anatomy a {
-  --tone: #ff7683;
+  --tone: #ff8c98;
   display: grid;
   grid-template-columns: auto 1fr;
   align-items: center;
@@ -390,16 +397,59 @@ section p, .warning p { margin-top: .55em; }
 code, kbd, pre { font: .9em/1.55 var(--mono); }
 code, kbd { color: #ffc293; background: #251c20; padding: .11em .26em; border-radius: 4px; }
 pre {
+  position: relative;
   max-width: 100%;
-  overflow: auto;
   background: linear-gradient(107deg, #1a0e15, #100d12 40%);
   border: 1px solid #47262b;
   border-left: 3px solid var(--blood);
   border-radius: 4px 8px 8px 4px;
-  padding: 20px 22px;
+  padding: 20px 122px 20px 22px;
   tab-size: 4;
 }
-pre code { padding: 0; background: transparent; color: #f0deda; font: inherit; }
+pre code { display: block; overflow-x: auto; padding: 0; background: transparent; color: #f0deda; font: inherit; }
+.copy {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 94px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  border: 1px solid #62404a;
+  border-radius: 4px 8px;
+  background: #20161c;
+  color: var(--text);
+  font: 600 12px var(--mono);
+  cursor: pointer;
+  user-select: none;
+}
+.copy::before {
+  content: "";
+  width: 8px;
+  height: 10px;
+  margin: -3px 3px 0 0;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  box-shadow: 2px 2px #20161c, 3px 3px currentColor;
+}
+.copy:hover { color: var(--bone); border-color: var(--rose); }
+.copy.copied {
+  color: #ffca8b;
+  border-color: #e87949;
+  background: linear-gradient(110deg, #581328, #381810);
+  box-shadow: 0 0 15px #ef412521;
+}
+.copy.copied::before {
+  width: 11px;
+  height: 5px;
+  margin: -3px 0 0;
+  border-width: 0 0 2px 2px;
+  border-radius: 0;
+  box-shadow: none;
+  transform: rotate(-45deg);
+}
 .keyword { color: #ff8792; }
 .option { color: #ffc077; }
 .table { overflow-x: auto; border: 1px solid #342d36; border-radius: 9px; margin-block: 1.45em; }
@@ -475,6 +525,7 @@ figcaption {
 .end { text-anchor: end; }
 .center { text-anchor: middle; }
 .diagram .red { color: #ff8290; fill: currentColor; }
+.diagram text.red { color: #ff939e; }
 .diagram .gold { color: #ffab59; fill: currentColor; }
 .diagram .lilac { color: #d4baff; fill: currentColor; }
 .diagram .ash { color: #ccbfc2; fill: currentColor; }
@@ -490,10 +541,65 @@ figcaption {
 .trace { stroke: #fc803f; stroke-width: 2; fill: none; }
 .journey .trace { stroke: #d26443; stroke-width: 1.5; }
 .spark { fill: none; stroke: none; pointer-events: none; }
-@media (prefers-reduced-motion: no-preference) {
-  /* A dash with round caps follows the SVG path. Normalized lengths let
-     short transfers and long buses share the same timing. */
-  @keyframes flow { to { stroke-dashoffset: -100; } }
+.diagram g:not(.canvas, .wide, .compact):hover > :is(.box, .tile, .hearth, .chamber),
+.diagram :is(.box, .tile, .bus, .hearth, .chamber):hover {
+  stroke-opacity: 1;
+  stroke: #ffc87c;
+  stroke-width: 2;
+  filter: drop-shadow(0 0 4px #ff652770);
+}
+.diagram g:hover > .box.red { stroke: #ff8792; }
+
+/* The script only marks elements once an observer is watching them. */
+.progress, span.sheen { display: none; }
+@media screen and (prefers-reduced-motion: no-preference) {
+  .js .progress {
+    display: block;
+    position: fixed;
+    z-index: 4;
+    inset: 0 0 auto;
+    height: 2px;
+    pointer-events: none;
+    background: linear-gradient(90deg, var(--crimson), var(--blood) 52%, #ff6735 86%, var(--ember));
+    transform-origin: left;
+    transform: scaleX(var(--read, 0));
+    transition: transform 100ms ease-out;
+    will-change: transform;
+  }
+  .progress::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 7px;
+    background: #ffdb96;
+    box-shadow: 0 0 6px 2px #ff9d42, 0 0 15px 3px #ff4927;
+  }
+  .toc a { transition: color 220ms ease; }
+  .toc a::before { transition: transform 320ms var(--spring), background-color 220ms, box-shadow 220ms; }
+
+  @keyframes settle {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .js .reveal:not(.is-visible, :focus-within, :target) { opacity: 0; }
+  .js .reveal.is-visible {
+    animation: settle 520ms var(--spring) var(--delay) backwards;
+  }
+  .js .reveal:is(:focus-within, :target) { animation-delay: -520ms; }
+
+  /* Each transfer has 100 units per strand, including parallel rows. */
+  @keyframes draw {
+    from { stroke-dashoffset: 100; }
+    to { stroke-dashoffset: 0; }
+  }
+  .js .figure-card.is-visible :is(path.wire, .trace, .artery, .bus) {
+    stroke-dasharray: 100;
+    animation: draw .9s ease-in-out var(--delay) backwards;
+  }
+  @keyframes flow {
+    from { opacity: 1; }
+    to { opacity: 1; stroke-dashoffset: -100; }
+  }
   @keyframes kindle {
     50% { box-shadow: 0 0 0 4px #ff633530, 0 0 13px 3px #ff7326aa; }
   }
@@ -520,16 +626,56 @@ figcaption {
     animation-delay: -2.1s;
     animation-name: flow, ignite;
   }
+  .js .figure-card.reveal:not(.is-visible) .spark { animation: none; }
+  .js .figure-card.is-visible .spark {
+    opacity: 0;
+    animation-delay: calc(var(--delay) + .9s);
+  }
   @keyframes ignite {
     0%, 100% { stroke: #ffdf8c; filter: drop-shadow(0 0 3px #ff8a1f); }
     50% { stroke: #ff6070; filter: drop-shadow(0 0 3px #ff1639); }
   }
-  .directory a, .anatomy a, .strip a, .start, .devices section {
-    transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+  .diagram :is(.box, .tile, .bus, .hearth, .chamber) {
+    transition: stroke 180ms, stroke-width 180ms, stroke-opacity 180ms, filter 180ms;
   }
-  .directory a:hover, .anatomy a:hover, .strip a:hover, .start:hover, .devices section:hover {
-    transform: translateY(-2px);
+
+  :is(.card, .anatomy-card, .metric, .figure-card, .forge) { position: relative; }
+  :is(.card, .anatomy-card, .metric, .figure-card, .forge, .start, .copy) {
+    transition: translate 280ms var(--spring), scale 280ms var(--spring), box-shadow .2s, border-color .2s;
   }
+  :is(.card, .anatomy-card, .metric, .start):hover { translate: 0 -2px; }
+  :is(.card, .anatomy-card, .metric, .figure-card, .forge, .start, .copy):active {
+    scale: .985;
+    transition-duration: 100ms;
+  }
+
+  /* Pointer coordinates are supplied only for non-touch input. */
+  span.sheen {
+    display: block;
+    position: absolute;
+    z-index: 1;
+    inset: -1px;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 240ms var(--spring);
+    background: radial-gradient(240px at var(--mx) var(--my), #ffb35a10, #e11d480b 52%, transparent);
+  }
+  .sheen::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: radial-gradient(180px at var(--mx) var(--my), #ffcf85, #ff4338aa 55%, transparent);
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+  }
+  :hover > .sheen { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Cancel transitions already in flight when the preference changes. */
+  *, *::before, *::after { transition: none; animation: none; }
 }
 .tile { fill: #27242d; stroke: #443942; }
 .die .tile { fill: #1b0d15; stroke: #963646; }
@@ -614,6 +760,19 @@ figcaption {
 }
 
 @container (max-width: 800px) {
+  pre { padding: 16px; }
+  pre::before {
+    content: "Text";
+    display: block;
+    color: var(--ash);
+    font: 600 12px/28px var(--mono);
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    margin-bottom: 14px;
+  }
+  pre:has(.language-sh)::before { content: "Shell"; }
+  pre:has(.language-blood)::before { content: "Blood"; }
+  .copy { top: 12px; right: 12px; }
   .strip a { padding-inline: 12px; }
   .strip b { font-size: 23px; }
   .strip small { font-size: 12px; }
@@ -661,7 +820,7 @@ figcaption {
   .directory strong { margin: 0 0 2px; font-size: 17px; }
   .directory span { font-size: 14px; }
   .strip strong { margin-top: 7px; }
-  pre { padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   td, th { padding: 10px 8px; }
   td code { white-space: normal; box-decoration-break: clone; }
   td:has(> code:only-child) { text-wrap: balance; }

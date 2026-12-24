@@ -20,7 +20,7 @@ Open `dist/index.html` in a browser. All links and asset paths are relative, so 
 python3 -m http.server 8000 --bind 127.0.0.1 --directory dist
 ```
 
-The website has no scripts, external fonts or CDN dependencies. The browser’s native disclosure control handles the mobile menu. Only the optional preview command uses Python.
+The pages work without JavaScript, external fonts or a CDN. The browser’s native disclosure control handles the mobile menu. [motion.js](static/motion.js) adds reading progress, section highlighting, copy buttons and motion. With reduced motion enabled, section highlighting and copying still work. If the browser blocks clipboard access, the button selects the code for manual copying.
 
 ## Edit a page
 
