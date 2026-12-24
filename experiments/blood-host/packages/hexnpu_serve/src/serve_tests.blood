@@ -638,13 +638,136 @@ test "verify: embeddings rejects >256 inputs, unknown/non-GGUF models, and match
     assert resolve_embedding_model_target("", false, "", "", models) is .Err((400u16, _, _))
 }
 
+priv fn hub_gguf_string(mut b: std.bytes.Bytes, value: str) {
+    b.push_u64_le(value.len())
+    b.push_str(value)
+}
+
+// A GGUF v3 with a single embedding tensor. A long token lets the vocabulary
+// cross the discovery read limit without changing the metadata before it.
+priv fn hub_gguf(arch: str, blocks: u32, token_bytes: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(if token_bytes == 0 { 2 } else { 3 })
+    hub_gguf_string(mut b, "general.architecture")
+    b.push_u32_le(gguf.ValueType.String.to_u32())
+    hub_gguf_string(mut b, arch)
+    hub_gguf_string(mut b, "${arch}.block_count")
+    b.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    b.push_u32_le(blocks)
+    if token_bytes > 0 {
+        hub_gguf_string(mut b, "tokenizer.ggml.tokens")
+        b.push_u32_le(gguf.ValueType.Array.to_u32())
+        b.push_u32_le(gguf.ValueType.String.to_u32())
+        b.push_u64_le(1)
+        b.push_u64_le(token_bytes)
+        b.resize(b.len() + token_bytes, 'a')
+    }
+    hub_gguf_string(mut b, "token_embd.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(1)
+    b.push_u64_le(1)
+    b.push_u32_le(hexnpu_ir.GGML_T_F32)
+    b.push_u64_le(0)
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    b.push_u32_le(0)
+    b.into_vec()
+}
+
+test "hub discovers dense chat architectures even when the vocabulary exceeds the prefix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        for arch in ["llama", "qwen2", "qwen3"] {
+            std.sys.Fs.write("/models/opaque.GGUF", hub_gguf(arch, 16, 65_536))?
+            let models = discover_models_in_dirs(["/models"])
+            let json = format_openai_models_json(models, "")
+            let card = std.json.Cursor.new(json).field("data")?.index(0)?
+            assert card.field("kind")?.as_str()? == "llm"
+            assert card.field("selectable")?.as_bool()?
+        }
+    }
+}
+
+priv layer HubReadFault: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        assert at == 0 && len <= 65_536
+        if std.sys.Fs.stat_fd(fd)?.len > 65_536 {
+            fail std.sys.IoError { kind: .Denied, path: "/models/large.gguf" }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "hub bounds the header read and isolates an unreadable model" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/large.gguf", hub_gguf("llama", 16, 65_536))?
+        std.sys.Fs.write("/models/small.gguf", hub_gguf("llama", 16, 1))?
+        provide { HubReadFault } {
+            let models = discover_models_in_dirs(["/models"])
+            assert models.len() == 2
+            assert models[0].id == "large" && !is_chat_selectable_model(models[0])
+            assert models[1].id == "small" && is_chat_selectable_model(models[1])
+        }
+    }
+}
+
+test "hub recognizes speech architectures under opaque filenames" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        for arch in ["cohere_asr", "cohere_v2", "parakeet"] {
+            std.sys.Fs.write("/models/910de5c9c57f9fd8.gguf", hub_gguf(arch, 16, 1))?
+            let models = discover_models_in_dirs(["/models"])
+            let json = format_openai_models_json(models, "")
+            let card = std.json.Cursor.new(json).field("data")?.index(0)?
+            assert card.field("kind")?.as_str()? == "asr"
+            assert card.field("backend_hint")?.as_str()? == "asr-npu"
+            assert !card.field("selectable")?.as_bool()?
+        }
+    }
+}
+
+test "hub excludes unsupported architectures and draft heads even under dense names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        for arch in ["inkling2_loop", "qwen3moe", "eagle3", "dflash", "other"] {
+            std.sys.Fs.write("/models/Llama.gguf", hub_gguf(arch, 16, 1))?
+            let models = discover_models_in_dirs(["/models"])
+            assert models.len() == 1 && !is_chat_selectable_model(models[0])
+        }
+        std.sys.Fs.write("/models/Llama-EAGLE3.gguf", hub_gguf("llama", 16, 1))?
+        std.sys.Fs.write("/models/no-layers.gguf", hub_gguf("llama", 0, 1))?
+        std.sys.Fs.write("/models/no-vocab.gguf", hub_gguf("qwen3", 16, 0))?
+        let models = discover_models_in_dirs(["/models"])
+        assert models.len() == 4
+        for model in models { assert !is_chat_selectable_model(model) }
+    }
+}
+
+test "hub keeps malformed and truncated GGUFs visible but unavailable for chat" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.write_text("/models/bad.gguf", "not a GGUF")?
+        std.sys.write_text("/models/short.gguf", "GGUF")?
+        let truncated = hub_gguf("qwen3", 16, 1)
+        truncated.truncate(truncated.len() - 1)
+        std.sys.Fs.write("/models/truncated.gguf", truncated)?
+        let models = discover_models_in_dirs(["/models"])
+        assert models.len() == 3
+        for model in models { assert !is_chat_selectable_model(model) }
+    }
+}
+
 test "verify: resolve_selectable_model_in_dirs searches model_dirs and blocks path traversal before Fs.exists" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/dir1")?
         std.sys.Fs.make_dir_all("/dir2")?
-        std.sys.write_text("/dir1/secret.gguf", "GGUF")?
-        std.sys.write_text("/dir2/Qwen3-8B.GGUF", "GGUF")?
-        std.sys.write_text("/dir2/Llama-EAGLE3.gguf", "GGUF")?
+        std.sys.Fs.write("/dir1/secret.gguf", hub_gguf("llama", 16, 1))?
+        std.sys.Fs.write("/dir2/Qwen3-8B.GGUF", hub_gguf("qwen3", 36, 1))?
+        std.sys.Fs.write("/dir2/Llama-EAGLE3.gguf", hub_gguf("llama", 16, 1))?
         let dirs: Vec<str> = ["/dir1", "/dir2"]
         assert resolve_selectable_model_in_dirs(dirs, "../dir1/secret.gguf").is_none()
         assert resolve_selectable_model_in_dirs(dirs, "/dir1/secret.gguf").is_none()

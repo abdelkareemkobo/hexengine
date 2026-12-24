@@ -84,7 +84,39 @@ priv struct ModelRegistry {
     seen: Set<str>,
 }
 
-priv fn register_model(mut registry: ModelRegistry, name: str, path: str, size: u64, safetensors: bool, embedding_dir: bool) {
+priv fn has_chat_metadata(header: [u8], size: u64, arch: str) -> bool {
+    let info = gguf.inspect(header, size)
+    // A vocabulary can extend past the prefix. At EOF the same status means truncation.
+    let partial = info.status == .NeedMoreBytes && header.len() < size
+    if !info.is_ok() && !partial { return false }
+    if info.tensor_count == 0 || (gguf.get_u32(header, "${arch}.block_count") ?? 0) == 0 { return false }
+    if info.name is .Some(name) && is_non_chat_model_name(name.to_str(header) ?? "") { return false }
+    let .Some(tokens) = gguf.get_array_info(header, "tokenizer.ggml.tokens") else { return false }
+    // Each token needs at least its 8-byte string length, even beyond the prefix.
+    tokens.elem_type == .String && tokens.count > 0 &&
+        tokens.data_offset <= size && tokens.count <= (size - tokens.data_offset) / 8
+}
+
+priv fn gguf_model_kind(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let limit = std.num.min(size, 65_536)
+    let header = std.bytes.Bytes.with_capacity(limit)
+    if std.sys.Fs.read_at(fd, 0, limit, mut header)? != limit { return "unknown" }
+    let arch = gguf.get_str(header, "general.architecture") ?? ""
+    match arch {
+        "cohere_asr" | "cohere_v2" | "cohere_transcribe" | "conformer" | "parakeet" | "whisper" => "asr"
+        "inkling2_loop" | "qwen3moe" => "moe"
+        "eagle3" | "dflash" => "draft"
+        _ => if hexnpu_cdsp.is_supported_model_arch(arch) && has_chat_metadata(header, size, arch) {
+            "llm"
+        } else { "unknown" }
+    }
+}
+
+priv fn register_model(
+    mut registry: ModelRegistry, name: str, path: str, size: u64, safetensors: bool, embedding_dir: bool,
+) needs { std.sys.Fs } {
     let id = if safetensors { name.clone() } else { name[0..name.len() - 5u64].clone() }
     if !registry.seen.insert(std.text.lower(id)) { return }
     let (kind, hint) = classify_model_filename(name, size)
@@ -93,6 +125,15 @@ priv fn register_model(mut registry: ModelRegistry, name: str, path: str, size: 
         hint = "embedding"
     } else if safetensors && hint == "npu" {
         hint = "gpu"
+    }
+    if !safetensors {
+        let detected = gguf_model_kind(path, size) ?? "unknown"
+        if detected == "asr" {
+            kind = "asr"
+            hint = "asr-npu"
+        } else if kind == "llm" || detected == "draft" {
+            kind = detected
+        }
     }
     registry.models.push(DiscoveredModel { id, path: path.clone(), size_bytes: size, kind, backend_hint: hint })
 }
@@ -161,11 +202,14 @@ pub fn discover_local_models(extra_dirs: [str]) -> Vec<DiscoveredModel> needs { 
     discover_models_in_dirs(default_model_roots(extra_dirs))
 }
 
+priv fn is_draft_name(low: str) -> bool {
+    low.contains("eagle3") || low.contains("eagle-3") || low.contains("dspark")
+}
+
 // Prefer a base model over a draft head and the Arabic ASR model over a
 // generic Cohere fallback. An exact filename always selects that artifact.
 priv fn model_match_rank(key: str, name: str) -> u8 {
     if name == key { return 3 }
-    let draft = name.contains("eagle3") || name.contains("dspark")
     let cohere = name.contains("cohere-transcribe")
     let alias = match key {
         "cohere-nano" => cohere && name.contains("nano")
@@ -176,7 +220,7 @@ priv fn model_match_rank(key: str, name: str) -> u8 {
         "muse-30b" => name.contains("muse") && name.contains("30b")
         _ => false
     }
-    if alias { return if draft { 0 } else { 2 } }
+    if alias { return if is_draft_name(name) { 0 } else { 2 } }
     if name.contains(key) || (key == "cohere-asr" && cohere) { return 1 }
     0
 }
@@ -238,7 +282,7 @@ priv fn strip_gguf_ext(s: str) -> str {
 
 priv fn is_non_chat_model_name(name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
-    low.contains("eagle3") || low.contains("dspark") || low.contains("q2k") || low.contains("q2_k") ||
+    is_draft_name(low) || low.contains("q2k") || low.contains("q2_k") ||
         low.contains("silero-vad") || low.contains("vad") || low.contains("transcribe") ||
         low.contains("whisper") || low.contains("parakeet") || low.contains("embedding") ||
         low.contains("colbert")
