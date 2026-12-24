@@ -1,0 +1,80 @@
+namespace hexengine_docs
+
+// Only repository-authored pages may use raw HTML (including diagram markup).
+priv fn markdown(source: str) -> str {
+    let html = md.to_html_with(source, md.Options { flavor: .Document, unsafe_html: true })
+    html.replace("<table>", "<div class=\"table\" tabindex=\"0\"><table>")
+        .replace("</table>", "</table></div>")
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// Reuse the renderer's actual slugs, including its duplicate-heading suffixes.
+priv fn contents(body: str) -> str {
+    let links = ""
+    let headings = body.split("<h2 id=\"")
+    for i in 1..headings.len() {
+        let h = headings[i]
+        let quote = h.find("\">") ?? continue
+        let end = h.find("</h2>") ?? continue
+        links.push("<a href=\"#${h[..quote]}\">${h[quote + 2..end]}</a>")
+    }
+    links
+}
+
+priv fn turn(i: u64, direction: str) -> str {
+    let page = PAGES[i]
+    "<a href=\"${page.slug}.html\"><span class=\"label\">$direction</span>${escape(page.title)}</a>"
+}
+
+priv fn render(i: u64, move body: str) -> str {
+    let page = PAGES[i]
+    let title = escape(page.title)
+    let links = navigation(i)
+    let outline = contents(body)
+    let article = if i == 0 { body.replace("<!-- directory -->", directory()) } else { body }
+    let previous = if i > 0 { turn(i - 1, "← Previous") } else { "" }
+    let next = if i + 1 < PAGES.len() { turn(i + 1, "Next →") } else { turn(0, "Back to start ↑") }
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0B0A0D">
+    <title>$title · HexEngine Docs</title>
+    <meta name="description" content="${escape(page.summary)}">
+    <link rel="icon" href="assets/hexengine-icon.png">
+    <link rel="stylesheet" href="style.css">
+    </head>
+    <body id="top">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="bar">
+        <a class="brand" href="index.html"><img src="assets/hexengine-icon.png" width="36" height="36" alt="">HexEngine</a>
+        <span class="product">Docs</span><span class="version">v0.4</span>
+        <a class="results" href="safety-and-credits.html#benchmarks">${icon("M2 12h5l3-8 4 16 3-8h5")}Benchmarks</a>
+        <a class="repo" href="https://github.com/abdelkareemkobo/hexengine">${icon("M8 21v-3c-3 1-4-1-5-3m13 6v-4c0-1-.4-1.5-1-2 4-.5 6-2 6-6 0-1.6-.5-2.5-1.4-3.4.3-1 .3-2.2-.1-3.3-1.4 0-2.8.7-4 1.5a14 14 0 0 0-7 0C7.3 3 6 2.3 4.5 2.3c-.4 1.1-.4 2.3-.1 3.3C3.5 6.5 3 7.4 3 9c0 4 2 5.5 6 6-.6.5-1 1-1 2v1")}GitHub <span aria-hidden="true">↗</span></a>
+      </div>
+    </header>
+    <div class="layout">
+      <aside>
+        <nav aria-label="Documentation">$links</nav>
+        <nav class="toc" aria-label="On this page"><p class="label">On this page</p>$outline</nav>
+      </aside>
+      <details class="menu">
+        <summary>${icon("M3 6h18M3 12h18M3 18h18")}Menu <span>$title</span></summary>
+        <nav aria-label="Mobile documentation">$links</nav>
+      </details>
+      <main id="main" class="${page.slug}">
+        <article>$article</article>
+        <nav class="turns" aria-label="Chapter navigation">$previous$next</nav>
+      </main>
+    </div>
+    </body>
+    </html>
+    """
+}

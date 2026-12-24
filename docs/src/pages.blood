@@ -1,0 +1,93 @@
+namespace hexengine_docs
+
+@derive(Copy, Eq)
+priv enum Chapter { Start, Internals, Reference }
+
+priv struct Page {
+    slug: str
+    title: str
+    chapter: Chapter
+    summary: str
+    icon: str
+}
+
+// Reading order drives the sidebar and page turns. Icons share a 24-unit grid.
+priv const PAGES: [Page; 6] = [
+    Page {
+        slug: "index", title: "Overview", chapter: .Start,
+        summary: "Local AI on Snapdragon in Pure Blood. Explore the hardware, run a model and read the measurements.",
+        icon: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"
+    },
+    Page {
+        slug: "guide", title: "Quick start & API", chapter: .Start,
+        summary: "Build the host, plan a batch offline and stream your first reply.",
+        icon: "M3 4h18v16H3z M7 9l3 3-3 3 M13 15h4"
+    },
+    Page {
+        slug: "silicon", title: "Silicon map", chapter: .Internals,
+        summary: "See how three processors share one memory bus and why batching helps.",
+        icon: "M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3"
+    },
+    Page {
+        slug: "architecture", title: "Architecture", chapter: .Internals,
+        summary: "Find the five packages and see who owns each buffer and device handle.",
+        icon: "M12 3L2 8l10 5 10-5z M2 12l10 5 10-5 M2 16l10 5 10-5"
+    },
+    Page {
+        slug: "token-journey", title: "Life of a token", chapter: .Internals,
+        summary: "Trace a prompt through the KV cache, across the DSP and back to your app.",
+        icon: "M5 9a3 3 0 1 0 0-6 3 3 0 1 0 0 6z M8 6h9a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h13m-3-3 3 3-3 3"
+    },
+    Page {
+        slug: "safety-and-credits", title: "Safety & credits", chapter: .Reference,
+        summary: "Protect the hardware, compare measurements and meet the projects behind HexEngine.",
+        icon: "M12 2l8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5z M8.5 11.5l2.5 2.5 5-5"
+    },
+]
+
+priv fn chapter_name(chapter: Chapter) -> str {
+    match chapter {
+        .Start => "Getting started"
+        .Internals => "Engine internals"
+        .Reference => "Reference"
+    }
+}
+
+priv fn icon(path: str) -> str {
+    "<svg class=\"icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"$path\"/></svg>"
+}
+
+priv fn navigation(current: u64) -> str {
+    let links = ""
+    for i in 0..PAGES.len() {
+        let page = PAGES[i]
+        if i == 0 || page.chapter != PAGES[i - 1].chapter {
+            links.push("<p class=\"label\">${chapter_name(page.chapter)}</p>")
+        }
+        let active = if i == current { " aria-current=\"page\"" } else { "" }
+        links.push("<a href=\"${page.slug}.html\"$active>${icon(page.icon)}${escape(page.title)}</a>")
+    }
+    links
+}
+
+priv fn directory() -> str {
+    let grid = "<div class=\"directory\">"
+    for i in 1..PAGES.len() {
+        let page = PAGES[i]
+        grid.push(card(page, ""))
+    }
+    grid.push(card(Page {
+        slug: "safety-and-credits", title: "Benchmarks", chapter: .Reference,
+        summary: "Compare prefill, decode, speech and long contexts on real devices.",
+        icon: "M3 3v18h18 M8 16v-4m5 4V5m5 11V8"
+    }, "#benchmarks"))
+    grid.push("</div>")
+    grid
+}
+
+priv fn card(page: Page, anchor: str) -> str {
+    """
+    <a href="${page.slug}.html$anchor">${icon(page.icon)}<strong>${escape(page.title)}</strong>
+    <span>${escape(page.summary)}</span></a>
+    """
+}

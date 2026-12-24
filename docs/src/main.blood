@@ -1,0 +1,37 @@
+namespace hexengine_docs
+
+priv const ARTWORK: [str; 2] = ["hexengine-banner.png", "hexengine-icon.png"]
+
+priv fn copy_file(from_path: str, to_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(to_path, std.sys.Fs.read(from_path)?)?
+}
+
+priv fn generate(out: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let assets = std.path.join(out, "assets")
+    std.sys.Fs.make_dir_all(assets)?
+    for image in ARTWORK {
+        copy_file(std.path.join("../assets", image), std.path.join(assets, image))?
+    }
+    copy_file("static/style.css", std.path.join(out, "style.css"))?
+    std.sys.write_text(std.path.join(out, ".nojekyll"), "")?
+    for i in 0..PAGES.len() {
+        let slug = PAGES[i].slug
+        let source = std.sys.Fs.read_text(std.path.join("content", "$slug.md"))?
+        let html = render(i, markdown(source))
+        std.sys.write_text(std.path.join(out, "$slug.html"), html)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    generate("dist") catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("Cannot generate the site. Check $path")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Page content must be UTF-8.")
+            return 1
+        }
+    }
+    0
+}

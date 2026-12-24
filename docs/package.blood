@@ -1,0 +1,7 @@
+Package {
+    name: "hexengine_docs"
+    entry: "hexengine_docs.main"
+    caps: [.Fs, .Stdio]
+    test_caps: [.Env]
+    deps: [Dep { name: "md", source: .Blood }]
+}

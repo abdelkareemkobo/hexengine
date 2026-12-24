@@ -1,0 +1,75 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.19
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=blood-0.0.19-linux-x86_64.tar.gz
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive"
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $archive" | sha256sum --check -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$PWD/toolchain" >> "$GITHUB_PATH"
+
+      - name: Check, test and generate the site
+        working-directory: docs
+        shell: bash
+        run: |
+          export XDG_CACHE_HOME="$PWD/.blood/cache"
+          blood --version
+          blood pkg fetch
+          blood check
+          blood --json lint | jq -e '.count == 0'
+          # Check our source with every rule enabled, including the md.Entities advisory.
+          (
+            mv blood-lint.json .blood/
+            trap 'mv .blood/blood-lint.json ./' EXIT
+            blood --json lint --dead --entry hexengine_docs.main src/ |
+              jq -e '.count == 0 and .dead.dead_count == 0 and .dead.test_only_count == 0'
+          )
+          blood test
+          blood run hexengine_docs.main
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload the static site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/dist
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

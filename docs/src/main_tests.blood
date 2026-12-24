@@ -1,0 +1,71 @@
+namespace hexengine_docs
+
+// Inspect the markup emitted by this generator. Resolve fragments against
+// the destination page, including a bare #id referring to the current one.
+priv fn check_links(root: str, html: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    for attr in ["href", "src"] {
+        let refs = html.split(" $attr=\"")
+        for i in 1..refs.len() {
+            let end = refs[i].find("\"")?
+            let url = refs[i][..end].clone()
+            if attr == "href" && url.starts_with("https://") { continue }
+            assert !url.is_empty() && !url.starts_with("/") && !url.contains("..")
+            let parts = url.split("#")
+            let file = std.path.join(root, parts[0])
+            if !parts[0].is_empty() { assert std.sys.Fs.exists(file)? }
+            if parts.len() == 2 {
+                let id = " id=\"${parts[1]}\""
+                if parts[0].is_empty() {
+                    assert html.contains(id)
+                } else {
+                    assert std.sys.Fs.read_text(file)?.contains(id)
+                }
+            }
+        }
+    }
+}
+
+test "generate the full site in a temporary directory and follow every local link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hexengine-docs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("preview")?
+        generate(root)?
+        assert std.sys.Fs.exists(std.path.join(root, ".nojekyll"))?
+        assert std.sys.Fs.read_text(std.path.join(root, "style.css"))? == std.sys.Fs.read_text("static/style.css")?
+        for name in ARTWORK {
+            let output = std.sys.Fs.read(std.path.join(root, "assets/$name"))?
+            assert !output.is_empty()
+            assert output == std.sys.Fs.read(std.path.join("../assets", name))?
+        }
+        assert PAGES.len() == 6
+        for page in PAGES {
+            let path = std.path.join(root, "${page.slug}.html")
+            let html = std.sys.Fs.read_text(path)?
+            assert html.starts_with("<!doctype html>")
+            assert html.trim().ends_with("</html>")
+            assert html.split("<h1").len() == 2
+            assert html.contains("<main id=\"main\"") && html.contains("</main>")
+            assert !html.contains("<!-- directory -->")
+            check_links(root, html)?
+        }
+    }
+}
+
+test "six labeled diagrams retain SVG view boxes, titles and descriptions" {
+    provide { std.sys.Host } {
+        let counts: [u64; 6] = [0, 0, 3, 1, 2, 0]
+        for i in 0..PAGES.len() {
+            let body = markdown(std.sys.Fs.read_text("content/${PAGES[i].slug}.md")?)
+            let figures = body.split("<svg class=\"diagram ")
+            assert figures.len() == counts[i] + 1
+            assert body.split("</svg>").len() == figures.len()
+            for j in 1..figures.len() {
+                let fig = figures[j]
+                assert fig.contains("viewBox=\"0 0 ") && fig.contains("role=\"img\"")
+                assert fig.contains("</title>") && fig.contains("</desc>")
+                assert fig.contains("</svg>") && fig.contains("</figcaption>")
+            }
+        }
+    }
+}

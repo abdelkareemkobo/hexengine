@@ -1,0 +1,51 @@
+namespace hexengine_docs
+
+test "document mode renders heading IDs, GFM tables, lists, links and fenced code" {
+    let html = markdown("## Bus\n\n| M | Speed |\n|---|---|\n| 1 | 31 |\n\n- [Read](guide.html) `--cc`\n\n```sh\nx < y && y > z\n```\n")
+    assert html.contains("<h2 id=\"bus\">Bus</h2>")
+    assert html.contains("<table>") && html.contains("<td>31</td>")
+    assert html.contains("<li><a href=\"guide.html\">Read</a> <code>--cc</code>")
+    assert html.contains("<pre><code class=\"language-sh\">x &lt; y &amp;&amp; y &gt; z")
+}
+
+test "trusted figure and SVG keep case and attributes" {
+    let svg = "<figure><svg viewBox=\"0 0 20 20\"><text>DMA</text></svg></figure>"
+    assert markdown(svg).trim() == svg
+}
+
+test "escape reserved HTML in text and attributes without damaging Unicode" {
+    assert escape("a < b & \"c\" > 'd' · عربي") == "a &lt; b &amp; &quot;c&quot; &gt; &#39;d&#39; · عربي"
+    assert escape("") == ""
+    assert markdown("`<think> & <tool_call>`").contains("<code>&lt;think&gt; &amp; &lt;tool_call&gt;</code>")
+}
+
+test "every chapter has exactly one active navigation link" {
+    for i in 0..PAGES.len() {
+        let nav = navigation(i)
+        assert nav.split("aria-current=\"page\"").len() == 2
+        assert nav.contains("href=\"${PAGES[i].slug}.html\" aria-current=\"page\"")
+        for page in PAGES {
+            assert nav.contains("href=\"${page.slug}.html\"")
+        }
+    }
+}
+
+test "contents use the renderer's actual identifiers including duplicates" {
+    let toc = contents(markdown("## A name\n\n### Detail\n\n## A name"))
+    assert toc.contains("href=\"#a-name\"")
+    assert toc.contains("href=\"#a-name-1\"")
+    assert !toc.contains("Detail")
+}
+
+test "directory links to six deep dives" {
+    let grid = directory()
+    assert grid.split("<a href=").len() == 7
+    assert grid.contains("safety-and-credits.html#benchmarks")
+    assert grid.contains("Quick start &amp; API")
+}
+
+test "page turns wrap back to the overview" {
+    let last = render(PAGES.len() - 1, "<p>End</p>")
+    assert last.contains("href=\"index.html\"><span class=\"label\">Back to start")
+    assert !render(0, "<p>Start</p>").contains("← Previous")
+}
