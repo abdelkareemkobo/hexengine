@@ -563,7 +563,7 @@ priv fn run_diagnose_gguf_hw(
         fail e
     }}
     let t0 = std.perf.now_ns()
-    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let profile = cdsp_chip_profile()
     let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..opts_in }
     let compiled = try { compile_gguf_to_npu_opts(gguf_path, profile, opts)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)

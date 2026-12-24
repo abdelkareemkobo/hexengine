@@ -119,7 +119,8 @@ pub fn run_live_moe_parity_proof(
         hexnpu_ir.NpuOp.RmsNorm { layer: 1u16, flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0u32, gamma_off: out_norm_off, beta_off: 0u32 },
         hexnpu_ir.NpuOp.Halt { layer: 0u16 },
     ]
-    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let profile = cdsp_chip_profile()
+    let caps = profile.caps
     let ir_proof = match hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, sram_bytes, dim.to_u32(), effn.to_u32()) {
         .Ok(p) => p
         .Err(_) => {
@@ -312,7 +313,7 @@ pub fn run_live_moe_parity_proof(
 
     let (cos1, diff1) = cosine_and_max_diff(out1_dsp, ref4.view_of()[0u64..dim])
     let (cos4, diff4) = cosine_and_max_diff(out4_dsp, ref4)
-    cdsp_write("=== HexEngine-Blood M4b Live Hexagon v81 Sparse MoE Proof (4E Top-2, D=128, Q4_0) ===\n")
+    cdsp_write("=== HexEngine-Blood M4b Live Sparse MoE Proof (4E Top-2, D=128, Q4_0) ===\n")
     cdsp_write("  IR Proof: ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} MoE expert ops, VTCM peak ${ir_proof.vtcm_peak / 1024u64} KiB\n")
     cdsp_write("  Live DSP M=1: ${m1_us} us | cosine=${cos1} max_abs_diff=${diff1}\n")
     cdsp_write("  Live DSP M=4: ${m4_us} us | cosine=${cos4} max_abs_diff=${diff4}\n")
@@ -320,7 +321,7 @@ pub fn run_live_moe_parity_proof(
     if cos1 < 0.999 || cos4 < 0.999 || diff1 > 0.05 || diff4 > 0.05 {
         fail NpuError.StepFailed { code: -99i32 }
     }
-    cdsp_write("  PASS: Pure-Blood HEX3 + OP_ROUTER_TOPK + OP_EXPERT_FFN verified live on Hexagon v81!\n")
+    cdsp_write("  PASS: Pure-Blood HEX3 + OP_ROUTER_TOPK + OP_EXPERT_FFN verified live on ${profile.name}!\n")
 }
 
 /// Live Hexagon v81 Bounded SLRU MoE Slab Pool proof (`hexnpu_ir.ExpertPool`):

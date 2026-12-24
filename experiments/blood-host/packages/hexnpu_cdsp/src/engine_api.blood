@@ -1,5 +1,17 @@
 namespace hexnpu_cdsp
 
+// Both targets have 8 MiB VTCM. The skel sizes its own HVX pool from QuRT.
+priv fn cdsp_chip_profile() -> hexnpu_ir.ChipProfile needs { std.sys.Fs } {
+    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let chip = std.sys.Fs.read_text("/sys/devices/soc0/chip_id") ?? ""
+    if chip.trim() == "SM8750P" {
+        profile.name = "Snapdragon 8 Elite (SM8750P, Hexagon v79 + Oryon Gen-2)"
+        profile.caps.host_ram_bytes = 11u64 << 30 // Usable RAM on the 12 GiB Pad 3.
+        profile.supports_weight_f8 = false
+    }
+    profile
+}
+
 // ============================================================================
 // Encapsulated Capability-Firewall Public API for `hexnpu_cdsp`!
 //   - ONLY `hexnpu_cdsp` holds `Ffi` (`fshim_*`, `oryon_*`) and `std.os.Libc`!
@@ -205,7 +217,7 @@ pub fn active_engine_open(
         process_cdsp_release(move proc_guard)
         fail e
     }}
-    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let profile = cdsp_chip_profile()
     let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, true)? } catch { e => {
         cdsp_slot_release(slot, move permit)
         process_cdsp_release(move proc_guard)
@@ -924,7 +936,7 @@ pub fn run_live_npu_gguf(
         fail e
     }}
     let t_total0 = std.perf.now_ns()
-    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let profile = cdsp_chip_profile()
     let cache_root = resolve_hxmf_cache_root()
     let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, use_sketch)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)

@@ -11,7 +11,7 @@ Package {
     ],
     ffi: Ffi {
         symbols: ["avk_*"],
-        linux: Link {
+        common: Link {
             c_sources: [
                 "c_src/adreno_vk_shim.c",
             ],
