@@ -1,6 +1,8 @@
 build/
 dsp/build/
+dsp/build_*/
 dsp/out/
+runtime/
 host/hex2_main
 host/test_sampler
 models/

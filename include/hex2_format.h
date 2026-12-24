@@ -74,13 +74,19 @@ typedef enum {
      *     [0 .. 8*K - 1]            : weight.sc lo32 [K/32][256 B] (codes {0:+2, 1:+1, 2:-2, 3:-1})
      *     [8*K .. 16*K - 1]         : weight.sc hi32 [K/32][256 B]
      *     [16*K .. 16*K + 127]      : FP16 w_scale[64] (128 B)
+     *     [16*K + 128 .. 16*K + 383]: INT32 w_sum[64] (256 B)
+     *   HEX2_W2_HMX_C (128-B aligned, tile_bytes = 16*K + 384):
+     *     [0 .. 8*K - 1]            : weight.c lo32 [K/32][256 B] (codes {0:0, 1:+1, 2:-2, 3:-1})
+     *     [8*K .. 16*K - 1]         : weight.c hi32 [K/32][256 B]
+     *     [16*K .. 16*K + 127]      : FP16 w_scale[64] (128 B)
      *     [16*K + 128 .. 16*K + 383]: INT32 w_sum[64] (256 B) */
     HEX2_W4_HMX_N2X = 8,
     HEX2_W2_HMX_SC  = 9,
+    HEX2_W2_HMX_C   = 10,
 } hex2_wfmt_t;
 
 static inline uint32_t hex2_is_native_hmx_fmt(uint32_t fmt) {
-    return fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC;
+    return fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC || fmt == HEX2_W2_HMX_C;
 }
 
 static inline uint32_t hex2_tile_rows(uint32_t fmt) {
@@ -295,8 +301,9 @@ typedef struct {
  * HEX2_WORK_ROWS_BYTES (M = 64 up to dim 8192).
  */
 #define HEX2_WORK_ROWS_BYTES (2U * 1024U * 1024U)
-#define HEX2_WORK_STEP_OFF  0U                    /* hex2_step_desc_t */
-#define HEX2_WORK_MBOX_OFF  4096U                 /* hex2_mbox_t */
+#define HEX2_WORK_STEP_OFF    0U                  /* hex2_step_desc_t */
+#define HEX2_WORK_OP_PROF_OFF 1024U               /* hex2_op_profile_t (inside [0..4096) step page & VTCM ctx->step) */
+#define HEX2_WORK_MBOX_OFF    4096U               /* hex2_mbox_t */
 #define HEX2_WORK_ARENA_OFF 8192U                 /* hex2_arena_table_t */
 #define HEX2_WORK_KV_TABLE_OFF 12288U             /* hex2_kv_table_t */
 #define HEX2_WORK_TAP_OFF   (64U * 1024U)         /* 3-layer hidden-state tap [3][M][dim] FP32 */
@@ -378,6 +385,31 @@ static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
 #define HEX2_STEP_PREFILL    (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
 #define HEX2_STEP_ENCODE     (1U << 2)  /* Track C ASR: run encoder program on [enc_len x enc_dim] input & populate cross_kv */
 #define HEX2_STEP_TAP_HIDDEN (1U << 3)  /* DMA SLOT_X at input to layers tap_layers[0..2] into HEX2_WORK_TAP_OFF */
+#define HEX2_STEP_PROFILE    (1U << 4)  /* opt-in per-op & per-wfmt roofline profile at HEX2_WORK_OP_PROF_OFF */
+
+#define HEX2_OP_PROF_MAGIC          0x504F3248U /* "H2OP" */
+#define HEX2_OP_PROF_OPS            16U         /* [0..11]=hex2_vm_op_t, 12=QUANT, 13=PF_OUT, 14=SYNC_WAIT, 15=OTHER */
+#define HEX2_OP_PROF_FMTS           16U         /* indexed by hex2_wfmt_t (1..10) */
+#define HEX2_OP_PROF_SLOT_QUANT     12U
+#define HEX2_OP_PROF_SLOT_PF_OUT    13U
+#define HEX2_OP_PROF_SLOT_SYNC_WAIT 14U
+#define HEX2_OP_PROF_SLOT_OTHER     15U
+
+typedef struct {
+    uint32_t magic;                          /* HEX2_OP_PROF_MAGIC */
+    uint32_t version;                        /* 1U */
+    uint32_t step_kind;                      /* 0=decode, 1=prefill, 2=encode */
+    uint32_t m_tokens;                       /* M or enc_len */
+    uint64_t op_ticks[HEX2_OP_PROF_OPS];     /* 128 B */
+    uint32_t op_calls[HEX2_OP_PROF_OPS];     /*  64 B */
+    uint64_t fmt_ticks[HEX2_OP_PROF_FMTS];   /* 128 B: total MATMUL wall ticks */
+    uint64_t fmt_hmx[HEX2_OP_PROF_FMTS];     /* 128 B: HMX issue ticks */
+    uint64_t fmt_wait[HEX2_OP_PROF_FMTS];    /* 128 B: DMA wait ticks */
+    uint64_t fmt_bytes[HEX2_OP_PROF_FMTS];   /* 128 B: exact weight bytes streamed */
+    uint64_t fmt_macs[HEX2_OP_PROF_FMTS];    /* 128 B: exact M_mm * N * K */
+    uint32_t fmt_calls[HEX2_OP_PROF_FMTS];   /*  64 B */
+    uint32_t _pad[28];                       /* 112 B -> exact 1024 B (8 x 128B cachelines) */
+} hex2_op_profile_t;
 
 typedef struct {
     uint32_t m;                          /* tokens in this step, positions kv_len - m .. kv_len - 1 */
@@ -410,8 +442,16 @@ _Static_assert(HEX2_WORK_KV_TABLE_OFF + sizeof(hex2_kv_table_t) <= HEX2_WORK_TAP
                "hex2_kv_table_t overlaps HEX2_WORK_TAP_OFF");
 _Static_assert(HEX2_WORK_TAP_OFF + HEX2_WORK_TAP_BYTES == HEX2_WORK_IN_OFF,
                "HEX2_WORK_TAP buffer must fit inside [64 KiB, 1 MiB) before HEX2_WORK_IN_OFF");
+_Static_assert(sizeof(hex2_step_desc_t) == 112U,
+               "hex2_step_desc_t ABI size");
 _Static_assert(sizeof(hex2_step_desc_t) <= HEX2_WORK_MBOX_OFF,
                "hex2_step_desc_t overlaps HEX2_WORK_MBOX_OFF");
+_Static_assert(sizeof(hex2_op_profile_t) == 1024U,
+               "hex2_op_profile_t must be 1024 B");
+_Static_assert(HEX2_WORK_OP_PROF_OFF >= sizeof(hex2_step_desc_t),
+               "op_prof overlaps step_desc");
+_Static_assert(HEX2_WORK_OP_PROF_OFF + sizeof(hex2_op_profile_t) <= HEX2_WORK_MBOX_OFF,
+               "op_prof overlaps mbox");
 #endif
 
 #endif /* HEX2_FORMAT_H */

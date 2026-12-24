@@ -8,7 +8,7 @@
 
 #define HEX2_HVX_WORKERS 8U
 #define HEX2_GEMV_MAX_ITEMS 64U  /* split-K work items per chunk */
-#define HEX2_ABLK_PER_ROW 1U     /* per-row whole-K symmetric int8 (native HMX N2X / SC GEMV) */
+#define HEX2_ABLK_PER_ROW 1U     /* per-row whole-K symmetric int8 (native HMX N2X / SC / C GEMV) */
 
 typedef enum {
     HEX2_JOB_NONE    = 0,
@@ -38,7 +38,7 @@ typedef enum {
     HEX2_JOB_REL_POS_ATTN = 22,   /* Track C ASR: Transformer-XL relative-position bidirectional MHSA */
     HEX2_JOB_CROSS_KV_WRITE = 23, /* Track C ASR: quantize K/V rows into VTCM KV staging buffer */
     HEX2_JOB_PF_QUANT_U8_SM = 24, /* Prefill native HMX: FP32/FP16 tiles -> optional FWHT-128 -> U8 spatial-major */
-    HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC 3-plane digits -> FP32 or FP16 tiles */
+    HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC & C 3-plane digits -> FP32 or FP16 tiles */
     HEX2_JOB_BIDIR_ATTN     = 26, /* Track C ASR: bidirectional QK-Norm + NeoX-RoPE encoder MHSA (any hd % 32 == 0) */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
@@ -106,12 +106,12 @@ typedef struct {
     float         *att_state;   /* (max, sum, alpha) per query, (max, sum) for decode */
     uint32_t       att_online;
     uint8_t       *att_qt;      /* [n_kv][rep * M_pad / 32][hd / 32][2048 B] */
-    uint8_t       *att_kt;      /* [att_nb][att_lt][hd / 32][2048 B] (weight tiles: k = dim, n = position) */
-    uint8_t       *att_vt;      /* [att_nb][hd / 32][att_lt][2048 B] (weight tiles: k = position, n = dim) */
+    uint8_t       *att_kt;      /* [att_nb][att_lt][hd / 32][2048 B] (or BIDIR_ATTN VTCM K_hf scratch, size att_lt B) */
+    uint8_t       *att_vt;      /* [att_nb][hd / 32][att_lt][2048 B] (or BIDIR_ATTN VTCM V_hf scratch, size att_lt B) */
     uint8_t       *att_s;       /* [att_nb][rep * M_pad / 32][att_lt][2048 B] scores -> probabilities */
     uint32_t       att_kh0, att_nb, att_lt, kv_len;
 
-    /* Native HMX bit-pipeline (HEX2_W4_HMX_N2X / HEX2_W2_HMX_SC) + FWHT-128 */
+    /* Native HMX bit-pipeline (HEX2_W4_HMX_N2X / HEX2_W2_HMX_SC / HEX2_W2_HMX_C) + FWHT-128 */
     uint32_t       bits_fwht;       /* != 0: apply deterministic randomized FWHT-128 before quant */
     uint32_t       bits_src_fp16;   /* PF_QUANT_U8_SM: 1 = read FP16 HMX tiles (bits_a_fp16), 0 = FP32 (src0) */
     uint32_t       bits_src_stride; /* PF_QUANT_U8_SM: full source width (elements) */
