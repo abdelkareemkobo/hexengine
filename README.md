@@ -69,7 +69,7 @@ For checkpoints beyond Hexagon's `3.75 GiB` unsigned PD VA ceiling, `--backend g
 - **Zero C FastRPC Wrapper:** `fastrpc_dyn.blood` loads `libcdsprpc.so` dynamically via `dlopen` with native Blood QAIC marshaling — **`-4,060 LOC`** C/SDK glue deleted, zero link-time dependency, zero `LD_LIBRARY_PATH`.
 - **`0 W` Idle Power:** The local server automatically releases `/dev/fastrpc-cdsp` after 6 seconds of inactivity and resumes transparently on the next request.
 - **Drop-In Local API (`$ hexnpu --serve --port 8080`):** OpenAI (`/v1/chat/completions`, `/v1/models`, `/v1/audio/transcriptions`, `/v1/embeddings`), Anthropic (`/v1/messages`), `<think>` & `<tool_call>` streaming, RFC 8259 JSON Schema constrained decoding, and `RadixMap` prefix KV reuse.
-- **`HexEngine Studio` (`9.6 MB` Native Wayland App):** Built in Pure Blood (`experiments/blood-studio`, `38/38` tests) — live model switcher, streaming chat with `<think>` and tool blocks, Arabic RTL + LTR code fences, and real-time NPU/CPU/GPU temperature and clock telemetry.
+- **`HexEngine Studio` (Standalone UI Repo — `hexengine-studio`):** Native Pure-Blood `pkg/ui` desktop/mobile client (`9.3 MB`, `43/43` tests) separated cleanly from the core engine — live model switcher, streaming chat with `<think>` and tool blocks, Arabic RTL + LTR code fences, and platform-abstracted telemetry over HexEngine's HTTP/SSE API.
 
 ---
 
@@ -100,9 +100,9 @@ Built and unit-tested in Pure Blood (`185/185` workspace tests passing, `0` lint
 
 ## Quick Start
 
-### Pure Blood Runtime & Studio (`experiments/blood-host`, `experiments/blood-studio`)
+### Pure Blood Runtime (`experiments/blood-host`)
 ```bash
-# Check, lint, and run all 185 offline Blood proofs (no CDSP required)
+# Check, lint, and run all offline Blood proofs (no CDSP required)
 cd experiments/blood-host
 blood check && blood lint packages/ && blood test
 
@@ -115,9 +115,6 @@ blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin 
 # Offline planners (no NPU needed)
 ./.blood/hexnpu plan-safetensors /path/to/safetensors-model-dir
 ./.blood/hexnpu plan-batch trace.json --cc 4
-
-# Build native Wayland HexEngine Studio (9.6 MB)
-cd ../blood-studio && blood build src/studio.blood --release -o hexengine_studio
 ```
 
 ### Build the Hexagon DSP Skeleton (`-mv81` / `-mv79`)
@@ -155,7 +152,6 @@ podman run --rm -v "$PWD:/work:Z" -w /work/dsp \
 | `experiments/blood-host/packages/hexnpu_tok/` | GGUF BPE & HF `tokenizer.json` loaders, RFC 8259 JSON Schema grammar mask, `<think>`/`<tool_call>` parser, sampler |
 | `experiments/blood-host/packages/hexnpu_serve/` | OpenAI/Anthropic/Audio/Embeddings HTTP server, Model Hub, `batch_scheduler` & rolling prefix KV rollback |
 | `experiments/blood-dsp/` | Blood-on-DSP Slice 1 (`vm_core.blood` → `vm_core_v81.o` / `vm_core_v79.o`, `1166/1166` `hexagon-sim` parity) |
-| `experiments/blood-studio/` | Native Wayland desktop studio (`9.6 MB`, `38/38` tests, live silicon telemetry) |
 | `host/`, `gpu/`, `tools/` | Reference standalone C host, Adreno Vulkan shaders (`gpu/shaders/*.comp`), and CI tests |
 
 ---
