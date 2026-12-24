@@ -18,6 +18,8 @@ namespace hexnpu_gpu
 //     f64 unit-RMS FP16 + SME INT8 LM head with `output_multiplier` pre-folded into scales).
 // ============================================================================
 
+priv const ST_HEADER_LIMIT: u64 = 67_108_864 // 64 MiB
+
 pub const ST_SEG_ALIGN: u64 = 2097152u64     // 2 MiB segment alignment
 pub const ST_MANIFEST_OFF: u64 = 4096u64
 pub const ST_Q4_0_SBK: u64 = 64u64
@@ -169,11 +171,6 @@ priv fn st_read_u32_le(buf: [u8], at: u64) -> u32 {
 }
 
 @inline
-priv fn st_read_u64_le(buf: [u8], at: u64) -> u64 {
-    st_read_u32_le(buf, at).to_u64() | (st_read_u32_le(buf, at + 4u64).to_u64() << 32u64)
-}
-
-@inline
 priv fn st_put_u16_le(mut dst: [u8], at: u64, v: u16) {
     dst[at] = (v & 0xFFu16).to_u8()
     dst[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
@@ -202,44 +199,6 @@ pub fn apply_logit_softcap(mut logits: [f32], softcap: f32) {
         logits[i] = softcap * std.f32.tanh(logits[i] * inv)
         i += 1u64
     }
-}
-
-// Exact 128-byte "HEX3" extended header encoder (placed at file offset 192 = HEX2_EXT_OFF_STD)
-pub fn encode_hex2_ext_hdr_le(ext: hexnpu_ir.Hex2ExtHdr) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(128u64)
-    w.push_u32_le(ext.magic)
-    w.push_u32_le(ext.size)
-    w.push_u32_le(ext.n_experts)
-    w.push_u32_le(ext.n_experts_used)
-    w.push_u32_le(ext.expert_ffn_dim)
-    w.push_u32_le(ext.moe_table_off)
-    w.push_u32_le(ext.n_moe_layers)
-    w.push_u32_le(ext.moe_flags)
-    w.push_u32_le(ext.enc_layers)
-    w.push_u32_le(ext.enc_dim)
-    w.push_u32_le(ext.enc_ffn_dim)
-    w.push_u32_le(ext.enc_heads)
-    w.push_u32_le(ext.enc_head_dim)
-    w.push_u32_le(ext.enc_max_seq)
-    w.push_u32_le(ext.enc_n_inst)
-    w.push_u32_le(ext.enc_conv_kernel)
-    w.push_u32_le(std.f32.to_bits(ext.enc_ln_eps))
-    w.push_u32_le(ext.vocab_bias_off)
-    w.push_u32_le(ext.vocab_pos_off)
-    w.push_u32_le(ext.vocab_emb_norm_w_off)
-    w.push_u32_le(ext.vocab_emb_norm_b_off)
-    w.push_u32_le(ext.sliding_window)
-    w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
-    w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
-    w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
-    w.push_u32_le(ext.cross_kv_heads)
-    w.push_u32_le(std.f32.to_bits(ext.enc_rope_theta))
-    let p: u64 = 0u64
-    while p < 5u64 {
-        w.push_u32_le(ext.pad[p])
-        p += 1u64
-    }
-    w.into_vec()
 }
 
 // ----------------------------------------------------------------------------
@@ -656,102 +615,52 @@ pub fn parse_safetensors_index_json(raw: [u8]) -> StIndexInfo fails { Safetensor
     }
 }
 
-priv fn parse_st_dtype(s: str) -> StDtype fails { SafetensorsError } {
-    if s == "BF16" { return StDtype.Bf16 }
-    if s == "F16" { return StDtype.F16 }
-    if s == "F32" { return StDtype.F32 }
-    fail SafetensorsError.UnsupportedDtype { dtype: s.clone() }
+priv fn shard_header_len(prefix: [u8], file_len: u64) -> u64 fails { SafetensorsError } {
+    hexnpu_ir.safetensors_header_len(prefix, file_len, ST_HEADER_LIMIT) catch {
+        _ => fail SafetensorsError.InvalidHeader { reason: "invalid shard header length" }
+    }
 }
 
-// Parse JSON header payload `[8..8+hlen)` of a `.safetensors` shard
 pub fn parse_safetensors_header_bytes(
-    shard_path: str,
-    hdr_bytes: [u8],
-    base_off: u64,
-    skip_vision: bool,
+    shard_path: str, hdr_bytes: [u8], base_off: u64, file_len: u64, skip_vision: bool,
 ) -> Vec<StTensorMeta> fails { SafetensorsError } {
-    if hdr_bytes.len() == 0u64 {
-        fail SafetensorsError.InvalidHeader { reason: "empty safetensors header" }
+    if hdr_bytes.len() > ST_HEADER_LIMIT {
+        fail SafetensorsError.InvalidHeader { reason: "invalid shard header length" }
     }
-    let cur = std.json.Cursor.new(hdr_bytes)
-    let out: Vec<StTensorMeta> = Vec.new()
-    while true {
-        let fld = try { cur.next_field()? } catch {
-            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "malformed safetensors header JSON" }
-        }
-        let .Some(f) = fld else { break }
-        let tname = std.text.from_utf8_lossy(f.key_raw)
-        if tname == "__metadata__" { continue }
-        if skip_vision && is_vision_tensor_name(tname) { continue }
-
-        let dt_str = try { f.value.field("dtype")?.as_str()? } catch {
-            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "missing tensor dtype" }
-        }
-        let dtype = parse_st_dtype(dt_str)?
-
-        let shape: Vec<u64> = Vec.new()
-        let sh_cur = try { f.value.field("shape")? } catch {
-            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "missing tensor shape" }
-        }
-        while true {
-            let elem = try { sh_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
-            let .Some(ec) = elem else { break }
-            let d = try { ec.as_u64()? } catch {
-                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "invalid shape dim" }
+    try {
+        let header = hexnpu_ir.TensorHeader.new(hdr_bytes)?
+        let out: Vec<StTensorMeta> = []
+        while header.next()? is .Some(field) {
+            let name = field.key_str()?
+            if skip_vision && is_vision_tensor_name(name) { continue }
+            let t = hexnpu_ir.tensor_descriptor(move name, field.value, base_off, file_len) catch {
+                hexnpu_ir.TensorError.UnsupportedDtype => {
+                    let dtype = field.value.field("dtype")?.as_str()?
+                    fail SafetensorsError.UnsupportedDtype { dtype }
+                }
+                _ => ?
             }
-            shape.push(d)
-        }
-
-        let off_cur = try { f.value.field("data_offsets")? } catch {
-            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "missing data_offsets" }
-        }
-        let s0 = match (try { off_cur.next_elem()? } catch { std.json.Bad { .. } => .None }) {
-            .Some(o0_c) => try { o0_c.as_u64()? } catch {
-                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "bad data_offsets[0]" }
+            let dtype: StDtype = match t.dtype {
+                .BF16 => .Bf16
+                .F16 => .F16
+                .F32 => .F32
+                .I8 => fail SafetensorsError.UnsupportedDtype { dtype: "I8" }
+                .U8 => fail SafetensorsError.UnsupportedDtype { dtype: "U8" }
             }
-            .None => fail SafetensorsError.InvalidHeader { reason: "missing data_offsets[0]" }
+            out.push(StTensorMeta {
+                name: t.name, shard_path: shard_path.clone(), dtype, shape: t.shape,
+                abs_data_off: t.offset, byte_len: t.bytes,
+            })
         }
-        let s1 = match (try { off_cur.next_elem()? } catch { std.json.Bad { .. } => .None }) {
-            .Some(o1_c) => try { o1_c.as_u64()? } catch {
-                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "bad data_offsets[1]" }
-            }
-            .None => fail SafetensorsError.InvalidHeader { reason: "missing data_offsets[1]" }
-        }
-        if s1 < s0 {
-            fail SafetensorsError.InvalidHeader { reason: "negative tensor byte range" }
-        }
-        if s0 > 0xFFFFFFFFFFFFFFFFu64 - base_off {
-            fail SafetensorsError.InvalidHeader { reason: "tensor data_offsets[0] overflows u64" }
-        }
-        let elem_count: u64 = 1u64
-        let shi: u64 = 0u64
-        while shi < shape.len() {
-            let d = shape[shi]
-            if d > 0u64 && elem_count > 0xFFFFFFFFFFFFFFFFu64 / d {
-                fail SafetensorsError.InvalidHeader { reason: "tensor shape product overflows u64" }
-            }
-            elem_count *= d
-            shi += 1u64
-        }
-        let item_b = st_dtype_itemsize(dtype)
-        if elem_count > 0xFFFFFFFFFFFFFFFFu64 / item_b {
-            fail SafetensorsError.InvalidHeader { reason: "tensor expected byte length overflows u64" }
-        }
-        let expected_bytes = elem_count * item_b
-        if s1 - s0 != expected_bytes {
-            fail SafetensorsError.InvalidHeader { reason: "tensor data_offsets span mismatches shape*dtype" }
-        }
-
-        out.push(StTensorMeta {
-            name: tname,
-            shard_path: shard_path.clone(),
-            dtype: dtype,
-            shape: shape,
-            abs_data_off: base_off + s0,
-            byte_len: s1 - s0,
-        })
+        out
+    } catch {
+        std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { reason: "malformed safetensors JSON" }
+        hexnpu_ir.TensorError.InvalidShape => fail SafetensorsError.InvalidHeader { reason: "tensor shape overflows u64" }
+        hexnpu_ir.TensorError.InvalidRange => fail SafetensorsError.InvalidHeader { reason: "invalid tensor byte range" }
+        hexnpu_ir.TensorError.InvalidHeader | hexnpu_ir.TensorError.UnsupportedDtype |
+        hexnpu_ir.TensorError.InvalidIndex | hexnpu_ir.TensorError.BudgetOverflow => fail SafetensorsError.InvalidHeader { reason: "invalid safetensors header" }
+        _ => ?
     }
-    out
 }
 
 // ----------------------------------------------------------------------------
@@ -785,27 +694,6 @@ priv fn make_vm_inst(
     }
 }
 
-priv fn push_f32_vec_le(mut dst: Vec<u8>, vals: [f32]) {
-    let i: u64 = 0u64
-    while i < vals.len() {
-        let bits = std.f32.to_bits(vals[i])
-        dst.push((bits & 0xFFu32).to_u8())
-        dst.push(((bits >> 8u32) & 0xFFu32).to_u8())
-        dst.push(((bits >> 16u32) & 0xFFu32).to_u8())
-        dst.push(((bits >> 24u32) & 0xFFu32).to_u8())
-        i += 1u64
-    }
-}
-
-priv fn sram_pad_128(mut dst: Vec<u8>) -> u32 {
-    let aligned = st_align_up_u64(dst.len(), 128u64)
-    if aligned > dst.len() {
-        dst.reserve(aligned - dst.len())
-        while dst.len() < aligned { dst.push(0u8) }
-    }
-    aligned.to_u32()
-}
-
 // Build exact initial `SEG_SRAM` prefix:
 //   [0..128)    : 128-B zero guard
 //   q_norm_off  : `head_dim` FP32 values = `qk_scale_factor` (offset 128 for hd=128)
@@ -815,15 +703,12 @@ pub fn build_sram_header_prefix(cfg: StModelConfig) -> Vec<u8> {
     let sram = Vec.filled<u8>(128u64, 0u8)
     let hd = cfg.head_dim.to_u64()
 
-    let _ = sram_pad_128(mut sram)
     let qn = Vec.filled<f32>(hd, cfg.qk_scale_factor)
-    push_f32_vec_le(mut sram, qn.view_of())
+    let _ = hexnpu_ir.sram_push_f32_slice(mut sram, qn.view_of())
 
-    let _ = sram_pad_128(mut sram)
     let kn = Vec.filled<f32>(hd, 1.0f32)
-    push_f32_vec_le(mut sram, kn.view_of())
+    let _ = hexnpu_ir.sram_push_f32_slice(mut sram, kn.view_of())
 
-    let _ = sram_pad_128(mut sram)
     let half = hd / 2u64
     let inv_freq: Vec<f32> = Vec.with_capacity(half)
     let theta64 = cfg.rope_theta.to_f64()
@@ -835,7 +720,7 @@ pub fn build_sram_header_prefix(cfg: StModelConfig) -> Vec<u8> {
         inv_freq.push(v)
         i += 1u64
     }
-    push_f32_vec_le(mut sram, inv_freq.view_of())
+    let _ = hexnpu_ir.sram_push_f32_slice(mut sram, inv_freq.view_of())
     sram
 }
 
@@ -1287,34 +1172,25 @@ priv fn load_safetensors_catalog(
     let hdr_buf = std.bytes.Bytes.with_capacity(65536u64)
     let len_buf = std.bytes.Bytes.with_capacity(8u64)
 
-    let si: u64 = 0u64
-    while si < shard_paths.len() {
-        let sp = shard_paths[si].clone()
-        let fd = try { std.sys.Fs.open(sp, std.sys.OpenHow.Read)? } catch {
-            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to open shard ${sp}" }
+    for sp in shard_paths {
+        let fd = std.sys.Fs.open(sp, std.sys.OpenHow.Read) catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to open shard $sp" }
         }
-        let parse_res = try {
-            fs_read_exact_into(fd, 0u64, 8u64, sp, mut len_buf)?
-            let hlen = st_read_u64_le(len_buf.view_of(), 0u64)
-            if hlen == 0u64 || hlen > 67108864u64 {
-                fail SafetensorsError.InvalidHeader { reason: "invalid shard header length" }
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd) catch {
+            std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to stat shard $sp" }
+        }
+        let file_len = stat.len
+        fs_read_exact_into(fd, 0, 8, sp, mut len_buf)?
+        let hlen = shard_header_len(len_buf, file_len)?
+        fs_read_exact_into(fd, 8, hlen, sp, mut hdr_buf)?
+        let metas = parse_safetensors_header_bytes(sp, hdr_buf, 8 + hlen, file_len, true)?
+        for m in move metas {
+            if catalog.contains(m.name) {
+                fail SafetensorsError.InvalidHeader { reason: "duplicate tensor name" }
             }
-            fs_read_exact_into(fd, 8u64, hlen, sp, mut hdr_buf)?
-            parse_safetensors_header_bytes(sp, hdr_buf.view_of(), 8u64 + hlen, true)?
+            catalog.insert(m.name.clone(), move m)
         }
-        std.sys.Fs.close_quiet(move fd)
-        match parse_res {
-            .Ok(metas) => {
-                let mi: u64 = 0u64
-                while mi < metas.len() {
-                    let m = metas[mi].clone()
-                    catalog.insert(m.name.clone(), move m)
-                    mi += 1u64
-                }
-            }
-            .Err(e) => fail e
-        }
-        si += 1u64
     }
     catalog
 }
@@ -1519,8 +1395,7 @@ pub fn compile_safetensors_dir_to_hex2_opts(
                 fail SafetensorsError.MissingTensor { name: tname }
             }
             let vals = read_norm_1d(meta, cfg.dim, true, mut norm_raw)?
-            let _ = sram_pad_128(mut sram)
-            push_f32_vec_le(mut sram, vals.view_of())
+            let _ = hexnpu_ir.sram_push_f32_slice(mut sram, vals.view_of())
             ni += 1u64
         }
         l += 1u32
@@ -1529,8 +1404,7 @@ pub fn compile_safetensors_dir_to_hex2_opts(
         fail SafetensorsError.MissingTensor { name: final_norm_name }
     }
     let fn_vals = read_norm_1d(fn_meta, cfg.dim, false, mut norm_raw)?
-    let _ = sram_pad_128(mut sram)
-    push_f32_vec_le(mut sram, fn_vals.view_of())
+    let _ = hexnpu_ir.sram_push_f32_slice(mut sram, fn_vals.view_of())
 
     // 2. Prepare atomic staging file (`${final_out}.tmp.<ns>`)
     if try { std.path.parent(final_out)? } is .Ok(parent_dir) {
@@ -1552,9 +1426,9 @@ pub fn compile_safetensors_dir_to_hex2_opts(
         }
 
         // Write Hex2Header (0), Hex2ExtHdr (192), SEG_MANIFEST (4096), SEG_SRAM (sram_off)
-        let hdr_bytes = encode_hex2_header_le(plan.hdr)
-        let ext_bytes = encode_hex2_ext_hdr_le(plan.ext_hdr)
-        let man_bytes = encode_vm_insts_le(plan.insts.view_of())
+        let hdr_bytes = hexnpu_ir.encode_hex2_header(plan.hdr)
+        let ext_bytes = hexnpu_ir.encode_hex2_ext_hdr(plan.ext_hdr)
+        let man_bytes = hexnpu_ir.encode_vm_insts(plan.insts, [])
         fs_write_all_at(out_fd, 0u64, hdr_bytes.view_of())?
         fs_write_all_at(out_fd, plan.hdr.ext_off.to_u64(), ext_bytes.view_of())?
         fs_write_all_at(out_fd, plan.hdr.manifest_off, man_bytes.view_of())?
@@ -1654,7 +1528,7 @@ pub fn compile_safetensors_dir_to_hex2_opts(
                 r0 += m
             }
             let sc_bytes: Vec<u8> = Vec.with_capacity(vrows_u64 * 4u64)
-            push_f32_vec_le(mut sc_bytes, scales.view_of())
+            let _ = hexnpu_ir.sram_push_f32_slice(mut sc_bytes, scales.view_of())
             fs_write_all_at(out_fd, plan.hdr.vocab_off + plan.hdr.vocab_scales_off.to_u64(), sc_bytes.view_of())?
         }
         best_effort_advise_dontneed(lm_fd)

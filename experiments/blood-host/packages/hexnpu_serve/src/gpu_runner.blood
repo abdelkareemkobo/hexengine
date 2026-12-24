@@ -178,93 +178,6 @@ pub layer LiveAdrenoGpuBackend(
 // 2. Direct `.gguf -> Adreno X2-90` Compiler & Chunked Weight Uploader
 // ----------------------------------------------------------------------------
 
-priv fn gpu_sram_push_f32(mut sram: Vec<u8>, vals: [f32]) -> u32 {
-    let off = gpu_align_up_u64(sram.len(), 128u64)
-    let pad = off - sram.len()
-    sram.reserve(pad + vals.len() * 4u64)
-    let p: u64 = 0u64
-    while p < pad { sram.push(0u8); p += 1u64 }
-    let i: u64 = 0u64
-    while i < vals.len() {
-        let bits = std.f32.to_bits(vals[i])
-        sram.push((bits & 0xFFu32).to_u8())
-        sram.push(((bits >> 8u32) & 0xFFu32).to_u8())
-        sram.push(((bits >> 16u32) & 0xFFu32).to_u8())
-        sram.push(((bits >> 24u32) & 0xFFu32).to_u8())
-        i += 1u64
-    }
-    off.to_u32()
-}
-
-priv fn gpu_sram_add_tensor_f32(
-    gbytes: [u8],
-    info: gguf.Info,
-    name: str,
-    mut sram: Vec<u8>,
-) -> u32 fails { hexnpu_cdsp.NpuError } {
-    let .Some(ti) = gguf.find_tensor(gbytes, info, name) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -30i32 } }
-    if !hexnpu_cdsp.is_supported_dequant_wtype(ti.elem_type) { fail hexnpu_cdsp.NpuError.GgufFailed { code: -40i32 } }
-    let n = ti.dims[0]
-    let need = hexnpu_cdsp.ggml_tensor_row_bytes(ti.elem_type, n)
-    if need == 0u64 || !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, need) {
-        fail hexnpu_cdsp.NpuError.GgufFailed { code: -43i32 }
-    }
-    let tmp = Vec.filled<f32>(n, 0.0f32)
-    hexnpu_cdsp.dequant_ggml_row_f32(gbytes, info.data_offset + ti.offset, ti.elem_type, n, mut tmp)
-    gpu_sram_push_f32(mut sram, tmp)
-}
-
-priv fn gpu_build_rope_inv_freq(
-    gbytes: [u8],
-    info: gguf.Info,
-    arch: str,
-    rope_dim: u32,
-    theta: f32,
-) -> Vec<f32> fails { hexnpu_cdsp.NpuError } {
-    let half = (rope_dim / 2u32).to_u64()
-    let has_rf = gguf.find_tensor(gbytes, info, "rope_freqs.weight")
-    let rf_vals: Vec<f32> = Vec.with_capacity(half)
-    match has_rf {
-        .Some(ti) => {
-            if !hexnpu_cdsp.is_supported_dequant_wtype(ti.elem_type) {
-                fail hexnpu_cdsp.NpuError.GgufFailed { code: -40i32 }
-            }
-            let i: u64 = 0u64
-            while i < half { rf_vals.push(1.0f32); i += 1u64 }
-            hexnpu_cdsp.dequant_ggml_row_f32(gbytes, info.data_offset + ti.offset, ti.elem_type, half, mut rf_vals)
-        }
-        .None => ()
-    }
-    let scale_fac: f64 = match gguf.get_str(gbytes, "${arch}.rope.scaling.type") {
-        .Some(st) => {
-            if st == "" || st == "none" {
-                1.0
-            } else if st == "linear" {
-                let fac = (gguf.get_f32(gbytes, "${arch}.rope.scaling.factor") ?? 1.0f32).to_f64()
-                if fac <= 0.0 { fail hexnpu_cdsp.NpuError.GgufFailed { code: -38i32 } }
-                fac
-            } else {
-                fail hexnpu_cdsp.NpuError.GgufFailed { code: -38i32 }
-            }
-        }
-        .None => 1.0
-    }
-
-    let inv: Vec<f32> = Vec.with_capacity(half)
-    let theta64 = theta.to_f64()
-    let rd64 = rope_dim.to_f64()
-    let i: u64 = 0u64
-    while i < half {
-        let exp = (0.0 - (2u64 * i).to_f64()) / rd64
-        let v = std.f64.pow(theta64, exp)
-        let v2 = if rf_vals.len() == half { v / rf_vals[i].to_f64() } else { v }
-        let v3 = v2 / scale_fac
-        inv.push(v3.to_f32())
-        i += 1u64
-    }
-    inv
-}
-
 priv fn gpu_pack_one_tile(
     fmt: hexnpu_ir.TileFmt,
     raw: [u8],
@@ -347,17 +260,16 @@ pub fn compile_gguf_to_adreno(
     let gmap = try { std.os.mmap_ro(gguf_path)? } catch {
         std.os.Errno { code } => fail hexnpu_cdsp.NpuError.GgufFailed { code: code }
     }
+    errdefer hexnpu_cdsp.close_readmap_quiet(move gmap)
     let gbytes = gmap.view_of()
     let info = gguf.inspect(gbytes, gbytes.len())
     if !info.is_ok() || !hexnpu_gpu.gguf_matches_adreno_limits(info) {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -22i32 }
     }
 
     // 1. Parse architecture metadata
     let arch = gguf.get_str(gbytes, "general.architecture") ?? ""
     if !hexnpu_cdsp.is_supported_model_arch(arch) {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -37i32 }
     }
     let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
@@ -374,7 +286,6 @@ pub fn compile_gguf_to_adreno(
     let eot_id = -1i32
 
     let .Some(ti_emb) = gguf.find_tensor(gbytes, info, "token_embd.weight") else {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -31i32 }
     }
     let vocab_size = ti_emb.dims[1].to_u32()
@@ -382,11 +293,9 @@ pub fn compile_gguf_to_adreno(
     let ti_out = gguf.find_tensor(gbytes, info, "output.weight") ?? ti_emb
 
     if n_layers == 0u32 || dim == 0u32 || ffn_dim == 0u32 || n_heads == 0u32 || head_dim == 0u32 {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -32i32 }
     }
     if dim % 128u32 != 0u32 || ffn_dim % 32u32 != 0u32 {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -39i32 }
     }
     let emb_row_bytes = hexnpu_cdsp.ggml_tensor_row_bytes(ti_emb.elem_type, dim.to_u64())
@@ -394,17 +303,14 @@ pub fn compile_gguf_to_adreno(
     if !hexnpu_cdsp.is_supported_dequant_wtype(ti_emb.elem_type) ||
        !hexnpu_cdsp.is_supported_dequant_wtype(ti_out.elem_type) ||
        emb_row_bytes == 0u64 || out_row_bytes == 0u64 {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -40i32 }
     }
     if ti_emb.n_dims != 2u32 || ti_out.n_dims != 2u32 || vocab_size == 0u32 ||
        ti_emb.dims[0] != dim.to_u64() || ti_out.dims[0] != dim.to_u64() || ti_out.dims[1] != vocab_size.to_u64() {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -42i32 }
     }
     if !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, vocab_size.to_u64() * emb_row_bytes) ||
        !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, vocab_size.to_u64() * out_row_bytes) {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -43i32 }
     }
 
@@ -420,62 +326,10 @@ pub fn compile_gguf_to_adreno(
     // 3. Build `SEG_SRAM` (128-B zero guard + per-layer norms/biases/QK-norm + output_norm + RoPE inv_freq)
     let nl_u = n_layers.to_u64()
     let sram_est = (nl_u * 4u64 + 4u64) * gpu_align_up_u64(dim.to_u64() * 4u64, 128u64)
-    let sram: Vec<u8> = Vec.with_capacity(sram_est)
-    let zi: u64 = 0u64
-    while zi < 128u64 { sram.push(0u8); zi += 1u64 }
-
-    let neox = (arch == "qwen2") || (arch == "qwen3")
-    let has_qk_norm = t_map.contains("blk.0.attn_q_norm.weight")
-    let has_bias = t_map.contains("blk.0.attn_q.bias")
-    let att_flags: u16 = (if neox { hexnpu_ir.HEX2_ATT_NEOX } else { 0u16 }) |
-                         (if has_qk_norm { hexnpu_ir.HEX2_ATT_QK_NORM } else { 0u16 })
+    let sram = hexnpu_cdsp.build_gguf_sram(gbytes, info, t_map, arch, nl_u, sram_est, rope_dim, rope_theta)?
+    let sram_bytes = sram.bytes.len()
     let q_dim = n_heads * head_dim
     let kv_dim = n_kv_heads * head_dim
-
-    let attn_norm_off: Vec<u32> = Vec.with_capacity(nl_u)
-    let ffn_norm_off: Vec<u32> = Vec.with_capacity(nl_u)
-    let q_norm_off: Vec<u32> = Vec.with_capacity(nl_u)
-    let k_norm_off: Vec<u32> = Vec.with_capacity(nl_u)
-    let q_bias_off: Vec<u32> = Vec.with_capacity(nl_u)
-    let k_bias_off: Vec<u32> = Vec.with_capacity(nl_u)
-    let v_bias_off: Vec<u32> = Vec.with_capacity(nl_u)
-
-    let l_s: u64 = 0u64
-    while l_s < nl_u {
-        let p = "blk.${l_s}."
-        let an = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}attn_norm.weight", mut sram)? } catch { e => {
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e
-        }}
-        attn_norm_off.push(an)
-        if has_bias {
-            let qb = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}attn_q.bias", mut sram)? } catch { e => { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e }}
-            let kb = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}attn_k.bias", mut sram)? } catch { e => { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e }}
-            let vb = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}attn_v.bias", mut sram)? } catch { e => { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e }}
-            q_bias_off.push(qb); k_bias_off.push(kb); v_bias_off.push(vb)
-        } else {
-            q_bias_off.push(0u32); k_bias_off.push(0u32); v_bias_off.push(0u32)
-        }
-        if has_qk_norm {
-            let qn = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}attn_q_norm.weight", mut sram)? } catch { e => { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e }}
-            let kn = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}attn_k_norm.weight", mut sram)? } catch { e => { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e }}
-            q_norm_off.push(qn); k_norm_off.push(kn)
-        } else {
-            q_norm_off.push(0u32); k_norm_off.push(0u32)
-        }
-        let fn_o = try { gpu_sram_add_tensor_f32(gbytes, info, "${p}ffn_norm.weight", mut sram)? } catch { e => {
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e
-        }}
-        ffn_norm_off.push(fn_o)
-        l_s += 1u64
-    }
-    let out_norm_off = try { gpu_sram_add_tensor_f32(gbytes, info, "output_norm.weight", mut sram)? } catch { e => {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e
-    }}
-    let rope_vec = try { gpu_build_rope_inv_freq(gbytes, info, arch, rope_dim, rope_theta)? } catch { e => {
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail e
-    }}
-    let rope_off = gpu_sram_push_f32(mut sram, rope_vec)
-    let sram_bytes = sram.len()
 
     // 4. Emit full-model `NpuOp` IR + flat `SEG_TILES` offset layout for Adreno SSBO sharding
     let ir_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(nl_u * 11u64 + 2u64)
@@ -491,16 +345,15 @@ pub fn compile_gguf_to_adreno(
         let l16 = l.to_u16()
         let p = "blk.${l}."
 
-        ir_ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: l16, flags: 0u16, n: 0u32, gamma_off: attn_norm_off[l], beta_off: 0u32 })
+        ir_ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: l16, flags: 0u16, n: 0u32, gamma_off: sram.layers[l].attn_norm, beta_off: 0u32 })
 
         let qkv_names: Vec<str> = ["${p}attn_q.weight", "${p}attn_k.weight", "${p}attn_v.weight"]
         let qkv_kinds: Vec<str> = ["attn_q", "attn_k", "attn_v"]
         let qkv_dsts: [u16; 3] = [hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_K, hexnpu_ir.HEX2_SLOT_V]
-        let qkv_bias: [u32; 3] = [q_bias_off[l], k_bias_off[l], v_bias_off[l]]
         let qi: u64 = 0u64
         while qi < 3u64 {
-            let .Some(ti) = t_map.lookup(qkv_names[qi]) else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
-            let .Some(tf_orig) = hexnpu_cdsp.tile_fmt_from_ggml(ti.elem_type) else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
+            let .Some(ti) = t_map.lookup(qkv_names[qi]) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
+            let .Some(tf_orig) = hexnpu_cdsp.tile_fmt_from_ggml(ti.elem_type) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
             let dp = hexnpu_cdsp.should_mixed_downpack_q6k(l, nl_u, qkv_kinds[qi], ti.elem_type, mixed_prec)
             let tf = if dp { hexnpu_ir.TileFmt.Q4_0 } else { tf_orig }
             let (_, sbk_orig, sbb_orig, _, _) = hexnpu_cdsp.tile_fmt_spec(tf_orig)
@@ -511,7 +364,6 @@ pub fn compile_gguf_to_adreno(
             if ti.n_dims != 2u32 || k_u == 0u64 || r_str == 0u64 || k_u % sbk_orig != 0u64 || k_u % sbk != 0u64 || k_u % 64u64 != 0u64 ||
                n_u == 0u64 || n_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
                !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, n_u * r_str) {
-                let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
                 fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
             }
             if k_u.to_u32() > max_k { max_k = k_u.to_u32() }
@@ -528,7 +380,7 @@ pub fn compile_gguf_to_adreno(
                 fmt: tf, downpack_q6k: dp, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
                 row_stride: r_str, nrows: n_u, k_cols: k_u, tile_bytes: tb, w_off: off, nbytes: nbytes,
             })
-            let b_off = qkv_bias[qi]
+            let b_off = sram.layers[l].bias[qi]
             let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (qkv_dsts[qi] << 4u16) | (if b_off != 0u32 { hexnpu_ir.HEX2_MM_BIAS } else { 0u16 })
             ir_ops.push(hexnpu_ir.NpuOp.MatMul {
                 layer: l16, fmt: hfmt, flags: mm_fl, n: n_u.to_u32(), k: k_u.to_u32(),
@@ -539,13 +391,13 @@ pub fn compile_gguf_to_adreno(
         }
 
         ir_ops.push(hexnpu_ir.NpuOp.Attention {
-            layer: l16, flags: att_flags, n: q_dim, k: kv_dim,
-            q_norm_off: q_norm_off[l], k_norm_off: k_norm_off[l],
+            layer: l16, flags: sram.att_flags, n: q_dim, k: kv_dim,
+            q_norm_off: sram.layers[l].q_norm, k_norm_off: sram.layers[l].k_norm,
         })
 
         // O projection
-        let .Some(ti_o) = t_map.lookup("${p}attn_output.weight") else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
-        let .Some(tf_o) = hexnpu_cdsp.tile_fmt_from_ggml(ti_o.elem_type) else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
+        let .Some(ti_o) = t_map.lookup("${p}attn_output.weight") else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
+        let .Some(tf_o) = hexnpu_cdsp.tile_fmt_from_ggml(ti_o.elem_type) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
         let (hfmt_o, sbk_o, sbb_o, _, _) = hexnpu_cdsp.tile_fmt_spec(tf_o)
         let ko_u = ti_o.dims[0]
         let no_u = ti_o.dims[1]
@@ -553,7 +405,6 @@ pub fn compile_gguf_to_adreno(
         if ti_o.n_dims != 2u32 || ko_u == 0u64 || r_str_o == 0u64 || ko_u % sbk_o != 0u64 || ko_u % 64u64 != 0u64 ||
            no_u == 0u64 || no_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
            !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_o.offset, no_u * r_str_o) {
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
         }
         if ko_u.to_u32() > max_k { max_k = ko_u.to_u32() }
@@ -571,15 +422,15 @@ pub fn compile_gguf_to_adreno(
         })
         n_matmuls += 1u32
 
-        ir_ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: l16, flags: 0u16, n: 0u32, gamma_off: ffn_norm_off[l], beta_off: 0u32 })
+        ir_ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: l16, flags: 0u16, n: 0u32, gamma_off: sram.layers[l].ffn_norm, beta_off: 0u32 })
 
         // FFN Gate & Up projections (full FFN on Adreno!)
         let gu_names: Vec<str> = ["${p}ffn_gate.weight", "${p}ffn_up.weight"]
         let gu_dsts: [u16; 2] = [hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_K]
         let gui: u64 = 0u64
         while gui < 2u64 {
-            let .Some(ti) = t_map.lookup(gu_names[gui]) else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
-            let .Some(tf) = hexnpu_cdsp.tile_fmt_from_ggml(ti.elem_type) else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
+            let .Some(ti) = t_map.lookup(gu_names[gui]) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
+            let .Some(tf) = hexnpu_cdsp.tile_fmt_from_ggml(ti.elem_type) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
             let (hfmt, sbk, sbb, _, _) = hexnpu_cdsp.tile_fmt_spec(tf)
             let k_u = ti.dims[0]
             let n_u = ti.dims[1]
@@ -587,7 +438,6 @@ pub fn compile_gguf_to_adreno(
             if ti.n_dims != 2u32 || k_u == 0u64 || r_str == 0u64 || k_u % sbk != 0u64 || k_u % 64u64 != 0u64 ||
                n_u == 0u64 || n_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
                !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, n_u * r_str) {
-                let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
                 fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
             }
             if k_u.to_u32() > max_k { max_k = k_u.to_u32() }
@@ -610,8 +460,8 @@ pub fn compile_gguf_to_adreno(
         ir_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: 0u16, n: ffn_dim })
 
         // FFN Down projection
-        let .Some(ti_d) = t_map.lookup("${p}ffn_down.weight") else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
-        let .Some(tf_d_orig) = hexnpu_cdsp.tile_fmt_from_ggml(ti_d.elem_type) else { let _ = hexnpu_cdsp.close_readmap_checked(move gmap); fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
+        let .Some(ti_d) = t_map.lookup("${p}ffn_down.weight") else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -35i32 } }
+        let .Some(tf_d_orig) = hexnpu_cdsp.tile_fmt_from_ggml(ti_d.elem_type) else { fail hexnpu_cdsp.NpuError.GgufFailed { code: -36i32 } }
         let dp_d = hexnpu_cdsp.should_mixed_downpack_q6k(l, nl_u, "ffn_down", ti_d.elem_type, mixed_prec)
         let tf_d = if dp_d { hexnpu_ir.TileFmt.Q4_0 } else { tf_d_orig }
         let (_, sbk_d_orig, sbb_d_orig, _, _) = hexnpu_cdsp.tile_fmt_spec(tf_d_orig)
@@ -622,7 +472,6 @@ pub fn compile_gguf_to_adreno(
         if ti_d.n_dims != 2u32 || kd_u == 0u64 || r_str_d == 0u64 || kd_u % sbk_d_orig != 0u64 || kd_u % sbk_d != 0u64 || kd_u % 64u64 != 0u64 ||
            nd_u == 0u64 || nd_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
            !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_d.offset, nd_u * r_str_d) {
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
         }
         if kd_u.to_u32() > max_k { max_k = kd_u.to_u32() }
@@ -648,7 +497,7 @@ pub fn compile_gguf_to_adreno(
         l += 1u64
     }
 
-    ir_ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: n_layers.to_u16(), flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0u32, gamma_off: out_norm_off, beta_off: 0u32 })
+    ir_ops.push(hexnpu_ir.NpuOp.RmsNorm { layer: n_layers.to_u16(), flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0u32, gamma_off: sram.output_norm, beta_off: 0u32 })
     ir_ops.push(hexnpu_ir.NpuOp.Halt { layer: 0u16 })
 
     let tiles_bytes = cur_w_off
@@ -658,7 +507,6 @@ pub fn compile_gguf_to_adreno(
     let w_plan = match hexnpu_gpu.plan_weight_chunks(ir_ops.view_of(), tiles_bytes, ext.max_chunk_mib, hexnpu_gpu.ADRENO_MAX_SSBO_RANGE) {
         .Ok(p) => p
         .Err(_) => {
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -70i32 }
         }
     }
@@ -687,7 +535,7 @@ pub fn compile_gguf_to_adreno(
         tiles_off: 0u64, tiles_bytes: tiles_bytes,
         vocab_off: 0u64, vocab_bytes: 0u64,
         n_instructions: ir_ops.len().to_u32(), rope_dim: rope_dim,
-        sram_rope_freq_off: rope_off, vocab_scales_off: vocab_scales_off,
+        sram_rope_freq_off: sram.rope, vocab_scales_off: vocab_scales_off,
         vocab_emb_off: vocab_emb_off, vocab_rows: vocab_rows,
         bos_id: bos_id, eos_id: eos_id, eot_id: eot_id, max_k: max_k,
         pf_n_instructions: 0u32, runtime_flags: hexnpu_ir.kv_fmt_flag(kv_fmt), ext_off: 0u32,
@@ -696,11 +544,10 @@ pub fn compile_gguf_to_adreno(
     // 7. Open linear `AdrenoSession` (`hex2_fd = -1` -> mapped SSBOs ready for chunk upload)
     let sess = try {
         hexnpu_gpu.adreno_session_open(
-            hdr, ir_ops.view_of(), sram.view_of(), -1i32, 0u64, tiles_bytes, ctx_len, gpu_kv_type, ext,
+            hdr, ir_ops.view_of(), sram.bytes.view_of(), -1i32, 0u64, tiles_bytes, ctx_len, gpu_kv_type, ext,
         )?
     } catch {
         e => {
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail gpu_adreno_err_to_npu(e)
         }
     }
@@ -712,7 +559,6 @@ pub fn compile_gguf_to_adreno(
         let jb = jobs[ji]
         let .Some((cidx, dst_off)) = gpu_find_chunk_for_range(w_plan.chunks.view_of(), jb.w_off, jb.nbytes) else {
             hexnpu_gpu.adreno_session_close(move sess)
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -72i32 }
         }
         let n_tiles = jb.nrows / hexnpu_ir.HEX2_TILE_ROWS.to_u64()
@@ -739,7 +585,6 @@ pub fn compile_gguf_to_adreno(
         }
         if up_res is .Err(e) {
             hexnpu_gpu.adreno_session_close(move sess)
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail gpu_adreno_err_to_npu(e)
         }
         if jb.file_bytes > 0u64 {
@@ -753,7 +598,6 @@ pub fn compile_gguf_to_adreno(
     }
     if fin_res is .Err(e) {
         hexnpu_gpu.adreno_session_close(move sess)
-        let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
         fail gpu_adreno_err_to_npu(e)
     }
     hexnpu_cdsp.safe_madv_dontneed(gbytes, 0u64, gbytes.len())
@@ -762,7 +606,6 @@ pub fn compile_gguf_to_adreno(
         .Ok(si) => si
         .Err(e) => {
             hexnpu_gpu.adreno_session_close(move sess)
-            let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
             fail gpu_adreno_err_to_npu(e)
         }
     }
@@ -1239,10 +1082,10 @@ priv fn gpu_try_load_cached_sketch(
 ) -> Option<hexnpu_cdsp.SketchLm> needs { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
     if cache_path.len() == 0u64 { return .None }
     let rm = try { std.os.mmap_ro(cache_path)? } catch { std.os.Errno { .. } => return .None }
+    defer hexnpu_cdsp.close_readmap_quiet(move rm)
     let raw = rm.view_of()
     let sk_opt = hexnpu_cdsp.sketch_lm_deserialize_raw(raw, dim, vocab_size, k_global)
     hexnpu_cdsp.safe_madv_dontneed(raw, 0u64, raw.len())
-    let _ = hexnpu_cdsp.close_readmap_checked(move rm)
     match sk_opt {
         .Some(sk) => {
             sk.meta.magic = 0x534B4331u32
@@ -1280,10 +1123,10 @@ priv fn gpu_load_hf_tokenizer(model_dir: str) -> Option<hexnpu_tok.BpeTokenizer>
     let exists = try { std.sys.Fs.exists(tok_path)? } catch { std.sys.IoError { .. } => false }
     if !exists { return .None }
     let tmap = try { std.os.mmap_ro(tok_path)? } catch { std.os.Errno { .. } => return .None }
+    defer hexnpu_cdsp.close_readmap_quiet(move tmap)
     let raw = tmap.view_of()
     let parsed = try { hexnpu_tok.tokenizer_from_hf_json_bytes(raw)? }
     hexnpu_cdsp.safe_madv_dontneed(raw, 0u64, raw.len())
-    let _ = hexnpu_cdsp.close_readmap_checked(move tmap)
     match parsed {
         .Ok(tok) => .Some(tok)
         .Err(_) => .None
@@ -1347,7 +1190,7 @@ pub fn run_live_gpu_hex2(
     // 1. Parse 168-B Hex2Header + 128-B HEX3 Hex2ExtHdr + SEG_MANIFEST + SEG_SRAM
     let meta_res = try {
         let hdr_raw = gpu_read_exact_fd(fd, 0u64, 168u64)?
-        let .Some(hdr) = hexnpu_cdsp.parse_hex2_header(hdr_raw.view_of()) else {
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header(hdr_raw.view_of()) else {
             fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -4i32 }
         }
         if hdr.magic != hexnpu_ir.HEX2_MAGIC || hdr.version != hexnpu_ir.HEX2_VERSION {
@@ -1358,7 +1201,7 @@ pub fn run_live_gpu_hex2(
         }
         let ext_hdr = if hdr.ext_off >= 168u32 && hdr.ext_off.to_u64() + 128u64 <= file_len {
             let ext_raw = gpu_read_exact_fd(fd, hdr.ext_off.to_u64(), 128u64)?
-            hexnpu_cdsp.parse_hex2_ext_hdr(ext_raw.view_of()) ?? hexnpu_ir.hex2_ext_hdr_empty()
+            hexnpu_ir.parse_hex2_ext_hdr(ext_raw.view_of()) ?? hexnpu_ir.hex2_ext_hdr_empty()
         } else {
             hexnpu_ir.hex2_ext_hdr_empty()
         }
@@ -1369,7 +1212,7 @@ pub fn run_live_gpu_hex2(
             fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -6i32 }
         }
         let man_raw = gpu_read_exact_fd(fd, hdr.manifest_off, hdr.manifest_bytes)?
-        let .Some(insts) = hexnpu_cdsp.parse_hex2_vm_insts(man_raw.view_of(), hdr.n_instructions) else {
+        let .Some(insts) = hexnpu_ir.parse_hex2_vm_insts(man_raw.view_of(), hdr.n_instructions) else {
             fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -7i32 }
         }
         let ir_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(insts.len())

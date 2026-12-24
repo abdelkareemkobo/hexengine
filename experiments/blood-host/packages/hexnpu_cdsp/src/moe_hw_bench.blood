@@ -61,12 +61,12 @@ pub fn run_live_moe_parity_proof(
     let sram: Vec<u8> = Vec.new()
     i = 0u64
     while i < 128u64 { sram.push(0u8); i += 1u64 }
-    let ffn_norm_off = sram_push_f32_slice(mut sram, gamma_ffn)
-    let out_norm_off = sram_push_f32_slice(mut sram, gamma_out)
+    let ffn_norm_off = hexnpu_ir.sram_push_f32_slice(mut sram, gamma_ffn)
+    let out_norm_off = hexnpu_ir.sram_push_f32_slice(mut sram, gamma_out)
     let rope_vec: Vec<f32> = Vec.with_capacity(32u64)
     i = 0u64
     while i < 32u64 { rope_vec.push(1.0f32); i += 1u64 }
-    let rope_off = sram_push_f32_slice(mut sram, rope_vec)
+    let rope_off = hexnpu_ir.sram_push_f32_slice(mut sram, rope_vec)
     let sram_bytes = sram.len()
 
     // 3. Layout Arena 0: Header(0) + HEX3 ExtHdr(192) + Manifest(4096) + MoeTable + SRAM + Router + Expert Tiles
@@ -183,7 +183,7 @@ pub fn run_live_moe_parity_proof(
         bos_id: 1i32, eos_id: 2i32, eot_id: -1i32, max_k: dim.to_u32(), pf_n_instructions: 0u32,
         runtime_flags: hexnpu_ir.HEX2_HDR_MOE, ext_off: hexnpu_ir.HEX2_EXT_OFF_STD,
     }
-    let hdr_bytes = encode_hex2_header(hdr)
+    let hdr_bytes = hexnpu_ir.encode_hex2_header(hdr)
     fastrpc_rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
 
     let ext = hexnpu_ir.Hex2ExtHdr {
@@ -191,18 +191,15 @@ pub fn run_live_moe_parity_proof(
         moe_table_off: moe_table_off.to_u32(), n_moe_layers: 1u32, moe_flags: 0u32,
         ..hexnpu_ir.hex2_ext_hdr_empty()
     }
-    let ext_bytes = encode_hex2_ext_hdr(ext)
+    let ext_bytes = hexnpu_ir.encode_hex2_ext_hdr(ext)
     fastrpc_rpcmem_write(a0_addr, hexnpu_ir.HEX2_EXT_OFF_STD.to_u64(), ext_bytes, ext_bytes.len())
 
-    let mw = std.bytes.Writer.with_capacity(manifest_bytes)
-    let pi: u64 = 0u64
-    while pi < prog.len() { push_vm_inst_gguf(mut mw, prog[pi]); pi += 1u64 }
-    let mbytes = mw.into_vec()
+    let mbytes = hexnpu_ir.encode_vm_insts(prog, [])
     fastrpc_rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
 
     let tw = std.bytes.Writer.with_capacity(moe_table_bytes)
     e = 0u64
-    while e < n_experts { push_hex2_expert_loc(mut tw, locs[e]); e += 1u64 }
+    while e < n_experts { hexnpu_ir.push_hex2_expert_loc(mut tw, locs[e]); e += 1u64 }
     let tbytes = tw.into_vec()
     fastrpc_rpcmem_write(a0_addr, moe_table_off, tbytes, tbytes.len())
     fastrpc_rpcmem_write(a0_addr, sram_off, sram, sram.len())
@@ -418,10 +415,10 @@ pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.
     let sram: Vec<u8> = Vec.with_capacity(2048u64)
     let z: u64 = 0u64
     while z < 128u64 { sram.push(0u8); z += 1u64 }
-    let g_ffn_off = sram_push_f32_slice(mut sram, gamma_ffn)
-    let g_out_off = sram_push_f32_slice(mut sram, gamma_out)
+    let g_ffn_off = hexnpu_ir.sram_push_f32_slice(mut sram, gamma_ffn)
+    let g_out_off = hexnpu_ir.sram_push_f32_slice(mut sram, gamma_out)
     let rope_inv = Vec.filled<f32>((head_dim / 2u32).to_u64(), 1.0f32)
-    let rope_off = sram_push_f32_slice(mut sram, rope_inv)
+    let rope_off = hexnpu_ir.sram_push_f32_slice(mut sram, rope_inv)
 
     let manifest_off: u64 = 4096u64
     let n_inst: u32 = 5u32
@@ -533,15 +530,12 @@ pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.
         moe_table_off: moe_table_off.to_u32(), n_moe_layers: 1u32, moe_flags: 0u32,
         ..hexnpu_ir.hex2_ext_hdr_empty()
     }
-    let hdr_bytes = encode_hex2_header(hdr)
-    let ext_bytes = encode_hex2_ext_hdr(ext)
+    let hdr_bytes = hexnpu_ir.encode_hex2_header(hdr)
+    let ext_bytes = hexnpu_ir.encode_hex2_ext_hdr(ext)
     fastrpc_rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
     fastrpc_rpcmem_write(a0_addr, hexnpu_ir.HEX2_EXT_OFF_STD.to_u64(), ext_bytes, ext_bytes.len())
 
-    let mw = std.bytes.Writer.with_capacity(manifest_bytes)
-    let pi: u64 = 0u64
-    while pi < prog.len() { push_vm_inst_gguf(mut mw, prog[pi]); pi += 1u64 }
-    let mbytes = mw.into_vec()
+    let mbytes = hexnpu_ir.encode_vm_insts(prog, [])
     fastrpc_rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
     fastrpc_rpcmem_write(a0_addr, sram_off, sram, sram.len())
 
@@ -555,7 +549,7 @@ pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.
     let tw = std.bytes.Writer.with_capacity(moe_table_bytes)
     e = 0u64
     while e < n_experts {
-        push_hex2_expert_loc(mut tw, hexnpu_ir.Hex2ExpertLoc {
+        hexnpu_ir.push_hex2_expert_loc(mut tw, hexnpu_ir.Hex2ExpertLoc {
             gate_arena: 1u32, gate_off: 0u32,
             up_arena: 1u32, up_off: mat_bytes.to_u32(),
             down_arena: 1u32, down_off: (2u64 * mat_bytes).to_u32(),
@@ -628,7 +622,7 @@ pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.
             fastrpc_dc_clean(a1_addr, slab_off, xfer.source.bytes)
 
             let loc_w = std.bytes.Writer.with_capacity(24u64)
-            push_hex2_expert_loc(mut loc_w, hexnpu_ir.Hex2ExpertLoc {
+            hexnpu_ir.push_hex2_expert_loc(mut loc_w, hexnpu_ir.Hex2ExpertLoc {
                 gate_arena: 1u32, gate_off: slab_off.to_u32(),
                 up_arena: 1u32, up_off: (slab_off + mat_bytes).to_u32(),
                 down_arena: 1u32, down_off: (slab_off + 2u64 * mat_bytes).to_u32(),

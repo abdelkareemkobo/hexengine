@@ -15,11 +15,6 @@ namespace hexnpu_cdsp
 //       * `ThermalMonitor` pacing & strictly 1 live CDSP session!
 // ============================================================================
 
-@inline @overflow(wrap)
-priv fn asr_align_up_u64(v: u64, a: u64) -> u64 {
-    (v + a - 1u64) & (0u64 - a)
-}
-
 @inline
 priv fn asr_read_f16_le(src: [u8], off: u64) -> f32 {
     let bits = src[off].to_u16() | (src[off + 1u64].to_u16() << 8u16)
@@ -266,22 +261,6 @@ pub fn asr_validate_emb_bounds(
     (dim1.to_u32(), emb_row_bytes)
 }
 
-pub fn asr_place_arena_slot(cur_fill: u64, cur_arena: u32, nb: u64, align: u64) -> (u32, u64, u64) fails { NpuError } {
-    let eff_align = if align >= 128u64 { align } else { 128u64 }
-    if cur_fill > hexnpu_ir.HEX2_ARENA_MAX_BYTES || nb > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
-        fail NpuError.InvalidHex2 { code: -10i32 }
-    }
-    let off = asr_align_up_u64(cur_fill, eff_align)
-    if off > hexnpu_ir.HEX2_ARENA_MAX_BYTES || off > hexnpu_ir.HEX2_ARENA_MAX_BYTES - nb {
-        let next_arena = cur_arena + 1u32
-        if next_arena.to_u64() >= hexnpu_ir.HEX2_MAX_ARENAS {
-            fail NpuError.InvalidHex2 { code: -10i32 }
-        }
-        return (next_arena, 0u64, nb)
-    }
-    (cur_arena, off, off + nb)
-}
-
 pub fn asr_clamp_max_new(dec_max_seq: u32, n_prompt: u32, max_new_req: u32) -> u32 {
     let cap_max = if dec_max_seq > n_prompt { dec_max_seq - n_prompt } else { 0u32 }
     let def_cap = if cap_max > 512u32 { 512u32 } else { cap_max }
@@ -341,7 +320,7 @@ priv fn asr_push_sram_f32(
 ) -> u32 fails { NpuError } {
     let v = asr_load_tensor_f32(gbytes, info, t_map, name)?
     if v.len() != expected_len { fail NpuError.InvalidHex2 { code: -84i32 } }
-    sram_push_f32_slice(mut sram, v)
+    hexnpu_ir.sram_push_f32_slice(mut sram, v)
 }
 
 priv fn asr_emit_ln(
@@ -485,7 +464,7 @@ priv fn asr_emit_matmul(
     if bias_name.len() > 0u64 && t_map.lookup(bias_name) is .Some(_) {
         let b_vec = asr_load_tensor_f32(gbytes, info, t_map, bias_name)?
         if b_vec.len() != n_u { fail NpuError.InvalidHex2 { code: -85i32 } }
-        aux0 = sram_push_f32_slice(mut sram, b_vec)
+        aux0 = hexnpu_ir.sram_push_f32_slice(mut sram, b_vec)
         flags = flags | hexnpu_ir.HEX2_MM_BIAS
     }
 
@@ -532,10 +511,10 @@ pub fn gguf_is_asr_arch(gguf_path: str) -> bool needs { CdspHw } {
         .Ok(m) => m
         .Err(_) => return false
     }
+    defer close_readmap_quiet(move gmap)
     let gbytes = gmap.view_of()
     let info = gguf.inspect(gbytes, gbytes.len())
     let arch = if info.is_ok() { gguf.get_str(gbytes, "general.architecture") ?? "" } else { "" }
-    let _ = close_readmap_checked(move gmap)
     arch == "cohere_asr" || arch == "cohere_v2"
 }
 
@@ -634,27 +613,20 @@ pub fn active_asr_open_policy(
 ) -> ActiveAsrEngine needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_hmx = policy.use_hmx
     let proc_guard = process_cdsp_acquire()?
-    let permit = try { cdsp_slot_acquire(slot)? } catch { e => {
-        process_cdsp_release(move proc_guard)
-        fail e
-    }}
+    errdefer process_cdsp_release(move proc_guard)
+    let permit = cdsp_slot_acquire(slot)?
+    errdefer cdsp_slot_release(slot, move permit)
 
     let t_comp0 = std.perf.now_ns()
     fastrpc_rpcmem_init()
 
-    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => {
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail NpuError.GgufFailed { code: code }
-    }}
+    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code } }
+    errdefer close_readmap_quiet(move gmap)
     let gbytes = gmap.view_of()
     let info = gguf.inspect(gbytes, gbytes.len())
     let arch = if info.is_ok() { gguf.get_str(gbytes, "general.architecture") ?? "" } else { "" }
     let is_v2 = arch == "cohere_v2"
     if !info.is_ok() || (arch != "cohere_asr" && !is_v2) {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
         fail NpuError.GgufFailed { code: -37i32 }
     }
 
@@ -734,12 +706,7 @@ pub fn active_asr_open_policy(
         dec_max_seq = if raw_dec_max > 1024u32 { 1024u32 } else { raw_dec_max }
         dec_norm_eps = enc_ln_eps
         let dec_act = gguf.get_str(gbytes, "stt.cohere.decoder.activation") ?? "relu"
-        let (sw_m, ff_s) = try { asr_resolve_dec_act(dec_act)? } catch { e => {
-            let _ = close_readmap_checked(move gmap)
-            cdsp_slot_release(slot, move permit)
-            process_cdsp_release(move proc_guard)
-            fail e
-        }}
+        let (sw_m, ff_s) = asr_resolve_dec_act(dec_act)?
         dec_sw_mode = sw_m
         dec_ff_out_src = ff_s
         bos_id = (gguf.get_u32(gbytes, "stt.cohere.decoder_start_token_id") ?? 13764u32).to_i32()
@@ -751,9 +718,6 @@ pub fn active_asr_open_policy(
         dec_layers, dec_dim, dec_ffn_dim, dec_heads, dec_max_seq,
     ) || dec_kv_heads == 0u32 || (dec_heads % dec_kv_heads) != 0u32 ||
        eff_cross_heads == 0u32 || (dec_heads % eff_cross_heads) != 0u32 {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
         fail NpuError.GgufFailed { code: -32i32 }
     }
 
@@ -771,23 +735,13 @@ pub fn active_asr_open_policy(
     }
 
     let .Some(ti_emb) = t_map.lookup("dec.embed.token.weight") else {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
         fail NpuError.GgufFailed { code: -31i32 }
     }
-    let (vocab_size, emb_row_bytes) = try {
-        asr_validate_emb_bounds(
-            gbytes.len(), info.data_offset, ti_emb.n_dims, ti_emb.dims[0], ti_emb.dims[1],
-            ti_emb.elem_type, ti_emb.offset, dec_dim.to_u64(),
-        )?
-    } catch { e => {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail e
-    }}
-    let vocab_rows = asr_align_up_u64(vocab_size.to_u64(), 64u64).to_u32()
+    let (vocab_size, emb_row_bytes) = asr_validate_emb_bounds(
+        gbytes.len(), info.data_offset, ti_emb.n_dims, ti_emb.dims[0], ti_emb.dims[1],
+        ti_emb.elem_type, ti_emb.offset, dec_dim.to_u64(),
+    )?
+    let vocab_rows = align_up_u64(vocab_size.to_u64(), 64u64).to_u32()
 
     // 2. Build SEG_SRAM (leading 128 zero bytes so offset 0 unambiguously means absent bias/beta),
     //    dec_insts, and enc_insts!
@@ -797,17 +751,8 @@ pub fn active_asr_open_policy(
 
     let rope_off: u32 = 0u32
     if is_v2 {
-        let half = (dec_head_dim / 2u32).to_u64()
-        let rope_vec: Vec<f32> = Vec.with_capacity(half)
-        let theta64 = dec_rope_theta.to_f64()
-        let rd64 = dec_head_dim.to_f64()
-        let ri: u64 = 0u64
-        while ri < half {
-            let exp = (0.0 - (2u64 * ri).to_f64()) / rd64
-            rope_vec.push(std.f64.pow(theta64, exp).to_f32())
-            ri += 1u64
-        }
-        rope_off = sram_push_f32_slice(mut sram, rope_vec)
+        let rope_vec = hexnpu_ir.rope_inv_freq(dec_head_dim, dec_rope_theta, [], 1.0)
+        rope_off = hexnpu_ir.sram_push_f32_slice(mut sram, rope_vec)
     }
 
     let dec_insts: Vec<hexnpu_ir.Hex2VmInst> = Vec.with_capacity(dec_layers.to_u64() * 18u64 + 4u64)
@@ -822,7 +767,7 @@ pub fn active_asr_open_policy(
     let dec_nl_u = dec_layers.to_u64()
     let enc_nl_u = enc_layers.to_u64()
 
-    let build_res: Result<(), NpuError> = try {
+    {
         if is_v2 {
             // 2a-v2. Decoder program (`dec_layers` = 8 for 2B, 4 for Nano)
             let dl: u32 = 0u32
@@ -904,8 +849,8 @@ pub fn active_asr_open_policy(
                 let bn_m = asr_load_tensor_f32(gbytes, info, t_map, "${ep}conv.bn.running_mean")?
                 let bn_v = asr_load_tensor_f32(gbytes, info, t_map, "${ep}conv.bn.running_var")?
                 let (fw, fb) = asr_fold_conv_bn_f64(dw_w, dw_b, bn_w, bn_b, bn_m, bn_v, enc_dim.to_u64(), enc_conv_kernel.to_u64())?
-                let fw_off = sram_push_f32_slice(mut sram, fw)
-                let fb_off = sram_push_f32_slice(mut sram, fb)
+                let fw_off = hexnpu_ir.sram_push_f32_slice(mut sram, fw)
+                let fb_off = hexnpu_ir.sram_push_f32_slice(mut sram, fb)
                 enc_insts.push(asr_mk_inst(hexnpu_ir.HEX2_OP_CONV_DW, l16, 0u16, hexnpu_ir.HEX2_CONV_SILU, enc_dim, enc_conv_kernel, 0u32, fw_off, fb_off))
                 asr_emit_matmul(gbytes, info, t_map, mut sram, mut enc_insts, mut jobs, mut mstats, enc_base, l16, enc_nl_u, hexnpu_ir.QROLE_CONV_PW, false, "${ep}conv.pointwise2.weight", hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_X, true, false, "${ep}conv.pointwise2.bias", policy)?
 
@@ -986,8 +931,8 @@ pub fn active_asr_open_policy(
                 if pu_vec.len() != enc_dim.to_u64() || pv_vec.len() != enc_dim.to_u64() {
                     fail NpuError.InvalidHex2 { code: -86i32 }
                 }
-                let pu_off = sram_push_f32_slice(mut sram, pu_vec)
-                let pv_off = sram_push_f32_slice(mut sram, pv_vec)
+                let pu_off = hexnpu_ir.sram_push_f32_slice(mut sram, pu_vec)
+                let pv_off = hexnpu_ir.sram_push_f32_slice(mut sram, pv_vec)
                 enc_insts.push(asr_mk_inst(hexnpu_ir.HEX2_OP_REL_POS_ATTN, l16, 0u16, 0u16, enc_dim, enc_dim, 0u32, pu_off, pv_off))
                 asr_emit_matmul(gbytes, info, t_map, mut sram, mut enc_insts, mut jobs, mut mstats, enc_base, l16, enc_nl_u, hexnpu_ir.QROLE_ATTN_OUT, false, "${ep}attn.linear_out.weight", hexnpu_ir.HEX2_SLOT_OUT, hexnpu_ir.HEX2_SLOT_X, true, false, "${ep}attn.linear_out.bias", policy)?
 
@@ -1003,8 +948,8 @@ pub fn active_asr_open_policy(
                 let bn_m = asr_load_tensor_f32(gbytes, info, t_map, "${ep}conv.bn.running_mean")?
                 let bn_v = asr_load_tensor_f32(gbytes, info, t_map, "${ep}conv.bn.running_var")?
                 let (fw, fb) = asr_fold_conv_bn_f64(dw_w, dw_b, bn_w, bn_b, bn_m, bn_v, enc_dim.to_u64(), enc_conv_kernel.to_u64())?
-                let fw_off = sram_push_f32_slice(mut sram, fw)
-                let fb_off = sram_push_f32_slice(mut sram, fb)
+                let fw_off = hexnpu_ir.sram_push_f32_slice(mut sram, fw)
+                let fb_off = hexnpu_ir.sram_push_f32_slice(mut sram, fb)
                 enc_insts.push(asr_mk_inst(hexnpu_ir.HEX2_OP_CONV_DW, l16, 0u16, hexnpu_ir.HEX2_CONV_SILU, enc_dim, enc_conv_kernel, 0u32, fw_off, fb_off))
                 asr_emit_matmul(gbytes, info, t_map, mut sram, mut enc_insts, mut jobs, mut mstats, enc_base, l16, enc_nl_u, hexnpu_ir.QROLE_CONV_PW, false, "${ep}conv.pointwise2.weight", hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_X, true, false, "${ep}conv.pointwise2.bias", policy)?
 
@@ -1032,7 +977,6 @@ pub fn active_asr_open_policy(
             }
             enc_insts.push(asr_mk_inst(hexnpu_ir.HEX2_OP_HALT, 0u16, 0u16, 0u16, 0u32, 0u32, 0u32, 0u32, 0u32))
         }
-        ()
     }
     let max_k = mstats.max_k
     let hmx_enc_tensors = mstats.hmx_enc_n2x
@@ -1041,105 +985,31 @@ pub fn active_asr_open_policy(
     let hmx_dec_sc_tensors = mstats.hmx_dec_sc
     let hmx_enc_c_tensors = mstats.hmx_enc_c
     let hmx_dec_c_tensors = mstats.hmx_dec_c
-    if build_res is .Err(e) {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail e
-    }
 
     // Concatenate dec_insts + enc_insts into unified manifest & place all tiles across 256 MiB DMA arenas!
     let all_insts: Vec<hexnpu_ir.Hex2VmInst> = Vec.with_capacity(dec_insts.len() + enc_insts.len())
-    let ii: u64 = 0u64
-    while ii < dec_insts.len() { all_insts.push(dec_insts[ii]); ii += 1u64 }
-    ii = 0u64
-    while ii < enc_insts.len() { all_insts.push(enc_insts[ii]); ii += 1u64 }
-
-    let manifest_off: u64 = 4096u64
-    let manifest_bytes: u64 = all_insts.len() * 40u64
-    if manifest_bytes > hexnpu_ir.HEX2_ARENA_MAX_BYTES - manifest_off {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail NpuError.InvalidHex2 { code: -10i32 }
+    all_insts.append_copy(dec_insts)
+    all_insts.append_copy(enc_insts)
+    let manifest_off: u64 = 4096
+    let manifest_bytes = all_insts.len() * 40
+    let sram_bytes = sram.len()
+    let (sram_off, prefix, packer) = plan_weight_arenas(manifest_off, manifest_bytes, sram_bytes)?
+    for job in mut jobs {
+        let (arena, off) = packer.reserve(job.nbytes, job.w_align) catch { _ => fail NpuError.InvalidHex2 { code: -10 } }
+        job.arena = arena
+        job.dst_off = off
+        all_insts[job.inst_idx].arena = arena
+        all_insts[job.inst_idx].w_off = off
     }
-    let sram_off: u64 = asr_align_up_u64(manifest_off + manifest_bytes, 4096u64)
-    let sram_bytes: u64 = sram.len()
-    if sram_off > hexnpu_ir.HEX2_ARENA_MAX_BYTES || sram_bytes > hexnpu_ir.HEX2_ARENA_MAX_BYTES - sram_off {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail NpuError.InvalidHex2 { code: -10i32 }
-    }
-
-    let fill: [u64; 24] = [0u64; 24]
-    fill[0] = asr_align_up_u64(sram_off + sram_bytes, 4096u64)
-    if fill[0] > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail NpuError.InvalidHex2 { code: -10i32 }
-    }
-    let cur_arena: u32 = 0u32
-    let tile_bytes_tot: u64 = 0u64
-
-    let ji: u64 = 0u64
-    while ji < jobs.len() {
-        let nb = jobs[ji].nbytes
-        let al = jobs[ji].w_align
-        let (next_arena, off, next_fill) = try {
-            asr_place_arena_slot(fill[cur_arena.to_u64()], cur_arena, nb, al)?
-        } catch { e => {
-            let _ = close_readmap_checked(move gmap)
-            cdsp_slot_release(slot, move permit)
-            process_cdsp_release(move proc_guard)
-            fail e
-        }}
-        cur_arena = next_arena
-        fill[cur_arena.to_u64()] = next_fill
-        tile_bytes_tot += nb
-        let j_old = jobs[ji]
-        jobs[ji] = AsrPackJob {
-            inst_idx: j_old.inst_idx,
-            is_float_q8: j_old.is_float_q8,
-            use_fwht: j_old.use_fwht,
-            fmt: j_old.fmt,
-            wtype: j_old.wtype,
-            file_off: j_old.file_off,
-            file_bytes: j_old.file_bytes,
-            row_stride: j_old.row_stride,
-            nrows: j_old.nrows,
-            trows: j_old.trows,
-            k_cols: j_old.k_cols,
-            tile_bytes: j_old.tile_bytes,
-            w_align: j_old.w_align,
-            nbytes: j_old.nbytes,
-            arena: cur_arena,
-            dst_off: off,
-        }
-        let ins = all_insts[j_old.inst_idx]
-        all_insts[j_old.inst_idx] = hexnpu_ir.Hex2VmInst {
-            op: ins.op, layer: ins.layer, fmt: ins.fmt, flags: ins.flags,
-            n: ins.n, k: ins.k, w_off: off, tile_bytes: ins.tile_bytes,
-            aux0: ins.aux0, aux1: ins.aux1, arena: cur_arena,
-        }
-        ji += 1u64
-    }
-
-    let n_arenas = cur_arena.to_u64() + 1u64
-    let arena_sizes: Vec<u64> = Vec.with_capacity(n_arenas)
-    let a_i: u64 = 0u64
-    while a_i < n_arenas {
-        arena_sizes.push(asr_align_up_u64(fill[a_i], 65536u64))
-        a_i += 1u64
-    }
+    let (arena_sizes, tile_bytes_tot) = hexnpu_ir.ArenaPacker.finish(move packer)
+    let n_arenas = arena_sizes.len()
 
     // 3. Load Host Decoder Assets: Exact INT8 LM head (`dec.embed.token.weight`) + optional v1 bias/pos/embed_norm + `vocab`
     let (b8, s8) = build_exact_b8_s8_from_gguf(
         gbytes, info.data_offset + ti_emb.offset, ti_emb.elem_type,
         vocab_size.to_u64(), vocab_rows.to_u64(), dec_dim.to_u64(),
     )
-    let host_assets_res: Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, AsrVocab), NpuError> = try {
+    let (head_bias, pos_enc, emb_nw, emb_nb, vocab): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, AsrVocab) = {
         let vocab = asr_load_vocab_from_gguf(gbytes)?
         if is_v2 {
             (Vec.new(), Vec.new(), Vec.new(), Vec.new(), vocab)
@@ -1166,40 +1036,22 @@ pub fn active_asr_open_policy(
             (head_bias, pos_enc, emb_nw, emb_nb, vocab)
         }
     }
-    let (head_bias, pos_enc, emb_nw, emb_nb, vocab) = match host_assets_res {
-        .Ok(tuple) => tuple
-        .Err(e) => {
-            let _ = close_readmap_checked(move gmap)
-            cdsp_slot_release(slot, move permit)
-            process_cdsp_release(move proc_guard)
-            fail e
-        }
-    }
 
     // 4. Open CDSP, allocate & map workspace + weight arenas
     let h_out: Vec<u64> = [0u64]
     let rc_open = fastrpc_cdsp_open(mut h_out)
     if rc_open != 0i32 {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
         fail NpuError.OpenFailed { code: rc_open }
     }
     let handle = h_out[0]
 
     let work_buf = try { rpcmem_alloc_linear(hexnpu_ir.HEX2_WORK_KV_OFF)? } catch { e => {
         let _ = fastrpc_cdsp_close(handle)
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
         fail e
     }}
     fastrpc_rpcmem_zero(work_buf.addr, 0u64, hexnpu_ir.HEX2_WORK_KV_OFF)
     let work = try { map_arena_to_cdsp(move work_buf)? } catch { e => {
         let _ = fastrpc_cdsp_close(handle)
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
         fail e
     }}
 
@@ -1210,18 +1062,12 @@ pub fn active_asr_open_policy(
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
             let _ = fastrpc_cdsp_close(handle)
-            let _ = close_readmap_checked(move gmap)
-            cdsp_slot_release(slot, move permit)
-            process_cdsp_release(move proc_guard)
             fail e
         }}
         let amap = try { map_arena_to_cdsp(move abuf)? } catch { e => {
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
             let _ = fastrpc_cdsp_close(handle)
-            let _ = close_readmap_checked(move gmap)
-            cdsp_slot_release(slot, move permit)
-            process_cdsp_release(move proc_guard)
             fail e
         }}
         arenas.push_linear(move amap)
@@ -1231,7 +1077,7 @@ pub fn active_asr_open_policy(
     // 5. Write Hex2Header + Hex2ExtHdr (`ext_off = 192`) + Manifest + SRAM into Arena 0!
     let av = arenas.view_linear()
     let a0_addr = av[0].addr
-    fastrpc_rpcmem_zero(a0_addr, 0u64, asr_align_up_u64(sram_off + sram_bytes, 4096u64))
+    fastrpc_rpcmem_zero(a0_addr, 0, prefix)
 
     let sram_stream_fl: u32 = if sram_bytes > 1536u64 * 1024u64 { hexnpu_ir.HEX2_HDR_SRAM_STREAM } else { 0u32 }
     let runtime_flags: u32 = hexnpu_ir.HEX2_HDR_ASR | hexnpu_ir.kv_fmt_flag(kv_fmt) | sram_stream_fl
@@ -1285,21 +1131,18 @@ pub fn active_asr_open_policy(
         enc_rope_theta: enc_rope_theta,
         ..hexnpu_ir.hex2_ext_hdr_empty()
     }
-    let hdr_bytes = encode_hex2_header(hdr)
-    let ext_bytes = encode_hex2_ext_hdr(ext)
+    let hdr_bytes = hexnpu_ir.encode_hex2_header(hdr)
+    let ext_bytes = hexnpu_ir.encode_hex2_ext_hdr(ext)
     fastrpc_rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
     fastrpc_rpcmem_write(a0_addr, hexnpu_ir.HEX2_EXT_OFF_STD.to_u64(), ext_bytes, ext_bytes.len())
 
-    let mw = std.bytes.Writer.with_capacity(manifest_bytes)
-    let pi: u64 = 0u64
-    while pi < all_insts.len() { push_vm_inst_gguf(mut mw, all_insts[pi]); pi += 1u64 }
-    let mbytes = mw.into_vec()
+    let mbytes = hexnpu_ir.encode_vm_insts(all_insts, [])
     fastrpc_rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
     fastrpc_rpcmem_write(a0_addr, sram_off, sram, sram.len())
 
     // 6. Parallel 18C HVX / HMX Tile Packing Directly into CDSP Rpcmem Arenas + `MADV_DONTNEED`!
     let tile_scratch: Vec<u8> = Vec.new()
-    ji = 0u64
+    let ji: u64 = 0
     while ji < jobs.len() {
         let j = jobs[ji]
         let need_bytes = j.nbytes
@@ -1342,16 +1185,9 @@ pub fn active_asr_open_policy(
     // 7. Init CDSP with `2 * dec_layers` KV slabs sized to `max(self_kv_dim, cross_kv_dim)`!
     let self_kv_dim = dec_kv_heads * dec_head_dim
     let kv_dim_alloc = if cross_kv_dim > self_kv_dim { cross_kv_dim } else { self_kv_dim }
-    let sess = try {
-        cdsp_init_session_with_kv_layers(
-            handle, move work, move arenas, dec_layers * 2u32, dec_dim, kv_dim_alloc, dec_max_seq, kv_fmt,
-        )?
-    } catch { e => {
-        let _ = close_readmap_checked(move gmap)
-        cdsp_slot_release(slot, move permit)
-        process_cdsp_release(move proc_guard)
-        fail e
-    }}
+    let sess = cdsp_init_session_with_kv_layers(
+        handle, move work, move arenas, dec_layers * 2u32, dec_dim, kv_dim_alloc, dec_max_seq, kv_fmt,
+    )?
     let compile_ms = (std.perf.now_ns() - t_comp0).to_f64() / 1.0e6
     let ex = exact_lm_scratch_new(dec_dim.to_u64(), vocab_rows.to_u64())
 

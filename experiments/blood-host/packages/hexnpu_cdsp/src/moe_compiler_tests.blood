@@ -51,27 +51,19 @@ priv struct MoeProgram {
     ops: Vec<hexnpu_ir.NpuOp>,
     sram: Vec<u8>,
     locations: Vec<hexnpu_ir.Hex2ExpertLoc>,
-    sizes: Vec<u64>,
+    packer: hexnpu_ir.ArenaPacker,
     jobs: Vec<MoeTileJob>,
-    total: u64,
     max_k: u32,
     max_ffn: u32,
 }
 
 priv fn moe_place(mut prog: MoeProgram, bytes: u64, alignment: u64) -> Result<(u32, u32), str> {
-    let limit = hexnpu_ir.HEX2_ARENA_MAX_BYTES
-    if bytes == 0 || bytes > limit { return .Err("Matrix exceeds HEX3 arena") }
-    let a = prog.sizes.len() - 1
-    let off = align_up_u64(prog.sizes[a], alignment)
-    if off > limit - bytes {
-        if prog.sizes.len() >= hexnpu_ir.HEX2_MAX_ARENAS { return .Err("Too many HEX3 arenas") }
-        prog.sizes.push(0)
-        a += 1
-        off = 0
+    if bytes == 0 { return .Err("Matrix exceeds HEX3 arena") }
+    let (arena, off) = prog.packer.reserve(bytes, alignment) catch {
+        hexnpu_ir.ArenaError.TooManyArenas => return .Err("Too many HEX3 arenas")
+        _ => return .Err("Matrix exceeds HEX3 arena")
     }
-    prog.sizes[a] = off + bytes
-    prog.total += bytes
-    .Ok((a.to_u32(), off.to_u32()))
+    .Ok((arena, off.to_u32()))
 }
 
 // The GGUF expert axis is outermost. Use the source block geometry for
@@ -118,7 +110,7 @@ priv fn moe_vector(src: MoeSource, mut prog: MoeProgram, name: str, n: u32) -> R
     }
     let values = Vec.filled<f32>(n.to_u64(), 0.0f32)
     dequant_ggml_row_f32(src.bytes, src.data + t.offset, t.elem_type, n.to_u64(), mut values)
-    .Ok(sram_push_f32_slice(mut prog.sram, values))
+    .Ok(hexnpu_ir.sram_push_f32_slice(mut prog.sram, values))
 }
 
 priv fn moe_matmul(src: MoeSource, mut prog: MoeProgram, layer: u16, role: str, k: u32, n: u32,
@@ -357,9 +349,10 @@ priv fn compile_moe_gguf_to_hex3(bytes: [u8], ctx_len: u32) -> Result<MoeHex3Pla
     }
     let routing = moe_routing(src, a, first, dim)?
     let dense = moe_kv_u32(bytes, src.kv, "$a.feed_forward_length") ?? routing.width
+    let packer = hexnpu_ir.ArenaPacker.new(1, 0) catch { _ => return .Err("Too many HEX3 arenas") }
     let prog = MoeProgram {
-        ops: [], sram: Vec.filled<u8>(128, 0), locations: [], sizes: [0, 0], jobs: [],
-        total: 0, max_k: dim, max_ffn: routing.width,
+        ops: [], sram: Vec.filled<u8>(128, 0), locations: [], packer, jobs: [],
+        max_k: dim, max_ffn: routing.width,
     }
     for l in 0..n_layers.to_u64() {
         let layer = l.to_u16()
@@ -382,29 +375,27 @@ priv fn compile_moe_gguf_to_hex3(bytes: [u8], ctx_len: u32) -> Result<MoeHex3Pla
     for freq in inv {
         if !std.f32.is_finite(freq) || freq <= 0.0f32 { return .Err("Invalid RoPE frequency") }
     }
-    let rope_off = sram_push_f32_slice(mut prog.sram, inv)
+    let rope_off = hexnpu_ir.sram_push_f32_slice(mut prog.sram, inv)
     let manifest_off: u64 = 4096
     let manifest_bytes = prog.ops.len() * 40
     let table = align_up_u64(manifest_off + manifest_bytes, 64)
     let sram_off = align_up_u64(table + prog.locations.len() * 24, 4096)
     let sram_bytes = prog.sram.len()
-    if sram_off + sram_bytes > limit { return .Err("HEX3 metadata exceeds arena 0") }
-    prog.sizes[0] = sram_off + sram_bytes
+    if sram_off > limit || sram_bytes > limit - sram_off { return .Err("HEX3 metadata exceeds arena 0") }
+    let (arena_sizes, tile_bytes) = hexnpu_ir.ArenaPacker.finish(move prog.packer)
+    arena_sizes[0] = align_up_u64(sram_off + sram_bytes, 65536)
     let va_bytes = hexnpu_ir.HEX2_WORK_KV_OFF + kv_layer * n_layers.to_u64()
-    for size in mut prog.sizes {
-        size = align_up_u64(size, 65536)
-        va_bytes += size
-    }
+    for size in arena_sizes { va_bytes += size }
     if va_bytes > 3_750_000_000 { return .Err("Packed HEX3 weights and KV exceed Regime 1 VA") }
     let caps = hexnpu_ir.snapdragon_x2_elite_caps()
-    let proof = match hexnpu_ir.verify_npu_ir(prog.ops, caps, prog.sizes, sram_bytes, dim, prog.max_ffn) {
+    let proof = match hexnpu_ir.verify_npu_ir(prog.ops, caps, arena_sizes, sram_bytes, dim, prog.max_ffn) {
         .Ok(v) => v
         .Err(err) => return .Err("Invalid HEX3 program $err")
     }
     let header = hexnpu_ir.Hex2Header {
         magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION, n_layers, dim, ffn_dim: prog.max_ffn,
         n_heads, n_kv_heads, head_dim, vocab_size, max_seq: ctx_len, rms_eps, rope_theta,
-        manifest_off, manifest_bytes, sram_off, sram_bytes, tiles_off: 0, tiles_bytes: prog.total,
+        manifest_off, manifest_bytes, sram_off, sram_bytes, tiles_off: 0, tiles_bytes: tile_bytes,
         vocab_off: 0, vocab_bytes: 0, n_instructions: prog.ops.len().to_u32(), rope_dim,
         sram_rope_freq_off: rope_off, vocab_scales_off: 0, vocab_emb_off: 0,
         vocab_rows: align_up_u64(vocab_size.to_u64(), 64).to_u32(),
@@ -417,17 +408,17 @@ priv fn compile_moe_gguf_to_hex3(bytes: [u8], ctx_len: u32) -> Result<MoeHex3Pla
         n_experts: routing.experts, n_experts_used: routing.top_k, expert_ffn_dim: routing.width,
         moe_table_off: table.to_u32(), n_moe_layers: n_layers - first, ..hexnpu_ir.hex2_ext_hdr_empty()
     }
-    let prefix = std.bytes.Bytes.zeroed(prog.sizes[0])
-    prefix.copy_from_slice(0, encode_hex2_header(header), 0, 168)
-    prefix.copy_from_slice(header.ext_off.to_u64(), encode_hex2_ext_hdr(ext), 0, 128)
+    let prefix = std.bytes.Bytes.zeroed(arena_sizes[0])
+    prefix.copy_from_slice(0, hexnpu_ir.encode_hex2_header(header), 0, 168)
+    prefix.copy_from_slice(header.ext_off.to_u64(), hexnpu_ir.encode_hex2_ext_hdr(ext), 0, 128)
     let manifest = std.bytes.Writer.with_capacity(manifest_bytes)
-    for op in prog.ops { push_vm_inst_gguf(mut manifest, hexnpu_ir.lower_npu_op(op)) }
+    for op in prog.ops { hexnpu_ir.push_vm_inst(mut manifest, hexnpu_ir.lower_npu_op(op)) }
     prefix.copy_from_slice(manifest_off, manifest.into_vec(), 0, manifest_bytes)
     let locs = std.bytes.Writer.with_capacity(prog.locations.len() * 24)
-    for loc in prog.locations { push_hex2_expert_loc(mut locs, loc) }
+    for loc in prog.locations { hexnpu_ir.push_hex2_expert_loc(mut locs, loc) }
     prefix.copy_from_slice(table, locs.into_vec(), 0, prog.locations.len() * 24)
     prefix.copy_from_slice(sram_off, prog.sram, 0, sram_bytes)
-    .Ok(MoeHex3Plan { header, ext, proof, arena_sizes: prog.sizes, va_bytes, src: bytes, prefix, jobs: prog.jobs })
+    .Ok(MoeHex3Plan { header, ext, proof, arena_sizes, va_bytes, src: bytes, prefix, jobs: prog.jobs })
 }
 
 priv fn MoeHex3Plan.pack_arena(plan: MoeHex3Plan, arena: u32) -> Result<std.bytes.Bytes, str> {
@@ -534,11 +525,11 @@ test "MoE HEX3 stacked and split GGUF yield identical packed programs and expert
     let .Ok(meta2) = split.pack_arena(0) else { assert false; return }
     let .Ok(tiles2) = split.pack_arena(1) else { assert false; return }
     assert std.bytes.eq(meta, meta2) && std.bytes.eq(tiles, tiles2)
-    let .Some(h) = parse_hex2_header(meta) else { assert false; return }
+    let .Some(h) = hexnpu_ir.parse_hex2_header(meta) else { assert false; return }
     assert h.runtime_flags == hexnpu_ir.HEX2_HDR_MOE && h.n_layers == 3 && h.ffn_dim == 128
-    let .Some(ext) = parse_hex2_ext_hdr(meta.view_of()[h.ext_off.to_u64()..]) else { assert false; return }
+    let .Some(ext) = hexnpu_ir.parse_hex2_ext_hdr(meta.view_of()[h.ext_off.to_u64()..]) else { assert false; return }
     assert ext.n_experts == 2 && ext.n_moe_layers == 2 && ext.n_experts_used == 1 && ext.expert_ffn_dim == 128
-    let .Some(ops) = parse_hex2_vm_insts(meta.view_of()[h.manifest_off..], h.n_instructions) else { assert false; return }
+    let .Some(ops) = hexnpu_ir.parse_hex2_vm_insts(meta.view_of()[h.manifest_off..], h.n_instructions) else { assert false; return }
     assert ops.len() == 39 && plan.proof.n_ops == h.n_instructions
     assert ops[9].op == hexnpu_ir.HEX2_OP_SWIGLU && ops[9].layer == 0
     for i in 0..2u64 {
@@ -574,8 +565,8 @@ test "MoE HEX3 Q4_K expert slices use source stride across arena boundaries" {
     let src = MoeSource { bytes: data.view_of(), data: 128, kv: Map.new(), tensors }
     let limit = hexnpu_ir.HEX2_ARENA_MAX_BYTES
     let prog = MoeProgram {
-        ops: [], sram: [], locations: [], sizes: [65536, limit - 4736], jobs: [],
-        total: 0, max_k: 256, max_ffn: 32,
+        ops: [], sram: [], locations: [], packer: hexnpu_ir.ArenaPacker.new(1, limit - 4736)?, jobs: [],
+        max_k: 256, max_ffn: 32,
     }
     let .Ok(g0) = moe_matrix(src, mut prog, name, 256, 32, 2, 0) else { assert false; return }
     let .Ok(g1) = moe_matrix(src, mut prog, name, 256, 32, 2, 1) else { assert false; return }
@@ -585,7 +576,8 @@ test "MoE HEX3 Q4_K expert slices use source stride across arena boundaries" {
     assert moe_matrix(src, mut prog, name, 256, 32, 2, 2).is_err()
     assert moe_matrix(src, mut prog, name, 256, 32, 3, 0).is_err()
     assert moe_matrix(src, mut prog, name, 256, 32, 0, 0).is_err()
-    assert prog.jobs.len() == 2 && prog.total == 9472
+    let (_, total) = hexnpu_ir.ArenaPacker.finish(move prog.packer)
+    assert prog.jobs.len() == 2 && total == 9472
 }
 
 test "MoE HEX3 rejects duplicate tensor names cleanly" {

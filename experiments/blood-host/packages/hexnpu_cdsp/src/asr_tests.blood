@@ -455,16 +455,13 @@ test "verify: ASR bounds, shape, arena cap, arch, and decoder activation guards"
     let bad_ln = try { asr_embed_token_ln(full_v, full_v, full_v, full_v, 4u64, 1u64, 1.0e-5f32, mut out_ln)? }
     assert bad_ln is .Err(_)
 
-    // 4. 256 MiB arena cap enforcement + 1024-B HMX alignment
+    // 4. Arena 0 contains both the page-aligned manifest and SRAM.
     let cap = hexnpu_ir.HEX2_ARENA_MAX_BYTES
-    let over_nb = try { asr_place_arena_slot(4096u64, 0u32, cap + 128u64, 128u64)? }
-    assert over_nb is .Err(_)
-    let over_fill = try { asr_place_arena_slot(cap + 128u64, 0u32, 1024u64, 128u64)? }
-    assert over_fill is .Err(_)
-    let rollover = try { asr_place_arena_slot(cap - 64u64, 0u32, 1024u64, 128u64)? }
-    assert rollover is .Ok((1u32, 0u64, 1024u64))
-    let hmx_al = try { asr_place_arena_slot(4224u64, 0u32, 2048u64, 1024u64)? }
-    assert hmx_al is .Ok((0u32, 5120u64, 7168u64))
+    assert (try plan_weight_arenas(4096, cap, 0)) is .Err(NpuError.InvalidHex2 { code: -10 })
+    assert (try plan_weight_arenas(4096, 40, cap - 8191)) is .Err(NpuError.InvalidHex2 { code: -10 })
+    let (sram_off, prefix, packer) = plan_weight_arenas(4096, 40, cap - 8192)?
+    assert sram_off == 8192 && prefix == cap
+    assert packer.reserve(1024, 128)? == (1u32, 0u64)
 
     // 5. Decoder activation slot resolution & upfront arch validation
     let act_relu = try { asr_resolve_dec_act("relu")? }
@@ -508,7 +505,7 @@ test "verify: Hex2ExtHdr 128-B encoding (cross_kv_heads@100, enc_rope_theta@104)
         enc_rope_theta: 10000.0f32,
         ..hexnpu_ir.hex2_ext_hdr_empty()
     }
-    let b = encode_hex2_ext_hdr(ext)
+    let b = hexnpu_ir.encode_hex2_ext_hdr(ext)
     assert b.len() == 128u64
     // cross_kv_heads = 8 LE at offset 100
     assert b[100] == 8u8 && b[101] == 0u8 && b[102] == 0u8 && b[103] == 0u8
@@ -523,7 +520,7 @@ test "verify: Hex2ExtHdr 128-B encoding (cross_kv_heads@100, enc_rope_theta@104)
     while pi < 128u64 { assert b[pi] == 0u8; pi += 1u64 }
 
     // Round-trip via parse_hex2_ext_hdr
-    match parse_hex2_ext_hdr(b) {
+    match hexnpu_ir.parse_hex2_ext_hdr(b) {
         .Some(dec) => {
             assert dec.cross_kv_heads == 8u32
             assert dec.enc_rope_theta == 10000.0f32

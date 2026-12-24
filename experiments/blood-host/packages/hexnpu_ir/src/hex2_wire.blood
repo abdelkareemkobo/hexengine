@@ -1,0 +1,184 @@
+namespace hexnpu_ir
+
+// The disk, HXMF and device ABIs use fixed-width little-endian fields.
+// No native struct padding or variable-width integers go on the wire.
+
+pub fn encode_hex2_header(h: Hex2Header) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(168)
+    w.push_u32_le(h.magic)
+    w.push_u32_le(h.version)
+    w.push_u32_le(h.n_layers)
+    w.push_u32_le(h.dim)
+    w.push_u32_le(h.ffn_dim)
+    w.push_u32_le(h.n_heads)
+    w.push_u32_le(h.n_kv_heads)
+    w.push_u32_le(h.head_dim)
+    w.push_u32_le(h.vocab_size)
+    w.push_u32_le(h.max_seq)
+    w.push_u32_le(std.f32.to_bits(h.rms_eps))
+    w.push_u32_le(std.f32.to_bits(h.rope_theta))
+    w.push_u64_le(h.manifest_off)
+    w.push_u64_le(h.manifest_bytes)
+    w.push_u64_le(h.sram_off)
+    w.push_u64_le(h.sram_bytes)
+    w.push_u64_le(h.tiles_off)
+    w.push_u64_le(h.tiles_bytes)
+    w.push_u64_le(h.vocab_off)
+    w.push_u64_le(h.vocab_bytes)
+    w.push_u32_le(h.n_instructions)
+    w.push_u32_le(h.rope_dim)
+    w.push_u32_le(h.sram_rope_freq_off)
+    w.push_u32_le(h.vocab_scales_off)
+    w.push_u64_le(h.vocab_emb_off)
+    w.push_u32_le(h.vocab_rows)
+    w.push_u32_le(h.bos_id.to_u32())
+    w.push_u32_le(h.eos_id.to_u32())
+    w.push_u32_le(h.eot_id.to_u32())
+    w.push_u32_le(h.max_k)
+    w.push_u32_le(h.pf_n_instructions)
+    w.push_u32_le(h.runtime_flags)
+    w.push_u32_le(h.ext_off)
+    w.into_vec()
+}
+
+pub fn parse_hex2_header(src: [u8]) -> Option<Hex2Header> {
+    let r = std.bytes.Reader.new(src)
+    .Some(Hex2Header {
+        magic: r.u32_le()?, version: r.u32_le()?, n_layers: r.u32_le()?,
+        dim: r.u32_le()?, ffn_dim: r.u32_le()?, n_heads: r.u32_le()?,
+        n_kv_heads: r.u32_le()?, head_dim: r.u32_le()?, vocab_size: r.u32_le()?,
+        max_seq: r.u32_le()?, rms_eps: std.f32.from_bits(r.u32_le()?),
+        rope_theta: std.f32.from_bits(r.u32_le()?),
+        manifest_off: r.u64_le()?, manifest_bytes: r.u64_le()?,
+        sram_off: r.u64_le()?, sram_bytes: r.u64_le()?,
+        tiles_off: r.u64_le()?, tiles_bytes: r.u64_le()?,
+        vocab_off: r.u64_le()?, vocab_bytes: r.u64_le()?,
+        n_instructions: r.u32_le()?, rope_dim: r.u32_le()?,
+        sram_rope_freq_off: r.u32_le()?, vocab_scales_off: r.u32_le()?,
+        vocab_emb_off: r.u64_le()?, vocab_rows: r.u32_le()?,
+        bos_id: r.u32_le()?.to_i32(), eos_id: r.u32_le()?.to_i32(), eot_id: r.u32_le()?.to_i32(),
+        max_k: r.u32_le()?, pf_n_instructions: r.u32_le()?, runtime_flags: r.u32_le()?, ext_off: r.u32_le()?,
+    })
+}
+
+pub fn encode_hex2_ext_hdr(ext: Hex2ExtHdr) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(128)
+    w.push_u32_le(ext.magic)
+    w.push_u32_le(ext.size)
+    w.push_u32_le(ext.n_experts)
+    w.push_u32_le(ext.n_experts_used)
+    w.push_u32_le(ext.expert_ffn_dim)
+    w.push_u32_le(ext.moe_table_off)
+    w.push_u32_le(ext.n_moe_layers)
+    w.push_u32_le(ext.moe_flags)
+    w.push_u32_le(ext.enc_layers)
+    w.push_u32_le(ext.enc_dim)
+    w.push_u32_le(ext.enc_ffn_dim)
+    w.push_u32_le(ext.enc_heads)
+    w.push_u32_le(ext.enc_head_dim)
+    w.push_u32_le(ext.enc_max_seq)
+    w.push_u32_le(ext.enc_n_inst)
+    w.push_u32_le(ext.enc_conv_kernel)
+    w.push_u32_le(std.f32.to_bits(ext.enc_ln_eps))
+    w.push_u32_le(ext.vocab_bias_off)
+    w.push_u32_le(ext.vocab_pos_off)
+    w.push_u32_le(ext.vocab_emb_norm_w_off)
+    w.push_u32_le(ext.vocab_emb_norm_b_off)
+    w.push_u32_le(ext.sliding_window)
+    w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
+    w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
+    w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
+    w.push_u32_le(ext.cross_kv_heads)
+    w.push_u32_le(std.f32.to_bits(ext.enc_rope_theta))
+    for word in ext.pad { w.push_u32_le(word) }
+    w.into_vec()
+}
+
+pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<Hex2ExtHdr> {
+    let r = std.bytes.Reader.new(src)
+    let magic = r.u32_le()?
+    let size = r.u32_le()?
+    if magic != HEX2_EXT_MAGIC || size < 128 { return .None }
+    .Some(Hex2ExtHdr {
+        magic, size, n_experts: r.u32_le()?, n_experts_used: r.u32_le()?,
+        expert_ffn_dim: r.u32_le()?, moe_table_off: r.u32_le()?, n_moe_layers: r.u32_le()?,
+        moe_flags: r.u32_le()?, enc_layers: r.u32_le()?, enc_dim: r.u32_le()?,
+        enc_ffn_dim: r.u32_le()?, enc_heads: r.u32_le()?, enc_head_dim: r.u32_le()?,
+        enc_max_seq: r.u32_le()?, enc_n_inst: r.u32_le()?, enc_conv_kernel: r.u32_le()?,
+        enc_ln_eps: std.f32.from_bits(r.u32_le()?), vocab_bias_off: r.u32_le()?,
+        vocab_pos_off: r.u32_le()?, vocab_emb_norm_w_off: r.u32_le()?, vocab_emb_norm_b_off: r.u32_le()?,
+        sliding_window: r.u32_le()?, post_norm_eps: std.f32.from_bits(r.u32_le()?),
+        output_multiplier: std.f32.from_bits(r.u32_le()?), final_logit_softcap: std.f32.from_bits(r.u32_le()?),
+        cross_kv_heads: r.u32_le()?, enc_rope_theta: std.f32.from_bits(r.u32_le()?),
+        pad: [r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?],
+    })
+}
+
+pub fn push_hex2_expert_loc(mut w: std.bytes.Writer, loc: Hex2ExpertLoc) {
+    w.push_u32_le(loc.gate_arena)
+    w.push_u32_le(loc.gate_off)
+    w.push_u32_le(loc.up_arena)
+    w.push_u32_le(loc.up_off)
+    w.push_u32_le(loc.down_arena)
+    w.push_u32_le(loc.down_off)
+}
+
+pub fn push_vm_inst(mut w: std.bytes.Writer, ins: Hex2VmInst) {
+    w.push_u16_le(ins.op)
+    w.push_u16_le(ins.layer)
+    w.push_u16_le(ins.fmt)
+    w.push_u16_le(ins.flags)
+    w.push_u32_le(ins.n)
+    w.push_u32_le(ins.k)
+    w.push_u64_le(ins.w_off)
+    w.push_u32_le(ins.tile_bytes)
+    w.push_u32_le(ins.aux0)
+    w.push_u32_le(ins.aux1)
+    w.push_u32_le(ins.arena)
+}
+
+/// Keep the optional prefill program immediately after decode in the same manifest.
+pub fn encode_vm_insts(decode: [Hex2VmInst], prefill: [Hex2VmInst]) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity((decode.len() + prefill.len()) * 40)
+    for ins in decode { push_vm_inst(mut w, ins) }
+    for ins in prefill { push_vm_inst(mut w, ins) }
+    w.into_vec()
+}
+
+pub fn parse_hex2_vm_insts(src: [u8], n_insts: u32) -> Option<Vec<Hex2VmInst>> {
+    let n = n_insts.to_u64()
+    if n > src.len() / 40 { return .None }
+    let r = std.bytes.Reader.new(src)
+    let out: Vec<Hex2VmInst> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(Hex2VmInst {
+            op: r.u16_le()?, layer: r.u16_le()?, fmt: r.u16_le()?, flags: r.u16_le()?,
+            n: r.u32_le()?, k: r.u32_le()?, w_off: r.u64_le()?, tile_bytes: r.u32_le()?,
+            aux0: r.u32_le()?, aux1: r.u32_le()?, arena: r.u32_le()?,
+        })
+    }
+    .Some(out)
+}
+
+/// Return the byte offset of the first float, zero-filling the alignment gap.
+pub fn sram_push_f32_slice(mut sram: Vec<u8>, vals: [f32]) -> u32 {
+    let off = (sram.len() + 127) & ~127u64
+    sram.resize_u8(off + vals.len() * 4, 0)
+    for i in 0..vals.len() {
+        std.bytes.store_u32_le_slice(mut sram, off + i * 4, std.f32.to_bits(vals[i]))
+    }
+    off.to_u32()
+}
+
+/// The GGUF frequency tensor and linear scaling are two separate f64 divisions.
+pub fn rope_inv_freq(rope_dim: u32, theta: f32, factors: [f32], scale: f64) -> Vec<f32> {
+    let half = (rope_dim / 2).to_u64()
+    let inv: Vec<f32> = Vec.with_capacity(half)
+    for i in 0..half {
+        let exponent = (0.0 - (2 * i).to_f64()) / rope_dim.to_f64()
+        let v = std.f64.pow(theta.to_f64(), exponent)
+        let adjusted = if factors.len() == half { v / factors[i].to_f64() } else { v }
+        inv.push((adjusted / scale).to_f32())
+    }
+    inv
+}

@@ -82,13 +82,13 @@ test "adreno_vk: ABI encoders, WGSL uniforms, and GGUF format mapping are exact"
         max_k: 12288u32, pf_n_instructions: 0u32,
         runtime_flags: hexnpu_ir.HEX2_KV_Q8_0, ext_off: 0u32,
     }
-    let hb = encode_hex2_header_le(hdr)
+    let hb = hexnpu_ir.encode_hex2_header(hdr)
     assert hb.len() == 168u64
     assert std.bytes.load_u32_le(hb.view_of(), 0u64) == hexnpu_ir.HEX2_MAGIC
     assert std.bytes.load_u32_le(hb.view_of(), 36u64) == 49152u32
 
     let ins = hexnpu_ir.lower_npu_op(hexnpu_ir.NpuOp.Halt { layer: 7u16 })
-    let ib = encode_vm_insts_le([ins])
+    let ib = hexnpu_ir.encode_vm_insts([ins], [])
     assert ib.len() == 40u64
     assert ib[2u64] == 7u8
 }

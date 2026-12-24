@@ -42,7 +42,43 @@ pub struct SafeFile {
     pub tensors: Vec<SafeTensor>,
 }
 
-priv fn tensor_descriptor(move name: str, move d: TensorDescriptor, base: u64, available: u64) -> SafeTensor fails { TensorError } {
+/// Validate the prefix before a streaming reader allocates its header buffer.
+pub fn safetensors_header_len(prefix: [u8], file_len: u64, limit: u64) -> u64 fails { TensorError } {
+    if prefix.len() < 8 || file_len < 8 { fail .InvalidHeader }
+    let len = std.bytes.load_u64_le(prefix, 0)
+    if len == 0 || len > limit || len > file_len - 8 { fail .InvalidHeader }
+    len
+}
+
+/// A shard reader borrows only the header. Callers may skip a tensor by
+/// name before decoding its descriptor, without touching the payload.
+@derive(Copy)
+pub struct TensorHeader {
+    priv cur: std.json.Cursor,
+    priv metadata: bool = false,
+}
+
+pub fn TensorHeader.new(header: [u8]) -> TensorHeader fails { TensorError } {
+    if header.len() == 0 || header[0] != '{' { fail .InvalidHeader }
+    TensorHeader { cur: std.json.Cursor.new(header) }
+}
+
+pub fn TensorHeader.next(mut h: TensorHeader) -> Option<std.json.Field> fails { TensorError, std.json.Bad } {
+    while h.cur.next_field()? is .Some(field) {
+        if !field.key_eq("__metadata__") { return .Some(field) }
+        if h.metadata { fail .InvalidHeader }
+        h.metadata = true
+        let values = field.value
+        while values.next_field()? is .Some(item) { let _ = item.value.as_str_raw()? }
+    }
+    if !h.cur.at_end() { fail .InvalidHeader }
+    .None
+}
+
+pub fn tensor_descriptor(
+    move name: str, value: std.json.Cursor, base: u64, file_len: u64,
+) -> SafeTensor fails { TensorError, std.json.Bad } {
+    let d = value.decode<TensorDescriptor>()?
     let (dtype, width): (TensorDtype, u64) = match d.dtype {
         "F32" => (.F32, 4)
         "F16" => (.F16, 2)
@@ -54,7 +90,7 @@ priv fn tensor_descriptor(move name: str, move d: TensorDescriptor, base: u64, a
     if d.data_offsets.len() != 2 { fail .InvalidRange }
     let start = d.data_offsets[0]
     let end = d.data_offsets[1]
-    if start > end || end > available { fail .InvalidRange }
+    if start > end || base > file_len || end > file_len - base { fail .InvalidRange }
     let elements: u64 = 1
     for dim in d.shape {
         if dim != 0 && elements > std.u64.MAX / dim { fail .InvalidShape }
@@ -72,29 +108,12 @@ pub fn parse_safetensors(file: [u8]) -> SafeFile fails { TensorError } {
 }
 
 priv fn parse_manifest(file: [u8]) -> SafeFile fails { TensorError, std.json.Bad } {
-    if file.len() < 8 { fail .InvalidHeader }
-    let len = std.bytes.load_u64_le(file, 0)
-    if len == 0 || len > 100_000_000 || len > file.len() - 8 || file[8] != '{' { fail .InvalidHeader }
-    let base = 8 + len
-    let cur = std.json.Cursor.new(file[8..base])
+    let base = 8 + safetensors_header_len(file, file.len(), 100_000_000)?
+    let header = TensorHeader.new(file[8..base])?
     let tensors: Vec<SafeTensor> = []
-    let metadata = false
-    while true {
-        let .Some(field) = cur.next_field()? else { break }
-        if field.key_eq("__metadata__") {
-            if metadata { fail .InvalidHeader }
-            metadata = true
-            let values = field.value
-            while true {
-                let .Some(item) = values.next_field()? else { break }
-                let _ = item.value.as_str_raw()?
-            }
-            continue
-        }
-        let d = field.value.decode<TensorDescriptor>()?
-        tensors.push(tensor_descriptor(field.key_str()?, move d, base, file.len() - base)?)
+    while header.next()? is .Some(field) {
+        tensors.push(tensor_descriptor(field.key_str()?, field.value, base, file.len())?)
     }
-    if !cur.at_end() { fail .InvalidHeader }
     tensors.sort_unstable_by { a, b => std.text.cmp(a.name, b.name) }
     for i in 1..tensors.len() {
         if tensors[i].name == tensors[i - 1].name { fail .InvalidHeader }

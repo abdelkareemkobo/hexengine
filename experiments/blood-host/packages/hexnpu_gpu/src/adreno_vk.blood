@@ -83,91 +83,6 @@ pub struct AdrenoStepMetrics {
     pub pos0: u32,
 }
 
-// ----------------------------------------------------------------------------
-// Little-Endian ABI Encoders (`Hex2Header` = 168 B, `Hex2VmInst` = 40 B)
-// ----------------------------------------------------------------------------
-
-priv fn put_u16_le(mut dst: [u8], at: u64, v: u16) {
-    dst[at] = (v & 0xFFu16).to_u8()
-    dst[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
-}
-
-priv fn put_u32_le(mut dst: [u8], at: u64, v: u32) {
-    std.bytes.store_u32_le_slice(mut dst, at, v)
-}
-
-priv fn put_i32_le(mut dst: [u8], at: u64, v: i32) {
-    std.bytes.store_u32_le_slice(mut dst, at, v.to_u32())
-}
-
-priv fn put_u64_le(mut dst: [u8], at: u64, v: u64) {
-    std.bytes.store_u64_le_slice(mut dst, at, v)
-}
-
-priv fn put_f32_le(mut dst: [u8], at: u64, v: f32) {
-    std.bytes.store_u32_le_slice(mut dst, at, std.f32.to_bits(v))
-}
-
-pub fn encode_hex2_header_le(hdr: hexnpu_ir.Hex2Header) -> Vec<u8> {
-    let b = Vec.filled<u8>(168u64, 0u8)
-    put_u32_le(mut b, 0u64, hdr.magic)
-    put_u32_le(mut b, 4u64, hdr.version)
-    put_u32_le(mut b, 8u64, hdr.n_layers)
-    put_u32_le(mut b, 12u64, hdr.dim)
-    put_u32_le(mut b, 16u64, hdr.ffn_dim)
-    put_u32_le(mut b, 20u64, hdr.n_heads)
-    put_u32_le(mut b, 24u64, hdr.n_kv_heads)
-    put_u32_le(mut b, 28u64, hdr.head_dim)
-    put_u32_le(mut b, 32u64, hdr.vocab_size)
-    put_u32_le(mut b, 36u64, hdr.max_seq)
-    put_f32_le(mut b, 40u64, hdr.rms_eps)
-    put_f32_le(mut b, 44u64, hdr.rope_theta)
-    put_u64_le(mut b, 48u64, hdr.manifest_off)
-    put_u64_le(mut b, 56u64, hdr.manifest_bytes)
-    put_u64_le(mut b, 64u64, hdr.sram_off)
-    put_u64_le(mut b, 72u64, hdr.sram_bytes)
-    put_u64_le(mut b, 80u64, hdr.tiles_off)
-    put_u64_le(mut b, 88u64, hdr.tiles_bytes)
-    put_u64_le(mut b, 96u64, hdr.vocab_off)
-    put_u64_le(mut b, 104u64, hdr.vocab_bytes)
-    put_u32_le(mut b, 112u64, hdr.n_instructions)
-    put_u32_le(mut b, 116u64, hdr.rope_dim)
-    put_u32_le(mut b, 120u64, hdr.sram_rope_freq_off)
-    put_u32_le(mut b, 124u64, hdr.vocab_scales_off)
-    put_u64_le(mut b, 128u64, hdr.vocab_emb_off)
-    put_u32_le(mut b, 136u64, hdr.vocab_rows)
-    put_i32_le(mut b, 140u64, hdr.bos_id)
-    put_i32_le(mut b, 144u64, hdr.eos_id)
-    put_i32_le(mut b, 148u64, hdr.eot_id)
-    put_u32_le(mut b, 152u64, hdr.max_k)
-    put_u32_le(mut b, 156u64, hdr.pf_n_instructions)
-    put_u32_le(mut b, 160u64, hdr.runtime_flags)
-    put_u32_le(mut b, 164u64, hdr.ext_off)
-    b
-}
-
-pub fn encode_vm_insts_le(insts: [hexnpu_ir.Hex2VmInst]) -> Vec<u8> {
-    let b = Vec.filled<u8>(insts.len() * 40u64, 0u8)
-    let i: u64 = 0u64
-    while i < insts.len() {
-        let base = i * 40u64
-        let ins = insts[i]
-        put_u16_le(mut b, base + 0u64, ins.op)
-        put_u16_le(mut b, base + 2u64, ins.layer)
-        put_u16_le(mut b, base + 4u64, ins.fmt)
-        put_u16_le(mut b, base + 6u64, ins.flags)
-        put_u32_le(mut b, base + 8u64, ins.n)
-        put_u32_le(mut b, base + 12u64, ins.k)
-        put_u64_le(mut b, base + 16u64, ins.w_off)
-        put_u32_le(mut b, base + 24u64, ins.tile_bytes)
-        put_u32_le(mut b, base + 28u64, ins.aux0)
-        put_u32_le(mut b, base + 32u64, ins.aux1)
-        put_u32_le(mut b, base + 36u64, ins.arena)
-        i += 1u64
-    }
-    b
-}
-
 priv fn bytes_to_ascii_str(buf: [u8], len: u64) -> str {
     let lim = if len < buf.len() { len } else { buf.len() }
     std.text.from_utf8_lossy(buf[0u64..lim])
@@ -219,9 +134,9 @@ pub fn adreno_session_open(
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
 
-    let hdr_bytes = encode_hex2_header_le(hdr)
+    let hdr_bytes = hexnpu_ir.encode_hex2_header(hdr)
     let insts = hexnpu_ir.lower_npu_ir(ops)
-    let inst_bytes = encode_vm_insts_le(insts.view_of())
+    let inst_bytes = hexnpu_ir.encode_vm_insts(insts, [])
 
     // Ensure non-empty slices for FFI pointers even if caller passed empty vecs
     let sw_slice: Vec<u32> = if ext.sliding_window.len() > 0u64 {

@@ -1,50 +1,5 @@
 namespace hexnpu_cdsp
 
-// HEX3 wire encoders and GGUF metadata shared by the hardware workloads and planner.
-
-pub fn encode_hex2_ext_hdr(ext: hexnpu_ir.Hex2ExtHdr) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(128u64)
-    w.push_u32_le(ext.magic)
-    w.push_u32_le(ext.size)
-    w.push_u32_le(ext.n_experts)
-    w.push_u32_le(ext.n_experts_used)
-    w.push_u32_le(ext.expert_ffn_dim)
-    w.push_u32_le(ext.moe_table_off)
-    w.push_u32_le(ext.n_moe_layers)
-    w.push_u32_le(ext.moe_flags)
-    w.push_u32_le(ext.enc_layers)
-    w.push_u32_le(ext.enc_dim)
-    w.push_u32_le(ext.enc_ffn_dim)
-    w.push_u32_le(ext.enc_heads)
-    w.push_u32_le(ext.enc_head_dim)
-    w.push_u32_le(ext.enc_max_seq)
-    w.push_u32_le(ext.enc_n_inst)
-    w.push_u32_le(ext.enc_conv_kernel)
-    w.push_u32_le(std.f32.to_bits(ext.enc_ln_eps))
-    w.push_u32_le(ext.vocab_bias_off)
-    w.push_u32_le(ext.vocab_pos_off)
-    w.push_u32_le(ext.vocab_emb_norm_w_off)
-    w.push_u32_le(ext.vocab_emb_norm_b_off)
-    w.push_u32_le(ext.sliding_window)
-    w.push_u32_le(std.f32.to_bits(ext.post_norm_eps))
-    w.push_u32_le(std.f32.to_bits(ext.output_multiplier))
-    w.push_u32_le(std.f32.to_bits(ext.final_logit_softcap))
-    w.push_u32_le(ext.cross_kv_heads)
-    w.push_u32_le(std.f32.to_bits(ext.enc_rope_theta))
-    let p: u64 = 0u64
-    while p < 5u64 { w.push_u32_le(ext.pad[p]); p += 1u64 }
-    w.into_vec()
-}
-
-pub fn push_hex2_expert_loc(mut w: std.bytes.Writer, loc: hexnpu_ir.Hex2ExpertLoc) {
-    w.push_u32_le(loc.gate_arena)
-    w.push_u32_le(loc.gate_off)
-    w.push_u32_le(loc.up_arena)
-    w.push_u32_le(loc.up_off)
-    w.push_u32_le(loc.down_arena)
-    w.push_u32_le(loc.down_off)
-}
-
 priv fn moe_index_kv(bytes: [u8], info: gguf.Info) -> Result<Map<str, gguf.KvEntry>, str> {
     let kv: Map<str, gguf.KvEntry> = Map.new()
     let pos: u64 = 24

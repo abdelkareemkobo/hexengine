@@ -103,14 +103,8 @@ priv fn parse_safetensors_blob_header(
     blob: [u8],
     skip_vision: bool,
 ) -> Vec<StTensorMeta> fails { SafetensorsError } {
-    if blob.len() < 8u64 {
-        fail SafetensorsError.InvalidHeader { reason: "safetensors file shorter than 8 bytes" }
-    }
-    let hlen = st_read_u64_le(blob, 0u64)
-    if hlen == 0u64 || hlen > blob.len() - 8u64 {
-        fail SafetensorsError.InvalidHeader { reason: "invalid safetensors header length" }
-    }
-    parse_safetensors_header_bytes(shard_path, blob[8u64..8u64 + hlen], 8u64 + hlen, skip_vision)?
+    let hlen = shard_header_len(blob, blob.len())?
+    parse_safetensors_header_bytes(shard_path, blob[8u64..8u64 + hlen], 8u64 + hlen, blob.len(), skip_vision)?
 }
 
 priv fn compile_safetensors_dir_to_hex2(
@@ -296,7 +290,7 @@ test "safetensors: Muse-Glimmer 52-layer plan emits exact 782 instructions and 5
     assert plan.ext_hdr.post_norm_eps == 1.0e-8f32
     assert plan.ext_hdr.output_multiplier == 1.0f32 // pre-folded into SEG_VOCAB row scales!
     assert plan.ext_hdr.final_logit_softcap == 20.0f32
-    let ext_b = encode_hex2_ext_hdr_le(plan.ext_hdr)
+    let ext_b = hexnpu_ir.encode_hex2_ext_hdr(plan.ext_hdr)
     assert ext_b.len() == 128u64
     assert ext_b[0u64] == 0x48u8 && ext_b[1u64] == 0x45u8 && ext_b[2u64] == 0x58u8 && ext_b[3u64] == 0x33u8
 
@@ -610,10 +604,10 @@ test "safetensors: P0-4 rejects path traversal shards, data_offsets mismatch/ove
 
     // 2. data_offsets span mismatch vs shape*dtype and u64 base_off + s0 overflow rejected cleanly
     let bad_span_hdr = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,12]}}"
-    assert try { parse_safetensors_header_bytes("s0.safetensors", std.bytes.of_str(bad_span_hdr), 64u64, false)? } is .Err(SafetensorsError.InvalidHeader { .. })
+    assert try { parse_safetensors_header_bytes("s0.safetensors", std.bytes.of_str(bad_span_hdr), 64u64, std.u64.MAX, false)? } is .Err(SafetensorsError.InvalidHeader { .. })
 
     let ovf_hdr = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[18446744073709551600,18446744073709551608]}}"
-    assert try { parse_safetensors_header_bytes("s0.safetensors", std.bytes.of_str(ovf_hdr), 64u64, false)? } is .Err(SafetensorsError.InvalidHeader { .. })
+    assert try { parse_safetensors_header_bytes("s0.safetensors", std.bytes.of_str(ovf_hdr), 64u64, std.u64.MAX, false)? } is .Err(SafetensorsError.InvalidHeader { .. })
 
     // 3. Invalid n_layers (0 or > HEX2_MAX_LAYERS), dim == 0, and vocab_size > 2097152 rejected in parse_hf_config_json
     let zero_layers = "{\"num_hidden_layers\":0,\"hidden_size\":128,\"intermediate_size\":128,\"num_attention_heads\":2,\"vocab_size\":64}"
@@ -627,4 +621,33 @@ test "safetensors: P0-4 rejects path traversal shards, data_offsets mismatch/ove
 
     let huge_vocab = "{\"num_hidden_layers\":2,\"hidden_size\":128,\"intermediate_size\":128,\"num_attention_heads\":2,\"vocab_size\":3000000}"
     assert try { parse_hf_config_json(std.bytes.of_str(huge_vocab))? } is .Err(SafetensorsError.InvalidConfig { .. })
+}
+
+test "Safetensors streaming reader enforces the 64 MiB header limit before allocation" {
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_u64_le(67_108_864)
+    assert shard_header_len(prefix, 67_108_872)? == 67_108_864
+    assert (try shard_header_len(prefix, 67_108_871)).is_err()
+    prefix.clear()
+    prefix.push_u64_le(67_108_865)
+    assert (try shard_header_len(prefix, std.u64.MAX)).is_err()
+}
+
+test "Safetensors streaming reader validates selected descriptors without reading payload" {
+    let json = r#"{"vision_x":{"dtype":"F64"},"w":{"dtype":"F16","shape":[2],"data_offsets":[8,12]}}"#
+    let metas = parse_safetensors_header_bytes("s", json, 100, 112, true)?
+    assert metas.len() == 1 && metas[0].name == "w"
+    assert metas[0].abs_data_off == 108 && metas[0].byte_len == 4
+    assert (try parse_safetensors_header_bytes("s", json, 100, 111, true)) is .Err(SafetensorsError.InvalidHeader { .. })
+    let integer = r#"{"x":{"dtype":"I8","shape":[1],"data_offsets":[0,1]}}"#
+    assert (try parse_safetensors_header_bytes("s", integer, 100, 101, true)) is .Err(SafetensorsError.UnsupportedDtype { .. })
+    let unknown = r#"{"x":{"dtype":"F64","shape":[1],"data_offsets":[0,8]}}"#
+    assert (try parse_safetensors_header_bytes("s", unknown, 100, 108, true)) is .Err(SafetensorsError.UnsupportedDtype { .. })
+    for bad in [
+        r#"{"x":{"dtype":"F16","shape":[1],"data_offsets":[0,2,2]}}"#,
+        r#"{"x":{"dtype":"F16","shape":[18446744073709551615,2],"data_offsets":[0,2]}}"#,
+        r#"{"x":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}{}"#,
+    ] {
+        assert (try parse_safetensors_header_bytes("s", bad, 100, 102, false)) is .Err(SafetensorsError.InvalidHeader { .. })
+    }
 }

@@ -1,0 +1,54 @@
+namespace hexnpu_cdsp
+
+test "GGUF SRAM preserves optional bias and norm order and the zero sentinel" {
+    let data = moe_test_gguf(false)
+    let info = gguf.inspect(data, data.len())
+    let tensors: Map<str, gguf.TensorInfo> = Map.new()
+    let it = gguf.TensorIter.new(info)
+    while it.next(data) is .Some(t) {
+        let .Some(name) = t.name.to_str(data) else { assert false; return }
+        tensors.insert(name, t)
+    }
+    let plain = build_gguf_sram(data, info, tensors, "llama", 1, 1024, 64, 10000.0)?
+    assert plain.att_flags == 0 && plain.layers[0].attn_norm == 128
+    assert plain.layers[0].bias[0] == 0 && plain.layers[0].q_norm == 0
+    assert plain.layers[0].ffn_norm == 384 && plain.output_norm == 640 && plain.rope == 896
+    assert plain.bytes.len() == 1024
+    let .Some(v) = tensors.lookup("blk.0.attn_norm.weight") else { assert false; return }
+    tensors.insert("blk.0.attn_q.bias", v.clone())
+    assert (try build_gguf_sram(data, info, tensors, "qwen3", 1, 1024, 64, 10000.0)) is .Err(NpuError.GgufFailed { code: -30 })
+    for suffix in ["k.bias", "v.bias", "q_norm.weight", "k_norm.weight"] {
+        tensors.insert("blk.0.attn_$suffix", v.clone())
+    }
+    let q = build_gguf_sram(data, info, tensors, "qwen3", 1, 1024, 64, 10000.0)?
+    assert q.att_flags == (hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_QK_NORM)
+    let layer = q.layers[0]
+    assert layer.bias[0] == 384 && layer.bias[1] == 640 && layer.bias[2] == 896
+    assert layer.q_norm == 1152 && layer.k_norm == 1408 && layer.ffn_norm == 1664
+    assert q.output_norm == 1920 && q.rope == 2176
+    assert q.bytes[q.rope.to_u64()..].eq(plain.bytes[plain.rope.to_u64()..])
+}
+
+test "GGUF vocabulary rejects a mismatched shape and transfers the live map on success" {
+    provide { std.sys.Host, CdspHw } {
+        let dir = std.r#test.TempDir.with_prefix("gguf_vocab_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "tiny.gguf")
+        let data = moe_test_gguf(false)
+        std.sys.Fs.write(path, data.into_vec())?
+        assert !gguf_is_asr_arch(path)
+        match try { open_gguf_vocab_source(path, 64, 33)? } {
+            .Err(e) => assert e is NpuError.GgufFailed { code: -42 }
+            .Ok(src) => {
+                let GgufVocabSource { map, .. } = src
+                close_readmap_quiet(move map)
+                assert false
+            }
+        }
+        let src = open_gguf_vocab_source(path, 64, 32)?
+        let GgufVocabSource { map, emb_off, emb_row_bytes, .. } = src
+        defer close_readmap_quiet(move map)
+        assert map.view_of()[..4].eq(b"GGUF")
+        assert emb_row_bytes == 128 && map.len() - emb_off >= 32 * emb_row_bytes
+    }
+}
