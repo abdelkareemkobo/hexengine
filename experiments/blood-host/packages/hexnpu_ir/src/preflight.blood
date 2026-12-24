@@ -1,0 +1,483 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `needs {}` Pre-Flight Model Safety Estimator!
+//   - Zero IO, zero FFI, 100% pure — runs BEFORE touching FastRPC, CDSP, or DMA!
+//   - Checks 8 MiB VTCM peak, 24 x 256 MiB arena limit, 3.8 GiB CDSP VA budget,
+//     KV cache budget, and host RAM budget from `Hex2Header` or `gguf.Info`!
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TileFmt {
+    Q4_0,
+    Q4_1,
+    Q4_K,
+    Q6_K,
+    Q8_0,
+    HxmfV2,
+    WeightF8,
+    HmxN2x,
+    HmxSc,
+    HmxC,
+}
+
+pub fn tile_fmt_wire(fmt: TileFmt) -> u32 {
+    match fmt {
+        TileFmt.Q4_0 => HEX2_W4G32_Q4_0.to_u32()
+        TileFmt.Q4_1 => HEX2_W4G32_Q4_1.to_u32()
+        TileFmt.Q4_K => HEX2_W4G32_Q4_K.to_u32()
+        TileFmt.Q6_K => HEX2_W6G16_Q6_K.to_u32()
+        TileFmt.Q8_0 => HEX2_W8G32_Q8_0.to_u32()
+        TileFmt.HxmfV2 => HEX2_W4G32_Q4_0.to_u32()
+        TileFmt.WeightF8 => HEX2_W8G32_Q8_0.to_u32()
+        TileFmt.HmxN2x => HEX2_W4_HMX_N2X.to_u32()
+        TileFmt.HmxSc => HEX2_W2_HMX_SC.to_u32()
+        TileFmt.HmxC => HEX2_W2_HMX_C.to_u32()
+    }
+}
+
+pub fn tile_fmt_rows(fmt: TileFmt) -> u64 {
+    match fmt {
+        TileFmt.HmxN2x => 64u64
+        TileFmt.HmxSc => 64u64
+        TileFmt.HmxC => 64u64
+        _ => HEX2_TILE_ROWS.to_u64()
+    }
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn tile_fmt_tile_bytes(fmt: TileFmt, k_cols: u64) -> u64 {
+    match fmt {
+        TileFmt.Q4_0 => sat_mul_u64(k_cols / 64u64, 1152u64)
+        TileFmt.Q4_1 => sat_mul_u64(k_cols / 64u64, 1280u64)
+        TileFmt.Q4_K => sat_mul_u64(k_cols / 256u64, 4736u64)
+        TileFmt.Q6_K => sat_mul_u64(k_cols / 256u64, 6784u64)
+        TileFmt.Q8_0 => sat_mul_u64(k_cols / 64u64, 2176u64)
+        TileFmt.HxmfV2 => sat_mul_u64(k_cols / 64u64, 1152u64)
+        TileFmt.WeightF8 => sat_mul_u64(k_cols / 64u64, 2176u64)
+        TileFmt.HmxN2x => sat_add_u64(sat_mul_u64(32u64, k_cols), 1024u64)
+        TileFmt.HmxSc => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
+        TileFmt.HmxC => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
+    }
+}
+
+pub fn tile_fmt_tensor_bytes(fmt: TileFmt, n_rows: u64, k_cols: u64) -> u64 {
+    let tr = tile_fmt_rows(fmt)
+    sat_mul_u64(n_rows / tr, tile_fmt_tile_bytes(fmt, k_cols))
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HxmfPolicyMode {
+    Standard,
+    LegacyMixed,
+    HmxA1,
+    HmxA1Mixed,
+    HmxScUp,
+    HmxScFull,
+}
+
+pub fn hxmf_policy_id(policy: HxmfPolicyMode) -> u32 {
+    match policy {
+        HxmfPolicyMode.Standard => 0u32
+        HxmfPolicyMode.LegacyMixed => 1u32
+        HxmfPolicyMode.HmxA1 => 2u32
+        HxmfPolicyMode.HmxA1Mixed => 3u32
+        HxmfPolicyMode.HmxScUp => 4u32
+        HxmfPolicyMode.HmxScFull => 5u32
+    }
+}
+
+pub fn hxmf_policy_is_hmx(policy: HxmfPolicyMode) -> bool {
+    match policy {
+        HxmfPolicyMode.HmxA1 => true
+        HxmfPolicyMode.HmxA1Mixed => true
+        HxmfPolicyMode.HmxScUp => true
+        HxmfPolicyMode.HmxScFull => true
+        _ => false
+    }
+}
+
+pub fn hxmf_policy_uses_mixed_q6k(policy: HxmfPolicyMode) -> bool {
+    match policy {
+        HxmfPolicyMode.LegacyMixed => true
+        HxmfPolicyMode.HmxA1Mixed => true
+        HxmfPolicyMode.HmxScUp => true
+        HxmfPolicyMode.HmxScFull => true
+        _ => false
+    }
+}
+
+pub fn hxmf_policy_label(policy: HxmfPolicyMode) -> str {
+    match policy {
+        HxmfPolicyMode.Standard => "standard"
+        HxmfPolicyMode.LegacyMixed => "--hxmf-mixed (M4c)"
+        HxmfPolicyMode.HmxA1 => "--hxmf-hmx (A1)"
+        HxmfPolicyMode.HmxA1Mixed => "--hxmf-hmx --hxmf-mixed (A1-Mixed 4-bit)"
+        HxmfPolicyMode.HmxScUp => "--hxmf-hmx --hxmf-sc (Unsloth 2-bit ffn_up)"
+        HxmfPolicyMode.HmxScFull => "--hxmf-hmx --hxmf-sc-full (2-bit gate+up)"
+    }
+}
+
+// Pure dense-model DSP weight byte estimator across all 6 `HxmfPolicyMode` policies:
+//   - `Standard`: native HVX formats unchanged
+//   - `LegacyMixed` (`--hxmf-mixed`): M4c SafeOracle-verified middle-layer (1 <= l < nl-1) Q6_K attn_v/ffn_down -> Q4_0
+//   - `HmxA1` (`--hxmf-hmx`): all Q4_0/Q4_K -> 4-bit HmxN2x + FWHT-128; Q6_K kept exact
+//   - `HmxA1Mixed` (`--hxmf-hmx --hxmf-mixed`): M4c 16/16 bit-exact middle-layer policy in 4-bit HmxN2x
+//     (Q4_0/Q4_K + middle Q6_K attn_v/ffn_down -> HmxN2x, protecting L0 and L_{N-1} in Q6_K)
+//   - `HmxScUp` (`--hxmf-hmx --hxmf-sc`): Unsloth Dynamic 2.0/3.0 conservative 2-bit (`HmxA1Mixed` + deep-middle
+//     4 <= l < nl-4 [or 1 <= l < nl-1 when nl < 16] ffn_up -> 2-bit HmxSc; ffn_gate stays 4-bit HmxN2x)
+//   - `HmxScFull` (`--hxmf-hmx --hxmf-sc-full`): `HmxA1Mixed` + middle 1 <= l < nl-1 ffn_gate/ffn_up -> 2-bit HmxSc
+pub fn estimate_dense_model_tiles_bytes(
+    n_layers: u32,
+    dim: u32,
+    ffn_dim: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    base_fmt: TileFmt,
+    v_fmt: TileFmt,
+    down_q6k_layers: u32,
+    policy: HxmfPolicyMode,
+) -> u64 {
+    let hmx_native = hxmf_policy_is_hmx(policy)
+    let legacy_mixed = policy == HxmfPolicyMode.LegacyMixed
+    let hmx_mid_q6k_n2x = policy == HxmfPolicyMode.HmxA1Mixed ||
+        policy == HxmfPolicyMode.HmxScUp ||
+        policy == HxmfPolicyMode.HmxScFull
+    let nl = n_layers.to_u64()
+    let d = dim.to_u64()
+    let f = ffn_dim.to_u64()
+    let qd = q_dim.to_u64()
+    let kvd = kv_dim.to_u64()
+    let total: u64 = 0u64
+    let is_base_q4 = base_fmt == TileFmt.Q4_0 || base_fmt == TileFmt.Q4_K
+    let l: u64 = 0u64
+    while l < nl {
+        let is_mid = nl >= 3u64 && l >= 1u64 && l + 1u64 < nl
+        let is_deep_mid = if nl >= 16u64 {
+            l >= 4u64 && l + 4u64 < nl
+        } else {
+            is_mid
+        }
+        let qko_fmt = if hmx_native && is_base_q4 { TileFmt.HmxN2x } else { base_fmt }
+        let eff_v = if legacy_mixed && is_mid && v_fmt == TileFmt.Q6_K {
+            TileFmt.Q4_0
+        } else if hmx_mid_q6k_n2x && is_mid && v_fmt == TileFmt.Q6_K {
+            TileFmt.HmxN2x
+        } else if hmx_native && (v_fmt == TileFmt.Q4_0 || v_fmt == TileFmt.Q4_K) {
+            TileFmt.HmxN2x
+        } else {
+            v_fmt
+        }
+        let gate_fmt = if hmx_native && is_base_q4 {
+            if policy == HxmfPolicyMode.HmxScFull && is_mid { TileFmt.HmxSc } else { TileFmt.HmxN2x }
+        } else {
+            base_fmt
+        }
+        let up_fmt = if hmx_native && is_base_q4 {
+            if (policy == HxmfPolicyMode.HmxScFull && is_mid) || (policy == HxmfPolicyMode.HmxScUp && is_deep_mid) {
+                TileFmt.HmxSc
+            } else {
+                TileFmt.HmxN2x
+            }
+        } else {
+            base_fmt
+        }
+        // Standard llama.cpp Q4_K_M places Q6_K on every other ffn_down layer when down_q6k_layers < n_layers
+        let down_is_q6k = if down_q6k_layers == 0u32 {
+            false
+        } else if down_q6k_layers >= n_layers {
+            true
+        } else {
+            ((l * down_q6k_layers.to_u64()) / nl) < (((l + 1u64) * down_q6k_layers.to_u64()) / nl)
+        }
+        let eff_down = if down_is_q6k {
+            if legacy_mixed && is_mid {
+                TileFmt.Q4_0
+            } else if hmx_mid_q6k_n2x && is_mid {
+                TileFmt.HmxN2x
+            } else {
+                TileFmt.Q6_K
+            }
+        } else if hmx_native && is_base_q4 {
+            TileFmt.HmxN2x
+        } else {
+            base_fmt
+        }
+
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(qko_fmt, qd, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(qko_fmt, kvd, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(eff_v, kvd, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(qko_fmt, d, qd))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(gate_fmt, f, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(up_fmt, f, d))
+        total = sat_add_u64(total, tile_fmt_tensor_bytes(eff_down, d, f))
+        l += 1u64
+    }
+    total
+}
+
+// Single source of truth for `pf_full` (full-DSP prefill alongside CoStream decode):
+// flips true whenever full-FFN DSP tiles + SRAM + KV + work fit inside CDSP VA and <= 16 arenas.
+pub fn preflight_pf_full_eligible(
+    caps: HwCaps,
+    pure_tiles_bytes: u64,
+    sram_bytes: u64,
+    kv_bytes: u64,
+    r_cpu: u32,
+) -> bool {
+    if r_cpu == 0u32 { return false }
+    let pure_va = pure_tiles_bytes + sram_bytes + kv_bytes + HEX2_WORK_KV_OFF
+    let pure_arenas = ((pure_tiles_bytes + sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
+    let pf_arena_limit = if caps.max_arenas < 16u32 { caps.max_arenas } else { 16u32 }
+    pure_va <= caps.cdsp_va_budget && pure_arenas <= pf_arena_limit
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HwCaps {
+    pub vtcm_bytes: u64,
+    pub max_arenas: u32,
+    pub arena_max_bytes: u64,
+    pub cdsp_va_budget: u64,
+    pub host_ram_bytes: u64,
+    pub has_adreno_gpu: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChipProfile {
+    pub name: str,
+    pub caps: HwCaps,
+    pub supports_weight_f8: bool,
+    pub supports_hxmf_v2: bool,
+}
+
+pub fn snapdragon_x2_elite_caps() -> HwCaps {
+    HwCaps {
+        vtcm_bytes: 8388608u64,          // 8 MiB Hexagon v81 VTCM
+        max_arenas: 24u32,               // HEX2_MAX_ARENAS
+        arena_max_bytes: 268435456u64,   // 256 MiB per arena
+        cdsp_va_budget: 3984588800u64,   // ~3.71 GiB safe 32-bit CDSP VA window
+        host_ram_bytes: 34359738368u64,  // 32 GiB LPDDR5X
+        has_adreno_gpu: true,
+    }
+}
+
+pub fn snapdragon_x2_elite_profile() -> ChipProfile {
+    ChipProfile {
+        name: "Snapdragon X2 Elite (Hexagon v81 + Oryon Gen-3 18C + Adreno X2-90)",
+        caps: snapdragon_x2_elite_caps(),
+        supports_weight_f8: true,
+        supports_hxmf_v2: true,
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 1099511628211u64
+}
+
+@overflow(wrap)
+pub fn chip_profile_hash(profile: ChipProfile) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < profile.name.len() {
+        h = fnv_mix_u64(h, profile.name.byte(i).to_u64())
+        i += 1u64
+    }
+    h = fnv_mix_u64(h, profile.caps.vtcm_bytes)
+    h = fnv_mix_u64(h, profile.caps.max_arenas.to_u64())
+    h = fnv_mix_u64(h, profile.caps.arena_max_bytes)
+    h = fnv_mix_u64(h, profile.caps.cdsp_va_budget)
+    h = fnv_mix_u64(h, if profile.supports_weight_f8 { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, if profile.supports_hxmf_v2 { 1u64 } else { 0u64 })
+    h
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ModelSpec {
+    pub n_layers: u32,
+    pub dim: u32,
+    pub ffn_dim: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub sram_bytes: u64,
+    pub tiles_bytes: u64,
+    pub vocab_bytes: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FitFailure {
+    VtcmOverflow { peak: u64, limit: u64 },
+    HostRamOverflow { need: u64, limit: u64 },
+    ArenaLimitExceeded { need: u32, limit: u32 },
+    CdspVaOverflow { need: u64, limit: u64 },
+    InvalidModelDims,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelFit {
+    PureNpu { dsp_bytes: u64, arenas: u32, kv_bytes: u64, vtcm_peak: u64 },
+    CoStream { cpu_r: u32, dsp_bytes: u64, cpu_bytes: u64, arenas: u32, kv_bytes: u64, vtcm_peak: u64 },
+    HybridGpu { gpu_layers: u32, dsp_bytes: u64, kv_bytes: u64 },
+    Unsafe { reason: FitFailure },
+}
+
+// Pure KV cache size calculator (single source of truth with `abi_types.kv_layer_bytes_u64`!)
+pub fn estimate_kv_bytes(n_layers: u32, ctx_len: u32, kv_dim: u32, kv_bits: u32) -> u64 {
+    let f = if kv_bits <= 4u32 { KvFmt.Q4_0 } else { KvFmt.Q8_0 }
+    kv_layer_bytes_u64(ctx_len, kv_dim, f) * n_layers.to_u64()
+}
+
+// Pure VTCM peak estimator: pinned SRAM + activation slots + 2x 1920 KiB FP16 HMX tile double-buffers
+pub fn estimate_vtcm_peak(sram_bytes: u64, dim: u32, ffn_dim: u32) -> u64 {
+    let max_w = if ffn_dim > dim { ffn_dim } else { dim }
+    let act_slots = 4u64 * max_w.to_u64() * 4u64 // 4 primary FP32 activation slots for M=1..4
+    let hmx_double_buf = 3932160u64               // 2 x 1920 KiB FP16 weight tile buffers
+    sram_bytes + act_slots + hmx_double_buf
+}
+
+// 100% Pure `needs {}` Pre-Flight Model Safety Estimator!
+pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: u32) -> ModelFit {
+    if spec.n_layers == 0u32 || spec.dim == 0u32 || spec.ffn_dim == 0u32 || spec.n_kv_heads == 0u32 || spec.head_dim == 0u32 {
+        return ModelFit.Unsafe { reason: FitFailure.InvalidModelDims }
+    }
+    let vtcm_peak = estimate_vtcm_peak(spec.sram_bytes, spec.dim, spec.ffn_dim)
+    if vtcm_peak > caps.vtcm_bytes {
+        return ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes } }
+    }
+
+    let kv_dim = spec.n_kv_heads * spec.head_dim
+    let kv_bytes = estimate_kv_bytes(spec.n_layers, ctx_len, kv_dim, kv_bits)
+    let work_bytes = HEX2_WORK_KV_OFF
+    let host_need = spec.tiles_bytes + spec.vocab_bytes + kv_bytes + work_bytes + 134217728u64 // +128 MiB runtime headroom
+    if host_need > caps.host_ram_bytes {
+        return ModelFit.Unsafe { reason: FitFailure.HostRamOverflow { need: host_need, limit: caps.host_ram_bytes } }
+    }
+
+    let pure_dsp_va = spec.tiles_bytes + spec.sram_bytes + kv_bytes + work_bytes
+    let pure_arenas = ((spec.tiles_bytes + spec.sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
+    if pure_dsp_va <= caps.cdsp_va_budget && pure_arenas <= caps.max_arenas {
+        return ModelFit.PureNpu {
+            dsp_bytes: spec.tiles_bytes + spec.sram_bytes,
+            arenas: pure_arenas,
+            kv_bytes: kv_bytes,
+            vtcm_peak: vtcm_peak,
+        }
+    }
+
+    // Try Megatron FFN CPU Co-Streaming (prefer throughput-optimal ~30% FFN first on Snapdragon X2 Elite,
+    // e.g. R=3584 on Qwen3-8B -> ~32+ tok/s, falling back across 25/35/40/50/20%, rounded to 256!)
+    // Approximate FFN weight fraction ~75% of dense tiles_bytes
+    let ffn_frac_num: u64 = 75u64
+    let fracs: [u64; 6] = [30u64, 25u64, 35u64, 40u64, 50u64, 20u64]
+    let fi: u64 = 0u64
+    while fi < 6u64 {
+        let frac = fracs[fi]
+        let cpu_r_raw = (spec.ffn_dim.to_u64() * frac) / 100u64
+        let cpu_r = ((cpu_r_raw / 256u64) * 256u64).to_u32()
+        if cpu_r > 0u32 && cpu_r < spec.ffn_dim {
+            let cpu_bytes = (spec.tiles_bytes * ffn_frac_num * frac) / 10000u64
+            let dsp_tiles = if spec.tiles_bytes > cpu_bytes { spec.tiles_bytes - cpu_bytes } else { 0u64 }
+            let dsp_va = dsp_tiles + spec.sram_bytes + kv_bytes + work_bytes
+            let arenas = ((dsp_tiles + spec.sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
+            if dsp_va <= caps.cdsp_va_budget && arenas <= caps.max_arenas {
+                return ModelFit.CoStream {
+                    cpu_r: cpu_r,
+                    dsp_bytes: dsp_tiles + spec.sram_bytes,
+                    cpu_bytes: cpu_bytes,
+                    arenas: arenas,
+                    kv_bytes: kv_bytes,
+                    vtcm_peak: vtcm_peak,
+                }
+            }
+        }
+        fi += 1u64
+    }
+
+    // Too large for CDSP alone: offload excess layers to Adreno GPU if available
+    if caps.has_adreno_gpu && pure_dsp_va > caps.cdsp_va_budget {
+        let per_layer_bytes = spec.tiles_bytes / spec.n_layers.to_u64()
+        if per_layer_bytes > 0u64 && caps.cdsp_va_budget > kv_bytes + work_bytes + spec.sram_bytes {
+            let dsp_avail = caps.cdsp_va_budget - kv_bytes - work_bytes - spec.sram_bytes
+            let dsp_layers = (dsp_avail / per_layer_bytes).to_u32()
+            if dsp_layers < spec.n_layers {
+                let gpu_layers = spec.n_layers - dsp_layers
+                return ModelFit.HybridGpu {
+                    gpu_layers: gpu_layers,
+                    dsp_bytes: dsp_layers.to_u64() * per_layer_bytes,
+                    kv_bytes: kv_bytes,
+                }
+            }
+        }
+    }
+
+    if pure_arenas > caps.max_arenas {
+        return ModelFit.Unsafe { reason: FitFailure.ArenaLimitExceeded { need: pure_arenas, limit: caps.max_arenas } }
+    }
+    ModelFit.Unsafe { reason: FitFailure.CdspVaOverflow { need: pure_dsp_va, limit: caps.cdsp_va_budget } }
+}
+
+pub const HMX_AUTO_COSTREAM_MIN_TILES_BYTES: u64 = 2000000000u64
+
+// Policy-aware Pre-Flight Estimator:
+//   - Preserves `preflight_estimate` behavior for non-HMX and small (< 2 GiB) models (e.g. Llama-1B stays PureNpu).
+//   - For large HMX-native models (`tiles_bytes >= 2 GiB`, e.g. Qwen3-8B) when `!cpu_r_explicit`,
+//     automatically chooses CoStream with ~21% FFN rounded to 256 (`R = 2560` on Qwen3-8B's 12288 FFN)
+//     so Oryon CPU takes ~15 ms in parallel (cool <74 C, zero sync_wait) while keeping `pf_full = true`!
+pub fn preflight_estimate_for_quant_policy(
+    caps: HwCaps,
+    spec: ModelSpec,
+    ctx_len: u32,
+    kv_bits: u32,
+    qp: QuantPolicy,
+    cpu_r_explicit: bool,
+) -> ModelFit {
+    let base_fit = preflight_estimate(caps, spec, ctx_len, kv_bits)
+    if !qp.use_hmx || spec.tiles_bytes < HMX_AUTO_COSTREAM_MIN_TILES_BYTES || cpu_r_explicit {
+        return base_fit
+    }
+    match base_fit {
+        ModelFit.PureNpu { kv_bytes, vtcm_peak, .. } => {
+            let cpu_r_raw = (spec.ffn_dim.to_u64() * 21u64) / 100u64
+            let cpu_r = ((cpu_r_raw / 256u64) * 256u64).to_u32()
+            if cpu_r > 0u32 && cpu_r < spec.ffn_dim {
+                let cpu_bytes = (spec.tiles_bytes * 75u64 * cpu_r.to_u64()) / (100u64 * spec.ffn_dim.to_u64())
+                let dsp_tiles = if spec.tiles_bytes > cpu_bytes { spec.tiles_bytes - cpu_bytes } else { 0u64 }
+                let dsp_va = dsp_tiles + spec.sram_bytes + kv_bytes + HEX2_WORK_KV_OFF
+                let arenas = ((dsp_tiles + spec.sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
+                if dsp_va <= caps.cdsp_va_budget && arenas <= caps.max_arenas {
+                    return ModelFit.CoStream {
+                        cpu_r: cpu_r,
+                        dsp_bytes: dsp_tiles + spec.sram_bytes,
+                        cpu_bytes: cpu_bytes,
+                        arenas: arenas,
+                        kv_bytes: kv_bytes,
+                        vtcm_peak: vtcm_peak,
+                    }
+                }
+            }
+            base_fit
+        }
+        _ => base_fit
+    }
+}
+
+pub fn preflight_estimate_for_policy(
+    caps: HwCaps,
+    spec: ModelSpec,
+    ctx_len: u32,
+    kv_bits: u32,
+    policy: HxmfPolicyMode,
+    cpu_r_explicit: bool,
+) -> ModelFit {
+    preflight_estimate_for_quant_policy(caps, spec, ctx_len, kv_bits, quant_policy_from_preset(policy), cpu_r_explicit)
+}

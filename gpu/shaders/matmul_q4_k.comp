@@ -1,0 +1,269 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+/* HEX2_W4G32_Q4_K matmul (SB = 256k, 4736 B = 1184 u32 = 296 uvec4). w = d*sc*q - dmin*m
+ * Zero-barrier, zero-shared-memory, zero-spill 64-lane subgroup kernels (100% FP32 accumulation):
+ *   BM=1:  S2 (32 rows x ks=0..1, 1 shuffle, FP32 acc)
+ *   BM=8:  4 rows x 4 toks x ks=0..3 (2 shuffles, FP32 acc, K-major s=64)
+ *   BM=32: 4 rows x 4 toks (ly=0..7, 0 shuffles, FP32 acc, K-major s=64)
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifndef BM
+#define BM 1
+#endif
+
+layout(set = 0, binding = 0) readonly buffer SramBuf     { float sram[]; };
+layout(set = 0, binding = 1) buffer          SlotsBuf    { float slots[]; };
+layout(set = 0, binding = 2) buffer          ActQBuf     { ivec4 aq4[]; };
+#if BM == 1
+layout(set = 0, binding = 3) readonly buffer ActMeta2Buf { uvec2 ameta2[]; };
+layout(set = 1, binding = 0) readonly buffer WeightBuf   { uint  W[]; };
+#else
+layout(set = 0, binding = 3) readonly buffer ActMeta2Buf { uvec4 ameta2x2[]; };
+layout(set = 1, binding = 0) readonly buffer WeightBuf   { uvec4 W4[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint N, K, M, w_off_u32, tile_u32, dst_off, bias_off, flags, k_off, act_stride;
+} pc;
+
+#if BM > 1
+vec4 load_d4(uint base4, uint r4) {
+    const uvec4 p = W4[base4 + (r4 >> 1)];
+    const uvec2 u = ((r4 & 1u) == 0u) ? p.xy : p.zw;
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+vec4 load_u8x4(uint base4, uint r4) {
+    const uvec4 p = W4[base4 + (r4 >> 2)];
+    const uint c  = r4 & 3u;
+    const uint u  = (c == 0u) ? p.x : (c == 1u) ? p.y : (c == 2u) ? p.z : p.w;
+    return vec4(float(u & 0xFFu),
+                float((u >> 8u) & 0xFFu),
+                float((u >> 16u) & 0xFFu),
+                float(u >> 24u));
+}
+
+void store_row4(uint gm, uint row0, vec4 y, vec4 bias, bool has_bias, bool half_res, bool add_dst) {
+    if (gm >= pc.M) return;
+    if (has_bias) y += bias;
+    if (half_res) y *= 0.5;
+    const uint idx = pc.dst_off + gm * pc.N + row0;
+    if (add_dst) {
+        slots[idx + 0u] += y.x;
+        slots[idx + 1u] += y.y;
+        slots[idx + 2u] += y.z;
+        slots[idx + 3u] += y.w;
+    } else {
+        slots[idx + 0u] = y.x;
+        slots[idx + 1u] = y.y;
+        slots[idx + 2u] = y.z;
+        slots[idx + 3u] = y.w;
+    }
+}
+#endif
+
+void main() {
+    const uint tile = gl_WorkGroupID.x;
+    const uint m0   = gl_WorkGroupID.y * BM;
+    const uint lid  = gl_LocalInvocationID.x;
+    const bool has_bias = (pc.flags & (1u << 9))  != 0u;
+    const bool half_res = (pc.flags & (1u << 10)) != 0u;
+    const bool add_dst  = (pc.flags & (1u << 8))  != 0u;
+    const uint n_sb     = pc.K >> 8;
+
+#if BM == 1
+    const uint r   = lid & 31u;
+    const uint ks  = lid >> 5;
+    const uint row = tile * 32u + r;
+    if (row >= pc.N) return;
+
+    const uint tile_base = pc.w_off_u32 + tile * pc.tile_u32;
+    const uint r_half    = r >> 1;
+    const uint r_lane    = r & 1u;
+    const uint r_word    = r >> 2;
+    const int  r_shift   = int((r & 3u) * 8u);
+
+    float acc = 0.0;
+    uint base = tile_base + ks * 1184u;
+    for (uint sb = ks; sb < n_sb; sb += 2u, base += 2368u) {
+        const float d    = unpackHalf2x16(W[base + 1024u + r_half])[r_lane];
+        const float dmin = unpackHalf2x16(W[base + 1040u + r_half])[r_lane];
+
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint k_grp = sb * 8u + g;
+            const uint gbase = base + g * 128u;
+            const uint sc_u  = bitfieldExtract(W[base + 1056u + g * 8u + r_word], r_shift, 8);
+            const uint mn_u  = bitfieldExtract(W[base + 1120u + g * 8u + r_word], r_shift, 8);
+            const float f_sc = d    * float(sc_u);
+            const float f_mn = dmin * float(mn_u);
+
+            const uint w0 = W[gbase +  0u + r];
+            const uint w1 = W[gbase + 32u + r];
+            const uint w2 = W[gbase + 64u + r];
+            const uint w3 = W[gbase + 96u + r];
+            const ivec4 a0 = aq4[k_grp * 2u];
+            const ivec4 a1 = aq4[k_grp * 2u + 1u];
+            const uvec2 mt = ameta2[k_grp];
+            int i0 = dotPacked4x8EXT(int( w0        & 0x0F0F0F0Fu), a0.x);
+            int i1 = dotPacked4x8EXT(int((w0 >> 4u) & 0x0F0F0F0Fu), a0.y);
+            int i2 = dotPacked4x8EXT(int( w1        & 0x0F0F0F0Fu), a0.z);
+            int i3 = dotPacked4x8EXT(int((w1 >> 4u) & 0x0F0F0F0Fu), a0.w);
+            i0 += dotPacked4x8EXT(int( w2        & 0x0F0F0F0Fu), a1.x);
+            i1 += dotPacked4x8EXT(int((w2 >> 4u) & 0x0F0F0F0Fu), a1.y);
+            i2 += dotPacked4x8EXT(int( w3        & 0x0F0F0F0Fu), a1.z);
+            i3 += dotPacked4x8EXT(int((w3 >> 4u) & 0x0F0F0F0Fu), a1.w);
+            acc += (f_sc * float((i0 + i1) + (i2 + i3)) - f_mn * float(int(mt.y))) * uintBitsToFloat(mt.x);
+        }
+    }
+
+    acc += subgroupShuffleXor(acc, 32u);
+    if (ks == 0u) {
+        float y = acc;
+        if (has_bias) y += sram[pc.bias_off + row];
+        if (half_res) y *= 0.5;
+        const uint idx = pc.dst_off + row;
+        slots[idx] = add_dst ? (slots[idx] + y) : y;
+    }
+
+#elif BM == 8
+    const uint r4   = lid & 7u;
+    const uint my   = (lid >> 3) & 1u;
+    const uint ks   = lid >> 4; /* 0..3: 4-way K-split */
+    const uint row0 = tile * 32u + r4 * 4u;
+    if (row0 >= pc.N) return;
+
+    const uint tile_base4 = (pc.w_off_u32 + tile * pc.tile_u32) >> 2;
+    const uint m_pad      = (pc.M + 3u) & ~3u;
+    const uint m_base     = m0 + my * 4u;
+    const uint mc         = min(m_base, m_pad - 4u);
+    const uint m_half     = mc >> 1;
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+    uint base4 = tile_base4 + ks * 296u;
+    for (uint sb = ks; sb < n_sb; sb += 4u, base4 += 1184u) {
+        const vec4 d    = load_d4(base4 + 256u, r4);
+        const vec4 dmin = load_d4(base4 + 260u, r4);
+
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint k_grp  = sb * 8u + g;
+            const uint gbase4 = base4 + g * 32u;
+            const uint mb     = k_grp * 32u + m_half;
+            const uvec4 m01   = ameta2x2[mb + 0u];
+            const uvec4 m23   = ameta2x2[mb + 1u];
+            const vec4 f_sc   = d    * load_u8x4(base4 + 264u + g * 2u, r4);
+            const vec4 f_mn   = dmin * load_u8x4(base4 + 280u + g * 2u, r4);
+            ivec4 t0 = ivec4(0), t1 = ivec4(0), t2 = ivec4(0), t3 = ivec4(0);
+
+            #define DOT4(W, C) \
+                t0.x += dotPacked4x8EXT(int((W).x), a0.C); t1.x += dotPacked4x8EXT(int((W).x), a1.C); \
+                t2.x += dotPacked4x8EXT(int((W).x), a2.C); t3.x += dotPacked4x8EXT(int((W).x), a3.C); \
+                t0.y += dotPacked4x8EXT(int((W).y), a0.C); t1.y += dotPacked4x8EXT(int((W).y), a1.C); \
+                t2.y += dotPacked4x8EXT(int((W).y), a2.C); t3.y += dotPacked4x8EXT(int((W).y), a3.C); \
+                t0.z += dotPacked4x8EXT(int((W).z), a0.C); t1.z += dotPacked4x8EXT(int((W).z), a1.C); \
+                t2.z += dotPacked4x8EXT(int((W).z), a2.C); t3.z += dotPacked4x8EXT(int((W).z), a3.C); \
+                t0.w += dotPacked4x8EXT(int((W).w), a0.C); t1.w += dotPacked4x8EXT(int((W).w), a1.C); \
+                t2.w += dotPacked4x8EXT(int((W).w), a2.C); t3.w += dotPacked4x8EXT(int((W).w), a3.C);
+
+            for (uint hg = 0u; hg < 2u; ++hg) {
+                const uint ab = (k_grp * 2u + hg) * 64u + mc;
+                const ivec4 a0 = aq4[ab + 0u], a1 = aq4[ab + 1u];
+                const ivec4 a2 = aq4[ab + 2u], a3 = aq4[ab + 3u];
+                const uvec4 wa = W4[gbase4 + hg * 16u + 0u + r4];
+                const uvec4 wb = W4[gbase4 + hg * 16u + 8u + r4];
+                const uvec4 loa = wa & 0x0F0F0F0Fu;         DOT4(loa, x)
+                const uvec4 hia = (wa >> 4u) & 0x0F0F0F0Fu; DOT4(hia, y)
+                const uvec4 lob = wb & 0x0F0F0F0Fu;         DOT4(lob, z)
+                const uvec4 hib = (wb >> 4u) & 0x0F0F0F0Fu; DOT4(hib, w)
+            }
+            #undef DOT4
+
+            acc0 += (f_sc * vec4(t0) - f_mn * float(int(m01.y))) * uintBitsToFloat(m01.x);
+            acc1 += (f_sc * vec4(t1) - f_mn * float(int(m01.w))) * uintBitsToFloat(m01.z);
+            acc2 += (f_sc * vec4(t2) - f_mn * float(int(m23.y))) * uintBitsToFloat(m23.x);
+            acc3 += (f_sc * vec4(t3) - f_mn * float(int(m23.w))) * uintBitsToFloat(m23.z);
+        }
+    }
+
+    const vec4 bias = has_bias
+        ? vec4(sram[pc.bias_off + row0 + 0u], sram[pc.bias_off + row0 + 1u],
+               sram[pc.bias_off + row0 + 2u], sram[pc.bias_off + row0 + 3u])
+        : vec4(0.0);
+    #define RED4_STORE(OFF, A) { \
+        vec4 _v = (A); \
+        _v += subgroupShuffleXor(_v, 16u); \
+        _v += subgroupShuffleXor(_v, 32u); \
+        if (ks == 0u) store_row4(m_base + (OFF), row0, _v, bias, has_bias, half_res, add_dst); \
+    }
+    RED4_STORE(0u, acc0) RED4_STORE(1u, acc1) RED4_STORE(2u, acc2) RED4_STORE(3u, acc3)
+    #undef RED4_STORE
+
+#else /* BM == 32: 4 rows x 4 toks (ly=0..7, 0 shuffles, 100% FP32 acc) */
+    const uint r4   = lid & 7u;
+    const uint ly   = lid >> 3;
+    const uint row0 = tile * 32u + r4 * 4u;
+    if (row0 >= pc.N) return;
+
+    const uint tile_base4 = (pc.w_off_u32 + tile * pc.tile_u32) >> 2;
+    const uint m_pad      = (pc.M + 3u) & ~3u;
+    const uint m_base     = m0 + ly * 4u;
+    const uint mc         = min(m_base, m_pad - 4u);
+    const uint m_half     = mc >> 1;
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+    uint base4 = tile_base4;
+    for (uint sb = 0u; sb < n_sb; ++sb, base4 += 296u) {
+        const vec4 d    = load_d4(base4 + 256u, r4);
+        const vec4 dmin = load_d4(base4 + 260u, r4);
+
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint k_grp  = sb * 8u + g;
+            const uint gbase4 = base4 + g * 32u;
+            const uint mb     = k_grp * 32u + m_half;
+            const uvec4 m01   = ameta2x2[mb + 0u];
+            const uvec4 m23   = ameta2x2[mb + 1u];
+            const vec4 f_sc   = d    * load_u8x4(base4 + 264u + g * 2u, r4);
+            const vec4 f_mn   = dmin * load_u8x4(base4 + 280u + g * 2u, r4);
+            ivec4 t0 = ivec4(0), t1 = ivec4(0), t2 = ivec4(0), t3 = ivec4(0);
+
+            #define DOT4(W, C) \
+                t0.x += dotPacked4x8EXT(int((W).x), a0.C); t1.x += dotPacked4x8EXT(int((W).x), a1.C); \
+                t2.x += dotPacked4x8EXT(int((W).x), a2.C); t3.x += dotPacked4x8EXT(int((W).x), a3.C); \
+                t0.y += dotPacked4x8EXT(int((W).y), a0.C); t1.y += dotPacked4x8EXT(int((W).y), a1.C); \
+                t2.y += dotPacked4x8EXT(int((W).y), a2.C); t3.y += dotPacked4x8EXT(int((W).y), a3.C); \
+                t0.z += dotPacked4x8EXT(int((W).z), a0.C); t1.z += dotPacked4x8EXT(int((W).z), a1.C); \
+                t2.z += dotPacked4x8EXT(int((W).z), a2.C); t3.z += dotPacked4x8EXT(int((W).z), a3.C); \
+                t0.w += dotPacked4x8EXT(int((W).w), a0.C); t1.w += dotPacked4x8EXT(int((W).w), a1.C); \
+                t2.w += dotPacked4x8EXT(int((W).w), a2.C); t3.w += dotPacked4x8EXT(int((W).w), a3.C);
+
+            for (uint hg = 0u; hg < 2u; ++hg) {
+                const uint ab = (k_grp * 2u + hg) * 64u + mc;
+                const ivec4 a0 = aq4[ab + 0u], a1 = aq4[ab + 1u];
+                const ivec4 a2 = aq4[ab + 2u], a3 = aq4[ab + 3u];
+                const uvec4 wa = W4[gbase4 + hg * 16u + 0u + r4];
+                const uvec4 wb = W4[gbase4 + hg * 16u + 8u + r4];
+                const uvec4 loa = wa & 0x0F0F0F0Fu;         DOT4(loa, x)
+                const uvec4 hia = (wa >> 4u) & 0x0F0F0F0Fu; DOT4(hia, y)
+                const uvec4 lob = wb & 0x0F0F0F0Fu;         DOT4(lob, z)
+                const uvec4 hib = (wb >> 4u) & 0x0F0F0F0Fu; DOT4(hib, w)
+            }
+            #undef DOT4
+
+            acc0 += (f_sc * vec4(t0) - f_mn * float(int(m01.y))) * uintBitsToFloat(m01.x);
+            acc1 += (f_sc * vec4(t1) - f_mn * float(int(m01.w))) * uintBitsToFloat(m01.z);
+            acc2 += (f_sc * vec4(t2) - f_mn * float(int(m23.y))) * uintBitsToFloat(m23.x);
+            acc3 += (f_sc * vec4(t3) - f_mn * float(int(m23.w))) * uintBitsToFloat(m23.z);
+        }
+    }
+
+    const vec4 bias = has_bias
+        ? vec4(sram[pc.bias_off + row0 + 0u], sram[pc.bias_off + row0 + 1u],
+               sram[pc.bias_off + row0 + 2u], sram[pc.bias_off + row0 + 3u])
+        : vec4(0.0);
+    store_row4(m_base + 0u, row0, acc0, bias, has_bias, half_res, add_dst);
+    store_row4(m_base + 1u, row0, acc1, bias, has_bias, half_res, add_dst);
+    store_row4(m_base + 2u, row0, acc2, bias, has_bias, half_res, add_dst);
+    store_row4(m_base + 3u, row0, acc3, bias, has_bias, half_res, add_dst);
+#endif
+}

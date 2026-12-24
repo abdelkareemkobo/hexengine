@@ -1,0 +1,108 @@
+namespace hexnpu_serve
+
+@budget(max_heap_allocs: 0)
+priv fn decode_pair(mut scheduler: BatchScheduler) fails { BatchError } {
+    let batch = scheduler.step_batch()
+    assert batch.rows.len() == 2
+    assert batch.rows[0].slot.request_id == 10 && batch.rows[0].position == 7 && batch.rows[0].token == 0
+    assert batch.rows[1].slot.request_id == 12 && batch.rows[1].position == 91 && batch.rows[1].token == 5
+    scheduler.finish_step([.Some(4u32), .None])?
+}
+
+test "continuous batch admits decode rows while another slot is prefilling" {
+    assert try { BatchScheduler.new(0)? } is .Err(.InvalidCapacity)
+    let s = BatchScheduler.new(4)?
+    assert s.capacity() == 4 && s.step_batch().rows.is_empty()
+    let a = s.admit(10)?
+    let b = s.admit(11)?
+    let c = s.admit(12)?
+    let d = s.admit(13)?
+    assert try { s.admit(11)? } is .Err(.DuplicateRequest)
+    assert try { s.admit(14)? } is .Err(.Full)
+    s.prefilled(c, 91, 5)?
+    s.prefilled(a, 7, 0)?
+    assert try { s.prefilled(a, 3, 4)? } is .Err(.InvalidTransition)
+    decode_pair(mut s)?
+    assert s.phase(a) == .Some(.Decode) && s.phase(b) == .Some(.Prefill) && s.phase(c) == .Some(.Completed)
+    s.complete(d)?
+    let e = s.admit(14)?
+    assert e.index == c.index && s.phase(c).is_none()
+    s.prefilled(b, 4, 3)?
+    let batch = s.step_batch()
+    assert batch.rows.len() == 2 && batch.rows[0].token == 4 && batch.rows[0].position == 8
+    assert batch.rows[1].slot == b && batch.rows[1].position == 4
+    assert try { s.finish_step([.None])? } is .Err(.InvalidBatch)
+    assert s.step_batch().rows[0].position == 8
+    s.finish_step([.None, .None])?
+    assert s.step_batch().rows.is_empty()
+}
+
+test "continuous batch drops stale results when a canceled slot and request ID are reused" {
+    let s = BatchScheduler.new(1)?
+    let old = s.admit(1)?
+    s.prefilled(old, 5, 7)?
+    assert s.step_batch().rows.len() == 1
+    s.complete(old)?
+    let fresh = s.admit(1)?
+    assert fresh != old && fresh.index == old.index
+    assert try { s.complete(old)? } is .Err(.InvalidTransition)
+    s.prefilled(fresh, 90, 11)?
+    assert s.step_batch().rows[0].slot == old
+    s.finish_step([.Some(999u32)])?
+    let row = s.step_batch().rows[0]
+    assert row.slot == fresh && row.position == 90 && row.token == 11
+    s.finish_step([.None])?
+    assert s.phase(fresh) == .Some(.Completed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fork_and_retry(mut cache: PrefixCache, root: KvCheckpoint, tail: KvCheckpoint) fails { BatchError } {
+    let branch = cache.rollback(tail, 3)?
+    assert branch == .Some(root)
+    let forked = cache.checkpoint(branch, [7u32, 8])?
+    assert forked.position == 4 && forked != tail
+    assert cache.fork([1u32, 2, 3, 4, 5]) == .Some(tail)
+    assert cache.fork([1u32, 2, 7, 8]) == .Some(forked)
+    assert cache.fork([1u32, 2, 7, 9]) == .Some(root)
+    assert cache.fork([1u32, 2, 7]) == .Some(root)
+    assert cache.fork([1u32, 3, 7, 8]).is_none()
+    assert cache.rollback(forked, 1)?.is_none()
+    assert cache.rollback(tail, 4)? == .Some(tail)
+}
+
+test "rolling KV fork and rollback share blocks without destroying either branch" {
+    let cache = PrefixCache.new(3, 2)?
+    let root = cache.checkpoint(.None, [1u32, 2])?
+    let tail = cache.checkpoint(.Some(root), [3u32, 4])?
+    assert cache.checkpoint(.Some(root), [3u32, 4])? == tail
+    fork_and_retry(mut cache, root, tail)?
+}
+
+test "rolling KV evicts the LRU leaf and rejects its stale checkpoint" {
+    let cache = PrefixCache.new(3, 2)?
+    let root = cache.checkpoint(.None, [1u32, 2])?
+    let a = cache.checkpoint(.Some(root), [3u32, 4])?
+    let b = cache.checkpoint(.Some(root), [5u32, 6])?
+    assert cache.fork([1u32, 2, 3, 4]) == .Some(a)
+    let c = cache.checkpoint(.Some(root), [7u32, 8])?
+    assert c.block == b.block && c != b
+    assert try { cache.rollback(b, 2)? } is .Err(.StaleCheckpoint)
+    assert try { cache.checkpoint(.Some(b), [9u32, 10])? } is .Err(.StaleCheckpoint)
+    assert cache.fork([1u32, 2, 5, 6]) == .Some(root)
+    assert cache.fork([1u32, 2, 3, 4]) == .Some(a)
+    assert cache.fork([1u32, 2, 7, 8]) == .Some(c)
+}
+
+test "rolling KV refuses partial blocks and never evicts an ancestor to extend a full path" {
+    assert try { PrefixCache.new(0, 1)? } is .Err(.InvalidCapacity)
+    assert try { PrefixCache.new(2, 0)? } is .Err(.InvalidCapacity)
+    assert try { PrefixCache.new(std.u32.MAX, 2)? } is .Err(.InvalidCapacity)
+    let cache = PrefixCache.new(2, 2)?
+    assert try { cache.checkpoint(.None, [2u32])? } is .Err(.InvalidBatch)
+    let root = cache.checkpoint(.None, [1u32, 2])?
+    let tail = cache.checkpoint(.Some(root), [3u32, 4])?
+    assert try { cache.checkpoint(.Some(tail), [5u32, 6])? } is .Err(.Full)
+    assert cache.fork([1u32, 2, 3, 4, 5, 6]) == .Some(tail)
+    let _ = cache.checkpoint(.None, [7u32, 8])?
+    assert cache.fork([1u32, 2, 3, 4]) == .Some(root)
+}

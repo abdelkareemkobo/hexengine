@@ -1,0 +1,67 @@
+namespace hexnpu_cdsp
+
+// Deterministic `MemFs` + `SimClock` + `MockComputeBackend` proof for `ThermalWrap`!
+// Runs in <1 ms virtual time and verifies smooth Surf/Guard throttling + hysteresis
+// with ZERO CDSP restart.
+
+test "verify: ThermalWrap throttles via MemFs + SimClock with zero backend restart" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let root = "/sys/class/thermal"
+        std.sys.Fs.make_dir_all("${root}/thermal_zone0")?
+        std.sys.Fs.make_dir_all("${root}/thermal_zone1")?
+        std.sys.Fs.make_dir_all("${root}/thermal_zone2")?
+        std.sys.write_text("${root}/thermal_zone0/type", "nsphvx-0-thermal\n")?
+        std.sys.write_text("${root}/thermal_zone0/temp", "55000\n")?
+        std.sys.write_text("${root}/thermal_zone1/type", "cpu-0-0-thermal\n")?
+        std.sys.write_text("${root}/thermal_zone1/temp", "50000\n")?
+        std.sys.write_text("${root}/thermal_zone2/type", "gpuss-0-thermal\n")?
+        std.sys.write_text("${root}/thermal_zone2/temp", "48000\n")?
+
+        let mon = thermal_monitor_init_dir(root, 1u32)
+        assert mon.zones.len() == 3u64
+        let mon_s = std.sync.Shared.new_mutex(move mon)
+        let mon_obs = std.sync.Shared.share(mon_s)
+        defer std.sync.Shared.release_mutex(move mon_obs)
+
+        let in_h: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let out_h: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+        provide { MockComputeBackend(4u64) } {
+            provide { ThermalWrap(move mon_s, true) } {
+                let t0 = std.sys.Clock.now()
+                // 1. Cool (55 C NPU) -> 0 ms backoff
+                let _ = ComputeBackend.decode_step(in_h, 0u32, mut out_h)?
+                let t1 = std.sys.Clock.now()
+                assert t1 == t0
+
+                // 2. Warm NPU (71 C) -> Surf (100 ms virtual backoff)
+                std.sys.write_text("${root}/thermal_zone0/temp", "71000\n")?
+                let _ = ComputeBackend.decode_step(in_h, 1u32, mut out_h)?
+                let t2 = std.sys.Clock.now()
+                assert (t2 - t1) / 1000000u64 == 100u64
+
+                // 3. Hot NPU (74 C) -> Guard (250 ms virtual backoff)
+                std.sys.write_text("${root}/thermal_zone0/temp", "74000\n")?
+                let _ = ComputeBackend.decode_step(in_h, 2u32, mut out_h)?
+                let t3 = std.sys.Clock.now()
+                assert (t3 - t2) / 1000000u64 == 250u64
+
+                // 4. Hysteresis: 69 C stays Guard (175 ms), then 67 C returns to Cool (0 ms)!
+                std.sys.write_text("${root}/thermal_zone0/temp", "69000\n")?
+                let _ = ComputeBackend.decode_step(in_h, 3u32, mut out_h)?
+                let t4 = std.sys.Clock.now()
+                assert (t4 - t3) / 1000000u64 == 175u64
+
+                std.sys.write_text("${root}/thermal_zone0/temp", "67000\n")?
+                let _ = ComputeBackend.decode_step(in_h, 4u32, mut out_h)?
+                let t5 = std.sys.Clock.now()
+                assert t5 == t4
+            }
+        }
+
+        let (surf, guard, backoff, peak_npu) = std.sync.Shared.with_mutex(mon_obs) { m =>
+            (m.surf_events, m.guard_events, m.total_backoff_ms, m.peak_npu_c)
+        }
+        assert surf == 1u64 && guard == 2u64 && backoff == 525u64 && peak_npu == 74i32
+    }
+}

@@ -1,0 +1,103 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Zero-barrier, zero-shared-memory 64-lane single-subgroup RMSNorm / LayerNorm.
+ * Grid: (M, 1, 1), local_size_x = 64. Uses vec4 path whenever K and offsets are 4-aligned. */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SramBuf  { float sram[]; };
+layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+layout(set = 0, binding = 0) readonly buffer Sram4Buf  { vec4 sram4[]; };
+layout(set = 0, binding = 1) buffer          Slots4Buf { vec4 slots4[]; };
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  K;
+    uint  src_off;
+    uint  dst_off;
+    uint  gamma_off;
+    uint  beta_off;
+    uint  flags;    /* bit 0: inplace, bit 1: layernorm, bit 2: pre-add res_off, bit 3: post-add to dst */
+    float eps;
+    uint  res_off;
+} pc;
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+
+    const uint lid      = gl_LocalInvocationID.x;
+    const bool is_ln    = (pc.flags & 2u) != 0u;
+    const bool add_res  = (pc.flags & 4u) != 0u;
+    const bool post_add = (pc.flags & 8u) != 0u;
+    const float inv_k   = 1.0 / float(pc.K);
+
+    const bool aligned4 = ((pc.K | pc.src_off | pc.dst_off | pc.gamma_off | pc.beta_off | pc.res_off) & 3u) == 0u;
+
+    if (aligned4 && !is_ln) {
+        const uint K4      = pc.K >> 2;
+        const uint row_src = (pc.src_off + m * pc.K) >> 2;
+        const uint row_dst = (pc.dst_off + m * pc.K) >> 2;
+        const uint row_res = (pc.res_off + m * pc.K) >> 2;
+        const uint g_off4  = pc.gamma_off >> 2;
+
+        float sum2 = 0.0;
+        for (uint i = lid; i < K4; i += 64u) {
+            vec4 x = slots4[row_src + i];
+            if (add_res) {
+                x += slots4[row_res + i];
+                slots4[row_src + i] = x;
+            }
+            sum2 += dot(x, x);
+        }
+        const float tot_s2 = subgroupAdd(sum2);
+        const float inv = inversesqrt(tot_s2 * inv_k + pc.eps);
+        for (uint i = lid; i < K4; i += 64u) {
+            const vec4 y = slots4[row_src + i] * (inv * sram4[g_off4 + i]);
+            slots4[row_dst + i] = post_add ? (slots4[row_dst + i] + y) : y;
+        }
+        return;
+    }
+
+    const uint row_src = pc.src_off + m * pc.K;
+    const uint row_dst = pc.dst_off + m * pc.K;
+    const uint row_res = pc.res_off + m * pc.K;
+
+    float sum  = 0.0;
+    float sum2 = 0.0;
+    for (uint i = lid; i < pc.K; i += 64u) {
+        float x = slots[row_src + i];
+        if (add_res) {
+            x += slots[row_res + i];
+            slots[row_src + i] = x;
+        }
+        if (is_ln) sum += x;
+        sum2 += x * x;
+    }
+
+    const float tot_s  = is_ln ? subgroupAdd(sum) : 0.0;
+    const float tot_s2 = subgroupAdd(sum2);
+
+    if (is_ln) {
+        const float mean = tot_s * inv_k;
+        float var = 0.0;
+        for (uint i = lid; i < pc.K; i += 64u) {
+            float d = slots[row_src + i] - mean;
+            var += d * d;
+        }
+        const float tot_v = subgroupAdd(var);
+        const float inv = inversesqrt(tot_v * inv_k + pc.eps);
+        const bool has_beta = (pc.beta_off != 0u);
+        for (uint i = lid; i < pc.K; i += 64u) {
+            float y = (slots[row_src + i] - mean) * inv * sram[pc.gamma_off + i];
+            if (has_beta) y += sram[pc.beta_off + i];
+            slots[row_dst + i] = post_add ? (slots[row_dst + i] + y) : y;
+        }
+    } else {
+        const float inv = inversesqrt(tot_s2 * inv_k + pc.eps);
+        for (uint i = lid; i < pc.K; i += 64u) {
+            float y = slots[row_src + i] * inv * sram[pc.gamma_off + i];
+            slots[row_dst + i] = post_add ? (slots[row_dst + i] + y) : y;
+        }
+    }
+}

@@ -1,0 +1,158 @@
+namespace hexnpu_tok
+
+test "sampling: default and negative temperatures are exact, deterministic greedy" {
+    let cfg = SamplerConfig {}
+    let rng = SamplerRng.new(cfg.seed)
+    assert cfg.repeat_last_n == 64
+    assert sample_next_token([0.0, 3.5, 3.5], [], cfg, mut rng) == 1
+    cfg.temperature = -1.0
+    assert sample_next_token([-4.0, -3.0, -2.0], [], cfg, mut rng) == 2
+    cfg.temperature = 1.0
+    let fresh = SamplerRng.new(cfg.seed)
+    assert sample_next_token([1.0, 1.0], [], cfg, mut rng) == sample_next_token([1.0, 1.0], [], cfg, mut fresh)
+}
+
+test "sampling: splitmix64 streams reproduce, advance and vary by seed" {
+    let cfg = SamplerConfig { temperature: 1.0, seed: 0 }
+    let a = SamplerRng.new(cfg.seed)
+    let b = SamplerRng.new(cfg.seed)
+    let c = SamplerRng.new(123)
+    let logits: Vec<f32> = [2.0, 2.0, 2.0, 2.0]
+    let distinct = false
+    let changed = false
+    for i in 0..32 {
+        let token = sample_next_token(logits, [], cfg, mut a)
+        if i == 0 { assert token == 3 }
+        if token != 3 { changed = true }
+        assert token == sample_next_token(logits, [], cfg, mut b)
+        if token != sample_next_token(logits, [], cfg, mut c) { distinct = true }
+    }
+    assert distinct && changed
+}
+
+test "sampling: sign-aware repeat once per ID and a bounded history" {
+    let cfg = SamplerConfig { repeat_penalty: 2.0, repeat_last_n: 2 }
+    let rng = SamplerRng.new(7)
+    assert sample_next_token([4.0, 3.0], [0], cfg, mut rng) == 1
+    assert sample_next_token([-3.0, -2.0], [1], cfg, mut rng) == 0
+    assert sample_next_token([4.0, 1.5], [0, 0], cfg, mut rng) == 0
+    assert sample_next_token([4.0, 3.0], [0, 7, 8], cfg, mut rng) == 0
+    cfg.repeat_last_n = 0
+    assert sample_next_token([4.0, 3.0], [0], cfg, mut rng) == 0
+}
+
+test "sampling: presence is flat, frequency scales with occurrences" {
+    let cfg = SamplerConfig { presence_penalty: 0.75 }
+    let rng = SamplerRng.new(7)
+    assert sample_next_token([1.0, 1.5], [1], cfg, mut rng) == 0
+    assert sample_next_token([1.0, 2.0], [1, 1], cfg, mut rng) == 1
+    cfg.presence_penalty = 0.0
+    cfg.frequency_penalty = 0.75
+    assert sample_next_token([1.0, 2.0], [1], cfg, mut rng) == 1
+    assert sample_next_token([1.0, 2.0], [1, 1], cfg, mut rng) == 0
+    cfg.presence_penalty = -2.0
+    assert sample_next_token([1.0, 2.0], [0], cfg, mut rng) == 0
+}
+
+test "sampling: top-k, nucleus including the crossing token, and relative min-p" {
+    let cfg = SamplerConfig { temperature: 1.0 }
+    let rng = SamplerRng.new(42)
+    let logits: Vec<f32> = [0.0, 2.0, 1.0]
+    // Probabilities are approximately 0.090, 0.665 and 0.245.
+    for mode in 0..3 {
+        cfg.top_k = if mode == 0 { 2 } else { 0 }
+        cfg.top_p = if mode == 1 { 0.8 } else { 1.0 }
+        cfg.min_p = if mode == 2 { 0.3 } else { 0.0 }
+        let second = false
+        for _ in 0..64 {
+            let id = sample_next_token(logits, [], cfg, mut rng)
+            assert id == 1 || id == 2
+            if id == 2 { second = true }
+        }
+        assert second
+    }
+    cfg.min_p = 0.4
+    for _ in 0..16 { assert sample_next_token(logits, [], cfg, mut rng) == 1 }
+    cfg.min_p = 0.0
+    cfg.top_p = 0.65
+    for _ in 0..16 { assert sample_next_token(logits, [], cfg, mut rng) == 1 }
+}
+
+test "sampling: invalid logits, empty input, infinite ties and tiny temperatures" {
+    let cfg = SamplerConfig { temperature: 1.0e-300 }
+    let rng = SamplerRng.new(0)
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    assert sample_next_token([], [], cfg, mut rng) == 0
+    assert sample_next_token([-inf, -inf], [], cfg, mut rng) == 0
+    assert sample_next_token([nan, -inf, -100.0], [], cfg, mut rng) == 2
+    assert sample_next_token([nan, 3.0, inf], [], cfg, mut rng) == 2
+    assert sample_next_token([2.0, 3.0], [], cfg, mut rng) == 1
+    assert compute_top_logprobs([], 4).is_empty()
+    assert compute_top_logprobs([nan, -inf], 2).is_empty()
+    let top = compute_top_logprobs([inf, nan, inf], 2)
+    assert top.len() == 2 && top[0].0 == 0 && top[1].0 == 2
+    assert top[0].1 == -std.f64.ln(2.0)
+}
+
+test "sampling: stable exact log-softmax normalizes over all logits, even for top one" {
+    let logits: Vec<f32> = [10000.0, 10002.0, 10001.0, -10000.0]
+    let all = compute_top_logprobs(logits, 10)
+    assert all.len() == 4 && all[0].0 == 1 && all[1].0 == 2
+    let sum = 0.0
+    for pair in all { sum += std.f64.exp(pair.1) }
+    assert sum > 0.999999999999 && sum < 1.000000000001
+    assert all[0].1 < -0.40760596444 && all[0].1 > -0.40760596445
+    assert all[3].1 < -20002.0 && std.f64.is_finite(all[3].1)
+    assert compute_top_logprobs(logits, 0).is_empty()
+    let (chosen, top) = selected_logprobs(logits, 0, 1)
+    assert top.len() == 1 && top[0].1 == all[0].1 && chosen == all[2].1
+}
+
+test "sampling: large top-k and logprob rankings break ties by the lowest token ID" {
+    let logits = Vec.filled(100, 2.0f32)
+    logits[99] = 3.0
+    let top = compute_top_logprobs(logits, 65)
+    assert top.len() == 65 && top[0].0 == 99 && top[64].0 == 63
+    let cfg = SamplerConfig { temperature: 1.0, top_k: 65 }
+    let rng = SamplerRng.new(42)
+    for _ in 0..32 {
+        let pick = sample_next_token(logits, [], cfg, mut rng)
+        assert pick == 99 || pick < 64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_greedy_sample(logits: [f32], history: [u32], cfg: SamplerConfig, mut rng: SamplerRng) -> u32 {
+    sample_next_token(logits, history, cfg, mut rng)
+}
+
+test "sampling: greedy fast-path performs zero heap allocations with or without small history penalties" {
+    let logits: Vec<f32> = [1.0, 4.0, 3.0, 2.0]
+    let history: Vec<u32> = [1, 1]
+    let rng = SamplerRng.new(42)
+    assert zero_alloc_greedy_sample(logits, [], SamplerConfig {}, mut rng) == 1
+    assert zero_alloc_greedy_sample(logits, [], SamplerConfig { temperature: 0.8, top_k: 1 }, mut rng) == 1
+    assert zero_alloc_greedy_sample(logits, history, SamplerConfig { repeat_penalty: 2.0 }, mut rng) == 2
+}
+
+test "sampling: tail cutoff, min_p, and negative presence penalty on large vocabulary" {
+    let logits = Vec.filled(4096, -50.0f32)
+    logits[10] = 10.0f32
+    logits[20] = 9.5f32
+    logits[3000] = -40.0f32
+    let cfg = SamplerConfig { temperature: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05 }
+    let rng = SamplerRng.new(99)
+    let saw_20 = false
+    for _ in 0..64 {
+        let id = sample_next_token(logits, [], cfg, mut rng)
+        assert id == 10 || id == 20
+        if id == 20 { saw_20 = true }
+    }
+    assert saw_20
+    // Negative presence penalty can promote a tail token above the cutoff cleanly.
+    let boost = SamplerConfig { temperature: 0.5, top_k: 0, top_p: 0.9, presence_penalty: -60.0 }
+    for _ in 0..16 {
+        assert sample_next_token(logits, [3000], boost, mut rng) == 3000
+    }
+}

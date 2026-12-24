@@ -1,0 +1,854 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Encapsulated Capability-Firewall Public API for `hexnpu_cdsp`!
+//   - ONLY `hexnpu_cdsp` holds `Ffi` (`fshim_*`, `oryon_*`) and `std.os.Libc`!
+//   - `hexnpu_serve` and `hexnpu_cabi` call these clean high-level entrypoints
+//     and NEVER touch `FastrpcShim`, `ArmOryonIsa`, or `std.os.Libc`!
+// ============================================================================
+
+priv fn cdsp_write(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
+}
+
+pub bundle CdspHw = { std.os.Libc, FastrpcDl, ArmOryonIsa }
+
+// --- 1. Encapsulated File Helpers (mmap_ro + MADV_DONTNEED) ---
+
+pub fn load_gguf_tokenizer(gguf_path: str) -> hexnpu_tok.BpeTokenizer needs { CdspHw } fails { hexnpu_ir.GgufError } {
+    tokenizer_load_gguf(gguf_path)?
+}
+
+// --- 2. Encapsulated Linear `ActiveServerEngine` (Hides ALL CDSP/FFI from `hexnpu_serve`!) ---
+
+pub linear struct ActiveServerEngine {
+    pub proc_guard: ProcessCdspGuard,
+    pub permit: ActiveCdspSlot,
+    pub sess: CdspSession,
+    pub vocab: CompiledVocab,
+    pub sk: SketchLm,
+    pub cs: BloodCostream,
+    pub cpu_r: u32,
+    pub pf_full: bool,
+}
+
+pub fn active_engine_dim(eng: ActiveServerEngine) -> u64 {
+    eng.vocab.hdr.dim.to_u64()
+}
+
+pub fn active_engine_open(
+    slot: CdspSlot,
+    gguf_path: str,
+    cache_root: str,
+    opts: CompileOptions,
+) -> ActiveServerEngine needs { std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let proc_guard = process_cdsp_acquire()?
+    let permit = try { cdsp_slot_acquire(slot)? } catch { e => {
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
+    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, true)? } catch { e => {
+        cdsp_slot_release(slot, move permit)
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
+    let LoadedGgufBundle {
+        sess, vocab, sk, cs, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox: _,
+        cache_hit: _, cache_saved: _, sketch_codec: _, sketch_disk_bytes: _, sketch_raw_bytes: _,
+        mixed_tensors: _, mixed_saved_bytes: _,
+        hmx_n2x_tensors: _, hmx_sc_tensors: _, hmx_c_tensors: _, hmx_saved_bytes: _,
+        load_ms: _, sketch_ms: _, costream_ms: _,
+    } = bundle
+    ActiveServerEngine {
+        proc_guard: proc_guard, permit: permit, sess: sess, vocab: vocab, sk: sk, cs: cs, cpu_r: cpu_r, pf_full: pf_full,
+    }
+}
+
+pub fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs { CdspHw } {
+    let ActiveServerEngine { proc_guard, permit, sess, vocab, sk: _, cs: _, cpu_r: _, pf_full: _ } = eng
+    compiled_vocab_close(move vocab)
+    let _ = cdsp_session_close(move sess)
+    cdsp_slot_release(slot, move permit)
+    process_cdsp_release(move proc_guard)
+}
+
+pub fn active_engine_read_emb(eng: ActiveServerEngine, tok: u32, mut dst: [f32]) fails { NpuError } {
+    compiled_vocab_read_emb(eng.vocab, tok, mut dst)?
+}
+
+pub fn active_engine_step_m1(
+    mut eng: ActiveServerEngine,
+    in_h: [f32],
+    pos: u32,
+    mut out_h: [f32],
+) needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    if eng.cpu_r == 0u32 {
+        let (_, wa, nf) = cdsp_step_sync_addr(mut eng.sess, in_h, 1u32, pos, 0u32)?
+        cdsp_read_out_checked(wa, mut out_h, nf)?
+        return
+    }
+    let sh = eng.cs.shared
+    let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
+    let (pool, ctrl) = soc_pool_create(n_helpers)
+    let cancel_src = std.tasks.CancelSource.new()
+
+    let res: Result<(u64, u64), NpuError> = scope {
+        let workers = Vec.new_linear()
+        let wi: u64 = 0u64
+        while wi < n_helpers {
+            let w_id = wi
+            let t = fork { soc_worker_loop(w_id, sh, ctrl, cancel_src) }
+            workers.push_linear(move t)
+            wi += 1u64
+        }
+        let r = try {
+            let (_, wa, nf) = costream_decode_step_wave_addr(mut eng.sess, sh, mut eng.cs.main, ctrl, in_h, pos)?
+            (wa, nf)
+        }
+        soc_wave_shutdown(ctrl)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        r
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    soc_pool_shutdown_and_close(move pool, move ctrl)
+
+    match res {
+        .Ok((wa, nf)) => cdsp_read_out_checked(wa, mut out_h, nf)?
+        .Err(e) => fail e
+    }
+}
+
+pub struct SpecRunConfig {
+    pub mode: hexnpu_ir.SpecMode,
+    pub spec_k: u64,
+    pub eagle3_path: str,
+    pub json_schema: str,
+}
+
+pub fn active_engine_max_verify_m(eng: ActiveServerEngine) -> u32 {
+    let dim = eng.vocab.hdr.dim.to_u64()
+    let pf_cap = eng.sess.pf_cap
+    let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+    if pf_cap < 2u32 { return 1u32 }
+    let lim0 = if pf_cap < max_buf_m { pf_cap } else { max_buf_m }
+    let cs_cap = CS_MAX_BATCH.to_u32()
+    if eng.cpu_r == 0u32 || eng.pf_full {
+        if lim0 > 8u32 { 8u32 } else { lim0 }
+    } else {
+        if lim0 < cs_cap { lim0 } else { cs_cap }
+    }
+}
+
+pub fn active_engine_step_batch(
+    mut eng: ActiveServerEngine,
+    in_h: [f32],
+    m: u32,
+    pos0: u32,
+    mut out_h: [f32],
+) needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    if m <= 1u32 {
+        active_engine_step_m1(mut eng, in_h, pos0, mut out_h)?
+        return
+    }
+    let flags = hexnpu_ir.HEX2_STEP_PREFILL
+    if eng.cpu_r == 0u32 || eng.pf_full {
+        let (_, wa, nf) = cdsp_step_sync_addr(mut eng.sess, in_h, m, pos0, flags)?
+        cdsp_read_out_checked(wa, mut out_h, nf)?
+        return
+    }
+    let sh = eng.cs.shared
+    let n_helpers: u64 = if sh.n_workers > 1u64 { sh.n_workers - 1u64 } else { 1u64 }
+    let (pool, ctrl) = soc_pool_create(n_helpers)
+    let cancel_src = std.tasks.CancelSource.new()
+
+    let res: Result<(u64, u64), NpuError> = scope {
+        let workers = Vec.new_linear()
+        let wi: u64 = 0u64
+        while wi < n_helpers {
+            let w_id = wi
+            let t = fork { soc_worker_loop(w_id, sh, ctrl, cancel_src) }
+            workers.push_linear(move t)
+            wi += 1u64
+        }
+        let r = try {
+            let (_, wa, nf) = costream_batch_step_wave_addr(
+                mut eng.sess, sh, mut eng.cs.main, ctrl, in_h, m, pos0, flags, [0u32, 0u32, 0u32], 0u32,
+            )?
+            (wa, nf)
+        }
+        soc_wave_shutdown(ctrl)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        r
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    soc_pool_shutdown_and_close(move pool, move ctrl)
+
+    match res {
+        .Ok((wa, nf)) => cdsp_read_out_checked(wa, mut out_h, nf)?
+        .Err(e) => fail e
+    }
+}
+
+pub fn active_engine_prefill_suffix(
+    mut eng: ActiveServerEngine,
+    prompt_ids: [u32],
+    reuse_n: u64,
+    mut step_in: [f32],
+    mut step_out: [f32],
+) needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let dim = eng.vocab.hdr.dim.to_u64()
+    let n_new = prompt_ids.len() - reuse_n
+    let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
+    let can_pf_batch = eng.sess.pf_cap >= 2u32 && max_buf_m >= 2u32
+    if can_pf_batch {
+        let lim0 = if eng.sess.pf_cap < max_buf_m { eng.sess.pf_cap } else { max_buf_m }
+        let chunk_cap = if eng.cpu_r == 0u32 || eng.pf_full {
+            lim0
+        } else {
+            let cs_cap = CS_MAX_BATCH.to_u32()
+            if lim0 < cs_cap { lim0 } else { cs_cap }
+        }
+        let chunk_u = chunk_cap.to_u64()
+        let in_h: Vec<f32> = Vec.with_capacity(chunk_u * dim)
+        let out_h: Vec<f32> = Vec.with_capacity(chunk_u * dim)
+        let z: u64 = 0u64
+        while z < chunk_u * dim { in_h.push(0.0f32); out_h.push(0.0f32); z += 1u64 }
+        let done: u64 = 0u64
+        while done < n_new {
+            let rem = n_new - done
+            let m_u = if rem < chunk_u { rem } else { chunk_u }
+            let k: u64 = 0u64
+            while k < m_u {
+                compiled_vocab_read_emb(eng.vocab, prompt_ids[reuse_n + done + k], mut step_in)?
+                let d: u64 = 0u64
+                while d < dim { in_h[k * dim + d] = step_in[d]; d += 1u64 }
+                k += 1u64
+            }
+            let len = m_u * dim
+            active_engine_step_batch(mut eng, in_h[0u64..len], m_u.to_u32(), (reuse_n + done).to_u32(), mut out_h[0u64..len])?
+            if done + m_u == n_new {
+                let lo = (m_u - 1u64) * dim
+                let d: u64 = 0u64
+                while d < dim { step_out[d] = out_h[lo + d]; d += 1u64 }
+            }
+            done += m_u
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < n_new {
+            compiled_vocab_read_emb(eng.vocab, prompt_ids[reuse_n + k], mut step_in)?
+            active_engine_step_m1(mut eng, step_in, (reuse_n + k).to_u32(), mut step_out)?
+            k += 1u64
+        }
+    }
+}
+
+pub fn active_engine_pick_token(
+    mut eng: ActiveServerEngine,
+    hidden: [f32],
+    mut samp: Sampler,
+    mut gs_list: Vec<hexnpu_tok.GrammarSession>,
+) -> Option<u32> needs { std.tasks.Tasks } {
+    // P1-1: If a JSON Schema token is uniquely forced right now, skip `sketch_lm_topk_zerocopy` completely!
+    if gs_list.len() > 0u64 {
+        if try { gs_list.pop_linear()? } is .Ok(gs) {
+            let forced = hexnpu_tok.grammar_propose_forced_tokens(gs, 1u64)
+            if forced.len() == 1u64 {
+                let fid = forced[0]
+                let _ = hexnpu_tok.grammar_session_accept(mut gs, fid)
+                gs_list.push_linear(move gs)
+                sampler_accept(mut samp, fid)
+                return .Some(fid)
+            }
+            gs_list.push_linear(move gs)
+        }
+    }
+    let nc = compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
+    let raw_cands = eng.sk.top_pairs.view_of()[0u64..nc]
+    let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
+        match try { gs_list.pop_linear()? } {
+            .Ok(gs) => {
+                let filtered = hexnpu_tok.grammar_mask_candidates(gs, raw_cands)
+                let res_id: Option<u32> = if filtered.len() == 0u64 {
+                    .None
+                } else {
+                    match try { sampler_sample_candidates(mut samp, filtered)? } {
+                        .Ok(p) => {
+                            let _ = hexnpu_tok.grammar_session_accept(mut gs, p.id)
+                            .Some(p.id)
+                        }
+                        .Err(_) => .None
+                    }
+                }
+                gs_list.push_linear(move gs)
+                res_id
+            }
+            .Err(_) => .None
+        }
+    } else {
+        match try { sampler_sample_candidates(mut samp, raw_cands)? } {
+            .Ok(p) => .Some(p.id)
+            .Err(_) => .None
+        }
+    }
+    if chosen_opt is .Some(cid) {
+        sampler_accept(mut samp, cid)
+    }
+    chosen_opt
+}
+
+// --- 3. Encapsulated CLI Live Runner (GGUF & `.hex2`) + `par_map_dynamic` vs `par_for_chunks_mut` Bench! ---
+
+priv fn format_fit_desc_cdsp(fit: hexnpu_ir.ModelFit) -> str {
+    match fit {
+        hexnpu_ir.ModelFit.PureNpu { dsp_bytes, arenas, kv_bytes, vtcm_peak } =>
+            "PureNpu (DSP ${dsp_bytes / 1048576u64} MiB, ${arenas} arenas, KV ${kv_bytes / 1048576u64} MiB, VTCM ${vtcm_peak / 1024u64} KiB)"
+        hexnpu_ir.ModelFit.CoStream { cpu_r: cr, dsp_bytes, cpu_bytes, arenas, kv_bytes, vtcm_peak } =>
+            "CoStream (R=${cr}, DSP ${dsp_bytes / 1048576u64} MiB, CPU ${cpu_bytes / 1048576u64} MiB, ${arenas} arenas, KV ${kv_bytes / 1048576u64} MiB, VTCM ${vtcm_peak / 1024u64} KiB)"
+        hexnpu_ir.ModelFit.HybridGpu { gpu_layers, dsp_bytes, kv_bytes } =>
+            "HybridGpu (${gpu_layers} GPU layers, DSP ${dsp_bytes / 1048576u64} MiB, KV ${kv_bytes / 1048576u64} MiB)"
+        hexnpu_ir.ModelFit.Unsafe { .. } => "Unsafe"
+    }
+}
+
+priv fn run_with_lm_stack_cdsp(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    max_seq: u32,
+    stop_ids: [u32],
+    use_sketch: bool,
+    verify_sketch: bool,
+    spec_cfg: SpecRunConfig,
+    mut opt_eagle3: Vec<Eagle3Drafter>,
+    opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>>,
+    assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+    mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
+    cancel: std.tasks.CancelToken,
+) -> SpecRunSummary needs { EmbedService, ComputeBackend, SamplerService, TelemetrySink, std.tasks.Tasks, std.os.Libc } fails { NpuError, SamplerError } {
+    let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None || opt_grammar.len() > 0u64
+    if !use_spec {
+        let toks = if use_sketch && verify_sketch {
+            provide {
+                Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+                OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+            } {
+                generate_stream_with_stops(prompt, dim, n_gen, stop_ids, cancel)?
+            }
+        } else if use_sketch {
+            provide { Sketch2BitLmHead(std.sync.Shared.share(assets_s)) } {
+                generate_stream_with_stops(prompt, dim, n_gen, stop_ids, cancel)?
+            }
+        } else {
+            provide { ExactInt8LmHead(std.sync.Shared.share(assets_s)) } {
+                generate_stream_with_stops(prompt, dim, n_gen, stop_ids, cancel)?
+            }
+        }
+        return SpecRunSummary {
+            tokens: toks,
+            stats: hexnpu_ir.spec_stats_new(),
+            pf_ns: 0u64, pf_dsp_us: 0u64, draft_ns: 0u64, verify_ns: 0u64, verify_dsp_us: 0u64, lm_ns: 0u64,
+        }
+    }
+    let eff_k = if spec_cfg.spec_k > 0u64 {
+        spec_cfg.spec_k
+    } else if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
+        5u64
+    } else {
+        hexnpu_ir.SPEC_DEFAULT_K
+    }
+    if use_sketch && verify_sketch {
+        provide {
+            Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+            OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+        } {
+            generate_stream_spec(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg.mode, eff_k, mut opt_eagle3, opt_grammar, cancel)?
+        }
+    } else if use_sketch {
+        provide { Sketch2BitLmHead(std.sync.Shared.share(assets_s)) } {
+            generate_stream_spec(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg.mode, eff_k, mut opt_eagle3, opt_grammar, cancel)?
+        }
+    } else {
+        provide { ExactInt8LmHead(std.sync.Shared.share(assets_s)) } {
+            generate_stream_spec(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg.mode, eff_k, mut opt_eagle3, opt_grammar, cancel)?
+        }
+    }
+}
+
+priv fn release_grammar_vec(move gs_vec: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>>) {
+    gs_vec.drain_with { move s =>
+        std.sync.Shared.release_mutex_with(move s) { move gs => hexnpu_tok.grammar_session_close(move gs) }
+    }
+}
+
+priv fn execute_live_session_hw(
+    slot: CdspSlot,
+    move proc_guard: ProcessCdspGuard,
+    move slot_permit: ActiveCdspSlot,
+    move sess: CdspSession,
+    move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
+    move preloaded_cs: BloodCostream,
+    hdr: hexnpu_ir.Hex2Header,
+    rope_neox: bool,
+    gguf_path: str,
+    prompt: [u32],
+    use_sketch: bool,
+    verify_sketch: bool,
+    spec_cfg: SpecRunConfig,
+    cpu_r: u32,
+    pf_full: bool,
+    n_gen: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let dim = hdr.dim.to_u64()
+    let max_seq = sess.max_seq
+    let opt_eagle3: Vec<Eagle3Drafter> = Vec.new()
+    if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
+        let t_e30 = std.perf.now_ns()
+        let e3 = try { eagle3_load_gguf(spec_cfg.eagle3_path, dim, hdr.vocab_size.to_u64(), hdr.n_layers, rope_neox, max_seq.to_u64())? } catch { e => {
+            let _ = cdsp_session_close(move sess)
+            drop_lm_assets_shared(move assets_s)
+            cdsp_slot_release(slot, move slot_permit)
+            process_cdsp_release(move proc_guard)
+            fail e
+        }}
+        let e3_ms = (std.perf.now_ns() - t_e30).to_f64() / 1.0e6
+        cdsp_write("  Pure Blood EAGLE-3 loaded (${e3.info.draft_vocab} draft vocab, taps=[${e3.info.tap_layers[0]},${e3.info.tap_layers[1]},${e3.info.tap_layers[2]}]) in ${e3_ms} ms\n")
+        opt_eagle3.push(e3)
+    }
+
+    let stop_ids: Vec<u32> = Vec.new()
+    let opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+    let opt_tok_for_print: Vec<hexnpu_tok.BpeTokenizer> = Vec.new()
+    if spec_cfg.json_schema.len() > 0u64 {
+        let tok = match try { tokenizer_load_gguf(gguf_path)? } {
+            .Ok(t) => t
+            .Err(_) => {
+                release_grammar_vec(move opt_grammar)
+                let _ = cdsp_session_close(move sess)
+                drop_lm_assets_shared(move assets_s)
+                cdsp_slot_release(slot, move slot_permit)
+                process_cdsp_release(move proc_guard)
+                fail NpuError.GgufFailed { code: -50i32 }
+            }
+        }
+        let si: u64 = 0u64
+        while si < tok.stop_ids.len() { stop_ids.push(tok.stop_ids[si]); si += 1u64 }
+        let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+        let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, spec_cfg.json_schema)? } {
+            .Ok(g) => g
+            .Err(_) => {
+                hexnpu_tok.grammar_vocab_close(move gv)
+                release_grammar_vec(move opt_grammar)
+                let _ = cdsp_session_close(move sess)
+                drop_lm_assets_shared(move assets_s)
+                cdsp_slot_release(slot, move slot_permit)
+                process_cdsp_release(move proc_guard)
+                fail NpuError.InvalidHex2 { code: -61i32 }
+            }
+        }
+        hexnpu_tok.grammar_vocab_close(move gv)
+        opt_grammar.push_linear(std.sync.Shared.new_mutex(move gs))
+        opt_tok_for_print.push(tok)
+    }
+
+    let cs = if cpu_r > 0u32 && preloaded_cs.shared.n_layers == 0u64 {
+        let t_cs0 = std.perf.now_ns()
+        let loaded = try { costream_load_gguf_mmap(gguf_path, hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), cpu_r.to_u64())? } catch { e => {
+            release_grammar_vec(move opt_grammar)
+            let _ = cdsp_session_close(move sess)
+            drop_lm_assets_shared(move assets_s)
+            cdsp_slot_release(slot, move slot_permit)
+            process_cdsp_release(move proc_guard)
+            fail e
+        }}
+        let cs_ms = (std.perf.now_ns() - t_cs0).to_f64() / 1.0e6
+        cdsp_write("  Pure Blood Multi-Quant FFN Co-Stream loaded (${cpu_r}/${hdr.ffn_dim} neurons/layer) in ${cs_ms} ms\n")
+        loaded
+    } else {
+        preloaded_cs
+    }
+
+    let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+    let stats_m = std.sync.Mutex.new(stream_stats_new())
+    let mm_s = std.sync.Shared.new_atomic(0u64)
+    let therm_s = std.sync.Shared.new_mutex(thermal_monitor_init(4u32))
+    let ev_ch = std.sync.Channel.new<TokenEvent>(512u64)
+    let ev_sink_m = std.sync.Mutex.new(ev_ch.sink())
+    let cancel_src = std.tasks.CancelSource.new()
+    let cancel_tok = cancel_src.token()
+    let cs_wait_ns: u64 = 0u64
+    let cs_work_ns: u64 = 0u64
+    let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None || opt_grammar.len() > 0u64
+    let has_grammar = opt_grammar.len() > 0u64
+
+    let (gen_res, sess_done): (Result<SpecRunSummary, NpuError>, CdspSession) = if cpu_r > 0u32 {
+        let BloodCostream { shared: cs_shared, main: cs_main } = cs
+        let n_helpers: u64 = if cs_shared.n_workers > 1u64 { cs_shared.n_workers - 1u64 } else { 1u64 }
+        let (pool, ctrl) = soc_pool_create(n_helpers)
+        let cs_sess_m = std.sync.Mutex.new(CoStreamSession { sess: sess, cm: cs_main })
+
+        let res = scope {
+            let workers = Vec.new_linear()
+            let wi: u64 = 0u64
+            while wi < n_helpers {
+                let w_id = wi
+                let t = fork { soc_worker_loop(w_id, cs_shared, ctrl, cancel_src) }
+                workers.push_linear(move t)
+                wi += 1u64
+            }
+            let r_in: Result<SpecRunSummary, NpuError> = try {
+                provide {
+                    LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                    LiveCoStreamBackend(cs_sess_m, cs_shared, ctrl, pf_full),
+                    PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                    ChannelTelemetry(ev_sink_m),
+                    TelemetryStatsWrap(stats_m),
+                } {
+                    provide { ThermalWrap(std.sync.Shared.share(therm_s), true) } {
+                    if has_grammar {
+                        let gv = opt_grammar.view_linear()
+                        provide { GrammarMaskSamplerLayer(std.sync.Shared.share(gv[0])) } {
+                            try {
+                                run_with_lm_stack_cdsp(prompt, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, mut opt_eagle3, opt_grammar, assets_s, mm_s, cancel_tok)?
+                            } catch {
+                                NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                                NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                                NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                                NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                                NpuError.ServeFailed => fail NpuError.ServeFailed
+                                NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                                NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                                NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                                SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                                SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                            }
+                        }
+                    } else {
+                        try {
+                            run_with_lm_stack_cdsp(prompt, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, mut opt_eagle3, opt_grammar, assets_s, mm_s, cancel_tok)?
+                        } catch {
+                            NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                            NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                            NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                            NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                            NpuError.ServeFailed => fail NpuError.ServeFailed
+                            NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                            NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                            NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                            SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                            SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                        }
+                    }
+                    }
+                }
+            }
+            soc_wave_shutdown(ctrl)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            r_in
+        }
+        let CoStreamSession { sess: s_out, cm: cm_done } = std.sync.Mutex.into_inner(move cs_sess_m)
+        cs_wait_ns = cm_done.sum_wait_ns
+        cs_work_ns = cm_done.sum_work_ns
+        soc_pool_shutdown_and_close(move pool, move ctrl)
+        (res, s_out)
+    } else {
+        let sess_m = std.sync.Mutex.new(move sess)
+        let res: Result<SpecRunSummary, NpuError> = try {
+            provide {
+                LiveHex2Embed(std.sync.Shared.share(assets_s)),
+                LivePureNpuBackend(sess_m),
+                PureSamplerLayer(std.sync.Shared.share(samp_s)),
+                ChannelTelemetry(ev_sink_m),
+                TelemetryStatsWrap(stats_m),
+            } {
+                provide { ThermalWrap(std.sync.Shared.share(therm_s), true) } {
+                if has_grammar {
+                    let gv = opt_grammar.view_linear()
+                    provide { GrammarMaskSamplerLayer(std.sync.Shared.share(gv[0])) } {
+                        try {
+                            run_with_lm_stack_cdsp(prompt, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, mut opt_eagle3, opt_grammar, assets_s, mm_s, cancel_tok)?
+                        } catch {
+                            NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                            NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                            NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                            NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                            NpuError.ServeFailed => fail NpuError.ServeFailed
+                            NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                            NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                            NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                            SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                            SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                        }
+                    }
+                } else {
+                    try {
+                        run_with_lm_stack_cdsp(prompt, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, mut opt_eagle3, opt_grammar, assets_s, mm_s, cancel_tok)?
+                    } catch {
+                        NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
+                        NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
+                        NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
+                        NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
+                        NpuError.ServeFailed => fail NpuError.ServeFailed
+                        NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
+                        NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
+                        NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
+                        SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
+                        SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
+                    }
+                }
+                }
+            }
+        }
+        let s_out = std.sync.Mutex.into_inner(move sess_m)
+        (res, s_out)
+    }
+
+    release_grammar_vec(move opt_grammar)
+    let ev_sink = std.sync.Mutex.into_inner(move ev_sink_m)
+    std.sync.Sink.close(ev_sink)
+    std.sync.Sink.release(move ev_sink)
+    let streamed_events = std.sync.Channel.into_vec(move ev_ch)
+    std.tasks.CancelSource.close(move cancel_src)
+
+    let st = std.sync.Mutex.into_inner(move stats_m)
+    let mm_total = std.sync.Shared.with(mm_s) { mm => mm.load(std.sync.Ordering.Acquire) }
+    std.sync.Shared.release_atomic(move mm_s)
+    std.sync.Shared.release_mutex(move samp_s)
+
+    let (t_npu, t_cpu, t_gpu, t_surf, t_guard, t_ms) = std.sync.Shared.with_mutex(therm_s) { m =>
+        (m.peak_npu_c, m.peak_cpu_c, m.peak_gpu_c, m.surf_events, m.guard_events, m.total_backoff_ms)
+    }
+    std.sync.Shared.release_mutex(move therm_s)
+
+    let _ = cdsp_session_close(move sess_done)
+    drop_lm_assets_shared(move assets_s)
+    cdsp_slot_release(slot, move slot_permit)
+    process_cdsp_release(move proc_guard)
+
+    let summary = match gen_res {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+    let gen_toks = summary.tokens
+
+    if use_spec {
+        let n_out = if gen_toks.len() > 1u64 { (gen_toks.len() - 1u64).to_f64() } else { 1.0 }
+        let pf_ms = summary.pf_ns.to_f64() / 1.0e6
+        let pf_dsp_ms = summary.pf_dsp_us.to_f64() / 1000.0
+        let total_dec_ms = (summary.draft_ns + summary.verify_ns + summary.lm_ns).to_f64() / 1.0e6
+        let ms_per_tok = total_dec_ms / n_out
+        let tps = 1000.0 / ms_per_tok
+        let rounds = summary.stats.verify_calls + summary.stats.fallback_calls
+        let tok_per_round = if rounds > 0u64 { summary.stats.emitted_tokens.to_f64() / rounds.to_f64() } else { 1.0 }
+        let acc_pct = if summary.stats.drafted_tokens > 0u64 {
+            100.0 * summary.stats.accepted_tokens.to_f64() / summary.stats.drafted_tokens.to_f64()
+        } else {
+            0.0
+        }
+        let m_label = match spec_cfg.mode {
+            hexnpu_ir.SpecMode.Suffix64 => "Suffix64"
+            hexnpu_ir.SpecMode.Eagle3 => "EAGLE-3"
+            hexnpu_ir.SpecMode.None => "ForcedGrammar"
+        }
+        cdsp_write("  Prefill (${st.n_prompt} tok): ${pf_ms} ms (DSP ${pf_dsp_ms} ms)\n")
+        cdsp_write("  StepBatch(M) [${m_label}]: ${gen_toks.len()} toks in ${rounds} rounds (${summary.stats.verify_calls} verify + ${summary.stats.fallback_calls} M=1) | ${tok_per_round} tok/round | accept=${summary.stats.accepted_tokens}/${summary.stats.drafted_tokens} (${acc_pct}%) | forced_grammar=${summary.stats.forced_grammar_tokens}\n")
+        cdsp_write("  StepBatch breakdown: draft=${summary.draft_ns.to_f64() / 1.0e6} ms + verify=${summary.verify_ns.to_f64() / 1.0e6} ms (DSP ${summary.verify_dsp_us.to_f64() / 1000.0} ms) + lm=${summary.lm_ns.to_f64() / 1.0e6} ms\n")
+        cdsp_write("  TOTAL StepBatch decode: ${ms_per_tok} ms/tok -> ${tps} tok/s\n")
+        if use_sketch && verify_sketch {
+            cdsp_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${gen_toks.len()} tokens\n")
+        }
+        if opt_tok_for_print.len() > 0u64 {
+            let txt = hexnpu_tok.tokenizer_decode(opt_tok_for_print[0], gen_toks, true)
+            cdsp_write("  JSON Output: ${txt}\n")
+        }
+    } else {
+        let steps = if st.n_decode_steps > 0u32 { st.n_decode_steps.to_f64() } else { 1.0 }
+        let pf_ms = st.pf_ns.to_f64() / 1.0e6
+        let pf_dsp_ms = st.pf_dsp_us.to_f64() / 1000.0
+        let dsp_ms = (st.sum_dsp_us.to_f64() / 1000.0) / steps
+        let wall_ms = (st.sum_wall_ns.to_f64() / 1.0e6) / steps
+        let lm_ms = (st.sum_lm_ns.to_f64() / 1.0e6) / steps
+        let tot_ms = wall_ms + lm_ms
+        let pf_kind = if pf_full || cpu_r == 0u32 { "HMX" } else { "CoStream Batch" }
+        cdsp_write("  Prefill (${st.n_prompt} tok, ${pf_kind}): ${pf_ms} ms (DSP ${pf_dsp_ms} ms)\n")
+        cdsp_write("  Decode layers (${st.n_decode_steps} steps, ${streamed_events.len()} Channel<TokenEvent> msgs): ${dsp_ms} ms DSP (${wall_ms} ms Blood host wall)\n")
+        if cpu_r > 0u32 {
+            let cw_ms = (cs_wait_ns.to_f64() / 1.0e6) / steps
+            let ck_ms = (cs_work_ns.to_f64() / 1.0e6) / steps
+            cdsp_write("  Pure Blood Reusable SoCWorkerPool Co-Stream: wait_dsp=${cw_ms} ms + blood_cpu_work=${ck_ms} ms\n")
+        }
+        cdsp_write("  Decode LM head (Pure Blood): ${lm_ms} ms\n")
+        cdsp_write("  TOTAL M=1 decode: ${tot_ms} ms/tok -> ${1000.0 / tot_ms} tok/s\n")
+        if use_sketch && verify_sketch {
+            cdsp_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${st.n_decode_steps + 1u32} steps\n")
+        }
+    }
+    if t_npu >= 0i32 || t_cpu >= 0i32 || t_gpu >= 0i32 {
+        cdsp_write("  ThermalWrap: peak NPU=${t_npu} C / CPU=${t_cpu} C / GPU=${t_gpu} C | surf=${t_surf} guard=${t_guard} backoff=${t_ms} ms (0 CDSP restarts)\n")
+    }
+    if gen_toks.len() >= 16u64 {
+        cdsp_write("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LmMode {
+    Exact,
+    Sketch,
+    SketchVerified,
+}
+
+pub fn run_live_npu_gguf(
+    slot: CdspSlot,
+    gguf_path: str,
+    prompt_override: [u32],
+    prompt_text_override: str,
+    lm_mode: LmMode,
+    spec_cfg: SpecRunConfig,
+    opts_in: CompileOptions,
+    n_gen: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let use_sketch = lm_mode != LmMode.Exact
+    let verify_sketch = lm_mode == LmMode.SketchVerified
+    let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..opts_in }
+    let proc_guard = process_cdsp_acquire()?
+    let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
+    let t_total0 = std.perf.now_ns()
+    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let cache_root = resolve_hxmf_cache_root()
+    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, use_sketch)? } catch { e => {
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail e
+    }}
+    let total_start_ms = (std.perf.now_ns() - t_total0).to_f64() / 1.0e6
+    let LoadedGgufBundle {
+        sess, vocab, sk, cs, fit, ir_proof, cpu_r, pf_full, rope_neox,
+        cache_hit, cache_saved, sketch_codec, sketch_disk_bytes, sketch_raw_bytes,
+        mixed_tensors, mixed_saved_bytes,
+        hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes,
+        load_ms, sketch_ms, costream_ms,
+    } = bundle
+    let hdr = vocab.hdr.clone()
+    let dim = hdr.dim.to_u64()
+    let vocab_size = hdr.vocab_size.to_u64()
+    let vocab_rows = hdr.vocab_rows.to_u64()
+    let vtcm_mib = sess.vtcm_bytes / 1048576u32
+    let kv_name = hexnpu_ir.kv_fmt_name(opts.kv_fmt)
+
+    cdsp_write("=== HexEngine-Blood [Direct Pure-Blood GGUF -> NPU | M4c HxmfV2 + Zero-Copy Vocab] ===\n")
+    cdsp_write("  ChipProfile: ${profile.name}\n")
+    cdsp_write("  Pre-flight: ${format_fit_desc_cdsp(fit)} | KV=${kv_name}\n")
+    cdsp_write("  IR Proof: ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, ${ir_proof.n_sync_pairs} sync pairs, VTCM peak ${ir_proof.vtcm_peak / 1024u64} KiB\n")
+    let cache_tag = if cache_hit {
+        "HxmfV2 WARM HIT"
+    } else if cache_saved {
+        "HxmfV2 COLD (cached)"
+    } else if !opts.use_cache {
+        "HxmfV2 BYPASSED (--no-cache)"
+    } else {
+        "HxmfV2 COLD (uncached)"
+    }
+    cdsp_write("  Startup [${cache_tag}]: total=${total_start_ms} ms (arenas=${load_ms} ms, sketch=${sketch_ms} ms, costream=${costream_ms} ms)\n")
+    if sketch_raw_bytes > 0u64 {
+        cdsp_write("  HxmfV2 Sketch [raw]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk\n")
+    }
+    let qp = compile_opts_effective_policy(opts)
+    let packed_mib = vocab.hdr.tiles_bytes.to_f64() / 1048576.0
+    if qp.use_hmx && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32 || hmx_c_tensors > 0u32) {
+        let mode_tag = if opts.has_custom_policy {
+            hexnpu_ir.quant_policy_encode_spec(qp)
+        } else {
+            hexnpu_ir.hxmf_policy_label(opts.policy)
+        }
+        cdsp_write("  HMX-Native (${mode_tag}): ${hmx_n2x_tensors} HMX N2X (4-bit), ${hmx_sc_tensors} HMX SC (2-bit), ${hmx_c_tensors} HMX C (2-bit) tensors packed (saved ${hmx_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+    } else if opts.policy == hexnpu_ir.HxmfPolicyMode.LegacyMixed && mixed_tensors > 0u32 {
+        cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+    }
+    cdsp_write("  Packed DSP: ${packed_mib} MiB (policy=${hexnpu_ir.quant_policy_encode_spec(qp)})\n")
+    cdsp_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) R=${cpu_r} pf_full=${pf_full} | VTCM=${vtcm_mib} MiB | Vocab RAM: on-demand mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB, emb=${vocab.emb.len() / 1048576u64} MiB)\n")
+
+    let ex_scratch = if !use_sketch || verify_sketch {
+        exact_lm_scratch_new(dim, vocab_rows)
+    } else {
+        exact_lm_scratch_new(128u64, 32u64)
+    }
+
+    let prompt_buf: Vec<u32> = if prompt_override.len() > 0u64 {
+        let v: Vec<u32> = Vec.with_capacity(prompt_override.len())
+        let i: u64 = 0u64
+        while i < prompt_override.len() { v.push(prompt_override[i]); i += 1u64 }
+        v
+    } else if prompt_text_override.len() > 0u64 {
+        match try { tokenizer_load_gguf(gguf_path)? } {
+            .Ok(tok) => hexnpu_tok.tokenizer_encode(tok, prompt_text_override, tok.add_bos)
+            .Err(_) => if vocab_size > 140000u64 { [785u32, 6722u32, 315u32, 9625u32, 374u32] } else { [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32] }
+        }
+    } else if vocab_size > 140000u64 {
+        [785u32, 6722u32, 315u32, 9625u32, 374u32]
+    } else {
+        [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
+    }
+
+    let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
+    execute_live_session_hw(
+        slot, move proc_guard, move slot_permit, move sess, move assets_s, move cs, hdr, rope_neox, gguf_path,
+        prompt_buf, use_sketch, verify_sketch, spec_cfg, cpu_r, pf_full, n_gen,
+    )?
+}
+
+// --- 4. Live Oryon Gen-3 (12 Prime + 6 Perf) Benchmark: `par_map_dynamic` vs `par_for_chunks_mut`! ---
+@overflow(wrap)
+pub fn bench_oryon_par_map_dynamic(iters: u32) needs { std.sys.Stdio, std.tasks.Tasks } {
+    // Realistic heterogeneous 256-chunk FWHT-like compute workload (mirrors LM-head & GGUF tile packing!)
+    let n_chunks: u64 = 256u64
+    let work_ids: Vec<u64> = Vec.with_capacity(n_chunks)
+    let out_static: Vec<u64> = Vec.with_capacity(n_chunks)
+    let i: u64 = 0u64
+    while i < n_chunks { work_ids.push(i); out_static.push(0u64); i += 1u64 }
+
+    // Warmup
+    std.tasks.par_for_chunks_mut(mut out_static, 1u64) { cidx, mut sl =>
+        let acc: u64 = cidx + 1u64
+        let k: u64 = 0u64
+        while k < 4000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
+        sl[0] = acc
+    }
+
+    let t0 = std.perf.now_ns()
+    let it: u32 = 0u32
+    let chk_s: u64 = 0u64
+    while it < iters {
+        std.tasks.par_for_chunks_mut(mut out_static, 1u64) { cidx, mut sl =>
+            let acc: u64 = cidx + 1u64
+            let k: u64 = 0u64
+            while k < 8000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
+            sl[0] = acc
+        }
+        chk_s ^= out_static[0]
+        it += 1u32
+    }
+    let static_ms = (std.perf.now_ns() - t0).to_f64() / (iters.to_f64() * 1.0e6)
+
+    let t1 = std.perf.now_ns()
+    it = 0u32
+    let chk_d: u64 = 0u64
+    while it < iters {
+        let dyn_res = std.tasks.par_map_dynamic(work_ids, 2u64) { cidx =>
+            let acc: u64 = cidx + 1u64
+            let k: u64 = 0u64
+            while k < 8000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
+            acc
+        }
+        chk_d ^= dyn_res[0]
+        it += 1u32
+    }
+    let dyn_ms = (std.perf.now_ns() - t1).to_f64() / (iters.to_f64() * 1.0e6)
+    cdsp_write("=== Oryon Gen-3 (12P + 6E) Parallel Scheduler Paired Benchmark (${iters} iters x ${n_chunks} chunks) ===\n")
+    cdsp_write("  par_for_chunks_mut (static): ${static_ms} ms/iter (chk=${chk_s})\n")
+    cdsp_write("  par_map_dynamic (work-steal): ${dyn_ms} ms/iter (chk=${chk_d})\n")
+}

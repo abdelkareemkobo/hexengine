@@ -1,0 +1,125 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` Thermal-Surfing Policy & Hysteresis Controller (M4b)
+//   - Protects Snapdragon X2 Elite silicon (<75 °C NPU, <85 °C CPU, <68 °C GPU)
+//     via smooth step-level backoff + worker caps with ZERO CDSP teardown/restart.
+//   - Composed at runtime via `ThermalWrap` (`ComputeBackend` wrapping layer) and
+//     verified deterministically via `pkg/verify` + `MemFs` + `SimClock`.
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ThermalState {
+    Cool,
+    Surf,
+    Guard,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ThermalZoneKind {
+    Cpu,
+    Npu,
+    Gpu,
+    Other,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ThermalReading {
+    pub cpu_c: i32,
+    pub npu_c: i32,
+    pub gpu_c: i32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ThermalThresholds {
+    pub cpu_surf_c: i32,
+    pub npu_surf_c: i32,
+    pub gpu_surf_c: i32,
+    pub cpu_guard_c: i32,
+    pub npu_guard_c: i32,
+    pub gpu_guard_c: i32,
+    pub cpu_resume_c: i32,
+    pub npu_resume_c: i32,
+    pub gpu_resume_c: i32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ThermalDecision {
+    pub state: ThermalState,
+    pub sleep_ms: u32,
+    pub worker_cap: u32,
+}
+
+pub fn default_thermal_thresholds() -> ThermalThresholds {
+    ThermalThresholds {
+        cpu_surf_c: 78i32,
+        npu_surf_c: 70i32,
+        gpu_surf_c: 64i32,
+        cpu_guard_c: 83i32,
+        npu_guard_c: 73i32,
+        gpu_guard_c: 67i32,
+        cpu_resume_c: 78i32,
+        npu_resume_c: 68i32,
+        gpu_resume_c: 63i32,
+    }
+}
+
+pub fn thermal_classify_zone_type(zone_type: str) -> ThermalZoneKind {
+    let t = zone_type.trim()
+    if t.starts_with("cpu-") { return ThermalZoneKind.Cpu }
+    if t.starts_with("nsp") || t.starts_with("npu") { return ThermalZoneKind.Npu }
+    if t.starts_with("gpuss") || t.starts_with("gpu") { return ThermalZoneKind.Gpu }
+    ThermalZoneKind.Other
+}
+
+pub fn thermal_parse_millicelsius(raw: str) -> Option<i32> {
+    let s = raw.trim()
+    if s.len() == 0u64 { return .None }
+    let neg = s.starts_with("-")
+    let start: u64 = if neg || s.starts_with("+") { 1u64 } else { 0u64 }
+    let body = s[start..s.len()]
+    let mag = std.num.parse_u64(body) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if mag > 150000u64 { return .None }
+    let deg = (mag / 1000u64).to_i32()
+    if neg { .Some(-deg) } else { .Some(deg) }
+}
+
+// Stateless single-point thermal evaluation. Negative readings (-1) mean sensor absent.
+pub fn thermal_eval(r: ThermalReading, th: ThermalThresholds) -> ThermalDecision {
+    let cpu_guard = r.cpu_c >= th.cpu_guard_c
+    let npu_guard = r.npu_c >= th.npu_guard_c
+    let gpu_guard = r.gpu_c >= th.gpu_guard_c
+    if cpu_guard || npu_guard || gpu_guard {
+        return ThermalDecision { state: ThermalState.Guard, sleep_ms: 250u32, worker_cap: 4u32 }
+    }
+
+    let ex_cpu = if r.cpu_c >= th.cpu_surf_c { r.cpu_c - th.cpu_surf_c } else { -1i32 }
+    let ex_npu = if r.npu_c >= th.npu_surf_c { r.npu_c - th.npu_surf_c } else { -1i32 }
+    let ex_gpu = if r.gpu_c >= th.gpu_surf_c { r.gpu_c - th.gpu_surf_c } else { -1i32 }
+    let ex = ex_cpu
+    if ex_npu > ex { ex = ex_npu }
+    if ex_gpu > ex { ex = ex_gpu }
+    if ex >= 0i32 {
+        let ms = 50u32 + ex.to_u32() * 50u32
+        let clamped_ms = if ms > 150u32 { 150u32 } else { ms }
+        let cap: u32 = if ex >= 2i32 { 4u32 } else { 6u32 }
+        return ThermalDecision { state: ThermalState.Surf, sleep_ms: clamped_ms, worker_cap: cap }
+    }
+
+    ThermalDecision { state: ThermalState.Cool, sleep_ms: 0u32, worker_cap: 0u32 }
+}
+
+// Stateful hysteresis evaluation: once in `Guard`, stays guarded until all sensors drop
+// to or below their resume thresholds (prevents rapid oscillation near 73 °C NPU / 83 °C CPU).
+pub fn thermal_eval_hysteresis(prev: ThermalState, r: ThermalReading, th: ThermalThresholds) -> ThermalDecision {
+    let direct = thermal_eval(r, th)
+    if prev == ThermalState.Guard && direct.state != ThermalState.Guard {
+        let still_hot = (r.cpu_c > th.cpu_resume_c) || (r.npu_c > th.npu_resume_c) || (r.gpu_c > th.gpu_resume_c)
+        if still_hot {
+            return ThermalDecision { state: ThermalState.Guard, sleep_ms: 175u32, worker_cap: 4u32 }
+        }
+    }
+    direct
+}

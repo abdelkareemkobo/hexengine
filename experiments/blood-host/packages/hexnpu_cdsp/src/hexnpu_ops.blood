@@ -1,0 +1,553 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Shared Parallel SIMD + 512-bit ARM SME Tensor Primitives (`hexnpu_ops`)
+//   Reusable across Audio (Cohere ASR), Vision ViTs, and LLMs on Oryon Gen-3:
+//   - `ops_conv3x3_s2_planes`:    parallel HWC 3x3 stride-2 conv (`im2col` + SME SGEMM)
+//   - `ops_dw_pw_conv_4x8`:       parallel HWC 3x3 s2 SIMD depthwise + SME 1x1 pointwise
+//   - `ops_linear_dequant_tiled`: parallel 64-row tiled dequant + SME SGEMM linear
+//   - `ops_rmsnorm_rows`:         parallel row-wise RMSNorm using `oryon_rmsnorm_f32_rpres`
+// ============================================================================
+
+@inline
+pub fn ops_silu(x: f32) -> f32 { x / (1.0f32 + std.f32.exp(0.0f32 - x)) }
+
+@inline
+priv fn ops_apply_silu_inplace(mut dst: [f32]) needs { ArmOryonIsa } {
+    oryon_silu_f32_inplace(mut dst)
+}
+
+// Choose row slab height for parallel SME SGEMM across Oryon Gen-3's 3 cluster-shared SME units:
+// emit AT MOST 3 chunks (`ceil(m / 3)`, aligned to 32) so at most 3 threads (1 per cluster) hit SME
+// simultaneously with zero cluster contention!
+@inline @overflow(wrap)
+priv fn ops_sme_row_chunk(m: u64) -> u64 {
+    if m <= 64u64 { return if m == 0u64 { 1u64 } else { m } }
+    let raw = (m + 2u64) / 3u64
+    let aligned = ((raw + 31u64) / 32u64) * 32u64
+    if aligned > m { m } else { aligned }
+}
+
+// Fill one HWC `im2col` row `dst[off..off+9]` for a single-channel 3x3 stride-2 pad-1 conv.
+// Writes all 9 elements explicitly so `col` scratch buffers can be reused across strips with zero memset.
+@inline @overflow(wrap)
+priv fn ops_im2col1_border_pixel(
+    src: [f32], h_in: u64, w_in: u64, oh: u64, ow: u64, mut col: [f32], off: u64,
+) {
+    let hi = h_in.to_i64()
+    let wi = w_in.to_i64()
+    let kh: u64 = 0u64
+    while kh < 3u64 {
+        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+        let k_base = off + kh * 3u64
+        if ih >= 0i64 && ih < hi {
+            let ro = ih.to_u64() * w_in
+            let kw: u64 = 0u64
+            while kw < 3u64 {
+                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                if iw >= 0i64 && iw < wi {
+                    col[k_base + kw] = src[ro + iw.to_u64()]
+                } else {
+                    col[k_base + kw] = 0.0f32
+                }
+                kw += 1u64
+            }
+        } else {
+            col[k_base] = 0.0f32
+            col[k_base + 1u64] = 0.0f32
+            col[k_base + 2u64] = 0.0f32
+        }
+        kh += 1u64
+    }
+}
+
+// Fill one strip `[0..cur_oh, 0..ow_n]` into `col` for single-channel 3x3 stride-2 pad-1 conv.
+@inline @overflow(wrap)
+priv fn ops_im2col1_fill_strip(
+    src: [f32], h_in: u64, w_in: u64, oh0: u64, s_start: u64, cur_oh: u64, ow_n: u64, ow_end: u64, mut col: [f32],
+) {
+    let oi: u64 = 0u64
+    while oi < cur_oh {
+        let oh = oh0 + s_start + oi
+        let row_pix = oi * ow_n
+        if oh >= 1u64 && oh * 2u64 + 1u64 < h_in {
+            let r0 = (oh * 2u64 - 1u64) * w_in
+            let r1 = r0 + w_in
+            let r2 = r1 + w_in
+            if ow_n > 0u64 {
+                let o0 = row_pix * 9u64
+                col[o0] = 0.0f32
+                col[o0 + 3u64] = 0.0f32
+                col[o0 + 6u64] = 0.0f32
+                col[o0 + 1u64] = src[r0]
+                col[o0 + 4u64] = src[r1]
+                col[o0 + 7u64] = src[r2]
+                if 1u64 < w_in {
+                    col[o0 + 2u64] = src[r0 + 1u64]
+                    col[o0 + 5u64] = src[r1 + 1u64]
+                    col[o0 + 8u64] = src[r2 + 1u64]
+                } else {
+                    col[o0 + 2u64] = 0.0f32
+                    col[o0 + 5u64] = 0.0f32
+                    col[o0 + 8u64] = 0.0f32
+                }
+            }
+            let ow: u64 = 1u64
+            while ow < ow_end {
+                let c0 = ow * 2u64 - 1u64
+                let o = (row_pix + ow) * 9u64
+                col[o] = src[r0 + c0]
+                col[o + 1u64] = src[r0 + c0 + 1u64]
+                col[o + 2u64] = src[r0 + c0 + 2u64]
+                col[o + 3u64] = src[r1 + c0]
+                col[o + 4u64] = src[r1 + c0 + 1u64]
+                col[o + 5u64] = src[r1 + c0 + 2u64]
+                col[o + 6u64] = src[r2 + c0]
+                col[o + 7u64] = src[r2 + c0 + 1u64]
+                col[o + 8u64] = src[r2 + c0 + 2u64]
+                ow += 1u64
+            }
+            while ow < ow_n {
+                ops_im2col1_border_pixel(src, h_in, w_in, oh, ow, mut col, (row_pix + ow) * 9u64)
+                ow += 1u64
+            }
+        } else {
+            let ow: u64 = 0u64
+            while ow < ow_n {
+                ops_im2col1_border_pixel(src, h_in, w_in, oh, ow, mut col, (row_pix + ow) * 9u64)
+                ow += 1u64
+            }
+        }
+        oi += 1u64
+    }
+}
+
+// Parallel 2D 3x3 stride-2 pad-1 Conv2D (1 -> C) + bias + ReLU/SiLU.
+// Output layout is HWC `[oh_n * ow_n, c_ch]` row-major so Stage 1 needs zero transpose!
+// Dispatches AT MOST 3 chunks (1 thread per Oryon Gen-3 SME cluster) and reuses a compact L1/L2-hot
+// `im2col` strip `[strip_oh * ow_n, 9]` fed directly into 512-bit SME SGEMM.
+pub fn ops_conv3x3_s2_planes(
+    src: [f32], w: [f32], b: [f32], mut out: [f32],
+    c_ch: u64, h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, use_silu: bool,
+) needs { std.tasks.Tasks, ArmOryonIsa } {
+    if c_ch == 0u64 || oh_n == 0u64 || ow_n == 0u64 || h_in == 0u64 || w_in == 0u64 { return }
+    let .Some(hw) = asr_checked_mul_u64(oh_n, ow_n) else { return }
+    let .Some(total_out) = asr_checked_mul_u64(hw, c_ch) else { return }
+    let .Some(in_len) = asr_checked_mul_u64(h_in, w_in) else { return }
+    let .Some(w_len) = asr_checked_mul_u64(c_ch, 9u64) else { return }
+    if src.len() < in_len || w.len() < w_len || b.len() < c_ch || out.len() < total_out { return }
+
+    // At most 3 chunks (1 per Oryon SME cluster); align strip height so pixel count aligns to 32 when ow_n % 16 == 0.
+    let oh_chunk_eff: u64 = if hw <= 64u64 {
+        oh_n
+    } else {
+        let raw_oh = (oh_n + 2u64) / 3u64
+        let aligned_oh = if ow_n % 32u64 == 0u64 {
+            raw_oh
+        } else if ow_n % 16u64 == 0u64 {
+            ((raw_oh + 1u64) / 2u64) * 2u64
+        } else {
+            raw_oh
+        }
+        if aligned_oh > oh_n { oh_n } else if aligned_oh == 0u64 { 1u64 } else { aligned_oh }
+    }
+    let row_out = ow_n * c_ch
+    let ow_end = if w_in / 2u64 < ow_n { w_in / 2u64 } else { ow_n }
+    let apply_relu = !use_silu
+    // Keep per-strip im2col ~72 KiB (L1/L2-hot) & output strip ~2 MiB (L2-hot for fused SiLU).
+    let strip_oh_cap: u64 = {
+        let s = 2048u64 / ow_n
+        if s == 0u64 { 1u64 } else { s }
+    }
+    let .Some(col_row_elems) = asr_checked_mul_u64(ow_n, 9u64) else { return }
+    let max_alloc_oh = if oh_chunk_eff < strip_oh_cap { oh_chunk_eff } else { strip_oh_cap }
+    if asr_checked_mul_u64(max_alloc_oh, col_row_elems).is_none() { return }
+
+    std.tasks.par_for_chunks_mut(mut out[0u64..total_out], oh_chunk_eff * row_out) { ci, mut dst_chunk =>
+        let oh0 = ci * oh_chunk_eff
+        let n_oh = dst_chunk.len() / row_out
+        let alloc_oh = if n_oh < strip_oh_cap { n_oh } else { strip_oh_cap }
+        let col = Vec.filled<f32>(alloc_oh * col_row_elems, 0.0f32)
+        let s_start: u64 = 0u64
+        while s_start < n_oh {
+            let rem_oh = n_oh - s_start
+            let cur_oh = if rem_oh < alloc_oh { rem_oh } else { alloc_oh }
+            let m_pix = cur_oh * ow_n
+            ops_im2col1_fill_strip(src, h_in, w_in, oh0, s_start, cur_oh, ow_n, ow_end, mut col)
+            let d_off = s_start * row_out
+            let d_end = (s_start + cur_oh) * row_out
+            if !oryon_sme_sgemm_f32(col.view_of()[0u64..m_pix * 9u64], w, b, mut dst_chunk[d_off..d_end], m_pix, c_ch, 9u64, apply_relu) {
+                return
+            }
+            if use_silu { ops_apply_silu_inplace(mut dst_chunk[d_off..d_end]) }
+            s_start += cur_oh
+        }
+    }
+}
+
+// Unit-stride `f32x4` SIMD accumulate `dst[d_off..d_off+c_ch] += src[s_off..s_off+c_ch] * wt[w_off..w_off+c_ch]`.
+@inline @overflow(wrap)
+priv fn ops_dw_hwc_fma_tap(
+    src: [f32], s_off: u64, wt: [f32], w_off: u64, mut dst: [f32], d_off: u64, c_ch: u64,
+) {
+    let c: u64 = 0u64
+    while c + 8u64 <= c_ch {
+        let a0 = std.simd.f32x4.fma(
+            std.simd.f32x4.load_slice(src, s_off + c),
+            std.simd.f32x4.load_slice(wt, w_off + c),
+            std.simd.f32x4.load_slice(dst, d_off + c),
+        )
+        let a1 = std.simd.f32x4.fma(
+            std.simd.f32x4.load_slice(src, s_off + c + 4u64),
+            std.simd.f32x4.load_slice(wt, w_off + c + 4u64),
+            std.simd.f32x4.load_slice(dst, d_off + c + 4u64),
+        )
+        std.simd.f32x4.store_slice(a0, mut dst, d_off + c)
+        std.simd.f32x4.store_slice(a1, mut dst, d_off + c + 4u64)
+        c += 8u64
+    }
+    while c + 4u64 <= c_ch {
+        let a0 = std.simd.f32x4.fma(
+            std.simd.f32x4.load_slice(src, s_off + c),
+            std.simd.f32x4.load_slice(wt, w_off + c),
+            std.simd.f32x4.load_slice(dst, d_off + c),
+        )
+        std.simd.f32x4.store_slice(a0, mut dst, d_off + c)
+        c += 4u64
+    }
+    while c < c_ch {
+        dst[d_off + c] = dst[d_off + c] + src[s_off + c] * wt[w_off + c]
+        c += 1u64
+    }
+}
+
+// Border pixel 3x3 stride-2 pad-1 depthwise conv in HWC layout.
+@inline @overflow(wrap)
+priv fn ops_dw_hwc_border_pixel(
+    in_feat: [f32], dw_wt: [f32], dw_b: [f32], mut dst: [f32], d_off: u64,
+    c_ch: u64, h_in: u64, w_in: u64, oh: u64, ow: u64,
+) {
+    let c: u64 = 0u64
+    while c + 4u64 <= c_ch {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(dw_b, c), mut dst, d_off + c)
+        c += 4u64
+    }
+    while c < c_ch { dst[d_off + c] = dw_b[c]; c += 1u64 }
+
+    let hi = h_in.to_i64()
+    let wi = w_in.to_i64()
+    let kh: u64 = 0u64
+    while kh < 3u64 {
+        let ih = (oh * 2u64 + kh).to_i64() - 1i64
+        if ih >= 0i64 && ih < hi {
+            let row_base = ih.to_u64() * w_in * c_ch
+            let kw: u64 = 0u64
+            while kw < 3u64 {
+                let iw = (ow * 2u64 + kw).to_i64() - 1i64
+                if iw >= 0i64 && iw < wi {
+                    let s_off = row_base + iw.to_u64() * c_ch
+                    let w_off = (kh * 3u64 + kw) * c_ch
+                    ops_dw_hwc_fma_tap(in_feat, s_off, dw_wt, w_off, mut dst, d_off, c_ch)
+                }
+                kw += 1u64
+            }
+        }
+        kh += 1u64
+    }
+}
+
+// Interior pixel 3x3 stride-2 depthwise conv in HWC layout (all 9 taps in bounds, 8-wide SIMD!).
+@inline @overflow(wrap)
+priv fn ops_dw_hwc_interior_pixel(
+    in_feat: [f32], dw_wt: [f32], dw_b: [f32], mut dst: [f32], d_off: u64,
+    r0: u64, r1: u64, r2: u64, c0: u64, c_ch: u64,
+) {
+    let c1 = c0 + c_ch
+    let c2 = c1 + c_ch
+    let p00 = r0 + c0; let p01 = r0 + c1; let p02 = r0 + c2
+    let p10 = r1 + c0; let p11 = r1 + c1; let p12 = r1 + c2
+    let p20 = r2 + c0; let p21 = r2 + c1; let p22 = r2 + c2
+    let w1 = c_ch; let w2 = 2u64 * c_ch; let w3 = 3u64 * c_ch; let w4 = 4u64 * c_ch
+    let w5 = 5u64 * c_ch; let w6 = 6u64 * c_ch; let w7 = 7u64 * c_ch; let w8 = 8u64 * c_ch
+
+    let c: u64 = 0u64
+    while c + 8u64 <= c_ch {
+        let c4 = c + 4u64
+        let a0 = std.simd.f32x4.load_slice(dw_b, c)
+        let a1 = std.simd.f32x4.load_slice(dw_b, c4)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p00 + c), std.simd.f32x4.load_slice(dw_wt, c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p00 + c4), std.simd.f32x4.load_slice(dw_wt, c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p01 + c), std.simd.f32x4.load_slice(dw_wt, w1 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p01 + c4), std.simd.f32x4.load_slice(dw_wt, w1 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p02 + c), std.simd.f32x4.load_slice(dw_wt, w2 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p02 + c4), std.simd.f32x4.load_slice(dw_wt, w2 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p10 + c), std.simd.f32x4.load_slice(dw_wt, w3 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p10 + c4), std.simd.f32x4.load_slice(dw_wt, w3 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p11 + c), std.simd.f32x4.load_slice(dw_wt, w4 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p11 + c4), std.simd.f32x4.load_slice(dw_wt, w4 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p12 + c), std.simd.f32x4.load_slice(dw_wt, w5 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p12 + c4), std.simd.f32x4.load_slice(dw_wt, w5 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p20 + c), std.simd.f32x4.load_slice(dw_wt, w6 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p20 + c4), std.simd.f32x4.load_slice(dw_wt, w6 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p21 + c), std.simd.f32x4.load_slice(dw_wt, w7 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p21 + c4), std.simd.f32x4.load_slice(dw_wt, w7 + c4), a1)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p22 + c), std.simd.f32x4.load_slice(dw_wt, w8 + c), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p22 + c4), std.simd.f32x4.load_slice(dw_wt, w8 + c4), a1)
+        std.simd.f32x4.store_slice(a0, mut dst, d_off + c)
+        std.simd.f32x4.store_slice(a1, mut dst, d_off + c4)
+        c += 8u64
+    }
+    while c + 4u64 <= c_ch {
+        let a0 = std.simd.f32x4.load_slice(dw_b, c)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p00 + c), std.simd.f32x4.load_slice(dw_wt, c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p01 + c), std.simd.f32x4.load_slice(dw_wt, w1 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p02 + c), std.simd.f32x4.load_slice(dw_wt, w2 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p10 + c), std.simd.f32x4.load_slice(dw_wt, w3 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p11 + c), std.simd.f32x4.load_slice(dw_wt, w4 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p12 + c), std.simd.f32x4.load_slice(dw_wt, w5 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p20 + c), std.simd.f32x4.load_slice(dw_wt, w6 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p21 + c), std.simd.f32x4.load_slice(dw_wt, w7 + c), a0)
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(in_feat, p22 + c), std.simd.f32x4.load_slice(dw_wt, w8 + c), a0)
+        std.simd.f32x4.store_slice(a0, mut dst, d_off + c)
+        c += 4u64
+    }
+    while c < c_ch {
+        dst[d_off + c] = dw_b[c] +
+            in_feat[p00 + c] * dw_wt[c] +
+            in_feat[p01 + c] * dw_wt[w1 + c] +
+            in_feat[p02 + c] * dw_wt[w2 + c] +
+            in_feat[p10 + c] * dw_wt[w3 + c] +
+            in_feat[p11 + c] * dw_wt[w4 + c] +
+            in_feat[p12 + c] * dw_wt[w5 + c] +
+            in_feat[p20 + c] * dw_wt[w6 + c] +
+            in_feat[p21 + c] * dw_wt[w7 + c] +
+            in_feat[p22 + c] * dw_wt[w8 + c]
+        c += 1u64
+    }
+}
+
+// Parallel HWC Depthwise 3x3 s2 (unit-stride SIMD) + 512-bit SME Pointwise 1x1 Conv2D + ReLU/SiLU.
+// Both `in_feat` (`[h_in*w_in, c_ch]`), `tmp_dw` (`[oh_n*ow_n, c_ch]`), and `out` (`[oh_n*ow_n, c_ch]`)
+// are HWC row-major so zero transpose is needed before calling `oryon_sme_sgemm_f32`!
+pub fn ops_dw_pw_conv_4x8(
+    in_feat: [f32], dw_w: [f32], dw_b: [f32], pw_w: [f32], pw_b: [f32],
+    mut tmp_dw: [f32], mut out: [f32],
+    c_ch: u64, h_in: u64, w_in: u64, oh_n: u64, ow_n: u64, use_silu: bool,
+) needs { std.tasks.Tasks, ArmOryonIsa } {
+    if c_ch == 0u64 || oh_n == 0u64 || ow_n == 0u64 || h_in == 0u64 || w_in == 0u64 { return }
+    let .Some(hw_out) = asr_checked_mul_u64(oh_n, ow_n) else { return }
+    let .Some(total_out) = asr_checked_mul_u64(hw_out, c_ch) else { return }
+    let .Some(hw_in) = asr_checked_mul_u64(h_in, w_in) else { return }
+    let .Some(total_in) = asr_checked_mul_u64(hw_in, c_ch) else { return }
+    let .Some(dw_w_len) = asr_checked_mul_u64(c_ch, 9u64) else { return }
+    let .Some(pw_w_len) = asr_checked_mul_u64(c_ch, c_ch) else { return }
+    if in_feat.len() < total_in || dw_w.len() < dw_w_len || dw_b.len() < c_ch ||
+       pw_w.len() < pw_w_len || pw_b.len() < c_ch || tmp_dw.len() < total_out || out.len() < total_out {
+        return
+    }
+
+    // Transpose tiny `[c_ch, 9]` DW weights -> `[9, c_ch]` (9 KiB for C=256, L1-resident) for unit-stride SIMD.
+    let dw_wt = Vec.filled<f32>(dw_w_len, 0.0f32)
+    let tc: u64 = 0u64
+    while tc < c_ch {
+        let wb = tc * 9u64
+        dw_wt[tc] = dw_w[wb]
+        dw_wt[c_ch + tc] = dw_w[wb + 1u64]
+        dw_wt[2u64 * c_ch + tc] = dw_w[wb + 2u64]
+        dw_wt[3u64 * c_ch + tc] = dw_w[wb + 3u64]
+        dw_wt[4u64 * c_ch + tc] = dw_w[wb + 4u64]
+        dw_wt[5u64 * c_ch + tc] = dw_w[wb + 5u64]
+        dw_wt[6u64 * c_ch + tc] = dw_w[wb + 6u64]
+        dw_wt[7u64 * c_ch + tc] = dw_w[wb + 7u64]
+        dw_wt[8u64 * c_ch + tc] = dw_w[wb + 8u64]
+        tc += 1u64
+    }
+    let dw_wt_v = dw_wt.view_of()
+
+    // Phase 1: Parallel HWC Depthwise 3x3 s2 -> `tmp_dw[oh_n*ow_n, c_ch]`.
+    let dw_oh_chunk = if oh_n >= 18u64 { (oh_n + 17u64) / 18u64 } else { 1u64 }
+    let row_out = ow_n * c_ch
+    let row_in = w_in * c_ch
+    let ow_end = if w_in / 2u64 < ow_n { w_in / 2u64 } else { ow_n }
+    std.tasks.par_for_chunks_mut(mut tmp_dw[0u64..total_out], dw_oh_chunk * row_out) { ci, mut dst_chunk =>
+        let oh0 = ci * dw_oh_chunk
+        let n_oh = dst_chunk.len() / row_out
+        let oi: u64 = 0u64
+        while oi < n_oh {
+            let oh = oh0 + oi
+            let d_row = oi * row_out
+            if oh >= 1u64 && oh * 2u64 + 1u64 < h_in {
+                let r0 = (oh * 2u64 - 1u64) * row_in
+                let r1 = r0 + row_in
+                let r2 = r1 + row_in
+                if ow_n > 0u64 {
+                    ops_dw_hwc_border_pixel(in_feat, dw_wt_v, dw_b, mut dst_chunk, d_row, c_ch, h_in, w_in, oh, 0u64)
+                }
+                let ow: u64 = 1u64
+                while ow < ow_end {
+                    ops_dw_hwc_interior_pixel(
+                        in_feat, dw_wt_v, dw_b, mut dst_chunk, d_row + ow * c_ch,
+                        r0, r1, r2, (ow * 2u64 - 1u64) * c_ch, c_ch,
+                    )
+                    ow += 1u64
+                }
+                while ow < ow_n {
+                    ops_dw_hwc_border_pixel(in_feat, dw_wt_v, dw_b, mut dst_chunk, d_row + ow * c_ch, c_ch, h_in, w_in, oh, ow)
+                    ow += 1u64
+                }
+            } else {
+                let ow: u64 = 0u64
+                while ow < ow_n {
+                    ops_dw_hwc_border_pixel(in_feat, dw_wt_v, dw_b, mut dst_chunk, d_row + ow * c_ch, c_ch, h_in, w_in, oh, ow)
+                    ow += 1u64
+                }
+            }
+            oi += 1u64
+        }
+    }
+
+    // Phase 2: Parallel 512-bit SME Pointwise 1x1 `out[hw_out, c_ch] = tmp_dw[hw_out, c_ch] @ pw_w[c_ch, c_ch]^T + pw_b`.
+    let dw_view = tmp_dw[0u64..total_out]
+    let pw_chunk_rows = ops_sme_row_chunk(hw_out)
+    let apply_relu = !use_silu
+    std.tasks.par_for_chunks_mut(mut out[0u64..total_out], pw_chunk_rows * c_ch) { ci, mut dst_chunk =>
+        let r0 = ci * pw_chunk_rows
+        let nr = dst_chunk.len() / c_ch
+        let a_slice = dw_view[r0 * c_ch..(r0 + nr) * c_ch]
+        if !oryon_sme_sgemm_f32(a_slice, pw_w, pw_b, mut dst_chunk, nr, c_ch, c_ch, apply_relu) { return }
+        if use_silu { ops_apply_silu_inplace(mut dst_chunk) }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn ops_dot_f32_simd(w: [f32], x: [f32], x_off: u64, k_in: u64) -> f32 {
+    let a0 = std.simd.f32x4.splat(0.0f32); let a1 = std.simd.f32x4.splat(0.0f32); let k: u64 = 0u64
+    while k + 8u64 <= k_in {
+        a0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w, k), std.simd.f32x4.load_slice(x, x_off + k), a0)
+        a1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w, k + 4u64), std.simd.f32x4.load_slice(x, x_off + k + 4u64), a1)
+        k += 8u64
+    }
+    let s = std.simd.f32x4.reduce_add(std.simd.f32x4.add(a0, a1))
+    while k < k_in { s += w[k] * x[x_off + k]; k += 1u64 }
+    s
+}
+
+@inline @overflow(wrap)
+priv fn ops_add_row_biases_inplace(
+    mut dst_chunk: [f32], d_off: u64, bias: [f32], b_off: u64, cur_n: u64, n_tokens: u64,
+) {
+    let ri: u64 = 0u64
+    while ri < cur_n {
+        let bv = bias[b_off + ri]
+        let vb = std.simd.f32x4.splat(bv)
+        let row_off = d_off + ri * n_tokens
+        let ti: u64 = 0u64
+        while ti + 4u64 <= n_tokens {
+            std.simd.f32x4.store_slice(
+                std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, row_off + ti), vb),
+                mut dst_chunk, row_off + ti,
+            )
+            ti += 4u64
+        }
+        while ti < n_tokens {
+            dst_chunk[row_off + ti] = dst_chunk[row_off + ti] + bv
+            ti += 1u64
+        }
+        ri += 1u64
+    }
+}
+
+// Parallel 64-row-tiled FP32 linear projection over GGML weights (`Q4_0`/`Q8_0`/`F16`/`F32`/...) + optional bias.
+// Dequantizes 64-row strips of `W` to FP32 once and executes `W_tile[nr, K] @ x_rows[T, K]^T -> out_t[nr, T]`
+// via 512-bit SME SGEMM across all 3 Oryon clusters (falls back to SIMD dot when `n_tokens == 1`).
+pub fn ops_linear_dequant_tiled(
+    gbytes: [u8], w_base: u64, row_bytes: u64, wtype: u32,
+    bias: [f32], x_rows: [f32], n_tokens: u64, k_in: u64, n_out: u64, mut out_t: [f32],
+) needs { std.tasks.Tasks, ArmOryonIsa } {
+    if n_tokens == 0u64 || n_out == 0u64 || k_in == 0u64 || row_bytes == 0u64 { return }
+    let .Some(total_out) = asr_checked_mul_u64(n_out, n_tokens) else { return }
+    let .Some(x_need) = asr_checked_mul_u64(n_tokens, k_in) else { return }
+    let .Some(w_bytes) = asr_checked_mul_u64(n_out, row_bytes) else { return }
+    if w_base > gbytes.len() || w_bytes > gbytes.len() - w_base { return }
+    if x_rows.len() < x_need || out_t.len() < total_out { return }
+    let has_bias = bias.len() >= n_out
+
+    if n_tokens == 1u64 {
+        let rows_per_chunk: u64 = 16u64
+        std.tasks.par_for_chunks_mut(mut out_t[0u64..total_out], rows_per_chunk) { ci, mut dst_chunk =>
+            let n0 = ci * rows_per_chunk
+            let chunk_n = dst_chunk.len()
+            let w0 = Vec.filled<f32>(k_in, 0.0f32)
+            let ni: u64 = 0u64
+            while ni < chunk_n && n0 + ni < n_out {
+                let n = n0 + ni
+                dequant_ggml_row_f32(gbytes, w_base + n * row_bytes, wtype, k_in, mut w0)
+                let b_val = if has_bias { bias[n] } else { 0.0f32 }
+                dst_chunk[ni] = ops_dot_f32_simd(w0, x_rows, 0u64, k_in) + b_val
+                ni += 1u64
+            }
+        }
+        return
+    }
+
+    // At most 3 SME chunks (1 per Oryon cluster) so zero threads contend on the 3 shared SME units!
+    let rows_per_chunk = ops_sme_row_chunk(n_out)
+    let strip_cap: u64 = if k_in <= 4096u64 { 384u64 } else { 128u64 }
+    let max_alloc_n = if rows_per_chunk < strip_cap { rows_per_chunk } else { strip_cap }
+    if asr_checked_mul_u64(max_alloc_n, k_in).is_none() { return }
+    let no_bias: Vec<f32> = []
+    let no_bias_v = no_bias.view_of()
+    std.tasks.par_for_chunks_mut(mut out_t[0u64..total_out], rows_per_chunk * n_tokens) { ci, mut dst_chunk =>
+        let n0 = ci * rows_per_chunk
+        let chunk_n = dst_chunk.len() / n_tokens
+        if chunk_n > 0u64 {
+            let alloc_n = if chunk_n < strip_cap { chunk_n } else { strip_cap }
+            let w_tile = Vec.filled<f32>(alloc_n * k_in, 0.0f32)
+            let s0: u64 = 0u64
+            while s0 < chunk_n {
+                let rem = chunk_n - s0
+                let cur_n = if rem < alloc_n { rem } else { alloc_n }
+                let ni: u64 = 0u64
+                while ni < cur_n {
+                    let row_sl = w_tile.items.slice_mut(ni * k_in, (ni + 1u64) * k_in)
+                    dequant_ggml_row_f32(gbytes, w_base + (n0 + s0 + ni) * row_bytes, wtype, k_in, mut row_sl)
+                    ni += 1u64
+                }
+                let d_off = s0 * n_tokens
+                let d_end = (s0 + cur_n) * n_tokens
+                if !oryon_sme_sgemm_f32(w_tile.view_of()[0u64..cur_n * k_in], x_rows, no_bias_v, mut dst_chunk[d_off..d_end], cur_n, n_tokens, k_in, false) {
+                    return
+                }
+                if has_bias {
+                    ops_add_row_biases_inplace(mut dst_chunk, d_off, bias, n0 + s0, cur_n, n_tokens)
+                }
+                s0 += cur_n
+            }
+        }
+    }
+}
+
+// Zero-alloc single-row `rpres` NEON RMSNorm (`w` optional: empty slice => unit scale; partial weights rejected).
+@inline
+pub fn ops_rmsnorm_row(
+    x: [f32], x_off: u64, w: [f32], mut dst: [f32], dst_off: u64, dim: u64, eps: f32,
+) needs { ArmOryonIsa } {
+    if dim == 0u64 || x_off > x.len() || dim > x.len() - x_off || dst_off > dst.len() || dim > dst.len() - dst_off { return }
+    if w.len() > 0u64 && w.len() < dim { return }
+    let w_eff = if w.len() >= dim { w[0u64..dim] } else { w[0u64..0u64] }
+    if !oryon_rmsnorm_f32_rpres(x[x_off..x_off + dim], w_eff, mut dst[dst_off..dst_off + dim], dim, eps) { return }
+}
+
+// Parallel row-wise RMSNorm across `[n_rows x dim]` using `oryon_rmsnorm_f32_rpres`.
+pub fn ops_rmsnorm_rows(
+    x: [f32], w: [f32], mut out: [f32], n_rows: u64, dim: u64, eps: f32,
+) needs { std.tasks.Tasks, ArmOryonIsa } {
+    if n_rows == 0u64 || dim == 0u64 { return }
+    let .Some(total) = asr_checked_mul_u64(n_rows, dim) else { return }
+    if x.len() < total || out.len() < total || (w.len() > 0u64 && w.len() < dim) { return }
+    let rows_per_chunk: u64 = if n_rows >= 64u64 { 8u64 } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut out[0u64..total], rows_per_chunk * dim) { ci, mut dst_chunk =>
+        let r0 = ci * rows_per_chunk; let nr = dst_chunk.len() / dim; let ri: u64 = 0u64
+        while ri < nr && r0 + ri < n_rows { ops_rmsnorm_row(x, (r0 + ri) * dim, w, mut dst_chunk, ri * dim, dim, eps); ri += 1u64 }
+    }
+}

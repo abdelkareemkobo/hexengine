@@ -1,0 +1,456 @@
+namespace hexnpu_serve
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TargetBackend {
+    Auto,
+    Npu,
+    Gpu,
+    AsrNpu,
+    EmbeddingCpu,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BackendHints {
+    pub is_asr: bool = false,
+    pub is_embedding: bool = false,
+    pub is_safetensors_dir: bool = false,
+}
+
+pub struct BackendDecision {
+    pub backend: TargetBackend,
+    pub reason: str,
+    pub recommended_kv_q4: bool,
+}
+
+// Qwen3-8B-Q4_K_M.gguf is ~5.03 GB on disk including ~1.2 GiB CPU token_embd/output,
+// while its DSP NPU footprint is ~3.1-3.4 GiB (within Hexagon v81's 3.75 GiB VA).
+priv const HUB_NPU_LIMIT: u64 = 5_600_000_000u64
+
+priv fn decision(backend: TargetBackend, move reason: str, q4: bool) -> BackendDecision {
+    BackendDecision { backend, reason, recommended_kv_q4: q4 }
+}
+
+pub fn choose_optimal_backend(
+    requested: TargetBackend,
+    model_bytes: u64,
+    ctx_len: u32,
+    hints: BackendHints,
+) -> BackendDecision {
+    if requested != .Auto {
+        return decision(requested, "Explicit backend requested", false)
+    }
+    if hints.is_asr {
+        return decision(.AsrNpu, "ASR encoder-decoder runs fastest on Hexagon NPU HMX", false)
+    }
+    if hints.is_embedding {
+        return decision(.EmbeddingCpu, "Embedding pooling runs cleanly on Oryon CPU/SME", false)
+    }
+    if hints.is_safetensors_dir {
+        return decision(.Gpu, "Direct BF16 safetensors streaming uses Adreno X2-90 GPU", false)
+    }
+    if model_bytes > HUB_NPU_LIMIT {
+        return decision(.Gpu, "Model exceeds Hexagon 3.75 GiB VA ceiling; auto-routing to Adreno X2-90 34.9 GiB UMA", false)
+    }
+    if ctx_len > 8192u32 {
+        return decision(.Gpu, "Long context (>8K) auto-routed to Adreno X2-90 GPU (supports up to 48K KV)", true)
+    }
+    decision(.Npu, "Fits Hexagon v81 NPU VA ceiling; auto-routing to Hexagon NPU",
+        ctx_len > 4096u32 || model_bytes > 2_500_000_000u64)
+}
+
+pub struct DiscoveredModel {
+    pub id: str,
+    pub path: str,
+    pub size_bytes: u64,
+    pub kind: str,
+    pub backend_hint: str,
+}
+
+pub fn classify_model_filename(name: str, size_bytes: u64) -> (str, str) {
+    let key = std.text.ascii_lower_str(name)
+    if key.contains("cohere-transcribe") || key.contains("parakeet") || key.contains("whisper") {
+        return ("asr", "asr-npu")
+    }
+    if key.contains("embedding") || key.contains("colbert") || key.contains("bge") || key.contains("jina") {
+        return ("embedding", "embedding")
+    }
+    let moe = key.contains("inkling") || key.contains("moe") || key.contains("mixtral") || key.contains("a3b")
+    let gpu = size_bytes > HUB_NPU_LIMIT || key.ends_with(".safetensors")
+    (if moe { "moe" } else { "llm" }, if gpu { "gpu" } else { "npu" })
+}
+
+priv struct ModelRegistry {
+    models: Vec<DiscoveredModel>,
+    seen: Set<str>,
+}
+
+priv fn register_model(mut registry: ModelRegistry, name: str, path: str, size: u64, safetensors: bool, embedding_dir: bool) {
+    let id = if safetensors { name.clone() } else { name[0..name.len() - 5u64].clone() }
+    if !registry.seen.insert(std.text.lower(id)) { return }
+    let (kind, hint) = classify_model_filename(name, size)
+    if kind == "llm" && embedding_dir {
+        kind = "embedding"
+        hint = "embedding"
+    } else if safetensors && hint == "npu" {
+        hint = "gpu"
+    }
+    registry.models.push(DiscoveredModel { id, path: path.clone(), size_bytes: size, kind, backend_hint: hint })
+}
+
+// Inspect one level of model subdirectories. A sharded safetensors model is one
+// entry, with the directory as its load path and the sum of its weights as size.
+priv fn scan_model_dir(mut registry: ModelRegistry, dir: str, descend: bool, embedding_dir: bool) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let shards: u64 = 0
+    for entry in entries {
+        let name = entry.name
+        if entry.hidden || name.starts_with(".") || name.ends_with(".part") || name.ends_with(".verified.json") { continue }
+        let path = std.path.join(dir, name)
+        if entry.kind is .Dir {
+            if descend {
+                scan_model_dir(mut registry, path, false, embedding_dir || std.text.eq_ignore_ascii_case(name, "embeddings"))
+            }
+            continue
+        }
+        let key = std.text.ascii_lower_str(name)
+        let gguf = key.ends_with(".gguf")
+        if !gguf && !key.ends_with(".safetensors") { continue }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => continue }
+        if st.kind != .File { continue }
+        if gguf {
+            register_model(mut registry, name, path, st.len, false, embedding_dir)
+        } else {
+            shards = hexnpu_ir.sat_add_u64(shards, st.len)
+        }
+    }
+    if shards > 0 {
+        let name = std.path.file_name(dir) catch { std.NotFound {} => return }
+        register_model(mut registry, name, dir, shards, true, embedding_dir)
+    }
+}
+
+pub fn default_model_roots(extra_dirs: [str]) -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("HEXENGINE_MODELS_DIR") is .Some(root) { dirs.push(move root) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        dirs.push(std.path.join(home, ".local/share/hex/models"))
+        dirs.push(std.path.join(home, "hexagon/models"))
+        dirs.push(std.path.join(home, "models"))
+        dirs.push(std.path.join(home, "models/embeddings"))
+    }
+    for dir in extra_dirs {
+        if !dir.is_empty() { dirs.push(dir.clone()) }
+    }
+    dirs
+}
+
+/// Scan the given model root directories using only `std.sys.Fs` (safe inside worker threads).
+pub fn discover_models_in_dirs(dirs: [str]) -> Vec<DiscoveredModel> needs { std.sys.Fs } {
+    let registry = ModelRegistry { models: [], seen: Set.new() }
+    for dir in dirs {
+        let root = std.path.file_name(dir) ?? ""
+        scan_model_dir(mut registry, dir, true, std.text.eq_ignore_ascii_case(root, "embeddings"))
+    }
+    registry.models.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    registry.models
+}
+
+/// The first directory containing a filename wins. Missing or unreadable roots
+/// do not prevent other installed models from appearing.
+pub fn discover_local_models(extra_dirs: [str]) -> Vec<DiscoveredModel> needs { std.sys.Env, std.sys.Fs } {
+    discover_models_in_dirs(default_model_roots(extra_dirs))
+}
+
+// Prefer a base model over a draft head and the Arabic ASR model over a
+// generic Cohere fallback. An exact filename always selects that artifact.
+priv fn model_match_rank(key: str, name: str) -> u8 {
+    if name == key { return 3 }
+    let draft = name.contains("eagle3") || name.contains("dspark")
+    let cohere = name.contains("cohere-transcribe")
+    let alias = match key {
+        "cohere-nano" => cohere && name.contains("nano")
+        "cohere-v2" => (name.contains("cohere-transcribe-2") || name.contains("cohere-transcribe-v2")) && !name.contains("nano")
+        "cohere-asr" => cohere && name.contains("arabic")
+        "llama-1b" => name.contains("llama") && name.contains("-1b")
+        "qwen3-8b" | "qwen2.5-1.5b" | "inkling-2-mini" => name.contains(key)
+        "muse-30b" => name.contains("muse") && name.contains("30b")
+        _ => false
+    }
+    if alias { return if draft { 0 } else { 2 } }
+    if name.contains(key) || (key == "cohere-asr" && cohere) { return 1 }
+    0
+}
+
+/// Resolve only within the snapshot. A path outside the scanned roots cannot
+/// be selected by an untrusted model ID.
+pub fn resolve_model_alias_or_path(spec: str, models: [DiscoveredModel]) -> Option<str> {
+    if spec.trim().is_empty() { return .None }
+    let key = std.text.lower(spec)
+    let best: u8 = 0
+    let index: u64 = 0
+    for i in 0..models.len() {
+        let model: view DiscoveredModel = models[i]
+        if model.path == spec || model.id == spec { return .Some(model.path.clone()) }
+        let rank = model_match_rank(key, std.text.lower(model.id))
+        if std.path.file_name_view(model.path) is .Some(name) {
+            rank = std.num.max(rank, model_match_rank(key, std.text.lower(name)))
+        }
+        if rank > best {
+            best = rank
+            index = i
+        }
+    }
+    if best == 0 { .None } else { .Some(models[index].path.clone()) }
+}
+
+priv fn table_cell(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return std.text.fmt_quoted(s) }
+    }
+    s.clone()
+}
+
+pub fn format_models_table(models: [DiscoveredModel]) -> str {
+    let rows: Vec<Vec<str>> = [["MODEL", "KIND", "BACKEND", "SIZE", "PATH"]]
+    for m in models {
+        let size = if m.size_bytes >= 1_073_741_824 {
+            "${std.text.fmt_f64_fixed(m.size_bytes.to_f64() / 1073741824.0, 2)} GiB"
+        } else if m.size_bytes >= 1_048_576 {
+            "${std.text.fmt_f64_fixed(m.size_bytes.to_f64() / 1048576.0, 2)} MiB"
+        } else {
+            "${m.size_bytes} B"
+        }
+        rows.push([table_cell(m.id), m.kind.clone(), m.backend_hint.clone(), move size, table_cell(m.path)])
+    }
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    for row in rows { std.text.push_row(mut out, row, widths) }
+    out
+}
+
+priv fn strip_gguf_ext(s: str) -> str {
+    if std.text.ascii_lower_str(s).ends_with(".gguf") {
+        s[0..s.len() - 5u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn is_non_chat_model_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.contains("eagle3") || low.contains("dspark") || low.contains("q2k") || low.contains("q2_k") ||
+        low.contains("silero-vad") || low.contains("vad") || low.contains("transcribe") ||
+        low.contains("whisper") || low.contains("parakeet") || low.contains("embedding") ||
+        low.contains("colbert")
+}
+
+/// True ONLY for dense chat GGUFs that `hexnpu --serve` can load directly right now.
+pub fn is_chat_selectable_model(m: view DiscoveredModel) -> bool {
+    if m.kind != "llm" { return false }
+    if !std.text.ascii_lower_str(m.path).ends_with(".gguf") { return false }
+    if is_non_chat_model_name(m.id) { return false }
+    if std.path.file_name_view(m.path) is .Some(fname) {
+        if is_non_chat_model_name(fname) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct HubModelCard {
+    id: str,
+    object: str,
+    created: u64,
+    owned_by: str,
+    active: bool,
+    selectable: bool,
+    size_bytes: u64,
+    kind: str,
+    backend_hint: str,
+}
+
+@derive(std.Json)
+priv struct HubModelList {
+    object: str,
+    data: Vec<HubModelCard>,
+}
+
+pub fn format_openai_models_json(models: [DiscoveredModel], active_model_id: str) -> str {
+    let data: Vec<HubModelCard> = Vec.with_capacity(models.len())
+    let active_stripped = strip_gguf_ext(active_model_id)
+    for m in models {
+        let is_active = !active_model_id.is_empty() && (m.id == active_model_id || m.id == active_stripped)
+        data.push(HubModelCard {
+            id: m.id.clone(), object: "model", created: 0, owned_by: "hexengine",
+            active: is_active, selectable: is_chat_selectable_model(m),
+            size_bytes: m.size_bytes,
+            kind: m.kind.clone(), backend_hint: m.backend_hint.clone(),
+        })
+    }
+    std.json.encode(HubModelList { object: "list", data })
+}
+
+// Every URL component is a single ASCII path segment, including the revision.
+priv fn safe_hf_segment(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || s.starts_with("-") || s.ends_with(".") || s.contains("..") {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+pub fn validate_hf_repo_id(repo: str) -> Result<(), str> {
+    let parts = repo.split("/")
+    if parts.len() != 2 || !safe_hf_segment(parts[0]) || !safe_hf_segment(parts[1]) {
+        return .Err("Expected a Hugging Face repository of the form owner/name")
+    }
+    .Ok(())
+}
+
+pub fn validate_hf_filename(filename: str) -> Result<(), str> {
+    if !filename.ends_with(".gguf") || !safe_hf_segment(filename) {
+        return .Err("Expected a .gguf basename containing only ASCII letters, digits, dots, underscores and hyphens")
+    }
+    .Ok(())
+}
+
+pub fn hf_build_download_url(repo: str, filename: str, revision: str) -> Result<str, str> {
+    validate_hf_repo_id(repo)?
+    validate_hf_filename(filename)?
+    if !safe_hf_segment(revision) { return .Err("Invalid Hugging Face revision") }
+    .Ok("https://huggingface.co/$repo/resolve/$revision/$filename?download=true")
+}
+
+// Read just the magic, even for multi-GiB files. A successful HTTP response
+// can still be an HTML page or a Git LFS pointer.
+priv fn has_gguf_magic(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.bytes.Bytes.with_capacity(4)
+    std.sys.Fs.read_at(fd, 0, 4, mut header)? == 4 && (header.to_str() ?? "") == "GGUF"
+}
+
+/// Resume a partial download under an exclusive lock. Only publish a successful
+/// GGUF download, with a single rename on the destination filesystem.
+pub fn pull_hf_gguf(repo: str, filename: str, dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let url = hf_build_download_url(repo, filename, "main")?
+    if dest_dir.trim().is_empty() || dest_dir.contains("\0") { return .Err("Invalid model directory") }
+    let path = std.path.join(dest_dir, filename)
+    let part = "$path.part"
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-q", "-fL", "--retry", "3", "-C", "-", "--proto", "=https", "--proto-redir", "=https",
+            "--silent", "--show-error", "--output", part.clone(), "--", move url],
+        cwd: "", stdout: .Null, stderr: .Capture, timeout_ns: 0,
+    }
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+        std.sys.Fs.with_lock(part, .ExclusiveNonBlocking) {
+            let result = std.sys.Process.run_status(cmd)?
+            if !(result.status is .Code { code: 0u8 }) || result.timed_out {
+                return Result.Err("curl failed for $filename ${result.stderr.trim()}")
+            }
+            if !has_gguf_magic(part)? {
+                std.sys.Fs.remove(part)?
+                return Result.Err("Downloaded file lacks the GGUF signature")
+            }
+            std.sys.Fs.rename(part, path)?
+            Result.Ok(path.clone())
+        }?
+    } catch {
+        std.sys.IoError { path: failed, .. } => .Err("I/O failure pulling $filename at $failed")
+    }
+}
+
+// Normalize an f64 accumulator in one pass. A zero or non-finite norm produces a zero vector.
+pub fn normalize_l2_f64(sums: [f64]) -> Vec<f32> {
+    let norm_sq = 0.0f64
+    for x in sums { norm_sq += x * x }
+    let out: Vec<f32> = Vec.with_capacity(sums.len())
+    if norm_sq > 0.0 && std.f64.is_finite(norm_sq) {
+        let inv = 1.0 / std.f64.sqrt(norm_sq)
+        for x in sums { out.push((x * inv).to_f32()) }
+    } else {
+        for _ in 0..sums.len() { out.push(0.0f32) }
+    }
+    out
+}
+
+// L2(mean(rows)) equals L2(sum(rows)) for positive row counts. Accumulate
+// contiguous rows in f64 and round once, after normalization. A zero or
+// non-finite norm produces a zero vector. Invalid shapes return no vector.
+priv fn pool_rows(seq: [f32], rows: u64, dim: u64) -> Vec<f32> {
+    if rows == 0 || dim == 0 || rows > seq.len() / dim { return [] }
+    let sums: Vec<f64> = Vec.with_capacity(dim)
+    for col in 0..dim { sums.push(seq[col].to_f64()) }
+    for row in 1..rows {
+        let start = row * dim
+        for col in 0..dim { sums[col] += seq[start + col].to_f64() }
+    }
+    normalize_l2_f64(sums)
+}
+
+pub fn pool_mean_l2_norm(hidden_seq: [f32], n_tokens: u64, dim: u64) -> Vec<f32> {
+    pool_rows(hidden_seq, n_tokens, dim)
+}
+
+pub fn pool_last_token_l2_norm(hidden_seq: [f32], n_tokens: u64, dim: u64) -> Vec<f32> {
+    if n_tokens == 0 || dim == 0 || n_tokens > hidden_seq.len() / dim { return [] }
+    let end = n_tokens * dim
+    pool_rows(hidden_seq[end - dim..end], 1, dim)
+}
+
+/// Undefined cosine (shape mismatch, zero norm or non-finite input) is zero.
+pub fn cosine_similarity_f32(a: [f32], b: [f32]) -> f64 {
+    if a.len() != b.len() { return 0.0 }
+    let dot = 0.0f64
+    let aa = 0.0f64
+    let bb = 0.0f64
+    for i in 0..a.len() {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        dot += x * y
+        aa += x * x
+        bb += y * y
+    }
+    if aa == 0.0 || bb == 0.0 || !std.f64.is_finite(dot) { return 0.0 }
+    std.num.clamp(dot / (std.f64.sqrt(aa) * std.f64.sqrt(bb)), -1.0, 1.0)
+}
+
+@derive(std.Json)
+priv struct EmbeddingItem {
+    object: str,
+    index: u64,
+    embedding: Vec<f32>,
+}
+
+@derive(Copy, std.Json)
+priv struct EmbeddingUsage {
+    prompt_tokens: u64,
+    total_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct EmbeddingList {
+    object: str,
+    data: Vec<EmbeddingItem>,
+    model: str,
+    usage: EmbeddingUsage,
+}
+
+pub fn format_openai_embeddings_json(model: str, vectors: [Vec<f32>], prompt_tokens: u64) -> str {
+    let data: Vec<EmbeddingItem> = Vec.with_capacity(vectors.len())
+    for i in 0..vectors.len() {
+        let embedding: Vec<f32> = Vec.with_capacity(vectors[i].len())
+        for x in vectors[i] {
+            embedding.push(if std.f32.is_finite(x) { x } else { 0.0f32 })
+        }
+        data.push(EmbeddingItem { object: "embedding", index: i, embedding })
+    }
+    std.json.encode(EmbeddingList {
+        object: "list", data, model: model.clone(),
+        usage: EmbeddingUsage { prompt_tokens, total_tokens: prompt_tokens },
+    })
+}

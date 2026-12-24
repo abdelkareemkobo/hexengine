@@ -1,0 +1,458 @@
+namespace hexnpu_gpu
+
+// Blood 0.0.19 exposes gguf.Info and cursors. Keep the bytes borrowed from
+// the caller's ReadMap and index only the metadata and tensor descriptors.
+pub struct GgufFile {
+    pub info: gguf.Info,
+    priv bytes: [u8],
+    priv kv: Map<str, gguf.KvEntry>,
+    priv tensors: Map<str, gguf.TensorInfo>,
+}
+
+pub fn inspect_moe_gguf(bytes: [u8], file_size: u64) -> Result<GgufFile, str> {
+    let info = gguf.inspect(bytes, file_size)
+    if !info.is_ok() { return .Err("GGUF header ${info.status}") }
+    let kv: Map<str, gguf.KvEntry> = Map.new()
+    // inspect already validated every length. Avoid a second recursive
+    // descent through hundreds of thousands of tokenizer strings. Continue
+    // indexing after them since architecture keys may follow the tokenizer.
+    let pos: u64 = 24
+    for _ in 0..info.kv_count {
+        let .Some(k) = gguf.read_str_span(bytes, pos, gguf.MAX_KEY_LEN) else { return .Err("Invalid key") }
+        let .Some(key) = k.span.to_str(bytes) else { return .Err("Invalid GGUF key") }
+        if kv.contains(key) { return .Err("Duplicate metadata $key") }
+        let .Some(ty) = gguf.ValueType.from_u32(std.bytes.load_u32_le(bytes, k.next)) else { return .Err("Invalid type") }
+        pos = k.next + 4
+        let entry = gguf.KvEntry { key: k.span, value_type: ty, value_offset: pos }
+        kv.insert(key, entry)
+        if entry.as_array_info(bytes) is .Some(a) && a.elem_type == .String {
+            pos = a.data_offset
+            for _ in 0..a.count {
+                pos += 8 + std.bytes.load_u64_le(bytes, pos)
+            }
+        } else {
+            let .Some(next) = gguf.skip_value(bytes, pos, ty) else { return .Err("Invalid metadata") }
+            pos = next
+        }
+    }
+    let tensors: Map<str, gguf.TensorInfo> = Map.new()
+    let it = gguf.TensorIter.new(info)
+    while it.next(bytes) is .Some(t) {
+        let .Some(name) = t.name.to_str(bytes) else { return .Err("Invalid tensor name") }
+        if tensors.contains(name) { return .Err("Duplicate tensor $name") }
+        tensors.insert(name, t)
+    }
+    if tensors.len() != info.tensor_count || kv.len() != info.kv_count || pos != info.tensor_table_offset {
+        return .Err("Incomplete GGUF header")
+    }
+    .Ok(GgufFile { info, bytes, kv, tensors })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MoeArch { Qwen3Moe, Qwen2Moe, Mixtral, DeepSeek2, InklingMoe, GenericMoe }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MoeGate { Softmax, Sigmoid }
+
+@derive(std.Eq, std.Show)
+pub struct MoeModelSpec {
+    pub arch: MoeArch,
+    pub n_layers: u32,
+    pub leading_dense_layers: u32,
+    pub dim: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub max_ctx: u32,
+    pub ffn_dim: u32,
+    pub expert_ffn_dim: u32,
+    pub shared_ffn_dim: u32,
+    pub n_experts: u32,
+    pub top_k: u32,
+    pub n_shared_experts: u32,
+    pub norm_weights_softmax: bool,
+    pub has_qk_norm: bool,
+    pub rope_theta: f32,
+    pub rms_eps: f32,
+    pub stacked_expert_tensors: bool,
+    pub has_shared_expert: bool,
+    pub gate: MoeGate,
+    pub expert_weights_scale: f32,
+}
+
+priv fn moe_arch(arch: str) -> MoeArch {
+    match arch {
+        "qwen3moe" => .Qwen3Moe
+        "qwen2moe" => .Qwen2Moe
+        "llama" | "mixtral" => .Mixtral
+        "deepseek2" => .DeepSeek2
+        "inkling2_loop" | "inkling" | "inkling2" => .InklingMoe
+        _ => .GenericMoe
+    }
+}
+
+// A fallback applies only for an absent key. A negative signed value or an
+// unrepresentable uint64 must never silently turn into a valid default.
+priv fn moe_uint(gf: GgufFile, key: str, fallback: u32) -> Result<u32, str> {
+    let .Some(entry) = gf.kv.lookup(key) else { return .Ok(fallback) }
+    if entry.as_u32(gf.bytes) is .Some(n) { return .Ok(n) }
+    if entry.as_u64(gf.bytes) is .Some(n) {
+        if n <= std.u32.MAX.to_u64() { return .Ok(n.to_u32()) }
+    }
+    .Err("Invalid integer $key")
+}
+
+priv fn moe_positive(gf: GgufFile, key: str, fallback: f32) -> Result<f32, str> {
+    let .Some(entry) = gf.kv.lookup(key) else { return .Ok(fallback) }
+    let v = entry.as_f32(gf.bytes) ?? 0.0f32
+    if !std.f32.is_finite(v) || v <= 0.0f32 { return .Err("Invalid float $key") }
+    .Ok(v)
+}
+
+priv fn moe_heads(gf: GgufFile, key: str, layers: u32, fallback: u32) -> Result<u32, str> {
+    let .Some(entry) = gf.kv.lookup(key) else { return .Ok(fallback) }
+    let .Some(a) = entry.as_array_info(gf.bytes) else { return moe_uint(gf, key, fallback) }
+    if a.count != layers.to_u64() || a.count == 0 || (a.elem_type != .Uint32 && a.elem_type != .Int32) {
+        return .Err("Invalid per-layer array $key")
+    }
+    // The public spec describes a single GQA layout. Validate every entry.
+    let n = std.bytes.load_u32_le(gf.bytes, a.data_offset)
+    if a.elem_type == .Int32 && n > 0x7fffffff { return .Err("Negative $key") }
+    for i in 1..a.count {
+        if std.bytes.load_u32_le(gf.bytes, a.data_offset + 4 * i) != n {
+            return .Err("Nonuniform $key")
+        }
+    }
+    .Ok(n)
+}
+
+priv fn moe_shape(gf: GgufFile, name: str, k: u64, n: u64, experts: u32) -> Result<(), str> {
+    let .Some(t) = gf.tensors.get_view(name) else { return .Err("Missing $name") }
+    let stacked = experts != 0
+    if t.n_dims != (if stacked { 3u32 } else { 2u32 }) || t.dims[0] != k || t.dims[1] != n ||
+        (stacked && t.dims[2] != experts.to_u64()) {
+        return .Err("Invalid shape $name")
+    }
+    .Ok(())
+}
+
+priv fn moe_check_layers(gf: GgufFile, spec: MoeModelSpec) -> Result<(), str> {
+    let d = spec.dim.to_u64()
+    let f = spec.expert_ffn_dim.to_u64()
+    let e = spec.n_experts
+    if !spec.stacked_expert_tensors && e.to_u64() > gf.info.tensor_count / 3 {
+        return .Err("Too few split expert tensors")
+    }
+    for l in 0..spec.n_layers.to_u64() {
+        let p = "blk.$l.ffn"
+        if l < spec.leading_dense_layers.to_u64() {
+            if gf.tensors.contains("${p}_gate_inp.weight") { return .Err("Unexpected router in $p") }
+            let dense = spec.ffn_dim.to_u64()
+            moe_shape(gf, "${p}_gate.weight", d, dense, 0)?
+            moe_shape(gf, "${p}_up.weight", d, dense, 0)?
+            moe_shape(gf, "${p}_down.weight", dense, d, 0)?
+            continue
+        }
+        moe_shape(gf, "${p}_gate_inp.weight", d, e.to_u64(), 0)?
+        let fused = gf.tensors.contains("${p}_gate_up_exps.weight")
+        let gates = gf.tensors.contains("${p}_gate_exps.weight")
+        let split = gf.tensors.contains("${p}_gate.0.weight")
+        if (fused && gates) || split == spec.stacked_expert_tensors || (fused || gates) != spec.stacked_expert_tensors {
+            return .Err("Inconsistent expert layout in $p")
+        }
+        if spec.stacked_expert_tensors {
+            if fused {
+                moe_shape(gf, "${p}_gate_up_exps.weight", d, 2 * f, e)?
+            } else {
+                moe_shape(gf, "${p}_gate_exps.weight", d, f, e)?
+                moe_shape(gf, "${p}_up_exps.weight", d, f, e)?
+            }
+            moe_shape(gf, "${p}_down_exps.weight", f, d, e)?
+        } else {
+            for id in 0..e.to_u64() {
+                moe_shape(gf, "${p}_gate.$id.weight", d, f, 0)?
+                moe_shape(gf, "${p}_up.$id.weight", d, f, 0)?
+                moe_shape(gf, "${p}_down.$id.weight", f, d, 0)?
+            }
+        }
+        let suffix = moe_shared_suffix(gf, p)
+        if gf.tensors.contains("${p}_gate$suffix") != spec.has_shared_expert {
+            return .Err("Inconsistent shared experts in $p")
+        }
+        if spec.has_shared_expert {
+            let s = spec.shared_ffn_dim.to_u64()
+            moe_shape(gf, "${p}_gate$suffix", d, s, 0)?
+            moe_shape(gf, "${p}_up$suffix", d, s, 0)?
+            moe_shape(gf, "${p}_down$suffix", s, d, 0)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn moe_shared_suffix(gf: GgufFile, p: str) -> str {
+    if gf.tensors.contains("${p}_gate_shared.weight") { return "_shared.weight" }
+    if gf.tensors.contains("${p}_gate_shared") { return "_shared" }
+    "_shexp.weight"
+}
+
+pub fn parse_moe_gguf_spec(gf: GgufFile) -> Result<MoeModelSpec, str> {
+    let .Some(span) = gf.info.arch else { return .Err("Missing general.architecture") }
+    let a = span.to_str(gf.bytes) ?? ""
+    let arch = moe_arch(a)
+    let n_layers = moe_uint(gf, "$a.block_count", 0)?
+    let dim = moe_uint(gf, "$a.embedding_length", 0)?
+    let n_experts = moe_uint(gf, "$a.expert_count", 0)?
+    let top_k = moe_uint(gf, "$a.expert_used_count", 0)?
+    let max_ctx = moe_uint(gf, "$a.context_length", 0)?
+    if a.is_empty() || n_layers == 0 || n_layers.to_u64() > gf.info.tensor_count || dim == 0 || max_ctx == 0 ||
+        n_experts < 2 || top_k == 0 || top_k > n_experts {
+        return .Err("Invalid MoE dimensions or top-k")
+    }
+    let n_heads = moe_heads(gf, "$a.attention.head_count", n_layers, 0)?
+    let n_kv_heads = moe_heads(gf, "$a.attention.head_count_kv", n_layers, n_heads)?
+    if n_kv_heads == 0 || n_heads < n_kv_heads || n_heads % n_kv_heads != 0 {
+        return .Err("Invalid attention heads")
+    }
+    let key = "$a.attention.key_length"
+    if !gf.kv.contains(key) && dim % n_heads != 0 { return .Err("Cannot infer head dimension") }
+    let head_dim = moe_uint(gf, key, dim / n_heads)?
+    if head_dim == 0 || n_heads > std.u32.MAX / head_dim { return .Err("Invalid head width") }
+
+    let vocab_size = moe_uint(gf, "$a.vocab_size", 0)?
+    if vocab_size == 0 && gf.kv.contains("$a.vocab_size") { return .Err("Invalid vocabulary size") }
+    if gf.tensors.get_view("token_embd.weight") is .Some(t) {
+        if t.n_dims != 2 || t.dims[0] != dim.to_u64() || t.dims[1] > std.u32.MAX.to_u64() ||
+            (vocab_size != 0 && vocab_size.to_u64() != t.dims[1]) { return .Err("Invalid embedding shape") }
+        vocab_size = t.dims[1].to_u32()
+    }
+    if vocab_size == 0 { return .Err("Missing vocabulary size") }
+    if gf.tensors.contains("output.weight") {
+        moe_shape(gf, "output.weight", dim.to_u64(), vocab_size.to_u64(), 0)?
+    }
+
+    let leading_dense_layers = moe_uint(gf, "$a.leading_dense_block_count", 0)?
+    if !gf.kv.contains("$a.leading_dense_block_count") {
+        while leading_dense_layers < n_layers && gf.tensors.contains("blk.$leading_dense_layers.ffn_gate.weight") {
+            leading_dense_layers += 1
+        }
+    }
+    if leading_dense_layers >= n_layers { return .Err("Missing sparse layers") }
+    let p = "blk.$leading_dense_layers.ffn"
+    let stacked_expert_tensors = gf.tensors.contains("${p}_gate_exps.weight") || gf.tensors.contains("${p}_gate_up_exps.weight")
+    let down = if stacked_expert_tensors { "${p}_down_exps.weight" } else { "${p}_down.0.weight" }
+    let .Some(t) = gf.tensors.get_view(down) else { return .Err("Missing $down") }
+    if t.dims[0] > std.u32.MAX.to_u64() { return .Err("Expert width overflow") }
+    let expert_ffn_dim = moe_uint(gf, "$a.expert_feed_forward_length", t.dims[0].to_u32())?
+    let ffn_dim = moe_uint(gf, "$a.feed_forward_length", expert_ffn_dim)?
+    if ffn_dim == 0 || expert_ffn_dim == 0 { return .Err("Invalid FFN dimensions") }
+
+    let suffix = moe_shared_suffix(gf, p)
+    let shared = gf.tensors.get_view("${p}_gate$suffix")
+    let has_shared_expert = shared.is_some()
+    let n_shared_experts = moe_uint(gf, "$a.expert_shared_count", if has_shared_expert { 1u32 } else { 0u32 })?
+    let width = if shared is .Some(gate) { gate.dims[1] } else { 0u64 }
+    if width > std.u32.MAX.to_u64() || has_shared_expert != (n_shared_experts > 0) || n_shared_experts.to_u64() > width {
+        return .Err("Invalid shared experts")
+    }
+    let shared_ffn_dim = moe_uint(gf, "$a.expert_shared_feed_forward_length", width.to_u32())?
+    if shared_ffn_dim.to_u64() != width { return .Err("Shared FFN width mismatch") }
+
+    let norm_weights_softmax = arch == .Qwen3Moe || arch == .Mixtral
+    if gf.kv.lookup("$a.expert_weights_norm") is .Some(entry) {
+        let .Some(norm) = entry.as_bool(gf.bytes) else { return .Err("Invalid expert_weights_norm") }
+        norm_weights_softmax = norm
+    }
+    let gating = moe_uint(gf, "$a.expert_gating_func", 0)?
+    if gating > 2 { return .Err("Unsupported expert_gating_func") }
+    let has_qk_norm = for name in gf.tensors.keys_view() {
+        if name.ends_with(".attn_q_norm.weight") { break true }
+    } else { false }
+    let spec = MoeModelSpec {
+        arch, n_layers, leading_dense_layers, dim, n_heads, n_kv_heads, head_dim, vocab_size, max_ctx,
+        ffn_dim, expert_ffn_dim, shared_ffn_dim, n_experts, top_k, n_shared_experts, norm_weights_softmax,
+        has_qk_norm,
+        rope_theta: moe_positive(gf, "$a.rope.freq_base", 10000.0f32)?,
+        rms_eps: moe_positive(gf, "$a.attention.layer_norm_rms_epsilon", 1.0e-5f32)?,
+        stacked_expert_tensors, has_shared_expert, gate: if gating == 2 { .Sigmoid } else { .Softmax },
+        expert_weights_scale: moe_positive(gf, "$a.expert_weights_scale", 1.0f32)?,
+    }
+    moe_check_layers(gf, spec)?
+    .Ok(spec)
+}
+
+@derive(std.Eq, std.Show)
+pub struct MoeMemoryPlan {
+    pub dense_attn_bytes: u64,
+    pub router_bytes: u64,
+    pub shared_expert_bytes: u64,
+    pub routed_expert_bytes: u64,
+    pub active_bytes_per_tok: u64,
+    pub total_bytes: u64,
+    pub n_gpu_ssbos: u64,
+    // Offsets in the compact payload stream, in GGUF descriptor order.
+    // CPU-only plans report the count without allocating a GPU binding list.
+    pub gpu_ssbos: Vec<WeightChunk>,
+    pub fits_npu_va: bool,
+    pub recommended_regime: str,
+    pub est_tok_s_at_140gbs: f64,
+}
+
+@derive(Copy)
+priv enum MoeWeight { Dense, Router, Shared, Routed }
+
+priv fn moe_weight(name: str) -> MoeWeight {
+    if name.contains("_shexp.") || name.contains("_shared.") || name.ends_with("_shared") {
+        return .Shared
+    }
+    if name.contains(".ffn_gate_inp.") || name.contains(".exp_probs_b.") || name.contains(".ffn_router.") {
+        return .Router
+    }
+    if name.contains("_exps.") { return .Routed }
+    // Split tensors use a numeric expert id between the role and the field.
+    // In particular blk.0.ffn_gate.weight is dense.
+    if name.contains(".ffn_") {
+        let parts = name.split(".")
+        if parts.len() == 5 && (parts[2] == "ffn_gate" || parts[2] == "ffn_up" || parts[2] == "ffn_down") {
+            let id: Option<u64> = try { std.num.parse_u64(parts[3])? }
+            if id.is_some() { return .Routed }
+        }
+    }
+    .Dense
+}
+
+// Pack whole matrices whenever possible, cutting a stacked tensor between
+// experts. A matrix larger than one binding is split only at row boundaries.
+priv fn moe_chunks(gf: GgufFile, split_rows: bool) -> Result<Vec<WeightChunk>, str> {
+    let chunks: Vec<WeightChunk> = []
+    let limit = ADRENO_DEFAULT_CHUNK_BYTES
+    let start: u64 = 0
+    let used: u64 = 0
+    for name in gf.tensors.keys_view() {
+        let .Some(t) = gf.tensors.get_view(name) else { return .Err("Missing $name") }
+        if t.byte_len == 0 { continue }
+        let d1 = if t.dims[1] == 0 { 1u64 } else { t.dims[1] }
+        let d2 = if t.dims[2] == 0 { 1u64 } else { t.dims[2] }
+        let d3 = if t.dims[3] == 0 { 1u64 } else { t.dims[3] }
+        let unit = t.byte_len / d2 / d3
+        if split_rows || unit > limit { unit /= d1 }
+        if unit == 0u64 { unit = 1u64 }
+        if unit > limit { return .Err("SSBO row too large in $name") }
+        let left = t.byte_len
+        while left > 0 {
+            let take = std.num.min(left, ((limit - used) / unit) * unit)
+            if take == 0 {
+                chunks.push(WeightChunk { seg_off: start, seg_bytes: used })
+                start += used
+                used = 0
+            } else {
+                left -= take
+                used += take
+            }
+        }
+    }
+    if used > 0 { chunks.push(WeightChunk { seg_off: start, seg_bytes: used }) }
+    .Ok(chunks)
+}
+
+pub fn plan_moe_memory(spec: MoeModelSpec, gf: GgufFile) -> Result<MoeMemoryPlan, str> {
+    let e = spec.n_experts.to_u64()
+    let k = spec.top_k.to_u64()
+    if e < 2 || k == 0 || k > e { return .Err("Invalid top-k") }
+    let total: u64 = 0
+    let dense: u64 = 0
+    let router: u64 = 0
+    let shared: u64 = 0
+    let routed: u64 = 0
+    for name in gf.tensors.keys_view() {
+        let .Some(t) = gf.tensors.get_view(name) else { return .Err("Missing $name") }
+        let size = t.byte_len
+        if size > std.u64.MAX - total { return .Err("GGUF payload size overflow") }
+        total += size
+        match moe_weight(name) {
+            .Dense => { dense += size }
+            .Router => { router += size }
+            .Shared => { shared += size }
+            .Routed => { routed += size }
+        }
+    }
+    if routed == 0 || router == 0 { return .Err("Missing routed weights") }
+    // The router and all dense/shared tensors run on every token. Split
+    // the ratio first so even u64-scale payloads cannot overflow routed*k.
+    let active = total - routed + (routed / e) * k + ((routed % e) * k) / e
+    let fits_npu_va = total <= 3_750_000_000
+    let fits_gpu = total <= ADRENO_MAX_W_CHUNKS.to_u64() * ADRENO_DEFAULT_CHUNK_BYTES
+    let regime = if fits_npu_va { "NPU_HEX3_REGIME1" } else if fits_gpu { "ADRENO_GPU_UMA" } else { "CPU_SME_STREAM" }
+    let chunks: Vec<WeightChunk> = if fits_gpu { moe_chunks(gf, false)? } else { [] }
+    if chunks.len() > ADRENO_MAX_W_CHUNKS.to_u64() {
+        // Dense matrices can strand space at the end of a binding.
+        chunks = moe_chunks(gf, true)?
+        if chunks.len() > ADRENO_MAX_W_CHUNKS.to_u64() {
+            return .Err("Weight rows exceed Adreno binding count")
+        }
+    }
+    let count = if fits_gpu { chunks.len() } else { 1 + (total - 1) / ADRENO_DEFAULT_CHUNK_BYTES }
+    .Ok(MoeMemoryPlan {
+        dense_attn_bytes: dense, router_bytes: router, shared_expert_bytes: shared,
+        routed_expert_bytes: routed, active_bytes_per_tok: active, total_bytes: total,
+        n_gpu_ssbos: count, gpu_ssbos: chunks, fits_npu_va, recommended_regime: regime,
+        est_tok_s_at_140gbs: 140_000_000_000.0 / active.to_f64(),
+    })
+}
+
+pub fn format_moe_plan(spec: MoeModelSpec, plan: MoeMemoryPlan) -> str {
+    let rate = std.f64.round(plan.est_tok_s_at_140gbs * 100.0) / 100.0
+    let out = "${spec.arch}  ${spec.n_layers} layers  top-${spec.top_k}/${spec.n_experts}  ${plan.recommended_regime}\n"
+    out.push("Dense ${plan.dense_attn_bytes} B  router ${plan.router_bytes} B  shared ${plan.shared_expert_bytes} B  routed ${plan.routed_expert_bytes} B\n")
+    out.push("${plan.total_bytes} B total  ${plan.n_gpu_ssbos} SSBOs  ${plan.active_bytes_per_tok} B/token  ~$rate tok/s at 140 GB/s")
+    out
+}
+
+// Rank logits directly (both transforms are monotone) so saturated sigmoids
+// don't create ties. Equal logits keep their lower id first. NaNs are
+// ineligible. If fewer than k candidates remain, return just those candidates.
+pub fn moe_route_topk_f32(logits: [f32], top_k: u32, gate: MoeGate, norm_weights_softmax: bool) -> Vec<(u32, f32)> {
+    let sigmoid = gate == .Sigmoid
+    let k = top_k.to_u64()
+    if k == 0 || k > logits.len() || logits.len() > std.u32.MAX.to_u64() { return [] }
+    let ids: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..logits.len() {
+        if std.f32.is_nan(logits[i]) { continue }
+        let pos = ids.len()
+        if pos == k && logits[i] <= logits[ids[k - 1]] { continue }
+        if pos < k { ids.push(i) } else { pos -= 1 }
+        while pos > 0 && logits[i] > logits[ids[pos - 1]] {
+            ids[pos] = ids[pos - 1]
+            pos -= 1
+        }
+        ids[pos] = i
+    }
+    if ids.is_empty() { return [] }
+    let peak = logits[ids[0]].to_f64()
+    let denom = 0.0
+    if !sigmoid && !norm_weights_softmax {
+        for x in logits {
+            if !std.f32.is_nan(x) { denom += moe_score(x.to_f64(), peak, false, false) }
+        }
+    } else if !norm_weights_softmax {
+        denom = 1.0
+    } else {
+        for id in ids { denom += moe_score(logits[id].to_f64(), peak, sigmoid, true) }
+    }
+    let routes: Vec<(u32, f32)> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let w = moe_score(logits[id].to_f64(), peak, sigmoid, norm_weights_softmax)
+        routes.push((id.to_u32(), (w / denom).to_f32()))
+    }
+    routes
+}
+
+priv fn moe_score(x: f64, peak: f64, sigmoid: bool, normalize: bool) -> f64 {
+    // Equal infinities share mass without inf - inf. For all-negative
+    // sigmoids factor out exp(peak) before normalization to avoid 0/0.
+    if !sigmoid { return if x == peak { 1.0 } else { std.f64.exp(x - peak) } }
+    if x >= 0.0 { return 1.0 / (1.0 + std.f64.exp(-x)) }
+    let shift = if normalize && peak < 0.0 { peak } else { 0.0 }
+    let num = if shift == x { 1.0 } else { std.f64.exp(x - shift) }
+    num / (1.0 + std.f64.exp(x))
+}

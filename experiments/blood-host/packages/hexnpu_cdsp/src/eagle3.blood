@@ -1,0 +1,842 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Pure-Blood 1-Layer `EAGLE-3` Neural Speculative Drafter (M4a)!
+//   - Zero-copy GGUF load via `std.os.mmap_ro` + `pkg/gguf` + `MADV_DONTNEED`
+//   - Supports Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf (73 MiB, 15 tensors, Q4_0 matmuls, I64/I32 `d2t`)
+//   - Reuses `blood_quant_q8_0` + `blood_dot_q4_0_q8_0` + `std.tasks.par_for_chunks_mut` across 18 Oryon cores!
+//   - Drives Hexagon v81's `hexnpu_ir.HEX2_STEP_TAP_HIDDEN` 3-layer hidden taps (`[2, 8, 13]`)
+// ============================================================================
+
+pub const E3_MAX_DRAFT: u64 = 8u64
+
+pub struct E3Q4Matrix {
+    pub rows: u64,
+    pub cols: u64,
+    pub q: Vec<i8>,
+    pub s: Vec<f16>,
+}
+
+pub struct Eagle3Info {
+    pub target_hidden: u64,
+    pub hidden_size: u64,
+    pub ffn_size: u64,
+    pub n_heads: u64,
+    pub n_kv_heads: u64,
+    pub head_dim: u64,
+    pub rope_dim: u64,
+    pub draft_vocab: u64,
+    pub target_vocab: u64,
+    pub max_seq: u64,
+    pub rms_eps: f32,
+    pub rope_freq_base: f32,
+    pub norm_before_residual: bool,
+    pub norm_before_fc: bool,
+    pub rope_neox: bool,
+    pub d2t_was_delta: bool,
+    pub tap_layers: [u32; 3],
+}
+
+pub struct Eagle3Drafter {
+    pub info: Eagle3Info,
+    pub w_fc: E3Q4Matrix,
+    pub w_q: E3Q4Matrix,
+    pub w_k: E3Q4Matrix,
+    pub w_v: E3Q4Matrix,
+    pub w_o: E3Q4Matrix,
+    pub w_gate: E3Q4Matrix,
+    pub w_up: E3Q4Matrix,
+    pub w_down: E3Q4Matrix,
+    pub w_out: E3Q4Matrix,
+    pub attn_norm: Vec<f32>,
+    pub attn_norm_2: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub output_norm: Vec<f32>,
+    pub fc_norm: Vec<f32>,
+    pub inv_freq: Vec<f32>,
+    pub d2t: Vec<u32>,
+    pub k_cache: Vec<f32>,
+    pub v_cache: Vec<f32>,
+    pub staged_g: Vec<f32>,
+    pub buf_fc_norm: Vec<f32>,
+    pub buf_e: Vec<f32>,
+    pub buf_g: Vec<f32>,
+    pub buf_cat: Vec<f32>,
+    pub buf_res: Vec<f32>,
+    pub buf_q: Vec<f32>,
+    pub buf_k: Vec<f32>,
+    pub buf_v: Vec<f32>,
+    pub buf_attn: Vec<f32>,
+    pub buf_h: Vec<f32>,
+    pub buf_hn: Vec<f32>,
+    pub buf_swiglu: Vec<f32>,
+    pub buf_hout: Vec<f32>,
+    pub buf_outn: Vec<f32>,
+    pub buf_rope_c: Vec<f32>,
+    pub buf_rope_s: Vec<f32>,
+    pub xq_fc: Vec<i8>,
+    pub xs_fc: Vec<f32>,
+    pub xq_cat: Vec<i8>,
+    pub xs_cat: Vec<f32>,
+    pub xq_dim: Vec<i8>,
+    pub xs_dim: Vec<f32>,
+    pub xq_qdim: Vec<i8>,
+    pub xs_qdim: Vec<f32>,
+    pub xq_ffn: Vec<i8>,
+    pub xs_ffn: Vec<f32>,
+    pub kv_len: u64,
+    pub last_propose_pos: u64,
+    pub last_propose_k: u64,
+    pub has_staged_g: bool,
+    pub has_pending_propose: bool,
+}
+
+pub fn eagle3_default_tap_layers(n_target_layers: u32) -> [u32; 3] {
+    if n_target_layers <= 3u32 { return [0u32, 0u32, 0u32] }
+    let l0 = if n_target_layers >= 4u32 { 2u32 } else { 0u32 }
+    let l1 = n_target_layers / 2u32
+    let l2 = if n_target_layers > 3u32 { n_target_layers - 3u32 } else { n_target_layers - 1u32 }
+    [l0, l1, l2]
+}
+
+// Pure `d2t` table decoder supporting BOTH direct target IDs AND HF delta encoding (`i + raw[i]`)!
+pub fn eagle3_decode_d2t_i64(raw_vals: [i64], target_vocab: u64) -> Result<(Vec<u32>, bool), NpuError> {
+    let dv = raw_vals.len()
+    if dv == 0u64 || target_vocab == 0u64 { return .Err(NpuError.GgufFailed { code: -61i32 }) }
+    let direct_ok = true
+    let delta_ok = true
+    let prev_direct: i64 = -1i64
+    let prev_delta: i64 = -1i64
+    let i: u64 = 0u64
+    while i < dv {
+        let v = raw_vals[i]
+        if v < 0i64 || v.to_u64() >= target_vocab || v <= prev_direct { direct_ok = false }
+        prev_direct = v
+        let d = i.to_i64() + v
+        if d < 0i64 || d.to_u64() >= target_vocab || d <= prev_delta { delta_ok = false }
+        prev_delta = d
+        i += 1u64
+    }
+    if !direct_ok && !delta_ok { return .Err(NpuError.GgufFailed { code: -62i32 }) }
+    let use_delta = !direct_ok && delta_ok
+    let out: Vec<u32> = Vec.with_capacity(dv)
+    i = 0u64
+    while i < dv {
+        let v = raw_vals[i]
+        let tid = if use_delta { (i.to_i64() + v).to_u32() } else { v.to_u32() }
+        out.push(tid)
+        i += 1u64
+    }
+    .Ok((out, use_delta))
+}
+
+@overflow(wrap)
+priv fn unpack_e3_q4_0(raw: [u8], base_off: u64, rows: u64, cols: u64) -> E3Q4Matrix fails { NpuError } {
+    if cols == 0u64 || cols % 32u64 != 0u64 { fail NpuError.GgufFailed { code: -63i32 } }
+    let nb = cols / 32u64
+    let tot_blocks = rows * nb
+    if base_off + tot_blocks * 18u64 > raw.len() { fail NpuError.GgufFailed { code: -64i32 } }
+    let q: Vec<i8> = Vec.with_capacity(tot_blocks * 16u64)
+    let s: Vec<f16> = Vec.with_capacity(tot_blocks)
+    let ib: u64 = 0u64
+    while ib < tot_blocks {
+        let base = base_off + ib * 18u64
+        let lo = raw[base].to_u16()
+        let hi = raw[base + 1u64].to_u16()
+        s.push(std.f16.from_bits(lo | (hi << 8u16)))
+        let j: u64 = 0u64
+        while j < 16u64 { q.push(raw[base + 2u64 + j].to_i8()); j += 1u64 }
+        ib += 1u64
+    }
+    E3Q4Matrix { rows: rows, cols: cols, q: q, s: s }
+}
+
+priv fn e3_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32() | (raw[off + 1u64].to_u32() << 8u32) | (raw[off + 2u64].to_u32() << 16u32) | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_e3_f32_vec(raw: [u8], base_off: u64, count: u64) -> Vec<f32> fails { NpuError } {
+    if base_off + count * 4u64 > raw.len() { fail NpuError.GgufFailed { code: -65i32 } }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.f32.from_bits(e3_u32_le(raw, base_off + i * 4u64)))
+        i += 1u64
+    }
+    out
+}
+
+priv fn load_e3_q4_from_ti(raw: [u8], data_off: u64, opt_ti: Option<gguf.TensorInfo>, exp_rows: u64, exp_cols: u64) -> E3Q4Matrix fails { NpuError } {
+    let .Some(ti) = opt_ti else { fail NpuError.GgufFailed { code: -66i32 } }
+    if ti.elem_type != hexnpu_ir.GGML_T_Q4_0 { fail NpuError.GgufFailed { code: -67i32 } }
+    let cols = ti.dims[0]
+    let rows = ti.dims[1]
+    if (exp_cols > 0u64 && cols != exp_cols) || (exp_rows > 0u64 && rows != exp_rows) {
+        fail NpuError.GgufFailed { code: -68i32 }
+    }
+    unpack_e3_q4_0(raw, data_off + ti.offset, rows, cols)?
+}
+
+priv fn load_e3_norm_from_ti(raw: [u8], data_off: u64, opt_ti: Option<gguf.TensorInfo>, dim: u64) -> Vec<f32> fails { NpuError } {
+    let .Some(ti) = opt_ti else { fail NpuError.GgufFailed { code: -69i32 } }
+    if ti.dims[0] != dim { fail NpuError.GgufFailed { code: -70i32 } }
+    if ti.elem_type == hexnpu_ir.GGML_T_F32 {
+        return read_e3_f32_vec(raw, data_off + ti.offset, dim)?
+    }
+    if ti.elem_type == hexnpu_ir.GGML_T_F16 {
+        let off = data_off + ti.offset
+        if off + dim * 2u64 > raw.len() { fail NpuError.GgufFailed { code: -71i32 } }
+        let out: Vec<f32> = Vec.with_capacity(dim)
+        let i: u64 = 0u64
+        while i < dim {
+            let lo = raw[off + i * 2u64].to_u16()
+            let hi = raw[off + i * 2u64 + 1u64].to_u16()
+            out.push(std.f16.to_f32(std.f16.from_bits(lo | (hi << 8u16))))
+            i += 1u64
+        }
+        return out
+    }
+    fail NpuError.GgufFailed { code: -72i32 }
+}
+
+priv fn make_zero_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { v.push(0.0f32); i += 1u64 }
+    v
+}
+
+priv fn make_zero_i8(n: u64) -> Vec<i8> {
+    let v: Vec<i8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { v.push(0i8); i += 1u64 }
+    v
+}
+
+// Pure compatibility validator for EAGLE-3 draft model vs target model geometry (P0-5)!
+pub fn eagle3_validate_compat(
+    target_dim: u64,
+    target_n_layers: u32,
+    target_hidden: u64,
+    hidden_size: u64,
+    ffn_size: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    tap_layers: [u32; 3],
+) -> Result<(), NpuError> {
+    if hidden_size == 0u64 || target_hidden == 0u64 || ffn_size == 0u64 || n_heads == 0u64 || n_kv_heads == 0u64 || head_dim == 0u64 {
+        return .Err(NpuError.GgufFailed { code: -61i32 })
+    }
+    if target_hidden != target_dim {
+        return .Err(NpuError.GgufFailed { code: -62i32 })
+    }
+    if n_heads < n_kv_heads || n_heads % n_kv_heads != 0u64 {
+        return .Err(NpuError.GgufFailed { code: -63i32 })
+    }
+    let q_dim = n_heads * head_dim
+    if hidden_size % 32u64 != 0u64 || q_dim % 32u64 != 0u64 || ffn_size % 32u64 != 0u64 || (target_hidden * 3u64) % 32u64 != 0u64 {
+        return .Err(NpuError.GgufFailed { code: -63i32 })
+    }
+    if tap_layers[0] >= tap_layers[1] || tap_layers[1] >= tap_layers[2] || tap_layers[2] >= target_n_layers {
+        return .Err(NpuError.GgufFailed { code: -64i32 })
+    }
+    .Ok(())
+}
+
+// Load a quantized EAGLE-3 GGUF drafter (e.g. `Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf`) directly in Pure Blood!
+pub fn eagle3_load_gguf(
+    gguf_path: str,
+    target_dim: u64,
+    target_vocab: u64,
+    target_n_layers: u32,
+    target_rope_neox: bool,
+    max_seq: u64,
+) -> Eagle3Drafter needs { std.os.Libc, ArmOryonIsa } fails { NpuError } {
+    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
+    let gbytes = gmap.view_of()
+    let info = gguf.inspect(gbytes, gbytes.len())
+    if !info.is_ok() {
+        let _ = close_readmap_checked(move gmap)
+        fail NpuError.GgufFailed { code: -60i32 }
+    }
+
+    let arch = gguf.get_str(gbytes, "general.architecture") ?? "eagle3"
+    let hidden_size = (gguf.get_u32(gbytes, "${arch}.embedding_length") ?? gguf.get_u32(gbytes, "eagle3.embedding_length") ?? 0u32).to_u64()
+    let target_hidden = (gguf.get_u32(gbytes, "${arch}.target_hidden_size") ?? gguf.get_u32(gbytes, "eagle3.target_hidden_size") ?? hidden_size.to_u32()).to_u64()
+    let ffn_size = (gguf.get_u32(gbytes, "${arch}.feed_forward_length") ?? gguf.get_u32(gbytes, "eagle3.feed_forward_length") ?? 0u32).to_u64()
+    let n_heads = (gguf.get_u32(gbytes, "${arch}.attention.head_count") ?? gguf.get_u32(gbytes, "eagle3.attention.head_count") ?? 0u32).to_u64()
+    let n_kv_heads = (gguf.get_u32(gbytes, "${arch}.attention.head_count_kv") ?? gguf.get_u32(gbytes, "eagle3.attention.head_count_kv") ?? n_heads.to_u32()).to_u64()
+    let head_dim = (gguf.get_u32(gbytes, "${arch}.attention.key_length") ?? (if n_heads > 0u64 { (hidden_size / n_heads).to_u32() } else { 0u32 })).to_u64()
+    let rope_dim = (gguf.get_u32(gbytes, "${arch}.rope.dimension_count") ?? head_dim.to_u32()).to_u64()
+    let rms_eps = gguf.get_f32(gbytes, "${arch}.attention.layer_norm_rms_epsilon") ?? 1.0e-5f32
+    let rope_freq_base = gguf.get_f32(gbytes, "${arch}.rope.freq_base") ?? 500000.0f32
+    let norm_before_res = gguf.get_bool(gbytes, "${arch}.norm_before_residual") ?? false
+    let norm_before_fc = gguf.get_bool(gbytes, "${arch}.norm_before_fc") ?? false
+    let rope_neox = target_rope_neox
+
+    let tap_layers = eagle3_default_tap_layers(target_n_layers)
+    if gguf.get_array_info(gbytes, "${arch}.target_layers") is .Some(arr) {
+        let is_u32_or_i32 = arr.elem_type == gguf.ValueType.Uint32 || arr.elem_type == gguf.ValueType.Int32
+        if !is_u32_or_i32 || arr.count < 3u64 || arr.data_offset + 12u64 > gbytes.len() {
+            let _ = close_readmap_checked(move gmap)
+            fail NpuError.GgufFailed { code: -64i32 }
+        }
+        let t0 = e3_u32_le(gbytes, arr.data_offset)
+        let t1 = e3_u32_le(gbytes, arr.data_offset + 4u64)
+        let t2 = e3_u32_le(gbytes, arr.data_offset + 8u64)
+        tap_layers = [t0, t1, t2]
+    }
+
+    if eagle3_validate_compat(
+        target_dim, target_n_layers, target_hidden, hidden_size, ffn_size, n_heads, n_kv_heads, head_dim, tap_layers,
+    ) is .Err(e) {
+        let _ = close_readmap_checked(move gmap)
+        fail e
+    }
+
+    let q_dim = n_heads * head_dim
+    let kv_dim = n_kv_heads * head_dim
+    let doff = info.data_offset
+
+    let w_fc = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "fc.weight"), hidden_size, target_hidden * 3u64)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_q = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.attn_q.weight"), q_dim, hidden_size * 2u64)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_k = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.attn_k.weight"), kv_dim, hidden_size * 2u64)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_v = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.attn_v.weight"), kv_dim, hidden_size * 2u64)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_o = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.attn_output.weight"), hidden_size, q_dim)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_gate = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.ffn_gate.weight"), ffn_size, hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_up = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.ffn_up.weight"), ffn_size, hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_down = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.ffn_down.weight"), hidden_size, ffn_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let w_out = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "output.weight"), 0u64, hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let draft_vocab = w_out.rows
+
+    let attn_norm = try { load_e3_norm_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.attn_norm.weight"), hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let attn_norm_2 = try { load_e3_norm_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.attn_norm_2.weight"), hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let ffn_norm = try { load_e3_norm_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "blk.0.ffn_norm.weight"), hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let output_norm = try { load_e3_norm_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "output_norm.weight"), hidden_size)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    let fc_norm: Vec<f32> = if norm_before_fc {
+        try { load_e3_norm_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "fc_norm.weight"), target_hidden * 3u64)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
+    } else {
+        Vec.new()
+    }
+
+    // Precompute RoPE inv_freq (with optional Llama-3 `rope_freqs.weight` scaling factors!)
+    let half_rope = rope_dim / 2u64
+    let inv_freq: Vec<f32> = Vec.with_capacity(half_rope)
+    let rope_factors: Vec<f32> = if gguf.find_tensor(gbytes, info, "rope_freqs.weight") is .Some(ti_rf) {
+        if ti_rf.elem_type == hexnpu_ir.GGML_T_F32 && ti_rf.dims[0] == half_rope {
+            try { read_e3_f32_vec(gbytes, info.data_offset + ti_rf.offset, half_rope)? } catch { e => {
+                let _ = close_readmap_checked(move gmap)
+                fail e
+            }}
+        } else { Vec.new() }
+    } else { Vec.new() }
+    let ri: u64 = 0u64
+    while ri < half_rope {
+        let exp_p = (2u64 * ri).to_f64() / rope_dim.to_f64()
+        let base_f = 1.0 / std.f64.pow(rope_freq_base.to_f64(), exp_p)
+        let scaled = if ri < rope_factors.len() && rope_factors[ri] != 0.0f32 {
+            base_f / rope_factors[ri].to_f64()
+        } else {
+            base_f
+        }
+        inv_freq.push(scaled.to_f32())
+        ri += 1u64
+    }
+
+    // Load `d2t` draft-vocab -> target-vocab mapping (GGML_TYPE_I64=27 or I32=26)
+    let d2t_opt = gguf.find_tensor(gbytes, info, "d2t")
+    let .Some(ti_d2t) = d2t_opt else {
+        let _ = close_readmap_checked(move gmap)
+        fail NpuError.GgufFailed { code: -73i32 }
+    }
+    if ti_d2t.dims[0] != draft_vocab {
+        let _ = close_readmap_checked(move gmap)
+        fail NpuError.GgufFailed { code: -74i32 }
+    }
+    let raw_d2t: Vec<i64> = Vec.with_capacity(draft_vocab)
+    let d2t_off = info.data_offset + ti_d2t.offset
+    if ti_d2t.elem_type == 27u32 {
+        if d2t_off + draft_vocab * 8u64 > gbytes.len() {
+            let _ = close_readmap_checked(move gmap)
+            fail NpuError.GgufFailed { code: -75i32 }
+        }
+        let di: u64 = 0u64
+        while di < draft_vocab {
+            let lo = e3_u32_le(gbytes, d2t_off + di * 8u64).to_u64()
+            let hi = e3_u32_le(gbytes, d2t_off + di * 8u64 + 4u64).to_u64()
+            raw_d2t.push((lo | (hi << 32u64)).to_i64())
+            di += 1u64
+        }
+    } else if ti_d2t.elem_type == 26u32 {
+        if d2t_off + draft_vocab * 4u64 > gbytes.len() {
+            let _ = close_readmap_checked(move gmap)
+            fail NpuError.GgufFailed { code: -75i32 }
+        }
+        let di: u64 = 0u64
+        while di < draft_vocab {
+            raw_d2t.push(e3_u32_le(gbytes, d2t_off + di * 4u64).to_i32().to_i64())
+            di += 1u64
+        }
+    } else {
+        let _ = close_readmap_checked(move gmap)
+        fail NpuError.GgufFailed { code: -76i32 }
+    }
+    let (d2t, d2t_delta) = match eagle3_decode_d2t_i64(raw_d2t, target_vocab) {
+        .Ok(p) => p
+        .Err(e) => {
+            let _ = close_readmap_checked(move gmap)
+            fail e
+        }
+    }
+
+    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
+    let _ = close_readmap_checked(move gmap)
+
+    Eagle3Drafter {
+        info: Eagle3Info {
+            target_hidden: target_hidden,
+            hidden_size: hidden_size,
+            ffn_size: ffn_size,
+            n_heads: n_heads,
+            n_kv_heads: n_kv_heads,
+            head_dim: head_dim,
+            rope_dim: rope_dim,
+            draft_vocab: draft_vocab,
+            target_vocab: target_vocab,
+            max_seq: max_seq,
+            rms_eps: rms_eps,
+            rope_freq_base: rope_freq_base,
+            norm_before_residual: norm_before_res,
+            norm_before_fc: norm_before_fc,
+            rope_neox: rope_neox,
+            d2t_was_delta: d2t_delta,
+            tap_layers: tap_layers,
+        },
+        w_fc: w_fc, w_q: w_q, w_k: w_k, w_v: w_v, w_o: w_o,
+        w_gate: w_gate, w_up: w_up, w_down: w_down, w_out: w_out,
+        attn_norm: attn_norm, attn_norm_2: attn_norm_2,
+        ffn_norm: ffn_norm, output_norm: output_norm, fc_norm: fc_norm,
+        inv_freq: inv_freq, d2t: d2t,
+        k_cache: make_zero_f32(max_seq * kv_dim),
+        v_cache: make_zero_f32(max_seq * kv_dim),
+        staged_g: make_zero_f32(hidden_size),
+        buf_fc_norm: make_zero_f32(if norm_before_fc { target_hidden * 3u64 } else { 1u64 }),
+        buf_e: make_zero_f32(hidden_size),
+        buf_g: make_zero_f32(hidden_size),
+        buf_cat: make_zero_f32(hidden_size * 2u64),
+        buf_res: make_zero_f32(hidden_size),
+        buf_q: make_zero_f32(q_dim),
+        buf_k: make_zero_f32(kv_dim),
+        buf_v: make_zero_f32(kv_dim),
+        buf_attn: make_zero_f32(q_dim),
+        buf_h: make_zero_f32(hidden_size),
+        buf_hn: make_zero_f32(hidden_size),
+        buf_swiglu: make_zero_f32(ffn_size),
+        buf_hout: make_zero_f32(hidden_size),
+        buf_outn: make_zero_f32(hidden_size),
+        buf_rope_c: make_zero_f32(half_rope),
+        buf_rope_s: make_zero_f32(half_rope),
+        xq_fc: make_zero_i8(target_hidden * 3u64),
+        xs_fc: make_zero_f32((target_hidden * 3u64) / 32u64),
+        xq_cat: make_zero_i8(hidden_size * 2u64),
+        xs_cat: make_zero_f32((hidden_size * 2u64) / 32u64),
+        xq_dim: make_zero_i8(hidden_size),
+        xs_dim: make_zero_f32(hidden_size / 32u64),
+        xq_qdim: make_zero_i8(q_dim),
+        xs_qdim: make_zero_f32(q_dim / 32u64),
+        xq_ffn: make_zero_i8(ffn_size),
+        xs_ffn: make_zero_f32(ffn_size / 32u64),
+        kv_len: 0u64,
+        last_propose_pos: 0u64,
+        last_propose_k: 0u64,
+        has_staged_g: false,
+        has_pending_propose: false,
+    }
+}
+
+@inline
+priv fn e3_rmsnorm(src: [f32], gamma: [f32], mut dst: [f32], dim: u64, eps: f32) {
+    let ss: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < dim { ss += src[i] * src[i]; i += 1u64 }
+    let inv = 1.0f32 / std.f32.sqrt(ss / dim.to_f32() + eps)
+    i = 0u64
+    while i < dim { dst[i] = src[i] * inv * gamma[i]; i += 1u64 }
+}
+
+@inline
+priv fn e3_apply_rope_head(mut vec: [f32], off: u64, rdim: u64, rc: [f32], rs: [f32], neox: bool) {
+    let half = rdim / 2u64
+    if neox {
+        let i: u64 = 0u64
+        while i < half {
+            let x0 = vec[off + i]
+            let x1 = vec[off + i + half]
+            let c = rc[i]
+            let s = rs[i]
+            vec[off + i] = x0 * c - x1 * s
+            vec[off + i + half] = x0 * s + x1 * c
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < half {
+            let x0 = vec[off + 2u64 * i]
+            let x1 = vec[off + 2u64 * i + 1u64]
+            let c = rc[i]
+            let s = rs[i]
+            vec[off + 2u64 * i] = x0 * c - x1 * s
+            vec[off + 2u64 * i + 1u64] = x0 * s + x1 * c
+            i += 1u64
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn e3_mat_row_dot(m: E3Q4Matrix, row: u64, x_q: [i8], x_s: [f32]) -> f32 {
+    let nb = m.cols / 32u64
+    let rq = nb * 16u64
+    let qv = m.q.view_of()
+    let sv = m.s.view_of()
+    if qv.len() >= (row + 1u64) * rq && sv.len() >= (row + 1u64) * nb && x_q.len() >= m.cols && x_s.len() >= nb {
+        return blood_dot_q4_0_q8_0(qv[row * rq..(row + 1u64) * rq], sv[row * nb..(row + 1u64) * nb], x_q, x_s, nb)
+    }
+    0.0f32
+}
+
+// Parallel Q4_0 matvec `dst[0..m.rows] = m @ x` across Oryon cores using `par_for_chunks_mut`!
+priv fn e3_matvec_par(m: E3Q4Matrix, x_q: [i8], x_s: [f32], mut dst: [f32], add_res: bool, res: [f32]) needs { std.tasks.Tasks } {
+    let cols = m.cols
+    let nb = cols / 32u64
+    let rq = nb * 16u64
+    let qv = m.q.view_of()
+    let sv = m.s.view_of()
+    let chunk: u64 = 64u64
+    std.tasks.par_for_chunks_mut(mut dst, chunk) { cidx, mut sl =>
+        let base = cidx * chunk
+        let i: u64 = 0u64
+        while i < sl.len() {
+            let r = base + i
+            let dot = if qv.len() >= (r + 1u64) * rq && sv.len() >= (r + 1u64) * nb && x_q.len() >= cols && x_s.len() >= nb {
+                blood_dot_q4_0_q8_0(qv[r * rq..(r + 1u64) * rq], sv[r * nb..(r + 1u64) * nb], x_q, x_s, nb)
+            } else { 0.0f32 }
+            sl[i] = if add_res && r < res.len() { res[r] + dot } else { dot }
+            i += 1u64
+        }
+    }
+}
+
+// Parallel 32K draft LM-head argmax returning draft token index `0..draft_vocab`!
+priv fn e3_lm_argmax_par(w_out: E3Q4Matrix, x_q: [i8], x_s: [f32]) -> u32 needs { std.tasks.Tasks } {
+    let rows = w_out.rows
+    let cols = w_out.cols
+    let nb = cols / 32u64
+    let rq = nb * 16u64
+    let qv = w_out.q.view_of()
+    let sv = w_out.s.view_of()
+    let chunk: u64 = 512u64
+    let n_chunks = (rows + chunk - 1u64) / chunk
+    let cands: Vec<BestTok> = Vec.with_capacity(n_chunks)
+    let ci: u64 = 0u64
+    while ci < n_chunks { cands.push(BestTok { val: -1.0e30f32, id: 0u32 }); ci += 1u64 }
+    std.tasks.par_for_chunks_mut(mut cands, 1u64) { cidx, mut sl =>
+        let r0 = cidx * chunk
+        let r1 = if r0 + chunk < rows { r0 + chunk } else { rows }
+        let best_v: f32 = -1.0e30f32
+        let best_id: u32 = r0.to_u32()
+        let r = r0
+        while r < r1 {
+            let v = if qv.len() >= (r + 1u64) * rq && sv.len() >= (r + 1u64) * nb && x_q.len() >= cols && x_s.len() >= nb {
+                blood_dot_q4_0_q8_0(qv[r * rq..(r + 1u64) * rq], sv[r * nb..(r + 1u64) * nb], x_q, x_s, nb)
+            } else { -1.0e30f32 }
+            if v > best_v { best_v = v; best_id = r.to_u32() }
+            r += 1u64
+        }
+        sl[0] = BestTok { val: best_v, id: best_id }
+    }
+    let best_v: f32 = -1.0e30f32
+    let best_id: u32 = 0u32
+    ci = 0u64
+    while ci < cands.len() {
+        if cands[ci].val > best_v { best_v = cands[ci].val; best_id = cands[ci].id }
+        ci += 1u64
+    }
+    best_id
+}
+
+// Fuse 3-layer target hidden taps `h_3x[0..3*target_hidden]` -> `e3.buf_g` or `e3.staged_g` via `fc.weight`!
+pub fn eagle3_fuse_into_buf_g(mut e3: Eagle3Drafter, h_3x: [f32]) needs { std.tasks.Tasks } {
+    let cols = e3.w_fc.cols
+    if e3.info.norm_before_fc && e3.fc_norm.len() >= cols {
+        e3_rmsnorm(h_3x, e3.fc_norm, mut e3.buf_fc_norm, cols, e3.info.rms_eps)
+        blood_quant_q8_0(e3.buf_fc_norm, mut e3.xq_fc, mut e3.xs_fc, cols)
+    } else {
+        blood_quant_q8_0(h_3x, mut e3.xq_fc, mut e3.xs_fc, cols)
+    }
+    let empty_res: Vec<f32> = Vec.new()
+    e3_matvec_par(e3.w_fc, e3.xq_fc, e3.xs_fc, mut e3.buf_g, false, empty_res)
+}
+
+pub fn eagle3_fuse_into_staged_g(mut e3: Eagle3Drafter, h_3x: [f32]) needs { std.tasks.Tasks } {
+    let cols = e3.w_fc.cols
+    if e3.info.norm_before_fc && e3.fc_norm.len() >= cols {
+        e3_rmsnorm(h_3x, e3.fc_norm, mut e3.buf_fc_norm, cols, e3.info.rms_eps)
+        blood_quant_q8_0(e3.buf_fc_norm, mut e3.xq_fc, mut e3.xs_fc, cols)
+    } else {
+        blood_quant_q8_0(h_3x, mut e3.xq_fc, mut e3.xs_fc, cols)
+    }
+    let empty_res: Vec<f32> = Vec.new()
+    e3_matvec_par(e3.w_fc, e3.xq_fc, e3.xs_fc, mut e3.staged_g, false, empty_res)
+}
+
+// Execute ONE 1-layer EAGLE-3 forward step at `pos` with `(emb_in, g_in)`; returns target token ID when `need_logits == true`!
+priv fn eagle3_step_one(
+    mut e3: Eagle3Drafter,
+    pos: u64,
+    need_logits: bool,
+) -> u32 needs { std.tasks.Tasks } {
+    let dim = e3.info.hidden_size
+    let ffn = e3.info.ffn_size
+    let nh = e3.info.n_heads
+    let nkv = e3.info.n_kv_heads
+    let hd = e3.info.head_dim
+    let rdim = e3.info.rope_dim
+    let kv_dim = nkv * hd
+    let eps = e3.info.rms_eps
+
+    // 1. Dual RMSNorm + concat `[norm_e(e), norm_g(g)]`
+    let half_cat_0: Vec<f32> = make_zero_f32(dim)
+    let half_cat_1: Vec<f32> = make_zero_f32(dim)
+    e3_rmsnorm(e3.buf_e, e3.attn_norm, mut half_cat_0, dim, eps)
+    e3_rmsnorm(e3.buf_g, e3.attn_norm_2, mut half_cat_1, dim, eps)
+    let i: u64 = 0u64
+    while i < dim {
+        e3.buf_cat[i] = half_cat_0[i]
+        e3.buf_cat[dim + i] = half_cat_1[i]
+        e3.buf_res[i] = if e3.info.norm_before_residual { half_cat_1[i] } else { e3.buf_g[i] }
+        i += 1u64
+    }
+
+    // 2. Q / K / V projections from `buf_cat` (2 * dim)
+    blood_quant_q8_0(e3.buf_cat, mut e3.xq_cat, mut e3.xs_cat, dim * 2u64)
+    let empty_res: Vec<f32> = Vec.new()
+    e3_matvec_par(e3.w_q, e3.xq_cat, e3.xs_cat, mut e3.buf_q, false, empty_res)
+    e3_matvec_par(e3.w_k, e3.xq_cat, e3.xs_cat, mut e3.buf_k, false, empty_res)
+    e3_matvec_par(e3.w_v, e3.xq_cat, e3.xs_cat, mut e3.buf_v, false, empty_res)
+
+    // 3. RoPE on K + store KV[pos], then RoPE on Q + causal GQA!
+    let half_r = rdim / 2u64
+    i = 0u64
+    while i < half_r {
+        let ang = pos.to_f32() * e3.inv_freq[i]
+        e3.buf_rope_c[i] = std.f32.cos(ang)
+        e3.buf_rope_s[i] = std.f32.sin(ang)
+        i += 1u64
+    }
+    let kh: u64 = 0u64
+    while kh < nkv {
+        e3_apply_rope_head(mut e3.buf_k, kh * hd, rdim, e3.buf_rope_c, e3.buf_rope_s, e3.info.rope_neox)
+        kh += 1u64
+    }
+    let kv_off = pos * kv_dim
+    i = 0u64
+    while i < kv_dim {
+        e3.k_cache[kv_off + i] = e3.buf_k[i]
+        e3.v_cache[kv_off + i] = e3.buf_v[i]
+        i += 1u64
+    }
+
+    let rep = nh / nkv
+    let span = pos + 1u64
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let h: u64 = 0u64
+    while h < nh {
+        e3_apply_rope_head(mut e3.buf_q, h * hd, rdim, e3.buf_rope_c, e3.buf_rope_s, e3.info.rope_neox)
+        let khead = h / rep
+        let kho = khead * hd
+        let scores: Vec<f32> = Vec.with_capacity(span)
+        let mx: f32 = -1.0e30f32
+        let t: u64 = 0u64
+        while t < span {
+            let ko = t * kv_dim + kho
+            let dot: f32 = 0.0f32
+            let d: u64 = 0u64
+            while d < hd { dot += e3.buf_q[h * hd + d] * e3.k_cache[ko + d]; d += 1u64 }
+            let sc = dot * scale
+            scores.push(sc)
+            if sc > mx { mx = sc }
+            t += 1u64
+        }
+        let sum: f32 = 0.0f32
+        t = 0u64
+        while t < span {
+            let w = std.f32.exp(scores[t] - mx)
+            scores[t] = w
+            sum += w
+            t += 1u64
+        }
+        let inv_s = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+        let d: u64 = 0u64
+        while d < hd { e3.buf_attn[h * hd + d] = 0.0f32; d += 1u64 }
+        t = 0u64
+        while t < span {
+            let w = scores[t] * inv_s
+            let vo = t * kv_dim + kho
+            d = 0u64
+            while d < hd { e3.buf_attn[h * hd + d] += w * e3.v_cache[vo + d]; d += 1u64 }
+            t += 1u64
+        }
+        h += 1u64
+    }
+
+    // 4. O-projection + residual (`buf_h = buf_res + W_o @ buf_attn`, P0-4: quantize `q_dim = nh * hd`, NOT `hidden_size`!)
+    let q_dim = nh * hd
+    blood_quant_q8_0(e3.buf_attn, mut e3.xq_qdim, mut e3.xs_qdim, q_dim)
+    e3_matvec_par(e3.w_o, e3.xq_qdim, e3.xs_qdim, mut e3.buf_h, true, e3.buf_res)
+
+    // 5. FFN norm + SwiGLU (`buf_swiglu = silu(W_gate @ hn) * (W_up @ hn)`) + down + residual
+    e3_rmsnorm(e3.buf_h, e3.ffn_norm, mut e3.buf_hn, dim, eps)
+    blood_quant_q8_0(e3.buf_hn, mut e3.xq_dim, mut e3.xs_dim, dim)
+    let xq_d = e3.xq_dim.view_of()
+    let xs_d = e3.xs_dim.view_of()
+    let wg = e3.w_gate
+    let wu = e3.w_up
+    std.tasks.par_for_chunks_mut(mut e3.buf_swiglu, 64u64) { cidx, mut sl =>
+        let base = cidx * 64u64
+        let r: u64 = 0u64
+        while r < sl.len() {
+            let g = e3_mat_row_dot(wg, base + r, xq_d, xs_d)
+            let u = e3_mat_row_dot(wu, base + r, xq_d, xs_d)
+            sl[r] = silu_mul(g, u)
+            r += 1u64
+        }
+    }
+    blood_quant_q8_0(e3.buf_swiglu, mut e3.xq_ffn, mut e3.xs_ffn, ffn)
+    e3_matvec_par(e3.w_down, e3.xq_ffn, e3.xs_ffn, mut e3.buf_hout, true, e3.buf_h)
+
+    if !need_logits { return 0u32 }
+
+    // 6. Output norm + 32K draft LM-head argmax + `d2t` target token map!
+    e3_rmsnorm(e3.buf_hout, e3.output_norm, mut e3.buf_outn, dim, eps)
+    blood_quant_q8_0(e3.buf_outn, mut e3.xq_dim, mut e3.xs_dim, dim)
+    let draft_id = e3_lm_argmax_par(e3.w_out, e3.xq_dim, e3.xs_dim).to_u64()
+    if draft_id < e3.d2t.len() { e3.d2t[draft_id] } else { 0u32 }
+}
+
+// Prefill `n` pairs `(toks[i], h_3x[i])` into EAGLE-3 KV cache starting at `pos0`!
+pub fn eagle3_prefill(
+    mut e3: Eagle3Drafter,
+    toks: [u32],
+    h_3x: [f32],
+    n: u64,
+    pos0: u64,
+) needs { EmbedService, std.tasks.Tasks } fails { NpuError } {
+    let cols = e3.w_fc.cols
+    let i: u64 = 0u64
+    while i < n && pos0 + i < e3.info.max_seq {
+        let row_h = h_3x[i * cols..(i + 1u64) * cols]
+        eagle3_fuse_into_buf_g(mut e3, row_h)
+        EmbedService.read_embed(toks[i], mut e3.buf_e)?
+        let _ = eagle3_step_one(mut e3, pos0 + i, false)
+        i += 1u64
+    }
+    e3.kv_len = pos0 + i
+}
+
+// Stage final fused prompt tap `h_3x_last` for the first draft round!
+pub fn eagle3_stage_last_tap(mut e3: Eagle3Drafter, h_3x_last: [f32], kv_pos: u64) needs { std.tasks.Tasks } {
+    eagle3_fuse_into_staged_g(mut e3, h_3x_last)
+    e3.kv_len = kv_pos
+    e3.has_staged_g = true
+    e3.has_pending_propose = false
+}
+
+// Propose up to `max_k` autoregressive draft tokens starting from `(last_tok, staged_g)` at `kv_len`!
+pub fn eagle3_propose(
+    mut e3: Eagle3Drafter,
+    last_tok: u32,
+    max_k: u64,
+) -> Vec<u32> needs { EmbedService, std.tasks.Tasks } fails { NpuError } {
+    let out: Vec<u32> = Vec.with_capacity(max_k)
+    if !e3.has_staged_g || e3.kv_len >= e3.info.max_seq || max_k == 0u64 { return out }
+    let avail = e3.info.max_seq - e3.kv_len
+    let k = if max_k < avail { max_k } else { avail }
+    if k > E3_MAX_DRAFT { k = E3_MAX_DRAFT }
+
+    e3.last_propose_pos = e3.kv_len
+    e3.last_propose_k = k
+    e3.has_pending_propose = true
+
+    let dim = e3.info.hidden_size
+    let cur_tok = last_tok
+    let i: u64 = 0u64
+    while i < dim { e3.buf_g[i] = e3.staged_g[i]; i += 1u64 }
+
+    let step: u64 = 0u64
+    while step < k {
+        EmbedService.read_embed(cur_tok, mut e3.buf_e)?
+        let next_tok = eagle3_step_one(mut e3, e3.last_propose_pos + step, true)
+        out.push(next_tok)
+        cur_tok = next_tok
+        // Autoregressive feedback: next step's `g` is this step's `buf_hout` (pre-output-norm)!
+        let d: u64 = 0u64
+        while d < dim { e3.buf_g[d] = e3.buf_hout[d]; d += 1u64 }
+        step += 1u64
+    }
+    e3.kv_len = e3.last_propose_pos + k
+    out
+}
+
+// Replace speculative KV entries with real target 3-layer hidden taps after `StepBatch(M)` verification!
+pub fn eagle3_accept_hidden(
+    mut e3: Eagle3Drafter,
+    emitted_toks: [u32],
+    h_3x_verify: [f32],
+    n_accepted: u64,
+) needs { EmbedService, std.tasks.Tasks } fails { NpuError } {
+    if !e3.has_pending_propose { return }
+    let base_pos = e3.last_propose_pos + 1u64
+    let cols = e3.w_fc.cols
+    e3.kv_len = base_pos
+    if n_accepted > 0u64 {
+        eagle3_prefill(mut e3, emitted_toks, h_3x_verify, n_accepted, base_pos)?
+    }
+    let last_row = h_3x_verify[n_accepted * cols..(n_accepted + 1u64) * cols]
+    eagle3_fuse_into_staged_g(mut e3, last_row)
+    e3.kv_len = base_pos + n_accepted
+    e3.has_staged_g = true
+    e3.has_pending_propose = false
+}
+
+// Final Audit P1-1: Sync EAGLE-3 KV cache when a `StepBatch(M)` ran WITHOUT `eagle3_propose`
+// (e.g. forced-grammar multi-token skipping or M=1 fallback while EAGLE-3 is active)!
+// Commits `(input_tok0, staged_g)` at `e3.kv_len`, advances on committed `emitted_toks[0..n_accepted]`,
+// and stages `h_3x_verify[n_accepted]` so EAGLE-3 stays 100% position-synced!
+pub fn eagle3_sync_unproposed_step(
+    mut e3: Eagle3Drafter,
+    input_tok0: u32,
+    emitted_toks: [u32],
+    h_3x_verify: [f32],
+    n_accepted: u64,
+) needs { EmbedService, std.tasks.Tasks } fails { NpuError } {
+    let cols = e3.w_fc.cols
+    let dim = e3.info.hidden_size
+    let base_pos = e3.kv_len
+    if e3.has_staged_g && base_pos < e3.info.max_seq {
+        let d: u64 = 0u64
+        while d < dim { e3.buf_g[d] = e3.staged_g[d]; d += 1u64 }
+        EmbedService.read_embed(input_tok0, mut e3.buf_e)?
+        let _ = eagle3_step_one(mut e3, base_pos, false)
+        base_pos += 1u64
+    }
+    e3.kv_len = base_pos
+    if n_accepted > 0u64 {
+        eagle3_prefill(mut e3, emitted_toks, h_3x_verify, n_accepted, base_pos)?
+    }
+    let last_row = h_3x_verify[n_accepted * cols..(n_accepted + 1u64) * cols]
+    eagle3_fuse_into_staged_g(mut e3, last_row)
+    e3.kv_len = base_pos + n_accepted
+    e3.has_staged_g = true
+    e3.has_pending_propose = false
+}

@@ -1,0 +1,113 @@
+namespace hexnpu_ir
+
+/// Full-vocabulary quantization audit inspired by inferrax's quant_kld
+/// (https://github.com/erfanzar/inferrax). All reductions use f64, including
+/// the normalizers. Only the ranking metrics truncate the vocabulary.
+@derive(Copy, std.Show)
+pub struct LogitAgreement {
+    pub kld: f64,
+    pub top1: bool,
+    pub top5: f64,
+    pub cosine: f64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LogitError {
+    InvalidShape,
+    NonFinite,
+}
+
+@derive(Copy)
+priv struct LogSoftmax {
+    peak: f64,
+    log_sum: f64,
+    best: [u64; 5],
+}
+
+// Keep the shift separate. Even in f64, adding ln(2) to a huge peak
+// before subtracting it again loses the normalization of tied logits.
+priv fn log_softmax(row: [f32]) -> LogSoftmax fails { LogitError } {
+    let best: [u64; 5] = [0, 0, 0, 0, 0]
+    for i in 0..row.len() {
+        if !std.f32.is_finite(row[i]) { fail .NonFinite }
+        let j = std.num.min(i, 5u64)
+        // Stable tie break by ascending token id.
+        while j > 0 && row[i] > row[best[j - 1]] {
+            if j < 5 { best[j] = best[j - 1] }
+            j -= 1
+        }
+        if j < 5 { best[j] = i }
+    }
+    let peak = row[best[0]].to_f64()
+    let sum = 0.0
+    for x in row { sum += std.f64.exp(x.to_f64() - peak) }
+    LogSoftmax { peak, log_sum: std.f64.ln(sum), best }
+}
+
+/// KL(reference || quantized) in nats. Top-5 is intersection size divided
+/// by min(5, vocab). Cosine is zero for an undefined (zero-norm) direction.
+pub fn compare_logits(reference: [f32], quantized: [f32]) -> LogitAgreement fails { LogitError } {
+    if reference.is_empty() || reference.len() != quantized.len() { fail .InvalidShape }
+    let p = log_softmax(reference)?
+    let q = log_softmax(quantized)?
+    let kld = 0.0
+    let dot = 0.0
+    let xx = 0.0
+    let yy = 0.0
+    for i in 0..reference.len() {
+        let x = reference[i].to_f64()
+        let y = quantized[i].to_f64()
+        let lp = (x - p.peak) - p.log_sum
+        let lq = (y - q.peak) - q.log_sum
+        kld += std.f64.exp(lp) * (lp - lq)
+        dot += x * y
+        xx += x * x
+        yy += y * y
+    }
+    let n = std.num.min(reference.len(), 5u64)
+    let common: u64 = 0
+    for i in 0..n {
+        for j in 0..n {
+            if p.best[i] == q.best[j] { common += 1; break }
+        }
+    }
+    let cosine = if xx == 0.0 || yy == 0.0 { 0.0 } else {
+        std.num.clamp(dot / (std.f64.sqrt(xx) * std.f64.sqrt(yy)), -1.0, 1.0)
+    }
+    LogitAgreement {
+        kld: std.num.max(kld, 0.0), top1: p.best[0] == q.best[0],
+        top5: common.to_f64() / n.to_f64(), cosine,
+    }
+}
+
+/// Streaming reduction for paired Oryon reference and accelerator output rows.
+/// The gate is inclusive and applies to every step, so a spike cannot hide in the mean.
+@derive(Copy, std.Show)
+pub struct KldAudit {
+    pub steps: u64 = 0,
+    pub mean_kld: f64 = 0.0,
+    pub max_kld: f64 = 0.0,
+    pub mean_cosine: f64 = 0.0,
+    pub top1_pct: f64 = 0.0,
+    pub top5_pct: f64 = 0.0,
+    priv vocab: u64 = 0,
+}
+
+pub fn KldAudit.observe(mut audit: KldAudit, reference: [f32], quantized: [f32]) -> LogitAgreement fails { LogitError } {
+    if audit.steps > 0 && audit.vocab != reference.len() { fail .InvalidShape }
+    let row = compare_logits(reference, quantized)?
+    audit.vocab = reference.len()
+    audit.steps += 1
+    let n = audit.steps.to_f64()
+    audit.mean_kld += (row.kld - audit.mean_kld) / n
+    audit.max_kld = std.num.max(audit.max_kld, row.kld)
+    audit.mean_cosine += (row.cosine - audit.mean_cosine) / n
+    let exact = if row.top1 { 100.0 } else { 0.0 }
+    audit.top1_pct += (exact - audit.top1_pct) / n
+    audit.top5_pct += (100.0 * row.top5 - audit.top5_pct) / n
+    row
+}
+
+pub fn KldAudit.passes(audit: KldAudit, limit: f64) -> bool {
+    audit.steps > 0 && std.f64.is_finite(limit) && audit.max_kld <= limit
+}

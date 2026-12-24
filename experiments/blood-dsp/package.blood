@@ -1,0 +1,8 @@
+Package {
+    name: "blood_dsp",
+    version: "0.1.0",
+    caps: [],
+    ffi: Ffi {
+        symbols: ["hex2_blood_*"],
+    },
+}

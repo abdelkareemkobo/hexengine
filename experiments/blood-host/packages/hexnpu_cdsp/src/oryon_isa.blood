@@ -1,0 +1,356 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Narrow `extern service ArmOryonIsa` + Pure Blood `Reference` Kernels!
+//   - Bridges ONLY Snapdragon X2 Oryon Gen-3 hardware units missing from `std.simd`:
+//       * `madv_dontneed` (drop packed file-backed tile pages from Linux page cache)
+//       * `qtimer_now` (19.2 MHz unified SoC QTimer)
+//       * `wfet_wait_ge_seq` / `wfet_wait_eq` / `wfet_wait_ne_u32` (`wfxt` + `lrcpc3`)
+//       * 18C SME 512-bit `smopa` (`i8 -> i32`) & `fmopa` (`f32 -> f32`)
+//       * Inline `i8mm` 2x2 `SMMLA` & `USMMLA`
+//       * Native `bf16` `BFDOT`, `fcma` RoPE `FCMLA`, and `rpres` 1-step `rsqrt`/`recip`
+//   - Every compute leaf has a pure Blood `Reference` below verified via `pkg/verify.compare`!
+// ============================================================================
+
+shareable extern service ArmOryonIsa {
+    fn madv_dontneed(@ptr base: [u8], off: u64, len: u64) -> i32 = "oryon_madv_dontneed"
+    fn qtimer_now() -> u64 = "oryon_qtimer_now"
+    fn wfet_wait_ge_seq(addr: u64, want_seq: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_ge_seq"
+    fn wfet_wait_eq(addr: u64, want: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_eq"
+    fn wfet_wait_ne_u32(@ptr p: [u32], old_val: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_ne_u32"
+    fn sme_smopa_i8(@ptr a_pack: [i8], @ptr b_pack: [i8], @ptr mut c_out: [i32], k4: u64) = "oryon_sme_smopa_i8"
+    fn sme_fmopa_f32(@ptr a_pack: [f32], @ptr b_pack: [f32], @ptr mut c_out: [f32], k: u64) = "oryon_sme_fmopa_f32"
+    fn i8mm_smmla(@ptr a: [i8], @ptr b: [i8], @ptr mut c: [i32], k8: u64) = "oryon_i8mm_smmla"
+    fn i8mm_usmmla(@ptr a: [u8], @ptr b: [i8], @ptr mut c: [i32], k8: u64) = "oryon_i8mm_usmmla"
+    fn bf16_dot_f32(@ptr a: [u16], @ptr b: [u16], n: u64) -> f32 = "oryon_bf16_dot_f32"
+    fn fcma_rope_f32(@ptr x: [f32], @ptr cs: [f32], @ptr mut out: [f32], n_pairs: u64) = "oryon_fcma_rope_f32"
+    fn rpres_rsqrt_f32(@ptr src: [f32], @ptr mut dst: [f32], n: u64) = "oryon_rpres_rsqrt_f32"
+    fn rpres_recip_f32(@ptr src: [f32], @ptr mut dst: [f32], n: u64) = "oryon_rpres_recip_f32"
+    fn dc_clean(addr: u64, off: u64, len: u64) = "oryon_dc_clean"
+    fn dc_inval(addr: u64, off: u64, len: u64) = "oryon_dc_inval"
+    fn dmb_publish_u32(addr: u64, off: u64, val: u32) = "oryon_dmb_publish_u32"
+    fn load_u32_acq(addr: u64, off: u64) -> u32 = "oryon_load_u32_acq"
+    fn store_u32_rel(addr: u64, off: u64, val: u32) = "oryon_store_u32_rel"
+    fn cdsp_try_lock() -> i32 = "oryon_cdsp_try_lock"
+    fn cdsp_unlock() = "oryon_cdsp_unlock"
+    fn dsp_path_once() -> i32 = "oryon_dsp_path_once"
+    fn dl_cache_get() -> u64 = "oryon_dl_cache_get"
+    fn dl_cache_cas(expected: u64, desired: u64) -> u64 = "oryon_dl_cache_cas"
+    fn call_v(fp: u64) = "oryon_call_v"
+    fn call_vp(fp: u64, a0: u64) = "oryon_call_vp"
+    fn call_ip(fp: u64, a0: u64) -> i32 = "oryon_call_ip"
+    fn call_p_iui(fp: u64, a0: i32, a1: u32, a2: i32) -> u64 = "oryon_call_p_iui"
+    fn call_i_upu(fp: u64, a0: u32, @ptr a1: [u32], a2: u32) -> i32 = "oryon_call_i_upu"
+    fn call_i_sp(fp: u64, a0: std.ffi.CStr, @ptr mut a1: [u64]) -> i32 = "oryon_call_i_sp"
+    fn call_i_u64(fp: u64, a0: u64) -> i32 = "oryon_call_i_u64"
+    fn call_i_u64_u32_p(fp: u64, a0: u64, a1: u32, @ptr mut a2: [u64]) -> i32 = "oryon_call_i_u64_u32_p"
+    fn call_i_u64_u32_null(fp: u64, a0: u64, a1: u32) -> i32 = "oryon_call_i_u64_u32_null"
+    fn call_i_iiu64iu64i(fp: u64, a0: i32, a1: i32, a2: u64, a3: i32, a4: u64, a5: i32) -> i32 = "oryon_call_i_iiu64iu64i"
+    fn call_i_iiu64u64(fp: u64, a0: i32, a1: i32, a2: u64, a3: u64) -> i32 = "oryon_call_i_iiu64u64"
+    fn serve_spawn(
+        invoke_fp: u64,
+        handle: u64,
+        scalar: u32,
+        mbox_addr: u64,
+        serving_off: u64,
+        stop_off: u64,
+    ) -> u64 = "oryon_serve_spawn"
+    fn serve_alive(serve_ctx: u64) -> i32 = "oryon_serve_alive"
+    fn serve_stop(serve_ctx: u64, mbox_addr: u64, stop_off: u64) -> i32 = "oryon_serve_stop"
+    fn sme_sgemm_f32(
+        @ptr a: [f32],
+        @ptr b_t: [f32],
+        @ptr bias: [f32],
+        @ptr mut c: [f32],
+        m: i32,
+        n: i32,
+        k: i32,
+        apply_relu: i32,
+    ) = "oryon_sme_sgemm_f32"
+    fn sme_sgemm_f32_nobias(
+        @ptr a: [f32],
+        @ptr b_t: [f32],
+        bias_null: u64,
+        @ptr mut c: [f32],
+        m: i32,
+        n: i32,
+        k: i32,
+        apply_relu: i32,
+    ) = "oryon_sme_sgemm_f32"
+    fn sme_sgemm_f32_ldc(
+        @ptr a: [f32],
+        @ptr b_t: [f32],
+        @ptr bias: [f32],
+        @ptr mut c: [f32],
+        m: i32,
+        n: i32,
+        k: i32,
+        ldc: i32,
+        apply_relu: i32,
+    ) = "oryon_sme_sgemm_f32_ldc"
+    fn sme_sgemm_f32_ldc_nobias(
+        @ptr a: [f32],
+        @ptr b_t: [f32],
+        bias_null: u64,
+        @ptr mut c: [f32],
+        m: i32,
+        n: i32,
+        k: i32,
+        ldc: i32,
+        apply_relu: i32,
+    ) = "oryon_sme_sgemm_f32_ldc"
+    fn rmsnorm_f32_rpres(
+        @ptr x: [f32],
+        @ptr w: [f32],
+        @ptr mut out: [f32],
+        n: i32,
+        eps: f32,
+    ) = "oryon_rmsnorm_f32_rpres"
+    fn rmsnorm_f32_rpres_now(
+        @ptr x: [f32],
+        w_null: u64,
+        @ptr mut out: [f32],
+        n: i32,
+        eps: f32,
+    ) = "oryon_rmsnorm_f32_rpres"
+    fn silu_f32_inplace(@ptr mut x: [f32], n: i32) = "oryon_silu_f32_inplace"
+}
+
+// --- Safe, bounds-checked Blood wrappers over Oryon Gen-3 512-bit SME & `rpres` kernels ---
+
+// `C[M, N] = A[M, K] @ B_t[N, K]^T + bias[N]` (optional `bias` when non-empty; optional ReLU).
+pub fn oryon_sme_sgemm_f32(
+    a: [f32],
+    b_t: [f32],
+    bias: [f32],
+    mut c: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    apply_relu: bool,
+) -> bool needs { ArmOryonIsa } {
+    if m == 0u64 || n == 0u64 || k == 0u64 { return true }
+    if m > 0x7FFFFFFFu64 || n > 0x7FFFFFFFu64 || k > 0x7FFFFFFFu64 { return false }
+    let .Some(mk) = asr_checked_mul_u64(m, k) else { return false }
+    let .Some(nk) = asr_checked_mul_u64(n, k) else { return false }
+    let .Some(mn) = asr_checked_mul_u64(m, n) else { return false }
+    if a.len() < mk || b_t.len() < nk || c.len() < mn { return false }
+    if bias.len() > 0u64 && bias.len() < n { return false }
+    let relu_i = if apply_relu { 1i32 } else { 0i32 }
+    if bias.len() >= n {
+        ArmOryonIsa.sme_sgemm_f32(a, b_t, bias, mut c, m.to_i32(), n.to_i32(), k.to_i32(), relu_i)
+    } else {
+        ArmOryonIsa.sme_sgemm_f32_nobias(a, b_t, 0u64, mut c, m.to_i32(), n.to_i32(), k.to_i32(), relu_i)
+    }
+    true
+}
+
+// Strided `C[m, n] = A[m, K] @ B_t[n, K]^T + bias[n]` into `C` with row stride `ldc >= N`.
+pub fn oryon_sme_sgemm_f32_ldc(
+    a: [f32],
+    b_t: [f32],
+    bias: [f32],
+    mut c: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    ldc: u64,
+    apply_relu: bool,
+) -> bool needs { ArmOryonIsa } {
+    if m == 0u64 || n == 0u64 || k == 0u64 { return true }
+    if ldc < n || m > 0x7FFFFFFFu64 || n > 0x7FFFFFFFu64 || k > 0x7FFFFFFFu64 || ldc > 0x7FFFFFFFu64 {
+        return false
+    }
+    let .Some(mk) = asr_checked_mul_u64(m, k) else { return false }
+    let .Some(nk) = asr_checked_mul_u64(n, k) else { return false }
+    let .Some(c_stride) = asr_checked_mul_u64(m - 1u64, ldc) else { return false }
+    if c_stride > 0xFFFFFFFFFFFFFFFFu64 - n { return false }
+    let c_need = c_stride + n
+    if a.len() < mk || b_t.len() < nk || c.len() < c_need { return false }
+    if bias.len() > 0u64 && bias.len() < n { return false }
+    let relu_i = if apply_relu { 1i32 } else { 0i32 }
+    if bias.len() >= n {
+        ArmOryonIsa.sme_sgemm_f32_ldc(a, b_t, bias, mut c, m.to_i32(), n.to_i32(), k.to_i32(), ldc.to_i32(), relu_i)
+    } else {
+        ArmOryonIsa.sme_sgemm_f32_ldc_nobias(a, b_t, 0u64, mut c, m.to_i32(), n.to_i32(), k.to_i32(), ldc.to_i32(), relu_i)
+    }
+    true
+}
+
+// 4x-unrolled NEON + `rpres` FRSQRTE RMSNorm (`w` optional: empty slice => unit scale).
+pub fn oryon_rmsnorm_f32_rpres(
+    x: [f32],
+    w: [f32],
+    mut out: [f32],
+    n: u64,
+    eps: f32,
+) -> bool needs { ArmOryonIsa } {
+    if n == 0u64 { return true }
+    if n > 0x7FFFFFFFu64 || x.len() < n || out.len() < n || (w.len() > 0u64 && w.len() < n) {
+        return false
+    }
+    if w.len() >= n {
+        ArmOryonIsa.rmsnorm_f32_rpres(x, w, mut out, n.to_i32(), eps)
+    } else {
+        ArmOryonIsa.rmsnorm_f32_rpres_now(x, 0u64, mut out, n.to_i32(), eps)
+    }
+    true
+}
+
+pub fn oryon_silu_f32_inplace(mut x: [f32]) needs { ArmOryonIsa } {
+    let n = x.len()
+    if n == 0u64 || n > 0x7FFFFFFFu64 { return }
+    ArmOryonIsa.silu_f32_inplace(mut x, n.to_i32())
+}
+
+// --- Pure Blood Reference Implementations (needs {} — zero FFI, 100% deterministic!) ---
+
+// Reference 1: SME `svmopa_za32_s8_m` (16x16 INT8->INT32 outer product, 4-element k-blocks)
+@overflow(wrap)
+priv fn ref_sme_smopa_i8(a_pack: [i8], b_pack: [i8], k4: u64) -> Vec<i32> {
+    let c: Vec<i32> = Vec.with_capacity(256u64)
+    let idx: u64 = 0u64
+    while idx < 256u64 { c.push(0i32); idx += 1u64 }
+    let k: u64 = 0u64
+    while k < k4 {
+        let base = k * 64u64
+        let r: u64 = 0u64
+        while r < 16u64 {
+            let col: u64 = 0u64
+            while col < 16u64 {
+                let s: i32 = 0i32
+                let j: u64 = 0u64
+                while j < 4u64 {
+                    s += a_pack[base + r * 4u64 + j].to_i32() * b_pack[base + col * 4u64 + j].to_i32()
+                    j += 1u64
+                }
+                c[r * 16u64 + col] = c[r * 16u64 + col] + s
+                col += 1u64
+            }
+            r += 1u64
+        }
+        k += 1u64
+    }
+    c
+}
+
+// Reference 2: SME `svmopa_za32_f32_m` (16x16 FP32 outer product)
+priv fn ref_sme_fmopa_f32(a_pack: [f32], b_pack: [f32], k: u64) -> Vec<f32> {
+    let c: Vec<f32> = Vec.with_capacity(256u64)
+    let idx: u64 = 0u64
+    while idx < 256u64 { c.push(0.0f32); idx += 1u64 }
+    let t: u64 = 0u64
+    while t < k {
+        let base = t * 16u64
+        let r: u64 = 0u64
+        while r < 16u64 {
+            let av = a_pack[base + r]
+            let col: u64 = 0u64
+            while col < 16u64 {
+                c[r * 16u64 + col] = c[r * 16u64 + col] + av * b_pack[base + col]
+                col += 1u64
+            }
+            r += 1u64
+        }
+        t += 1u64
+    }
+    c
+}
+
+// Reference 3: `i8mm` `vmmlaq_s32` (2x2 signed INT8 matmul over k8 blocks of 8 elements)
+@overflow(wrap)
+priv fn ref_i8mm_smmla(a: [i8], b: [i8], k8: u64) -> Vec<i32> {
+    let c: Vec<i32> = [0i32, 0i32, 0i32, 0i32]
+    let k: u64 = 0u64
+    while k < k8 {
+        let base = k * 16u64
+        let r: u64 = 0u64
+        while r < 2u64 {
+            let col: u64 = 0u64
+            while col < 2u64 {
+                let s: i32 = 0i32
+                let j: u64 = 0u64
+                while j < 8u64 {
+                    s += a[base + r * 8u64 + j].to_i32() * b[base + col * 8u64 + j].to_i32()
+                    j += 1u64
+                }
+                c[r * 2u64 + col] = c[r * 2u64 + col] + s
+                col += 1u64
+            }
+            r += 1u64
+        }
+        k += 1u64
+    }
+    c
+}
+
+// Reference 4: `i8mm` `vusmmlaq_s32` (2x2 unsigned x signed INT8 matmul)
+@overflow(wrap)
+priv fn ref_i8mm_usmmla(a: [u8], b: [i8], k8: u64) -> Vec<i32> {
+    let c: Vec<i32> = [0i32, 0i32, 0i32, 0i32]
+    let k: u64 = 0u64
+    while k < k8 {
+        let base = k * 16u64
+        let r: u64 = 0u64
+        while r < 2u64 {
+            let col: u64 = 0u64
+            while col < 2u64 {
+                let s: i32 = 0i32
+                let j: u64 = 0u64
+                while j < 8u64 {
+                    s += a[base + r * 8u64 + j].to_i32() * b[base + col * 8u64 + j].to_i32()
+                    j += 1u64
+                }
+                c[r * 2u64 + col] = c[r * 2u64 + col] + s
+                col += 1u64
+            }
+            r += 1u64
+        }
+        k += 1u64
+    }
+    c
+}
+
+// Reference 5: `bf16` dot product (exact BF16 -> FP32 widen + accumulate)
+priv fn ref_bf16_dot_f32(a: [u16], b: [u16], n: u64) -> f32 {
+    let sum: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let fa = std.f32.from_bits(a[i].to_u32() << 16u32)
+        let fb = std.f32.from_bits(b[i].to_u32() << 16u32)
+        sum += fa * fb
+        i += 1u64
+    }
+    sum
+}
+
+// Reference 6: `fcma` complex RoPE (`(x0*c - x1*s, x0*s + x1*c)`)
+priv fn ref_fcma_rope_f32(x: [f32], cs: [f32], n_pairs: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n_pairs * 2u64)
+    let p: u64 = 0u64
+    while p < n_pairs {
+        let x0 = x[p * 2u64]
+        let x1 = x[p * 2u64 + 1u64]
+        let c = cs[p * 2u64]
+        let s = cs[p * 2u64 + 1u64]
+        out.push(x0 * c - x1 * s)
+        out.push(x0 * s + x1 * c)
+        p += 1u64
+    }
+    out
+}
+
+// Reference 7 & 8: IEEE FP32 `rsqrt` and `recip`
+priv fn ref_rpres_rsqrt_f32(src: [f32], n: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { dst.push(1.0f32 / std.f32.sqrt(src[i])); i += 1u64 }
+    dst
+}
+
+priv fn ref_rpres_recip_f32(src: [f32], n: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { dst.push(1.0f32 / src[i]); i += 1u64 }
+    dst
+}

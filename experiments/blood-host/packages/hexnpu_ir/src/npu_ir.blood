@@ -1,0 +1,367 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Typed `enum NpuOp` IR + Pure `needs {}` VTCM / Arena / Sync Verifier!
+//   - Replaces blind raw bytecode mutation with a typed IR lowered to `Hex2VmInst`.
+//   - `verify_npu_ir` is 100% pure `needs {}` and proves BEFORE touching CDSP:
+//       1. Peak VTCM <= 8 MiB (`caps.vtcm_bytes`)
+//       2. Every `CpuExport` is balanced 1:1 with a matching `CpuAdd` in the same layer
+//       3. Every `MatMul` arena index & DMA byte range fits inside `arena_sizes[arena]`
+//       4. Every `MatMul` and `SwiGlu` width aligns to `HEX2_TILE_ROWS` (32)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NpuOp {
+    Halt { layer: u16 },
+    RmsNorm { layer: u16, flags: u16, n: u32, gamma_off: u32, beta_off: u32 },
+    MatMul {
+        layer: u16,
+        fmt: u16,
+        flags: u16,
+        n: u32,
+        k: u32,
+        arena: u32,
+        w_off: u64,
+        tile_bytes: u32,
+        aux0: u32,
+        aux1: u32,
+    },
+    Attention { layer: u16, flags: u16, n: u32, k: u32, q_norm_off: u32, k_norm_off: u32 },
+    SwiGlu { layer: u16, flags: u16, n: u32 },
+    CpuExport { layer: u16, flags: u16, n: u32 },
+    CpuAdd { layer: u16, flags: u16, n: u32 },
+    RouterTopK {
+        layer: u16,
+        fmt: u16,
+        flags: u16,
+        n_experts: u32,
+        k: u32,
+        arena: u32,
+        w_off: u64,
+        row_bytes: u32,
+        top_k: u32,
+        scale_bits: u32,
+    },
+    ExpertFfn {
+        layer: u16,
+        gu_fmt: u16,
+        dn_fmt: u16,
+        flags: u16,
+        expert_ffn_dim: u32,
+        dim: u32,
+        table_off: u64,
+        gu_tile_bytes: u32,
+        dn_tile_bytes: u32,
+        n_experts: u32,
+    },
+    Raw { op: u16, layer: u16, fmt: u16, flags: u16, n: u32, k: u32, w_off: u64, tile_bytes: u32, aux0: u32, aux1: u32, arena: u32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IrError {
+    VtcmOverflow { peak: u64, limit: u64 },
+    ArenaOutOfBounds { pc: u32, arena: u32, n_arenas: u32 },
+    DmaRangeOutOfBounds { pc: u32, arena: u32, end_off: u64, arena_bytes: u64 },
+    DmaRangeOverflow { pc: u32, arena: u32 },
+    UnalignedTileWidth { pc: u32, width: u32 },
+    UnalignedK { pc: u32, k: u32 },
+    SramOutOfBounds { pc: u32, off: u32, sram_bytes: u64 },
+    UnsupportedRawOp { pc: u32, op: u16 },
+    NestedCpuExport { pc: u32, layer: u16 },
+    UnmatchedCpuAdd { pc: u32, layer: u16 },
+    DanglingCpuExport { layer: u16 },
+    InvalidMoeRouter { pc: u32, n_experts: u32, top_k: u32 },
+    InvalidMoeExpertFfn { pc: u32, n_experts: u32, expert_ffn_dim: u32 },
+    InvalidMatMulFmt { pc: u32, fmt: u16 },
+    InvalidTileBytes { pc: u32, fmt: u16, got: u32, expected: u32 },
+    UnalignedWeightOffset { pc: u32, w_off: u64, align: u64 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct IrProof {
+    pub n_ops: u32,
+    pub n_matmuls: u32,
+    pub n_sync_pairs: u32,
+    pub vtcm_peak: u64,
+}
+
+pub fn lift_vm_inst(ins: Hex2VmInst) -> NpuOp {
+    if ins.op == HEX2_OP_HALT {
+        return NpuOp.Halt { layer: ins.layer }
+    }
+    if ins.op == HEX2_OP_RMSNORM {
+        return NpuOp.RmsNorm { layer: ins.layer, flags: ins.flags, n: ins.n, gamma_off: ins.aux0, beta_off: ins.aux1 }
+    }
+    if ins.op == HEX2_OP_MATMUL {
+        return NpuOp.MatMul {
+            layer: ins.layer, fmt: ins.fmt, flags: ins.flags, n: ins.n, k: ins.k,
+            arena: ins.arena, w_off: ins.w_off, tile_bytes: ins.tile_bytes, aux0: ins.aux0, aux1: ins.aux1,
+        }
+    }
+    if ins.op == HEX2_OP_ATTENTION {
+        return NpuOp.Attention { layer: ins.layer, flags: ins.flags, n: ins.n, k: ins.k, q_norm_off: ins.aux0, k_norm_off: ins.aux1 }
+    }
+    if ins.op == HEX2_OP_SWIGLU {
+        return NpuOp.SwiGlu { layer: ins.layer, flags: ins.flags, n: ins.n }
+    }
+    if ins.op == HEX2_OP_CPU_EXPORT {
+        return NpuOp.CpuExport { layer: ins.layer, flags: ins.flags, n: ins.n }
+    }
+    if ins.op == HEX2_OP_CPU_ADD {
+        return NpuOp.CpuAdd { layer: ins.layer, flags: ins.flags, n: ins.n }
+    }
+    if ins.op == HEX2_OP_ROUTER_TOPK {
+        return NpuOp.RouterTopK {
+            layer: ins.layer, fmt: ins.fmt, flags: ins.flags, n_experts: ins.n, k: ins.k,
+            arena: ins.arena, w_off: ins.w_off, row_bytes: ins.tile_bytes, top_k: ins.aux0, scale_bits: ins.aux1,
+        }
+    }
+    if ins.op == HEX2_OP_EXPERT_FFN {
+        return NpuOp.ExpertFfn {
+            layer: ins.layer, gu_fmt: ins.fmt & 0xFFu16, dn_fmt: (ins.fmt >> 8u16) & 0xFFu16, flags: ins.flags,
+            expert_ffn_dim: ins.n, dim: ins.k, table_off: ins.w_off,
+            gu_tile_bytes: ins.tile_bytes, dn_tile_bytes: ins.aux0, n_experts: ins.aux1,
+        }
+    }
+    NpuOp.Raw {
+        op: ins.op, layer: ins.layer, fmt: ins.fmt, flags: ins.flags, n: ins.n, k: ins.k,
+        w_off: ins.w_off, tile_bytes: ins.tile_bytes, aux0: ins.aux0, aux1: ins.aux1, arena: ins.arena,
+    }
+}
+
+pub fn lower_npu_op(node: NpuOp) -> Hex2VmInst {
+    match node {
+        NpuOp.Halt { layer } => Hex2VmInst {
+            op: HEX2_OP_HALT, layer: layer, fmt: 0u16, flags: 0u16, n: 0u32, k: 0u32,
+            w_off: 0u64, tile_bytes: 0u32, aux0: 0u32, aux1: 0u32, arena: 0u32,
+        }
+        NpuOp.RmsNorm { layer, flags, n, gamma_off, beta_off } => Hex2VmInst {
+            op: HEX2_OP_RMSNORM, layer: layer, fmt: 0u16, flags: flags, n: n, k: 0u32,
+            w_off: 0u64, tile_bytes: 0u32, aux0: gamma_off, aux1: beta_off, arena: 0u32,
+        }
+        NpuOp.MatMul { layer, fmt, flags, n, k, arena, w_off, tile_bytes, aux0, aux1 } => Hex2VmInst {
+            op: HEX2_OP_MATMUL, layer: layer, fmt: fmt, flags: flags, n: n, k: k,
+            w_off: w_off, tile_bytes: tile_bytes, aux0: aux0, aux1: aux1, arena: arena,
+        }
+        NpuOp.Attention { layer, flags, n, k, q_norm_off, k_norm_off } => Hex2VmInst {
+            op: HEX2_OP_ATTENTION, layer: layer, fmt: 0u16, flags: flags, n: n, k: k,
+            w_off: 0u64, tile_bytes: 0u32, aux0: q_norm_off, aux1: k_norm_off, arena: 0u32,
+        }
+        NpuOp.SwiGlu { layer, flags, n } => Hex2VmInst {
+            op: HEX2_OP_SWIGLU, layer: layer, fmt: 0u16, flags: flags, n: n, k: 0u32,
+            w_off: 0u64, tile_bytes: 0u32, aux0: 0u32, aux1: 0u32, arena: 0u32,
+        }
+        NpuOp.CpuExport { layer, flags, n } => Hex2VmInst {
+            op: HEX2_OP_CPU_EXPORT, layer: layer, fmt: 0u16, flags: flags, n: n, k: 0u32,
+            w_off: 0u64, tile_bytes: 0u32, aux0: 0u32, aux1: 0u32, arena: 0u32,
+        }
+        NpuOp.CpuAdd { layer, flags, n } => Hex2VmInst {
+            op: HEX2_OP_CPU_ADD, layer: layer, fmt: 0u16, flags: flags, n: n, k: 0u32,
+            w_off: 0u64, tile_bytes: 0u32, aux0: 0u32, aux1: 0u32, arena: 0u32,
+        }
+        NpuOp.RouterTopK { layer, fmt, flags, n_experts, k, arena, w_off, row_bytes, top_k, scale_bits } => Hex2VmInst {
+            op: HEX2_OP_ROUTER_TOPK, layer: layer, fmt: fmt, flags: flags, n: n_experts, k: k,
+            w_off: w_off, tile_bytes: row_bytes, aux0: top_k, aux1: scale_bits, arena: arena,
+        }
+        NpuOp.ExpertFfn { layer, gu_fmt, dn_fmt, flags, expert_ffn_dim, dim, table_off, gu_tile_bytes, dn_tile_bytes, n_experts } => Hex2VmInst {
+            op: HEX2_OP_EXPERT_FFN, layer: layer, fmt: (gu_fmt & 0xFFu16) | ((dn_fmt & 0xFFu16) << 8u16),
+            flags: flags, n: expert_ffn_dim, k: dim,
+            w_off: table_off, tile_bytes: gu_tile_bytes, aux0: dn_tile_bytes, aux1: n_experts, arena: 0u32,
+        }
+        NpuOp.Raw { op, layer, fmt, flags, n, k, w_off, tile_bytes, aux0, aux1, arena } => Hex2VmInst {
+            op: op, layer: layer, fmt: fmt, flags: flags, n: n, k: k,
+            w_off: w_off, tile_bytes: tile_bytes, aux0: aux0, aux1: aux1, arena: arena,
+        }
+    }
+}
+
+pub fn lower_npu_ir(ops: [NpuOp]) -> Vec<Hex2VmInst> {
+    let out: Vec<Hex2VmInst> = Vec.with_capacity(ops.len())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        out.push(lower_npu_op(ops[i]))
+        i += 1u64
+    }
+    out
+}
+
+// 100% Pure `needs {}` NPU IR Verifier: proves VTCM, DMA arena bounds, alignment, and sync balance!
+pub fn verify_npu_ir(
+    ops: [NpuOp],
+    caps: HwCaps,
+    arena_sizes: [u64],
+    sram_bytes: u64,
+    dim: u32,
+    ffn_dim: u32,
+) -> Result<IrProof, IrError> {
+    let vtcm_peak = estimate_vtcm_peak(sram_bytes, dim, ffn_dim)
+    if vtcm_peak > caps.vtcm_bytes {
+        return .Err(IrError.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes })
+    }
+
+    let n_arenas = arena_sizes.len().to_u32()
+    let n_matmuls: u32 = 0u32
+    let n_sync_pairs: u32 = 0u32
+    let export_open = false
+    let export_layer: u16 = 0u16
+
+    let pc: u64 = 0u64
+    while pc < ops.len() {
+        match ops[pc] {
+            NpuOp.RmsNorm { layer: _, flags: _, n: _, gamma_off, beta_off } => {
+                let g_u = gamma_off.to_u64()
+                let g_len = dim.to_u64() * 4u64
+                if g_u > sram_bytes || g_len > sram_bytes - g_u {
+                    return .Err(IrError.SramOutOfBounds { pc: pc.to_u32(), off: gamma_off, sram_bytes: sram_bytes })
+                }
+                if beta_off != 0u32 {
+                    let b_u = beta_off.to_u64()
+                    if b_u > sram_bytes || g_len > sram_bytes - b_u {
+                        return .Err(IrError.SramOutOfBounds { pc: pc.to_u32(), off: beta_off, sram_bytes: sram_bytes })
+                    }
+                }
+            }
+            NpuOp.Attention { layer: _, flags, n: _, k: _, q_norm_off, k_norm_off } => {
+                if (flags & HEX2_ATT_QK_NORM) != 0u16 {
+                    if q_norm_off.to_u64() >= sram_bytes {
+                        return .Err(IrError.SramOutOfBounds { pc: pc.to_u32(), off: q_norm_off, sram_bytes: sram_bytes })
+                    }
+                    if k_norm_off.to_u64() >= sram_bytes {
+                        return .Err(IrError.SramOutOfBounds { pc: pc.to_u32(), off: k_norm_off, sram_bytes: sram_bytes })
+                    }
+                }
+            }
+            NpuOp.MatMul { layer: _, fmt, flags, n, k, arena, w_off, tile_bytes, aux0, aux1: _ } => {
+                if fmt > HEX2_W2_HMX_C || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 {
+                    return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
+                }
+                let tile_rows = hex2_fmt_tile_rows(fmt)
+                if n == 0u32 || n % tile_rows != 0u32 {
+                    return .Err(IrError.UnalignedTileWidth { pc: pc.to_u32(), width: n })
+                }
+                let is_hmx = hex2_fmt_is_hmx(fmt)
+                let sbk: u32 = if fmt == HEX2_W4G32_Q4_K || fmt == HEX2_W6G16_Q6_K {
+                    256u32
+                } else if is_hmx {
+                    32u32
+                } else {
+                    64u32
+                }
+                if k == 0u32 || k % sbk != 0u32 || tile_bytes == 0u32 {
+                    return .Err(IrError.UnalignedK { pc: pc.to_u32(), k: k })
+                }
+                if (flags & HEX2_MM_FWHT128) != 0u16 {
+                    if !is_hmx {
+                        return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
+                    }
+                    if k % 128u32 != 0u32 {
+                        return .Err(IrError.UnalignedK { pc: pc.to_u32(), k: k })
+                    }
+                }
+                if is_hmx {
+                    let exp_tb = hex2_hmx_tile_bytes(fmt, k.to_u64())
+                    if tile_bytes.to_u64() != exp_tb {
+                        return .Err(IrError.InvalidTileBytes { pc: pc.to_u32(), fmt: fmt, got: tile_bytes, expected: exp_tb.to_u32() })
+                    }
+                    let w_align = hex2_fmt_w_align(fmt)
+                    if (w_off % w_align) != 0u64 {
+                        return .Err(IrError.UnalignedWeightOffset { pc: pc.to_u32(), w_off: w_off, align: w_align })
+                    }
+                }
+                if (flags & HEX2_MM_BIAS) != 0u16 {
+                    let b_u = aux0.to_u64()
+                    let b_len = n.to_u64() * 4u64
+                    if b_u > sram_bytes || b_len > sram_bytes - b_u {
+                        return .Err(IrError.SramOutOfBounds { pc: pc.to_u32(), off: aux0, sram_bytes: sram_bytes })
+                    }
+                }
+                if arena >= n_arenas {
+                    return .Err(IrError.ArenaOutOfBounds { pc: pc.to_u32(), arena: arena, n_arenas: n_arenas })
+                }
+                let n_tiles = (n / tile_rows).to_u64()
+                let lim = arena_sizes[arena.to_u64()]
+                if w_off > lim {
+                    return .Err(IrError.DmaRangeOverflow { pc: pc.to_u32(), arena: arena })
+                }
+                let span = n_tiles * tile_bytes.to_u64()
+                if span > lim - w_off {
+                    return .Err(IrError.DmaRangeOutOfBounds { pc: pc.to_u32(), arena: arena, end_off: w_off + span, arena_bytes: lim })
+                }
+                n_matmuls += 1u32
+            }
+            NpuOp.SwiGlu { layer: _, flags: _, n } => {
+                if n == 0u32 || n % HEX2_TILE_ROWS != 0u32 {
+                    return .Err(IrError.UnalignedTileWidth { pc: pc.to_u32(), width: n })
+                }
+            }
+            NpuOp.CpuExport { layer, flags: _, n: _ } => {
+                if export_open {
+                    return .Err(IrError.NestedCpuExport { pc: pc.to_u32(), layer: layer })
+                }
+                export_open = true
+                export_layer = layer
+            }
+            NpuOp.CpuAdd { layer, flags: _, n: _ } => {
+                if !export_open || layer != export_layer {
+                    return .Err(IrError.UnmatchedCpuAdd { pc: pc.to_u32(), layer: layer })
+                }
+                export_open = false
+                n_sync_pairs += 1u32
+            }
+            NpuOp.RouterTopK { layer: _, fmt, flags: _, n_experts, k, arena, w_off, row_bytes, top_k, scale_bits: _ } => {
+                if n_experts == 0u32 || top_k == 0u32 || top_k.to_u64() > HEX2_MOE_MAX_TOPK || top_k > n_experts ||
+                   (fmt != HEX2_W_FP32 && fmt != HEX2_W_FP16) || k == 0u32 || row_bytes == 0u32 {
+                    return .Err(IrError.InvalidMoeRouter { pc: pc.to_u32(), n_experts: n_experts, top_k: top_k })
+                }
+                if arena >= n_arenas {
+                    return .Err(IrError.ArenaOutOfBounds { pc: pc.to_u32(), arena: arena, n_arenas: n_arenas })
+                }
+                let lim = arena_sizes[arena.to_u64()]
+                if w_off > lim {
+                    return .Err(IrError.DmaRangeOverflow { pc: pc.to_u32(), arena: arena })
+                }
+                let span = n_experts.to_u64() * row_bytes.to_u64()
+                if span > lim - w_off {
+                    return .Err(IrError.DmaRangeOutOfBounds { pc: pc.to_u32(), arena: arena, end_off: w_off + span, arena_bytes: lim })
+                }
+            }
+            NpuOp.ExpertFfn { layer: _, gu_fmt, dn_fmt, flags: _, expert_ffn_dim, dim: edim, table_off, gu_tile_bytes, dn_tile_bytes, n_experts } => {
+                if n_experts == 0u32 || expert_ffn_dim == 0u32 || expert_ffn_dim % HEX2_TILE_ROWS != 0u32 ||
+                   edim == 0u32 || edim % HEX2_TILE_ROWS != 0u32 ||
+                   gu_fmt < HEX2_W4G32_Q4_0 || gu_fmt > HEX2_W8G32_Q8_0 ||
+                   dn_fmt < HEX2_W4G32_Q4_0 || dn_fmt > HEX2_W8G32_Q8_0 ||
+                   gu_tile_bytes == 0u32 || dn_tile_bytes == 0u32 {
+                    return .Err(IrError.InvalidMoeExpertFfn { pc: pc.to_u32(), n_experts: n_experts, expert_ffn_dim: expert_ffn_dim })
+                }
+                if n_arenas == 0u32 {
+                    return .Err(IrError.ArenaOutOfBounds { pc: pc.to_u32(), arena: 0u32, n_arenas: 0u32 })
+                }
+                let lim0 = arena_sizes[0u64]
+                if table_off > lim0 {
+                    return .Err(IrError.DmaRangeOverflow { pc: pc.to_u32(), arena: 0u32 })
+                }
+                let tbl_span = n_experts.to_u64() * 24u64
+                if tbl_span > lim0 - table_off {
+                    return .Err(IrError.DmaRangeOutOfBounds { pc: pc.to_u32(), arena: 0u32, end_off: table_off + tbl_span, arena_bytes: lim0 })
+                }
+                n_matmuls += 1u32
+            }
+            NpuOp.Raw { op, .. } => {
+                return .Err(IrError.UnsupportedRawOp { pc: pc.to_u32(), op: op })
+            }
+            NpuOp.Halt { .. } => ()
+        }
+        pc += 1u64
+    }
+
+    if export_open {
+        return .Err(IrError.DanglingCpuExport { layer: export_layer })
+    }
+
+    .Ok(IrProof {
+        n_ops: ops.len().to_u32(),
+        n_matmuls: n_matmuls,
+        n_sync_pairs: n_sync_pairs,
+        vtcm_peak: vtcm_peak,
+    })
+}

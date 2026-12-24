@@ -1,0 +1,427 @@
+namespace hexnpu_gpu
+
+// ============================================================================
+// Linear-Typestate Blood Wrapper over Zero-Spill Adreno X2-90 Vulkan `dp4acc` Leaf
+//   - `extern service AdrenoVkShim` maps 1:1 to `c_src/adreno_vk_shim.c` (`dlopen("libvulkan.so.1")`).
+//   - `linear struct AdrenoSession` makes it a COMPILE-TIME ERROR to leak Vulkan
+//     VkBuffer / VkPipeline / VkDevice / VkInstance handles on any exit path!
+//   - Supports BOTH `.hex2` fd streaming AND direct `.gguf` chunk uploads, plus
+//     extended SWA / post_norm_eps / attn_gated / max_chunk_mib for Muse-30B!
+//   - Shares layout-asserted WGSL/C uniforms via `@derive(abi.C, abi.Wgsl)`.
+// ============================================================================
+
+shareable extern service AdrenoVkShim {
+    fn gmem_spv_bytes() -> u64 = "avk_gmem_spv_bytes"
+    fn probe(@ptr mut out_name: [u8], name_cap: u64, @ptr mut out_u64: [u64], @ptr mut out_u32: [u32]) -> i32 = "avk_probe"
+    fn create(
+        @ptr hdr_bytes: [u8],
+        hdr_len: u64,
+        @ptr inst_bytes: [u8],
+        n_insts: u32,
+        @ptr sram_bytes: [u8],
+        sram_len: u64,
+        hex2_fd: i32,
+        tiles_file_off: u64,
+        tiles_bytes: u64,
+        max_seq: u32,
+        kv_type: u32,
+        @ptr sliding_window: [u32],
+        n_sw: u32,
+        post_norm_eps: f32,
+        @ptr attn_gated: [u8],
+        n_gated: u32,
+        max_chunk_mib: u32,
+    ) -> u64 = "avk_create"
+    fn upload_weight_chunk(handle: u64, chunk_idx: u32, dst_off: u64, @ptr src: [u8], len: u64) -> i32 = "avk_upload_weight_chunk"
+    fn finalize_weights(handle: u64) -> i32 = "avk_finalize_weights"
+    fn set_attn_gate(handle: u64, @ptr gate: [f32], n_floats: u32) -> i32 = "avk_set_attn_gate"
+    fn write_slot(handle: u64, slot: u32, @ptr src: [f32], n_floats: u32) -> i32 = "avk_write_slot"
+    fn read_slot(handle: u64, slot: u32, @ptr mut dst: [f32], n_floats: u32) -> i32 = "avk_read_slot"
+    fn step(handle: u64, @ptr x_in: [f32], @ptr mut x_out: [f32], pos: u32, m_tokens: u32) -> i32 = "avk_step"
+    fn last_gpu_ns(handle: u64) -> u64 = "avk_last_gpu_ns"
+    fn reset_kv(handle: u64) = "avk_reset_kv"
+    fn get_info(handle: u64, @ptr mut out_name: [u8], name_cap: u64, @ptr mut out_u64: [u64], @ptr mut out_u32: [u32]) -> i32 = "avk_get_info"
+    fn destroy(handle: u64) = "avk_destroy"
+}
+
+// Single-source-of-truth Adreno compute push-constant uniform (`@derive(abi.C, abi.Wgsl)`)
+@repr(C)
+@derive(Copy, std.Eq, abi.C, abi.Wgsl)
+pub struct AdrenoMatmulPush {
+    pub n: u32,
+    pub k: u32,
+    pub m: u32,
+    pub w_off_u32: u32,
+    pub tile_u32: u32,
+    pub dst_off: u32,
+    pub bias_off: u32,
+    pub flags: u32,
+    pub k_off: u32,
+    pub act_stride: u32,
+}
+
+@repr(C)
+@derive(Copy, std.Eq, abi.C, abi.Wgsl)
+pub struct AdrenoAttnPush {
+    pub m: u32,
+    pub pos0: u32,
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub head_dim: u32,
+    pub q_off: u32,
+    pub out_off: u32,
+    pub kv_base_u32: u32,
+    pub kv_stride_u32: u32,
+    pub kv_rows: u32,
+    pub sliding_window: u32,
+    pub flags: u32,
+    pub gate_off: u32,
+    pub scale: f32,
+}
+
+pub fn generate_adreno_wgsl_abi() -> str {
+    let decls: Vec<str> = [
+        abi.Wgsl.wgsl_decl(Option<AdrenoMatmulPush>.None),
+        abi.Wgsl.wgsl_decl(Option<AdrenoAttnPush>.None),
+    ]
+    abi.wgsl_header(decls)
+}
+
+// Map GGUF tensor quantization type (`pkg/gguf` / GGML_T_*) -> Adreno `dp4acc` shader format
+pub fn ggml_type_to_adreno_wfmt(ggml_type: u32) -> Option<u16> {
+    if ggml_type == hexnpu_ir.GGML_T_Q4_0 { return .Some(hexnpu_ir.HEX2_W4G32_Q4_0) }
+    if ggml_type == hexnpu_ir.GGML_T_Q4_1 { return .Some(hexnpu_ir.HEX2_W4G32_Q4_1) }
+    if ggml_type == hexnpu_ir.GGML_T_Q4_K { return .Some(hexnpu_ir.HEX2_W4G32_Q4_K) }
+    if ggml_type == hexnpu_ir.GGML_T_Q6_K { return .Some(hexnpu_ir.HEX2_W6G16_Q6_K) }
+    if ggml_type == hexnpu_ir.GGML_T_Q8_0 { return .Some(hexnpu_ir.HEX2_W8G32_Q8_0) }
+    .None
+}
+
+// Inspect a GGUF file header cleanly via first-party `pkg/gguf` before touching Vulkan
+pub fn gguf_matches_adreno_limits(info: gguf.Info) -> bool {
+    info.tensor_count > 0u64 && info.kv_count > 0u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AdrenoError {
+    ProbeFailed { code: i32 },
+    PlanRejected { reason: GpuPlanError },
+    CreateFailed,
+    UploadFailed { code: i32 },
+    SlotFailed { code: i32 },
+    StepFailed { code: i32 },
+    InfoFailed { code: i32 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct AdrenoSessionInfo {
+    pub device_name: str,
+    pub api_version: u32,
+    pub driver_version: u32,
+    pub subgroup_size: u32,
+    pub max_storage_buffer_range: u32,
+    pub uma_heap_bytes: u64,
+    pub n_weight_chunks: u32,
+    pub total_weight_bytes: u64,
+    pub n_kv_chunks: u32,
+    pub total_kv_bytes: u64,
+    pub dp4a_ext_enabled: bool,
+    pub dp4a_reported_accel: bool,
+    pub last_gpu_ns: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AdrenoStepMetrics {
+    pub gpu_ns: u64,
+    pub m_tokens: u32,
+    pub pos0: u32,
+}
+
+// ----------------------------------------------------------------------------
+// Little-Endian ABI Encoders (`Hex2Header` = 168 B, `Hex2VmInst` = 40 B)
+// ----------------------------------------------------------------------------
+
+priv fn put_u16_le(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v & 0xFFu16).to_u8()
+    dst[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn put_u32_le(mut dst: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut dst, at, v)
+}
+
+priv fn put_i32_le(mut dst: [u8], at: u64, v: i32) {
+    std.bytes.store_u32_le_slice(mut dst, at, v.to_u32())
+}
+
+priv fn put_u64_le(mut dst: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v)
+}
+
+priv fn put_f32_le(mut dst: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut dst, at, std.f32.to_bits(v))
+}
+
+pub fn encode_hex2_header_le(hdr: hexnpu_ir.Hex2Header) -> Vec<u8> {
+    let b = Vec.filled<u8>(168u64, 0u8)
+    put_u32_le(mut b, 0u64, hdr.magic)
+    put_u32_le(mut b, 4u64, hdr.version)
+    put_u32_le(mut b, 8u64, hdr.n_layers)
+    put_u32_le(mut b, 12u64, hdr.dim)
+    put_u32_le(mut b, 16u64, hdr.ffn_dim)
+    put_u32_le(mut b, 20u64, hdr.n_heads)
+    put_u32_le(mut b, 24u64, hdr.n_kv_heads)
+    put_u32_le(mut b, 28u64, hdr.head_dim)
+    put_u32_le(mut b, 32u64, hdr.vocab_size)
+    put_u32_le(mut b, 36u64, hdr.max_seq)
+    put_f32_le(mut b, 40u64, hdr.rms_eps)
+    put_f32_le(mut b, 44u64, hdr.rope_theta)
+    put_u64_le(mut b, 48u64, hdr.manifest_off)
+    put_u64_le(mut b, 56u64, hdr.manifest_bytes)
+    put_u64_le(mut b, 64u64, hdr.sram_off)
+    put_u64_le(mut b, 72u64, hdr.sram_bytes)
+    put_u64_le(mut b, 80u64, hdr.tiles_off)
+    put_u64_le(mut b, 88u64, hdr.tiles_bytes)
+    put_u64_le(mut b, 96u64, hdr.vocab_off)
+    put_u64_le(mut b, 104u64, hdr.vocab_bytes)
+    put_u32_le(mut b, 112u64, hdr.n_instructions)
+    put_u32_le(mut b, 116u64, hdr.rope_dim)
+    put_u32_le(mut b, 120u64, hdr.sram_rope_freq_off)
+    put_u32_le(mut b, 124u64, hdr.vocab_scales_off)
+    put_u64_le(mut b, 128u64, hdr.vocab_emb_off)
+    put_u32_le(mut b, 136u64, hdr.vocab_rows)
+    put_i32_le(mut b, 140u64, hdr.bos_id)
+    put_i32_le(mut b, 144u64, hdr.eos_id)
+    put_i32_le(mut b, 148u64, hdr.eot_id)
+    put_u32_le(mut b, 152u64, hdr.max_k)
+    put_u32_le(mut b, 156u64, hdr.pf_n_instructions)
+    put_u32_le(mut b, 160u64, hdr.runtime_flags)
+    put_u32_le(mut b, 164u64, hdr.ext_off)
+    b
+}
+
+pub fn encode_vm_insts_le(insts: [hexnpu_ir.Hex2VmInst]) -> Vec<u8> {
+    let b = Vec.filled<u8>(insts.len() * 40u64, 0u8)
+    let i: u64 = 0u64
+    while i < insts.len() {
+        let base = i * 40u64
+        let ins = insts[i]
+        put_u16_le(mut b, base + 0u64, ins.op)
+        put_u16_le(mut b, base + 2u64, ins.layer)
+        put_u16_le(mut b, base + 4u64, ins.fmt)
+        put_u16_le(mut b, base + 6u64, ins.flags)
+        put_u32_le(mut b, base + 8u64, ins.n)
+        put_u32_le(mut b, base + 12u64, ins.k)
+        put_u64_le(mut b, base + 16u64, ins.w_off)
+        put_u32_le(mut b, base + 24u64, ins.tile_bytes)
+        put_u32_le(mut b, base + 28u64, ins.aux0)
+        put_u32_le(mut b, base + 32u64, ins.aux1)
+        put_u32_le(mut b, base + 36u64, ins.arena)
+        i += 1u64
+    }
+    b
+}
+
+priv fn bytes_to_ascii_str(buf: [u8], len: u64) -> str {
+    let lim = if len < buf.len() { len } else { buf.len() }
+    std.text.from_utf8_lossy(buf[0u64..lim])
+}
+
+// ----------------------------------------------------------------------------
+// Linear Typestate `AdrenoSession`
+// ----------------------------------------------------------------------------
+
+// Compiler-enforced linear Vulkan compute session: MUST be consumed by `adreno_session_close`!
+pub linear struct AdrenoSession {
+    pub handle: u64,
+    pub dim: u32,
+    pub max_seq: u32,
+    pub kv_type: u32,
+    pub n_weight_chunks: u32,
+    pub n_kv_chunks: u32,
+    pub total_weight_bytes: u64,
+    pub total_kv_bytes: u64,
+    pub lease: gpu.LeaseTracker,
+    pub ring: gpu.FrameRing,
+    pub step_count: u64,
+}
+
+// Pre-flight validated open: runs pure `plan_weight_chunks` + `plan_kv_chunks` + UMA check BEFORE Vulkan alloc!
+pub fn adreno_session_open(
+    hdr: hexnpu_ir.Hex2Header,
+    ops: [hexnpu_ir.NpuOp],
+    sram: [u8],
+    hex2_fd: i32,
+    tiles_file_off: u64,
+    tiles_bytes: u64,
+    max_seq: u32,
+    kv_type: u32,
+    ext: GpuExtCfg,
+) -> AdrenoSession needs { AdrenoVkShim } fails { AdrenoError } {
+    let w_plan = match plan_weight_chunks(ops, tiles_bytes, ext.max_chunk_mib, ADRENO_MAX_SSBO_RANGE) {
+        .Ok(p) => p
+        .Err(e) => fail AdrenoError.PlanRejected { reason: e }
+    }
+    let eff_seq = if max_seq > 0u32 { max_seq } else if hdr.max_seq > 0u32 { hdr.max_seq } else { 1024u32 }
+    let kv_plan = match plan_kv_chunks(hdr.n_layers, hdr.n_kv_heads, hdr.head_dim, eff_seq, kv_type, ext, ADRENO_MAX_SSBO_RANGE) {
+        .Ok(p) => p
+        .Err(e) => fail AdrenoError.PlanRejected { reason: e }
+    }
+    let slot_lay = plan_slot_layout(hdr.dim, hdr.ffn_dim, hdr.n_heads, hdr.n_kv_heads, hdr.head_dim, ops)
+    match verify_uma_budget(w_plan, kv_plan, sram.len(), slot_lay.slots_bytes, ADRENO_UMA_HEAP_BYTES) {
+        .Ok(_) => ()
+        .Err(e) => fail AdrenoError.PlanRejected { reason: e }
+    }
+
+    let hdr_bytes = encode_hex2_header_le(hdr)
+    let insts = hexnpu_ir.lower_npu_ir(ops)
+    let inst_bytes = encode_vm_insts_le(insts.view_of())
+
+    // Ensure non-empty slices for FFI pointers even if caller passed empty vecs
+    let sw_slice: Vec<u32> = if ext.sliding_window.len() > 0u64 {
+        std.slice.to_vec(ext.sliding_window.view_of())
+    } else {
+        Vec.filled<u32>(1u64, 0u32)
+    }
+    let sw_n = ext.sliding_window.len().to_u32()
+
+    let gated_slice: Vec<u8> = if ext.attn_gated.len() > 0u64 {
+        std.slice.to_vec(ext.attn_gated.view_of())
+    } else {
+        Vec.filled<u8>(1u64, 0u8)
+    }
+    let gated_n = ext.attn_gated.len().to_u32()
+
+    let sram_buf: Vec<u8> = if sram.len() > 0u64 {
+        std.slice.to_vec(sram)
+    } else {
+        Vec.filled<u8>(16u64, 0u8)
+    }
+
+    let handle = AdrenoVkShim.create(
+        hdr_bytes.view_of(),
+        hdr_bytes.len(),
+        inst_bytes.view_of(),
+        insts.len().to_u32(),
+        sram_buf.view_of(),
+        sram.len(),
+        hex2_fd,
+        tiles_file_off,
+        tiles_bytes,
+        eff_seq,
+        kv_type,
+        sw_slice.view_of(),
+        sw_n,
+        ext.post_norm_eps,
+        gated_slice.view_of(),
+        gated_n,
+        ext.max_chunk_mib,
+    )
+    if handle == 0u64 { fail AdrenoError.CreateFailed }
+
+    let total_res = 6u64 + w_plan.chunks.len() + kv_plan.chunk_bytes.len()
+    let lease = gpu.LeaseTracker.new(1u64, total_res * 2u64, 8u64, total_res * 8u64)
+    let .Some(ring) = gpu.FrameRing.new(4u32, 4096u64) else {
+        AdrenoVkShim.destroy(handle)
+        fail AdrenoError.CreateFailed
+    }
+
+    AdrenoSession {
+        handle: handle,
+        dim: hdr.dim,
+        max_seq: eff_seq,
+        kv_type: kv_type,
+        n_weight_chunks: w_plan.chunks.len().to_u32(),
+        n_kv_chunks: kv_plan.chunk_bytes.len().to_u32(),
+        total_weight_bytes: w_plan.total_weight_bytes,
+        total_kv_bytes: kv_plan.total_kv_bytes,
+        lease: lease,
+        ring: ring,
+        step_count: 0u64,
+    }
+}
+
+pub fn adreno_session_upload_chunk(
+    mut sess: AdrenoSession,
+    chunk_idx: u32,
+    dst_off: u64,
+    src: [u8],
+) needs { AdrenoVkShim } fails { AdrenoError } {
+    let rc = AdrenoVkShim.upload_weight_chunk(sess.handle, chunk_idx, dst_off, src, src.len())
+    if rc != 0i32 { fail AdrenoError.UploadFailed { code: rc } }
+}
+
+pub fn adreno_session_finalize_weights(mut sess: AdrenoSession) needs { AdrenoVkShim } fails { AdrenoError } {
+    let rc = AdrenoVkShim.finalize_weights(sess.handle)
+    if rc != 0i32 { fail AdrenoError.UploadFailed { code: rc } }
+}
+
+pub fn adreno_session_step(
+    mut sess: AdrenoSession,
+    x_in: [f32],
+    mut x_out: [f32],
+    pos: u32,
+    m_tokens: u32,
+) -> AdrenoStepMetrics needs { AdrenoVkShim } fails { AdrenoError } {
+    let need = m_tokens.to_u64() * sess.dim.to_u64()
+    if m_tokens == 0u32 || m_tokens > ADRENO_MAX_TOKENS || x_in.len() < need || x_out.len() < need {
+        fail AdrenoError.StepFailed { code: -1i32 }
+    }
+    let _ = sess.ring.alloc(256u64, 256u64)
+    let rc = AdrenoVkShim.step(sess.handle, x_in, mut x_out, pos, m_tokens)
+    if rc != 0i32 { fail AdrenoError.StepFailed { code: rc } }
+    sess.step_count += 1u64
+
+    let gpu_ns = AdrenoVkShim.last_gpu_ns(sess.handle)
+    AdrenoStepMetrics {
+        gpu_ns: gpu_ns,
+        m_tokens: m_tokens,
+        pos0: pos,
+    }
+}
+
+pub fn adreno_session_info(sess: AdrenoSession) -> AdrenoSessionInfo needs { AdrenoVkShim } fails { AdrenoError } {
+    let name_buf = Vec.filled<u8>(256u64, 0u8)
+    let u64_out: [u64; 4] = [0u64; 4]
+    let u32_out: [u32; 9] = [0u32; 9]
+    let rc = AdrenoVkShim.get_info(sess.handle, mut name_buf, 256u64, mut u64_out, mut u32_out)
+    if rc != 0i32 { fail AdrenoError.InfoFailed { code: rc } }
+    let name = bytes_to_ascii_str(name_buf.view_of(), u32_out[8].to_u64())
+    AdrenoSessionInfo {
+        device_name: name,
+        api_version: u32_out[0],
+        driver_version: u32_out[1],
+        subgroup_size: u32_out[2],
+        max_storage_buffer_range: u32_out[3],
+        uma_heap_bytes: u64_out[0],
+        n_weight_chunks: u32_out[4],
+        total_weight_bytes: u64_out[1],
+        n_kv_chunks: u32_out[5],
+        total_kv_bytes: u64_out[2],
+        dp4a_ext_enabled: u32_out[6] != 0u32,
+        dp4a_reported_accel: u32_out[7] != 0u32,
+        last_gpu_ns: u64_out[3],
+    }
+}
+
+@cold
+pub fn adreno_session_close(move sess: AdrenoSession) needs { AdrenoVkShim } {
+    let AdrenoSession {
+        handle,
+        dim: _,
+        max_seq: _,
+        kv_type: _,
+        n_weight_chunks: _,
+        n_kv_chunks: _,
+        total_weight_bytes: _,
+        total_kv_bytes: _,
+        lease,
+        ring,
+        step_count: _,
+    } = sess
+    let _ = lease.retire_device(1u64)
+    let _ = ring.slot_count()
+    if handle != 0u64 {
+        AdrenoVkShim.destroy(handle)
+    }
+}

@@ -1,0 +1,343 @@
+namespace hexnpu_serve
+
+test "hub routes 1B and compact 8B models at the exact VA and Q4 boundaries" {
+    let dense = BackendHints {}
+    let small = choose_optimal_backend(.Auto, 773_000_000, 4096, dense)
+    assert small.backend == .Npu && !small.recommended_kv_q4
+    assert small.reason == "Fits Hexagon v81 NPU VA ceiling; auto-routing to Hexagon NPU"
+    assert !choose_optimal_backend(.Auto, 2_500_000_000, 4096, dense).recommended_kv_q4
+    assert choose_optimal_backend(.Auto, 2_500_000_001, 4096, dense).recommended_kv_q4
+    assert choose_optimal_backend(.Auto, 1, 4097, dense).recommended_kv_q4
+    let compact = choose_optimal_backend(.Auto, 5_600_000_000, 8192, dense)
+    assert compact.backend == .Npu && compact.recommended_kv_q4
+    assert choose_optimal_backend(.Auto, 5_600_000_001, 1, dense).backend == .Gpu
+    assert choose_optimal_backend(.Auto, 1, 8193, dense).backend == .Gpu
+}
+
+test "hub routes Qwen3-8B NPU/48K-GPU, 12.4 GB MoE and 30B safetensors in priority order" {
+    let dense = BackendHints {}
+    let qwen8b_npu = choose_optimal_backend(.Auto, 5_027_783_488, 8192, dense)
+    assert qwen8b_npu.backend == .Npu && qwen8b_npu.recommended_kv_q4
+    let qwen8b_48k = choose_optimal_backend(.Auto, 5_027_783_488, 49152, dense)
+    assert qwen8b_48k.backend == .Gpu && qwen8b_48k.recommended_kv_q4
+    assert qwen8b_48k.reason == "Long context (>8K) auto-routed to Adreno X2-90 GPU (supports up to 48K KV)"
+    let moe = choose_optimal_backend(.Auto, 12_400_000_000, 49152, dense)
+    assert moe.backend == .Gpu && !moe.recommended_kv_q4
+    assert moe.reason == "Model exceeds Hexagon 3.75 GiB VA ceiling; auto-routing to Adreno X2-90 34.9 GiB UMA"
+    let muse = choose_optimal_backend(.Auto, 60_000_000_000, 8192, BackendHints { is_safetensors_dir: true })
+    assert muse.backend == .Gpu && !muse.recommended_kv_q4
+    assert muse.reason == "Direct BF16 safetensors streaming uses Adreno X2-90 GPU"
+}
+
+test "hub gives ASR and embeddings priority and honors every explicit backend" {
+    let all_hints = BackendHints { is_asr: true, is_embedding: true, is_safetensors_dir: true }
+    let asr = choose_optimal_backend(.Auto, std.u64.MAX, 49152, all_hints)
+    assert asr.backend == .AsrNpu && !asr.recommended_kv_q4
+    assert asr.reason == "ASR encoder-decoder runs fastest on Hexagon NPU HMX"
+    let emb = choose_optimal_backend(.Auto, std.u64.MAX, 49152, BackendHints { is_embedding: true, is_safetensors_dir: true })
+    assert emb.backend == .EmbeddingCpu && !emb.recommended_kv_q4
+    assert emb.reason == "Embedding pooling runs cleanly on Oryon CPU/SME"
+    let targets: Vec<TargetBackend> = [.Npu, .Gpu, .AsrNpu, .EmbeddingCpu]
+    for target in targets {
+        let forced = choose_optimal_backend(target, std.u64.MAX, 49152, all_hints)
+        assert forced.backend == target && !forced.reason.is_empty()
+    }
+}
+
+test "hub classifies model families case insensitively" {
+    for name in ["Cohere-Transcribe-2.0.gguf", "PARAKEET", "Whisper-Tiny"] {
+        assert classify_model_filename(name, std.u64.MAX) == ("asr", "asr-npu")
+    }
+    for name in ["Qwen3-Embedding", "modernColBERT", "BGE-large", "jina-v5"] {
+        assert classify_model_filename(name, std.u64.MAX) == ("embedding", "embedding")
+    }
+    for name in ["Inkling-2-Mini", "Qwen-MoE", "Mixtral", "Qwen3-30B-A3B"] {
+        assert classify_model_filename(name, 12_400_000_000) == ("moe", "gpu")
+    }
+    assert classify_model_filename("Qwen3-8B-Q4_K_M.gguf", 5_027_783_488) == ("llm", "npu")
+    assert classify_model_filename("unknown.gguf", 5_600_000_000) == ("llm", "npu")
+    assert classify_model_filename("large.gguf", 5_600_000_001) == ("llm", "gpu")
+    assert classify_model_filename("model.safetensors", 128) == ("llm", "gpu")
+}
+
+test "hub discovery respects roots, skips incomplete files and groups safetensors shards" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HEXENGINE_MODELS_DIR", "/first")
+        std.sys.Env.Test.set("HOME", "/user")
+        for dir in ["/first", "/user/.local/share/hex/models", "/user/hexagon/models/Muse-Glimmer-1.5-30B",
+            "/user/models/embeddings/jina-small", "/extra", "/first/.hidden"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        for name in ["A.gguf", ".secret.gguf", ".hidden/x.gguf", "foo.gguf.part", "A.gguf.verified.json", "readme.md"] {
+            std.sys.write_text(std.path.join("/first", name), "abc")?
+        }
+        std.sys.write_text("/user/.local/share/hex/models/Whisper.gguf", "abcd")?
+        std.sys.write_text("/user/hexagon/models/a.GGUF", "shadowed")?
+        std.sys.write_text("/user/hexagon/models/Muse-Glimmer-1.5-30B/model-01.safetensors", "abcde")?
+        std.sys.write_text("/user/hexagon/models/Muse-Glimmer-1.5-30B/model-02.safetensors", "fghi")?
+        std.sys.write_text("/user/hexagon/models/Muse-Glimmer-1.5-30B/config.json", "{}")?
+        std.sys.write_text("/user/models/embeddings/jina-small/v5.gguf", "weights")?
+        std.sys.write_text("/user/models/root.gguf", "xyz")?
+        std.sys.write_text("/extra/z.gguf", "1")?
+        let models = discover_local_models(["/missing", "/extra", "/first"])
+        assert models.len() == 6
+        assert models[0].id == "A" && models[0].path == "/first/A.gguf" && models[0].size_bytes == 3
+        assert models[1].id == "Muse-Glimmer-1.5-30B" && models[1].size_bytes == 9 && models[1].backend_hint == "gpu"
+        assert models[2].kind == "asr" && models[3].id == "root"
+        assert models[4].id == "v5" && models[4].kind == "embedding"
+        assert models[5].path == "/extra/z.gguf"
+        let table = format_models_table(models)
+        assert table.contains("BACKEND") && table.contains("SIZE") && table.contains("/first/A.gguf")
+        assert table.contains("asr-npu") && table.contains("embedding") && !table.contains("secret")
+    }
+}
+
+priv fn hub_fixture(id: str) -> DiscoveredModel {
+    let (kind, hint) = classify_model_filename(id, 1024)
+    DiscoveredModel { id: id.clone(), path: "/models/${id}.gguf", size_bytes: 1024, kind, backend_hint: hint }
+}
+
+test "hub resolves aliases, paths, exact filenames and substrings without choosing a draft head" {
+    let cases = [
+        ("cohere-nano", "cohere-transcribe-2.0-nano-Q8_0"),
+        ("cohere-v2", "cohere-transcribe-2.0-Q8_0"),
+        ("cohere-asr", "cohere-transcribe-arabic-07-2026-Q4_0"),
+        ("llama-1b", "Llama-3.2-1B-Instruct-Q4_0"),
+        ("qwen3-8b", "Qwen3-8B-Q4_K_M"),
+        ("qwen2.5-1.5b", "Qwen2.5-1.5B-Instruct"),
+        ("inkling-2-mini", "Inkling-2-Mini-Q2K-hybrid"),
+        ("muse-30b", "Muse-Glimmer-1.5-30B"),
+    ]
+    let models: Vec<DiscoveredModel> = [hub_fixture("Llama-3.2-1B-Instruct-EAGLE3"), hub_fixture("Inkling-2-Mini-DSpark-Q8_0")]
+    for (_, id) in cases { models.push(hub_fixture(id)) }
+    for (alias, id) in cases {
+        let path = "/models/${id}.gguf"
+        assert (resolve_model_alias_or_path(alias, models) ?? "") == path
+        assert (resolve_model_alias_or_path(path, models) ?? "") == path
+        assert (resolve_model_alias_or_path(id, models) ?? "") == path
+    }
+    assert resolve_model_alias_or_path("QWEN3-8B-q4_k_m.gguf", models) is .Some("/models/Qwen3-8B-Q4_K_M.gguf")
+    assert resolve_model_alias_or_path("gLiMmEr", models) is .Some("/models/Muse-Glimmer-1.5-30B.gguf")
+    assert resolve_model_alias_or_path(" ", models).is_none()
+    assert resolve_model_alias_or_path("missing", models).is_none()
+    assert resolve_model_alias_or_path("llama-1b", []).is_none()
+    assert resolve_model_alias_or_path("inkling-2-mini", models[0..2]).is_none()
+    assert resolve_model_alias_or_path("/unlisted/model.gguf", models).is_none()
+}
+
+test "hub models JSON escapes IDs, labels active with or without .gguf, and sets selectable truth" {
+    let id = "Qwen \"test\"\n\\v2"
+    let json = format_openai_models_json([hub_fixture("other"), hub_fixture(id)], id)
+    let root = std.json.Cursor.new(json)
+    assert root.field("object")?.as_str()? == "list"
+    let data = root.field("data")?
+    assert !data.index(0)?.field("active")?.as_bool()?
+    assert data.index(0)?.field("selectable")?.as_bool()?
+    let card = data.index(1)?
+    assert card.field("object")?.as_str()? == "model"
+    assert card.field("id")?.as_str()? == id
+    assert card.field("owned_by")?.as_str()? == "hexengine"
+    assert card.field("active")?.as_bool()?
+    assert card.field("selectable")?.as_bool()?
+    assert card.field("size_bytes")?.as_u64()? == 1024
+    assert !json.contains("/models/")
+    assert format_openai_models_json([], "").contains("\"data\":[]")
+    let table = format_models_table([hub_fixture(id)])
+    assert table.contains("\\n") && table.contains("1024 B")
+
+    // Active matching works when active_model_id carries `.gguf` (or `.GGUF`) suffix
+    let qwen = hub_fixture("Qwen3-8B-Q4_K_M")
+    let draft = hub_fixture("Llama-3.2-1B-Instruct-EAGLE3")
+    let dspark = hub_fixture("Inkling-2-Mini-DSpark-Q8_0")
+    let moe = hub_fixture("Inkling-2-Mini-Q2K-hybrid")
+    let q2k = hub_fixture("Dense-Q2K-test")
+    let vad = hub_fixture("silero-vad-v5")
+    let asr = hub_fixture("cohere-transcribe-2.0-Q8_0")
+    let parakeet = hub_fixture("parakeet-tdt-0.6b")
+    let whisper = hub_fixture("whisper-large-v3")
+    let emb = hub_fixture("Qwen3-Embedding-0.6B")
+    let colbert = hub_fixture("modernColBERT")
+    let safetensors = DiscoveredModel {
+        id: "Muse-Glimmer-1.5-30B",
+        path: "/models/Muse-Glimmer-1.5-30B",
+        size_bytes: 60_000_000_000,
+        kind: "llm",
+        backend_hint: "gpu",
+    }
+    assert is_chat_selectable_model(qwen)
+    assert !is_chat_selectable_model(draft)
+    assert !is_chat_selectable_model(dspark)
+    assert !is_chat_selectable_model(moe)
+    assert !is_chat_selectable_model(q2k)
+    assert !is_chat_selectable_model(vad)
+    assert !is_chat_selectable_model(asr)
+    assert !is_chat_selectable_model(parakeet)
+    assert !is_chat_selectable_model(whisper)
+    assert !is_chat_selectable_model(emb)
+    assert !is_chat_selectable_model(colbert)
+    assert !is_chat_selectable_model(safetensors)
+
+    let catalog = [qwen, draft, moe, asr, emb, safetensors]
+    let with_ext_json = format_openai_models_json(catalog, "Qwen3-8B-Q4_K_M.gguf")
+    let croot = std.json.Cursor.new(with_ext_json).field("data")?
+    assert croot.index(0)?.field("active")?.as_bool()?
+    assert croot.index(0)?.field("selectable")?.as_bool()?
+    assert !croot.index(1)?.field("active")?.as_bool()? && !croot.index(1)?.field("selectable")?.as_bool()?
+    assert !croot.index(2)?.field("selectable")?.as_bool()?
+    assert !croot.index(3)?.field("selectable")?.as_bool()?
+    assert !croot.index(4)?.field("selectable")?.as_bool()?
+    assert !croot.index(5)?.field("selectable")?.as_bool()?
+
+    let upper_ext_json = format_openai_models_json(catalog, "Qwen3-8B-Q4_K_M.GGUF")
+    assert std.json.Cursor.new(upper_ext_json).field("data")?.index(0)?.field("active")?.as_bool()?
+}
+
+test "hub allows valid Hugging Face coordinates and pins the requested revision" {
+    assert validate_hf_repo_id("Qwen/Qwen2.5-1.5B-Instruct-GGUF").is_ok()
+    assert validate_hf_repo_id("org_name/Model-1.0").is_ok()
+    assert validate_hf_filename("Qwen2.5-1.5B.Q4_K_M.gguf").is_ok()
+    assert hf_build_download_url("org_name/Model-1.0", "Q4_K_M.gguf", "v1.2-rc1") is
+        .Ok("https://huggingface.co/org_name/Model-1.0/resolve/v1.2-rc1/Q4_K_M.gguf?download=true")
+}
+
+test "hub rejects traversal, whitespace, shell and URL metacharacters in every remote component" {
+    for repo in ["", "owner", "/name", "owner/", "/foo/bar", "foo/bar/", "a//b", "a/b/c",
+        "../etc/passwd", "a/..", "a/.hidden", "a/b..c", "foo/bar;rm -rf", "org name/model", "a/b\n", "a/b%2f"] {
+        assert validate_hf_repo_id(repo).is_err()
+        assert hf_build_download_url(repo, "a.gguf", "main").is_err()
+    }
+    for file in ["", ".gguf", ".hidden.gguf", "-o.gguf", "bad.bin", "model.gguf.part", "../etc/passwd",
+        "subdir/m.gguf", "a..b.gguf", "a\\b.gguf", "a b.gguf", "a;rm.gguf", "a|b.gguf", "a&b.gguf",
+        "x`id`.gguf", "a\n.gguf", "a\0.gguf", "a?.gguf", "a#.gguf", "a%2F.gguf"] {
+        assert validate_hf_filename(file).is_err()
+        assert hf_build_download_url("o/n", file, "main").is_err()
+    }
+    for rev in ["", "..", "../main", "feature/x", "main;id", "HEAD?x", "x#y", "bad branch"] {
+        assert hf_build_download_url("o/n", "m.gguf", rev).is_err()
+    }
+}
+
+// No native process or network. Model one interrupted transfer followed by a
+// successful resume, keeping the destination as a single argv element.
+priv layer HubCurl: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "curl"
+        let part = "/model dir;test/m.gguf.part"
+        let expected: Vec<str> = ["-q", "-fL", "--retry", "3", "-C", "-", "--proto", "=https",
+            "--proto-redir", "=https", "--silent", "--show-error", "--output", part.clone(), "--",
+            "https://huggingface.co/o/n/resolve/main/m.gguf?download=true"]
+        assert cmd.args == expected
+        let old = std.sys.Fs.stat(part)?.len
+        let fd = std.sys.Fs.open(part, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if old == 0 {
+            std.sys.Fs.write_all(fd, "GGUF")?
+            return std.sys.Output { status: .Code { code: 18 }, stdout: "", stderr: "partial transfer" }
+        }
+        std.sys.Fs.write_all(fd, "-resumed")?
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "hub pulls via argv and publishes only on success, resuming the original part file" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        provide { HubCurl } {
+            let dir = "/model dir;test"
+            let path = "/model dir;test/m.gguf"
+            assert pull_hf_gguf("o/n", "../bad.gguf", dir).is_err()
+            assert !std.sys.Fs.exists(dir)?
+            assert pull_hf_gguf("o/n", "m.gguf", dir).is_err()
+            assert !std.sys.Fs.exists(path)?
+            assert std.sys.Fs.read_text("/model dir;test/m.gguf.part")? == "GGUF"
+            assert pull_hf_gguf("o/n", "m.gguf", dir) is .Ok("/model dir;test/m.gguf")
+            assert std.sys.Fs.read_text(path)? == "GGUF-resumed"
+            assert !std.sys.Fs.exists("/model dir;test/m.gguf.part")?
+        }
+    }
+}
+
+test "hub refuses to replace a good file with a non-GGUF response" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.write_text("/models/m.gguf", "GGUF-old")?
+        std.sys.write_text("/models/m.gguf.part", "<html>")?
+        assert pull_hf_gguf("o/n", "m.gguf", "/models").is_err()
+        assert std.sys.Fs.read_text("/models/m.gguf")? == "GGUF-old"
+        assert !std.sys.Fs.exists("/models/m.gguf.part")?
+    }
+}
+
+test "hub refuses a symlink in place of the resumable download" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.write_text("/other", "GGUF-protected")?
+        std.sys.Fs.symlink("/other", "/models/m.gguf.part")?
+        assert pull_hf_gguf("o/n", "m.gguf", "/models").is_err()
+        assert !std.sys.Fs.exists("/models/m.gguf")?
+        assert std.sys.Fs.read_text("/other")? == "GGUF-protected"
+    }
+}
+
+test "hub pools the requested rows and normalizes mean and last token independently" {
+    let seq: Vec<f32> = [6.0f32, 0.0f32, 0.0f32, 8.0f32, -123.0f32, 8.0f32]
+    let mean = pool_mean_l2_norm(seq, 2, 2)
+    let last = pool_last_token_l2_norm(seq, 2, 2)
+    assert mean.len() == 2 && last.len() == 2
+    assert std.f32.abs(mean[0] - 0.6f32) < 1.0e-6f32 && std.f32.abs(mean[1] - 0.8f32) < 1.0e-6f32
+    assert last[0] == 0.0f32 && last[1] == 1.0f32
+    assert std.f64.abs(cosine_similarity_f32(mean, last) - 0.8) < 1.0e-6
+    assert pool_mean_l2_norm(seq, 1, 2) == pool_last_token_l2_norm(seq, 1, 2)
+    assert pool_mean_l2_norm([3.0e38f32, 3.0e38f32], 2, 1)[0] == 1.0f32
+    assert pool_last_token_l2_norm([1.0e-30f32], 1, 1)[0] == 1.0f32
+}
+
+test "hub pooling handles malformed shapes, cancellation and non-finite hidden states" {
+    let seq: Vec<f32> = [1.0f32, -1.0f32]
+    for (rows, dim) in [(0u64, 1u64), (1u64, 0u64), (2u64, 2u64), (std.u64.MAX, 2u64), (2u64, std.u64.MAX)] {
+        assert pool_mean_l2_norm(seq, rows, dim).is_empty()
+        assert pool_last_token_l2_norm(seq, rows, dim).is_empty()
+    }
+    assert pool_mean_l2_norm(seq, 2, 1)[0] == 0.0f32
+    assert pool_last_token_l2_norm([1.0f32, 0.0f32], 2, 1)[0] == 0.0f32
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let zero: Vec<f32> = [0.0f32, 0.0f32]
+    assert pool_mean_l2_norm([nan, 1.0f32], 1, 2) == zero
+    assert pool_last_token_l2_norm([1.0f32, inf], 1, 2) == zero
+    assert pool_last_token_l2_norm([nan, 2.0f32], 2, 1)[0] == 1.0f32
+}
+
+test "hub cosine preserves direction and handles invalid inputs" {
+    let a: Vec<f32> = [3.0f32, 4.0f32]
+    assert cosine_similarity_f32(a, [6.0f32, 8.0f32]) == 1.0
+    assert cosine_similarity_f32(a, [-6.0f32, -8.0f32]) == -1.0
+    assert cosine_similarity_f32(a, [-4.0f32, 3.0f32]) == 0.0
+    assert cosine_similarity_f32(a, [0.0f32, 0.0f32]) == 0.0
+    assert cosine_similarity_f32(a, [3.0f32]) == 0.0
+    assert cosine_similarity_f32([], []) == 0.0
+    assert cosine_similarity_f32(a, [0.0f32 / 0.0f32, 1.0f32]) == 0.0
+    assert cosine_similarity_f32([1.0e38f32], [1.0e38f32]) == 1.0
+}
+
+test "hub embeddings JSON round trips vectors, model and usage without invalid numbers" {
+    let model = "embed\"\\\nsmall"
+    let vectors: Vec<Vec<f32>> = [[-0.25f32, 0.5f32], [0.0f32 / 0.0f32, 1.0f32 / 0.0f32]]
+    let json = format_openai_embeddings_json(model, vectors, 123)
+    let root = std.json.Cursor.new(json)
+    assert root.field("object")?.as_str()? == "list"
+    assert root.field("model")?.as_str()? == model
+    let data = root.field("data")?
+    assert data.index(0)?.field("object")?.as_str()? == "embedding"
+    assert data.index(0)?.field("index")?.as_u64()? == 0
+    assert data.index(1)?.field("index")?.as_u64()? == 1
+    let first = data.index(0)?.field("embedding")?
+    assert first.index(0)?.as_f64()? == -0.25
+    assert first.index(1)?.as_f64()? == 0.5
+    let second = data.index(1)?.field("embedding")?
+    assert second.index(0)?.as_f64()? == 0.0 && second.index(1)?.as_f64()? == 0.0
+    assert root.field("usage")?.field("prompt_tokens")?.as_u64()? == 123
+    assert root.field("usage")?.field("total_tokens")?.as_u64()? == 123
+    let empty = format_openai_embeddings_json(model, [], 0)
+    assert std.json.Cursor.new(empty).field("data")?.decode<Vec<Vec<f32>>>()?.is_empty()
+}

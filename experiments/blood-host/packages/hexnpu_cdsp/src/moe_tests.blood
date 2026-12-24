@@ -1,0 +1,57 @@
+namespace hexnpu_cdsp
+
+// Pure-Blood unit proofs for HEX3 ext header encoding, ExpertLoc encoding,
+// and MoE RouterTopK + ExpertFfn reference math (`BLOOD_TEST_VM=1`).
+
+test "verify: HEX3 ext header (128 B) and ExpertLoc (24 B) binary encoding" {
+    let ext = hexnpu_ir.Hex2ExtHdr {
+        n_experts: 8u32, n_experts_used: 2u32, expert_ffn_dim: 512u32,
+        moe_table_off: 4608u32, n_moe_layers: 12u32, moe_flags: 1u32,
+        sliding_window: 2048u32, final_logit_softcap: 20.0f32,
+        ..hexnpu_ir.hex2_ext_hdr_empty()
+    }
+    let bytes = encode_hex2_ext_hdr(ext)
+    assert bytes.len() == 128u64
+    // Magic "HEX3" = 0x33584548 LE -> 0x48, 0x45, 0x58, 0x33
+    assert bytes[0] == 0x48u8 && bytes[1] == 0x45u8 && bytes[2] == 0x58u8 && bytes[3] == 0x33u8
+    // Size = 128 LE at offset 4
+    assert bytes[4] == 128u8 && bytes[5] == 0u8
+    // n_experts = 8 at offset 8, n_experts_used = 2 at offset 12
+    assert bytes[8] == 8u8 && bytes[12] == 2u8
+
+    let w = std.bytes.Writer.with_capacity(24u64)
+    push_hex2_expert_loc(mut w, hexnpu_ir.Hex2ExpertLoc {
+        gate_arena: 1u32, gate_off: 256u32, up_arena: 1u32, up_off: 512u32, down_arena: 2u32, down_off: 1024u32,
+    })
+    let loc_bytes = w.into_vec()
+    assert loc_bytes.len() == 24u64 && loc_bytes[0] == 1u8 && loc_bytes[16] == 2u8
+}
+
+test "verify: MoE router Top-K softmax/sigmoid renorm and weighted SwiGLU expert FFN" {
+    let x: Vec<f32> = [1.0f32, 0.0f32]
+    // 4 experts: logits = [0.0, 2.0, -1.0, 1.0] -> Top-2 MUST be expert 1, then expert 3
+    let w_r: Vec<f32> = [0.0f32, 0.0f32, 2.0f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let routes = moe_router_topk_ref(x, w_r, 4u64, 2u64, 2u64, hexnpu_ir.HEX2_SLOT_XNORM | hexnpu_ir.HEX2_RTR_RENORM)
+    assert routes.len() == 2u64
+    assert routes[0].expert_id == 1u32 && routes[1].expert_id == 3u32
+    let wsum = routes[0].weight + routes[1].weight
+    assert wsum > 0.9999f32 && wsum < 1.0001f32
+
+    // Sigmoid routing selects the exact same Top-2 ordering
+    let sroutes = moe_router_topk_ref(x, w_r, 4u64, 2u64, 2u64, hexnpu_ir.HEX2_SLOT_XNORM | hexnpu_ir.HEX2_RTR_SIGMOID | hexnpu_ir.HEX2_RTR_RENORM)
+    assert sroutes[0].expert_id == 1u32 && sroutes[1].expert_id == 3u32
+
+    // Reference Expert FFN adds weighted SwiGLU output onto dst
+    let dim: u64 = 2u64
+    let effn: u64 = 2u64
+    let wg: Vec<f32> = Vec.with_capacity(4u64 * effn * dim)
+    let wu: Vec<f32> = Vec.with_capacity(4u64 * effn * dim)
+    let wd: Vec<f32> = Vec.with_capacity(4u64 * dim * effn)
+    let i: u64 = 0u64
+    while i < 4u64 * effn * dim { wg.push(0.5f32); wu.push(1.0f32); wd.push(0.25f32); i += 1u64 }
+    let dst: Vec<f32> = [1.0f32, 2.0f32]
+    moe_expert_ffn_ref(x, routes, wg, wu, wd, dim, effn, mut dst)
+    // Both experts identical: silu(0.5)*1.0 = 0.31122966, down sum = 2 * 0.25 * 0.31122966 = 0.15561483
+    assert dst[0] > 1.15f32 && dst[0] < 1.16f32
+    assert dst[1] > 2.15f32 && dst[1] < 2.16f32
+}

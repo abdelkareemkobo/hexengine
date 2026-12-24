@@ -325,11 +325,68 @@ static void test_head(void) {
     puts("PASS thread clamping, pre-wake, ties and output limits");
 }
 
+/* Regression check for hugepage-backed (>= 2 MiB) sketch allocation,
+ * Perf/Prime heterogeneous + tail-tapered chunking (bulk, <=256, <=64, and
+ * partial final 32-row block), and exact Top-256 parity across thread counts. */
+static void test_sketch_huge_chunking(void) {
+    enum { HK = 1024, HN = 9577, HPAD = ((HN + 31) / 32) * 32 }; /* nblk=300, codes=2.4 MiB >= 2 MiB */
+    assert(!hex2_lmsk_build(NULL, NULL, HK, HN, 128, TOP));
+    int8_t *w = calloc((size_t)HPAD * HK, 1);
+    int8_t *B8 = aligned_alloc(64, (size_t)HPAD * HK);
+    float *s8 = calloc(HPAD, sizeof(float));
+    float *h = calloc(HK, sizeof(float));
+    int8_t *q = calloc(2U * HK, 1);
+    assert(w && B8 && s8 && h && q);
+    h[0] = 1.0f;
+    q[0] = 1;
+    /* Place the exact Top-256 across bulk (blocks 0..43), mid-tail (44..235),
+     * fine-tail (236..298), and the partial final block (rows 9568..9576). */
+    int expected[TOP];
+    for (int i = 0; i < HN; ++i) {
+        w[(size_t)i * HK] = 1;
+        s8[i] = 1.0f + (float)i * 1e-4f;
+    }
+    int pos = 0;
+    for (int i = 0; i < 9; ++i) expected[pos++] = HN - 1 - i;              /* partial last block */
+    for (int i = 0; i < 83; ++i) expected[pos++] = (298 - (i % 63)) * 32 + (i / 63); /* rem <= 64 */
+    for (int i = 0; i < 82; ++i) expected[pos++] = (235 - i * 2) * 32 + (i & 31);    /* rem <= 256 */
+    for (int i = 0; i < 82; ++i) expected[pos++] = (i % 43) * 32 + (i / 43) * 7;     /* bulk */
+    assert(pos == TOP);
+    for (int i = 0; i < TOP; ++i) s8[expected[i]] = 1000.0f + (float)(TOP - i);
+    hex2_sme_pack_i8(w, B8, HPAD, HK);
+    free(w);
+
+    assert(!hex2_lmsk_build(B8, s8, 64, HN, 128, TOP));
+    assert(!hex2_lmsk_build(B8, s8, HK, 0, 128, TOP));
+    assert(!hex2_lmsk_build(B8, s8, HK, HN, 0, TOP));
+    hex2_lmsk_t *sk = hex2_lmsk_build(B8, s8, HK, HN, 128, TOP);
+    assert(sk && hex2_lmsk_bytes(sk) >= 2U * 1024U * 1024U);
+
+    const float scale[2] = {1.0f, 0.0f};
+    const int counts[] = {1, 6, 12, 17, 18};
+    hex2_logit_pair_t out[TOP];
+    for (int c = 0; c < 5; ++c) {
+        int nt = counts[c];
+        if (c == 2) hex2_sme_prewake(50000, 10000);
+        int n = hex2_lmsk_topk_logits(sk, h, q, scale, nt, out, TOP);
+        assert(n == TOP);
+        for (int i = 0; i < TOP; ++i)
+            assert(out[i].id == expected[i] && fabsf(out[i].logit - s8[expected[i]]) < 1e-4f);
+        float best = 0.0f;
+        assert(hex2_lmsk_argmax(sk, h, q, scale, nt, &best) == expected[0]);
+        assert(fabsf(best - s8[expected[0]]) < 1e-4f);
+    }
+    hex2_lmsk_free(sk);
+    free(B8); free(s8); free(h); free(q);
+    puts("PASS hugepage sketch (>=2 MiB) + Perf/tail chunking: exact Top-256 parity across 1..18 threads");
+}
+
 int main(void) {
     test_policy();
     test_sampler();
     hex2_sme_set_main_cpu(6);
     test_coverage();
+    test_sketch_huge_chunking();
     test_head();
     return 0;
 }

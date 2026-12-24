@@ -1,0 +1,177 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Per-head QK-RMSNorm + RoPE (Llama / NeoX / NoPE) + KV cache append (Q8_0, Q4_0, or FP16).
+ * Grid: (n_heads + n_kv, M, 1), local_size_x = 64. */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SramBuf  { float sram[]; };
+layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+layout(set = 1, binding = 0) buffer          KvBuf    { uint  kv[]; };
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  pos0;
+    uint  n_heads;
+    uint  n_kv;
+    uint  head_dim;
+    uint  rope_dim;
+    uint  q_off;
+    uint  k_off;
+    uint  v_off;
+    uint  q_norm_off;
+    uint  k_norm_off;
+    uint  rope_freq_off;
+    uint  kv_base_u32;
+    uint  kv_stride_u32;
+    uint  kv_rows;
+    uint  flags; /* bit0:NEOX, bit1:QK_NORM, bit2:NO_ROPE, bit3:RING, bits[5:4]:kv_type (0=Q8_0,1=Q4_0,2=FP16) */
+    float eps;
+} pc;
+
+shared float sh[256];
+shared float sh_red[4];
+
+float reduce_sum64(float v) {
+    float s = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return s;
+    if (gl_SubgroupInvocationID == 0u) sh_red[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += sh_red[i];
+    barrier();
+    return tot;
+}
+
+void write_kv_head(uint dst_u32, uint kv_type, uint lid) {
+    if (kv_type == 2u) {
+        /* FP16: head_dim/2 u32 words */
+        const uint n_pairs = pc.head_dim >> 1;
+        for (uint i = lid; i < n_pairs; i += 64u) {
+            kv[dst_u32 + i] = packHalf2x16(vec2(sh[2u * i], sh[2u * i + 1u]));
+        }
+    } else if (kv_type == 1u) {
+        /* Q4_0: per-32 block = [f32 scale, 4 x u32 (8 nibbles u4 = q+8 each)] = 5 u32 */
+        const uint n_blk = pc.head_dim >> 5;
+        if (lid < n_blk) {
+            const uint b = lid;
+            const uint base = b * 32u;
+            float amax = 0.0;
+            for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(sh[base + i]));
+            const float d = amax * (1.0 / 7.0);
+            const float inv = (amax > 1e-7) ? (7.0 / amax) : 0.0;
+            const uint out_b = dst_u32 + b * 5u;
+            kv[out_b] = floatBitsToUint(d);
+            for (uint w = 0u; w < 4u; ++w) {
+                uint packed = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    int q = clamp(int(round(sh[base + w * 8u + j] * inv)), -7, 7) + 8;
+                    packed |= (uint(q) & 0xFu) << (j * 4u);
+                }
+                kv[out_b + 1u + w] = packed;
+            }
+        }
+    } else {
+        /* Q8_0: per-32 block = [f32 scale, 8 x u32 (4 x int8 each)] = 9 u32 */
+        const uint n_blk = pc.head_dim >> 5;
+        if (lid < n_blk) {
+            const uint b = lid;
+            const uint base = b * 32u;
+            float amax = 0.0;
+            for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(sh[base + i]));
+            const float d = amax * (1.0 / 127.0);
+            const float inv = (amax > 1e-7) ? (127.0 / amax) : 0.0;
+            const uint out_b = dst_u32 + b * 9u;
+            kv[out_b] = floatBitsToUint(d);
+            for (uint w = 0u; w < 8u; ++w) {
+                int q0 = clamp(int(round(sh[base + w * 4u + 0u] * inv)), -127, 127);
+                int q1 = clamp(int(round(sh[base + w * 4u + 1u] * inv)), -127, 127);
+                int q2 = clamp(int(round(sh[base + w * 4u + 2u] * inv)), -127, 127);
+                int q3 = clamp(int(round(sh[base + w * 4u + 3u] * inv)), -127, 127);
+                uint packed = (uint(q0) & 0xFFu)
+                            | ((uint(q1) & 0xFFu) << 8)
+                            | ((uint(q2) & 0xFFu) << 16)
+                            | ((uint(q3) & 0xFFu) << 24);
+                kv[out_b + 1u + w] = packed;
+            }
+        }
+    }
+}
+
+void main() {
+    const uint h   = gl_WorkGroupID.x;
+    const uint m   = gl_WorkGroupID.y;
+    const uint lid = gl_LocalInvocationID.x;
+    if (m >= pc.M || h >= pc.n_heads + pc.n_kv) return;
+
+    const bool is_q    = (h < pc.n_heads);
+    const uint kh      = h - pc.n_heads;
+    const uint hd      = pc.head_dim;
+    const uint q_dim   = pc.n_heads * hd;
+    const uint kv_dim  = pc.n_kv * hd;
+    const bool neox    = (pc.flags & 1u) != 0u;
+    const bool qk_norm = (pc.flags & 2u) != 0u;
+    const bool no_rope = (pc.flags & 4u) != 0u;
+    const bool ring    = (pc.flags & 8u) != 0u;
+    const uint kv_type = (pc.flags >> 4) & 3u;
+    const uint pos     = pc.pos0 + m;
+
+    /* Load Q or K head into shared memory */
+    const uint src_base = is_q ? (pc.q_off + m * q_dim + h * hd)
+                               : (pc.k_off + m * kv_dim + kh * hd);
+    float ss = 0.0;
+    for (uint d = lid; d < hd; d += 64u) {
+        float x = slots[src_base + d];
+        sh[d] = x;
+        ss += x * x;
+    }
+
+    if (qk_norm) {
+        const float tot_ss = reduce_sum64(ss);
+        const float inv = inversesqrt(tot_ss / float(hd) + pc.eps);
+        const uint g_off = is_q ? pc.q_norm_off : pc.k_norm_off;
+        for (uint d = lid; d < hd; d += 64u) {
+            sh[d] = sh[d] * inv * sram[g_off + d];
+        }
+    }
+    barrier();
+
+    if (!no_rope) {
+        const uint half_r = pc.rope_dim >> 1;
+        for (uint i = lid; i < half_r; i += 64u) {
+            const float ang = float(pos) * sram[pc.rope_freq_off + i];
+            const float c = cos(ang);
+            const float s = sin(ang);
+            const uint a = neox ? i : (2u * i);
+            const uint b = neox ? (i + half_r) : (2u * i + 1u);
+            const float xa = sh[a];
+            const float xb = sh[b];
+            sh[a] = xa * c - xb * s;
+            sh[b] = xb * c + xa * s;
+        }
+        barrier();
+    }
+
+    if (is_q) {
+        for (uint d = lid; d < hd; d += 64u) {
+            slots[src_base + d] = sh[d];
+        }
+    } else {
+        const uint slot = ring ? (pos % pc.kv_rows) : pos;
+        const uint head_u32 = (kv_type == 2u) ? (hd >> 1)
+                            : (kv_type == 1u) ? ((hd >> 5) * 5u)
+                                              : ((hd >> 5) * 9u);
+        const uint k_dst = pc.kv_base_u32 + slot * pc.kv_stride_u32 + kh * head_u32;
+        write_kv_head(k_dst, kv_type, lid);
+        barrier();
+
+        /* Load V head and write to V plane */
+        const uint v_base = pc.v_off + m * kv_dim + kh * hd;
+        for (uint d = lid; d < hd; d += 64u) {
+            sh[d] = slots[v_base + d];
+        }
+        barrier();
+        const uint v_dst = pc.kv_base_u32 + (pc.kv_rows + slot) * pc.kv_stride_u32 + kh * head_u32;
+        write_kv_head(v_dst, kv_type, lid);
+    }
+}

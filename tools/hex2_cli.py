@@ -1,4 +1,4 @@
-"""Run a GGUF, chat interactively or serve OpenAI-compatible completions locally."""
+"""Run a GGUF/.hex2 model, chat interactively, transcribe audio, or serve OpenAI-compatible completions locally."""
 
 import argparse
 import itertools
@@ -24,6 +24,9 @@ else:
 
 
 V2 = Path(__file__).resolve().parents[1]
+BACKENDS = ("npu", "gpu")
+SPEC_MODES = ("none", "suffix", "eagle3")
+SPEC_MAX_K = 15
 DEFAULTS = {
     "max_tokens": 128,
     "temp": 0.7,
@@ -56,7 +59,19 @@ def compile_model(gguf, out=None):
 class Hex2EngineClient:
     """Serialize each complete request/reply exchange on one warm worker."""
 
-    def __init__(self, hex2, gguf, *, ctx=None, warmup=None):
+    def __init__(
+        self,
+        hex2,
+        gguf,
+        *,
+        ctx=None,
+        kv_type=None,
+        backend=None,
+        spec=None,
+        spec_k=None,
+        draft_model=None,
+        warmup=None,
+    ):
         env = os.environ.copy()
         env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
         binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
@@ -65,8 +80,18 @@ class Hex2EngineClient:
         self.lines = queue.SimpleQueue()
         self.reader = threading.Thread(target=self._pump, daemon=True)
         command = [binary, hex2, gguf, "--stdio-server"]
+        if backend is not None:
+            command.extend(["--backend", str(backend)])
         if ctx is not None:
             command.extend(["--ctx", str(ctx)])
+        if kv_type is not None:
+            command.extend(["--kv-type", str(kv_type)])
+        if spec is not None:
+            command.extend(["--spec", str(spec)])
+        if spec_k is not None:
+            command.extend(["--spec-k", str(spec_k)])
+        if draft_model is not None:
+            command.extend(["--draft-model", str(draft_model)])
         self.proc = subprocess.Popen(
             command,
             env=env,
@@ -249,6 +274,16 @@ def _parameters(body, defaults):
         ):
             raise ValueError(f"Invalid {key}")
         params[key] = value
+    spec = body.get("spec")
+    if spec is not None:
+        if not isinstance(spec, str) or spec not in SPEC_MODES:
+            raise ValueError(f"Invalid spec {spec!r} (expected one of {', '.join(SPEC_MODES)})")
+        params["spec"] = spec
+    spec_k = body.get("spec_k")
+    if spec_k is not None:
+        if type(spec_k) is not int or not 1 <= spec_k <= SPEC_MAX_K:
+            raise ValueError(f"Invalid spec_k (expected integer 1..{SPEC_MAX_K})")
+        params["spec_k"] = spec_k
     return params
 
 
@@ -437,6 +472,74 @@ def _console(args, engine, tok, params):
         history.append({"role": "assistant", "content": answer})
 
 
+def _resolve_model(model, hex2, backend):
+    model = Path(model)
+    hex2_path = Path(hex2) if hex2 is not None else None
+    effective_backend = backend or os.environ.get("HEX2_BACKEND") or "npu"
+    is_hex2 = model.suffix.lower() == ".hex2"
+    is_dir = model.is_dir()
+    is_json = model.suffix.lower() == ".json"
+    if is_hex2 or is_dir or is_json:
+        if effective_backend != "gpu":
+            raise ValueError(
+                "Direct .hex2, .json, or model directory input requires --backend gpu "
+                "(for --backend npu, pass a .gguf model with optional --hex2)"
+            )
+        if (is_dir or is_json) and hex2_path is None:
+            raise ValueError("Directory or tokenizer JSON model input requires --hex2 <model.hex2>")
+        resolved_hex2 = hex2_path or model
+        if not resolved_hex2.is_file():
+            raise FileNotFoundError(f"HEX2 file not found: {resolved_hex2}")
+        return resolved_hex2, "none"
+    if hex2_path is not None:
+        if not hex2_path.is_file():
+            raise FileNotFoundError(f"HEX2 file not found: {hex2_path}")
+        return hex2_path, model
+    return compile_model(model), model
+
+
+def run_asr(model, audio, *, lang="en", hex2=None, gguf=None, ctx=None, max_tokens=None):
+    model_path = Path(model)
+    audio_path = Path(audio)
+    hex2_opt = Path(hex2) if hex2 is not None else None
+    gguf_opt = Path(gguf) if gguf is not None else None
+    if not audio_path.is_file():
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+    if hex2_opt is not None and not hex2_opt.is_file():
+        raise FileNotFoundError(f"HEX2 file not found: {hex2_opt}")
+    if gguf_opt is not None and not gguf_opt.is_file():
+        raise FileNotFoundError(f"GGUF file not found: {gguf_opt}")
+
+    env = os.environ.copy()
+    env.pop("HEX2_BACKEND", None)
+    env.pop("HEX2_SPEC", None)
+    env.pop("HEX2_DRAFT_MODEL", None)
+    env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
+    binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
+
+    if model_path.suffix.lower() == ".hex2":
+        hex2_path = hex2_opt or model_path
+        adjacent_gguf = model_path.with_suffix(".gguf")
+        gguf_path = gguf_opt or (adjacent_gguf if adjacent_gguf.is_file() else None)
+        if gguf_path is None:
+            raise ValueError(
+                "ASR with a .hex2 model requires its companion .gguf (for Mel frontend and vocab); "
+                "pass --gguf <model.gguf> or pass the .gguf directly"
+            )
+    else:
+        gguf_path = gguf_opt or model_path
+        hex2_path = hex2_opt or compile_model(model_path)
+
+    command = [binary, hex2_path, gguf_path, "--backend", "npu", "--asr", audio_path, "--lang", lang]
+    if ctx is not None:
+        command.extend(["--ctx", str(ctx)])
+    if max_tokens is not None:
+        command.extend(["--max-tokens", str(max_tokens)])
+    return subprocess.run(command, env=env, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -448,7 +551,32 @@ def main():
             continue
         p.add_argument("--hex2", type=Path)
         p.add_argument(
+            "--backend",
+            choices=BACKENDS,
+            help="Execution backend (npu or gpu, default HEX2_BACKEND or npu)",
+        )
+        p.add_argument(
             "--ctx", type=int, help="Session context in tokens (128–49152, rounded up to 32, default HEX2_CTX or 4096)"
+        )
+        p.add_argument(
+            "--kv-type",
+            choices=("q8", "q4"),
+            help="KV cache quantization format (q8 or q4, default HEX2_KV_TYPE or q8)",
+        )
+        p.add_argument(
+            "--spec",
+            choices=SPEC_MODES,
+            help="Speculative decoding mode (none, suffix, or eagle3, default HEX2_SPEC or none)",
+        )
+        p.add_argument(
+            "--spec-k",
+            type=int,
+            help=f"Speculative draft length (1–{SPEC_MAX_K}, default HEX2_SPEC_K or 7)",
+        )
+        p.add_argument(
+            "--draft-model",
+            type=Path,
+            help="EAGLE-3 draft model GGUF path (required for --spec eagle3, default HEX2_DRAFT_MODEL)",
         )
         p.add_argument("--tokenizer", type=Path)
         for key, value in DEFAULTS.items():
@@ -467,19 +595,65 @@ def main():
             mode = p.add_mutually_exclusive_group()
             mode.add_argument("--chat", action="store_true", help="Apply the model chat template")
             mode.add_argument("--raw", action="store_true", help="Use the prompt as-is (default)")
+    p_asr = sub.add_parser("asr", help="Transcribe a WAV file with an ASR model")
+    p_asr.add_argument("model", type=Path, help="ASR .gguf or precompiled .hex2 model")
+    p_asr.add_argument("audio", type=Path, help="Input WAV audio file")
+    p_asr.add_argument("--lang", default="en", help="Language code (e.g. en, ar; default: en)")
+    p_asr.add_argument("--hex2", type=Path, help="Precompiled .hex2 path (skips compilation)")
+    p_asr.add_argument("--gguf", type=Path, help="Companion GGUF path when model is a .hex2")
+    p_asr.add_argument("--ctx", type=int, help="Decoder context length in tokens")
+    p_asr.add_argument("--max-tokens", type=int, help="Maximum transcript tokens to decode")
+
     args = parser.parse_args()
     if args.cmd == "compile":
         print(compile_model(args.model, args.out))
         return
+    if args.cmd == "asr":
+        if args.max_tokens is not None and args.max_tokens <= 0:
+            parser.error("--max-tokens must be positive")
+        run_asr(
+            args.model,
+            args.audio,
+            lang=args.lang,
+            hex2=args.hex2,
+            gguf=args.gguf,
+            ctx=args.ctx,
+            max_tokens=args.max_tokens,
+        )
+        return
     if args.cmd == "run" and args.raw and args.system:
         parser.error("--system requires chat mode")
+    effective_backend = args.backend or os.environ.get("HEX2_BACKEND") or "npu"
+    effective_spec = args.spec or os.environ.get("HEX2_SPEC") or "none"
+    draft_env = os.environ.get("HEX2_DRAFT_MODEL")
+    effective_draft = args.draft_model or (Path(draft_env) if draft_env else None)
+    if effective_draft is not None and not effective_draft.is_file():
+        raise FileNotFoundError(f"Draft model file not found: {effective_draft}")
+    if effective_spec == "eagle3":
+        if effective_draft is None:
+            raise ValueError("--spec eagle3 requires --draft-model <draft.gguf> (or HEX2_DRAFT_MODEL)")
+        if effective_backend != "npu":
+            raise ValueError("--spec eagle3 requires --backend npu")
+    if effective_draft is not None and effective_backend != "npu":
+        raise ValueError("--draft-model (EAGLE-3) requires --backend npu")
     params = _parameters(dict(vars(args), temperature=args.temp), DEFAULTS)
     tok = edge.EdgeTokenizer(args.model, args.tokenizer)
-    hex2 = args.hex2 or compile_model(args.model)
+    hex2, gguf_arg = _resolve_model(args.model, args.hex2, args.backend)
+    model_id = args.model.resolve().name if args.model.is_dir() else args.model.stem
     # Load the cached HF model while the worker initializes its weights.
-    with Hex2EngineClient(hex2, args.model, ctx=args.ctx, warmup=lambda: tok.tokenizer) as engine:
+    with Hex2EngineClient(
+        hex2,
+        gguf_arg,
+        ctx=args.ctx,
+        kv_type=args.kv_type,
+        backend=args.backend,
+        spec=args.spec,
+        spec_k=args.spec_k,
+        draft_model=args.draft_model,
+        warmup=lambda: tok.tokenizer,
+    ) as engine:
         if args.cmd == "serve":
-            with Hex2Server((args.host, args.port), engine, tok, args.model.stem, params) as server:
+            with Hex2Server((args.host, args.port), engine, tok, model_id, params) as server:
                 print(f"Listening on http://{args.host}:{server.server_port}", file=sys.stderr, flush=True)
                 server.serve_forever()
         else:

@@ -1,0 +1,474 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` Unified Per-Layer Quantization Policy Bitmask Model
+//   - Drives BOTH LLM (Qwen3-8B / Llama) AND ASR (Cohere Transcribe v1 / v2)!
+//   - 100% bit-exact backward compatibility with all 6 legacy `HxmfPolicyMode` presets.
+//   - Stable cache hashing: returns 0..5 for legacy presets, 0x80000000 | fnv32 for custom.
+//   - Clean human-readable spec encoder/parser with round-trip guarantee.
+//   - Conservative -> aggressive per-layer precision candidate lattices.
+// ============================================================================
+
+pub const QROLE_ATTN_QKV: u16 = 1u16     // 1 << 0 (Q, K, and ASR linear_q/k/v/pos)
+pub const QROLE_ATTN_OUT: u16 = 2u16     // 1 << 1 (attn_output / linear_out / self_attn.out / cross_attn.out)
+pub const QROLE_FFN_GATE: u16 = 4u16     // 1 << 2 (ffn_gate / ff1/ff2.gate_proj)
+pub const QROLE_FFN_UP: u16 = 8u16       // 1 << 3 (ffn_up / ff1/ff2.up_proj / linear1 / dense_in)
+pub const QROLE_FFN_DOWN: u16 = 16u16    // 1 << 4 (ffn_down / ff1/ff2.down_proj / linear2 / dense_out)
+pub const QROLE_CONV_PW: u16 = 32u16     // 1 << 5 (conv.pointwise1/2)
+pub const QROLE_CROSS_KV: u16 = 64u16    // 1 << 6 (enc_dec_proj / cross_attn.q/k/v)
+pub const QROLE_DEC_ALL: u16 = 128u16    // 1 << 7 (ASR decoder layers)
+pub const QROLE_ATTN_V: u16 = 256u16     // 1 << 8 (LLM attn_v, Q6_K-sensitive in Q4_K_M)
+
+pub const QROLE_ALL_ENC: u16 = 383u16    // ATTN_QKV | ATTN_OUT | FFN_GATE | FFN_UP | FFN_DOWN | CONV_PW | CROSS_KV | ATTN_V (bits 0..6,8)
+pub const QROLE_ALL: u16 = 511u16        // all 9 role bits
+
+@derive(Copy, std.Eq, std.Show)
+pub struct QuantPolicy {
+    pub use_hmx: bool,
+    pub use_c_2bit: bool,
+    pub edge_layers: u8,
+    pub deep_margin: u8,
+    pub n2x_edge_mask: u16,
+    pub n2x_mid_mask: u16,
+    pub sc_mid_mask: u16,
+    pub sc_deep_mask: u16,
+    pub downpack_mid_q6k: bool,
+    pub protect_edge_q6k: bool,
+    pub apply_to_asr_dec: bool,
+}
+
+pub fn qrole_from_llm_kind(kind: str) -> u16 {
+    if kind == "attn_q" || kind == "attn_k" { return QROLE_ATTN_QKV }
+    if kind == "attn_v" { return QROLE_ATTN_V }
+    if kind == "attn_output" { return QROLE_ATTN_OUT }
+    if kind == "ffn_gate" { return QROLE_FFN_GATE }
+    if kind == "ffn_up" { return QROLE_FFN_UP }
+    if kind == "ffn_down" { return QROLE_FFN_DOWN }
+    0u16
+}
+
+pub fn quant_policy_from_preset(mode: HxmfPolicyMode) -> QuantPolicy {
+    match mode {
+        HxmfPolicyMode.Standard => QuantPolicy {
+            use_hmx: false, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: 0u16, n2x_mid_mask: 0u16, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
+            downpack_mid_q6k: false, protect_edge_q6k: true, apply_to_asr_dec: false,
+        }
+        HxmfPolicyMode.LegacyMixed => QuantPolicy {
+            use_hmx: false, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: 0u16, n2x_mid_mask: 0u16, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
+            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
+        }
+        HxmfPolicyMode.HmxA1 => QuantPolicy {
+            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
+            downpack_mid_q6k: false, protect_edge_q6k: true, apply_to_asr_dec: false,
+        }
+        HxmfPolicyMode.HmxA1Mixed => QuantPolicy {
+            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
+            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
+        }
+        HxmfPolicyMode.HmxScUp => QuantPolicy {
+            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: QROLE_FFN_UP,
+            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
+        }
+        HxmfPolicyMode.HmxScFull => QuantPolicy {
+            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL,
+            sc_mid_mask: QROLE_FFN_GATE | QROLE_FFN_UP,
+            sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP,
+            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
+        }
+    }
+}
+
+pub fn quant_policy_for_asr(use_hmx: bool) -> QuantPolicy {
+    if use_hmx {
+        QuantPolicy {
+            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
+            downpack_mid_q6k: false, protect_edge_q6k: false, apply_to_asr_dec: true,
+        }
+    } else {
+        QuantPolicy {
+            use_hmx: false, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
+            n2x_edge_mask: 0u16, n2x_mid_mask: 0u16, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
+            downpack_mid_q6k: false, protect_edge_q6k: false, apply_to_asr_dec: false,
+        }
+    }
+}
+
+priv fn is_supported_dequant_wtype_ir(elem_type: u32) -> bool {
+    elem_type == GGML_T_F32 || elem_type == GGML_T_F16 || elem_type == GGML_T_BF16 ||
+    elem_type == GGML_T_Q4_0 || elem_type == GGML_T_Q4_1 || elem_type == GGML_T_Q8_0 ||
+    elem_type == GGML_T_Q4_K || elem_type == GGML_T_Q6_K
+}
+
+// Unified matmul tile-format selector returning `(tile_fmt, downpack_q6k_to_q4_0, extra_mm_flags)`
+// where `extra_mm_flags` carries `HEX2_MM_FWHT128` for native HMX formats (`HmxN2x` / `HmxSc`).
+// 100% bit-exact with legacy `select_matmul_tile_fmt` across all 6 `HxmfPolicyMode` presets!
+pub fn quant_policy_select(
+    p: QuantPolicy,
+    layer: u64,
+    n_layers: u64,
+    role: u16,
+    elem_type: u32,
+    tf_orig: TileFmt,
+    n_rows: u64,
+    k_cols: u64,
+    is_asr_dec: bool,
+) -> (TileFmt, bool, u16) {
+    let e = p.edge_layers.to_u64()
+    let d = p.deep_margin.to_u64()
+    let is_mid = if e == 0u64 {
+        true
+    } else {
+        n_layers > 2u64 * e && layer >= e && layer + e < n_layers
+    }
+    let is_deep_mid = if d == 0u64 {
+        true
+    } else if (n_layers >= 16u64 || d < 4u64) && n_layers > 2u64 * d {
+        layer >= d && layer + d < n_layers
+    } else {
+        is_mid
+    }
+
+    if !p.use_hmx {
+        if !is_asr_dec && p.downpack_mid_q6k && elem_type == GGML_T_Q6_K &&
+           (is_mid || !p.protect_edge_q6k) && (role == QROLE_FFN_DOWN || role == QROLE_ATTN_V) {
+            return (TileFmt.Q4_0, true, 0u16)
+        }
+        return (tf_orig, false, 0u16)
+    }
+
+    // Native Hexagon v81 HMX divisibility & dequant type guard (required for HmxN2x, HmxSc, and HmxC!)
+    let hmx_dims_ok = n_rows > 0u64 && (n_rows % 64u64) == 0u64 &&
+                      k_cols > 0u64 && (k_cols % 128u64) == 0u64 &&
+                      is_supported_dequant_wtype_ir(elem_type)
+    if !hmx_dims_ok {
+        return (tf_orig, false, 0u16)
+    }
+
+    let w2_fmt = if p.use_c_2bit { TileFmt.HmxC } else { TileFmt.HmxSc }
+
+    if is_asr_dec {
+        if !p.apply_to_asr_dec {
+            return (tf_orig, false, 0u16)
+        }
+        // Decoder layers stay protected at 4-bit HmxN2x unless `QROLE_DEC_ALL` is explicitly enabled in sc_*_mask!
+        if is_deep_mid && (p.sc_deep_mask & QROLE_DEC_ALL) != 0u16 {
+            return (w2_fmt, false, HEX2_MM_FWHT128)
+        }
+        if is_mid && (p.sc_mid_mask & QROLE_DEC_ALL) != 0u16 {
+            return (w2_fmt, false, HEX2_MM_FWHT128)
+        }
+        let n2x_m = if is_mid { p.n2x_mid_mask } else { p.n2x_edge_mask }
+        if (n2x_m & (role | QROLE_DEC_ALL)) != 0u16 {
+            return (TileFmt.HmxN2x, false, HEX2_MM_FWHT128)
+        }
+        return (tf_orig, false, 0u16)
+    }
+
+    // LLM Q6_K protection vs ASR general weight handling:
+    //   - When `protect_edge_q6k == true` (LLM mode): Q4_0/Q4_K are always HMX-eligible;
+    //     Q6_K is HMX-eligible ONLY on middle layers for `ffn_down`/`attn_v` when `downpack_mid_q6k == true`.
+    //   - When `protect_edge_q6k == false` (ASR mode): any supported dequant type (Q8_0/Q4_0/F16/...) is HMX-eligible.
+    let is_q4 = elem_type == GGML_T_Q4_0 || elem_type == GGML_T_Q4_K
+    let is_q6k = elem_type == GGML_T_Q6_K
+    let eligible = if !p.protect_edge_q6k {
+        true
+    } else if is_q4 {
+        true
+    } else if is_q6k {
+        p.downpack_mid_q6k && is_mid && (role == QROLE_FFN_DOWN || role == QROLE_ATTN_V)
+    } else {
+        false
+    }
+    if !eligible {
+        return (tf_orig, false, 0u16)
+    }
+
+    if is_deep_mid && (p.sc_deep_mask & role) != 0u16 {
+        return (w2_fmt, false, HEX2_MM_FWHT128)
+    }
+    if is_mid && (p.sc_mid_mask & role) != 0u16 {
+        return (w2_fmt, false, HEX2_MM_FWHT128)
+    }
+    let n2x_mask = if is_mid { p.n2x_mid_mask } else { p.n2x_edge_mask }
+    if (n2x_mask & role) != 0u16 {
+        return (TileFmt.HmxN2x, false, HEX2_MM_FWHT128)
+    }
+    (tf_orig, false, 0u16)
+}
+
+@overflow(wrap)
+priv fn fnv32_mix(h: u32, v: u32) -> u32 {
+    (h ^ v) * 16777619u32
+}
+
+@overflow(wrap)
+priv fn quant_policy_fnv32(p: QuantPolicy) -> u32 {
+    let h: u32 = 2166136261u32
+    h = fnv32_mix(h, if p.use_hmx { 1u32 } else { 0u32 })
+    h = fnv32_mix(h, if p.use_c_2bit { 1u32 } else { 0u32 })
+    h = fnv32_mix(h, p.edge_layers.to_u32())
+    h = fnv32_mix(h, p.deep_margin.to_u32())
+    h = fnv32_mix(h, p.n2x_edge_mask.to_u32())
+    h = fnv32_mix(h, p.n2x_mid_mask.to_u32())
+    h = fnv32_mix(h, p.sc_mid_mask.to_u32())
+    h = fnv32_mix(h, p.sc_deep_mask.to_u32())
+    h = fnv32_mix(h, if p.downpack_mid_q6k { 1u32 } else { 0u32 })
+    h = fnv32_mix(h, if p.protect_edge_q6k { 1u32 } else { 0u32 })
+    h = fnv32_mix(h, if p.apply_to_asr_dec { 1u32 } else { 0u32 })
+    h ^ (h >> 16u32)
+}
+
+pub fn quant_policy_hash_u32(p: QuantPolicy) -> u32 {
+    if p == quant_policy_from_preset(HxmfPolicyMode.Standard) { return 0u32 }
+    if p == quant_policy_from_preset(HxmfPolicyMode.LegacyMixed) { return 1u32 }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxA1) { return 2u32 }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed) { return 3u32 }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxScUp) { return 4u32 }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxScFull) { return 5u32 }
+    0x80000000u32 | (quant_policy_fnv32(p) & 0x7FFFFFFFu32)
+}
+
+priv fn encode_role_mask(mask: u16) -> str {
+    if mask == 0u16 { return "0" }
+    if mask == QROLE_ALL { return "all" }
+    if mask == QROLE_ALL_ENC { return "all_enc" }
+    let parts: Vec<str> = Vec.new()
+    if (mask & QROLE_ATTN_QKV) != 0u16 { parts.push("attn_qkv") }
+    if (mask & QROLE_ATTN_OUT) != 0u16 { parts.push("attn_out") }
+    if (mask & QROLE_ATTN_V) != 0u16 { parts.push("attn_v") }
+    if (mask & QROLE_FFN_GATE) != 0u16 { parts.push("ffn_gate") }
+    if (mask & QROLE_FFN_UP) != 0u16 { parts.push("ffn_up") }
+    if (mask & QROLE_FFN_DOWN) != 0u16 { parts.push("ffn_down") }
+    if (mask & QROLE_CONV_PW) != 0u16 { parts.push("conv_pw") }
+    if (mask & QROLE_CROSS_KV) != 0u16 { parts.push("cross_kv") }
+    if (mask & QROLE_DEC_ALL) != 0u16 { parts.push("dec_all") }
+    if parts.len() == 0u64 { return "0" }
+    std.text.join(parts, "+")
+}
+
+priv fn parse_role_mask(s: str) -> Result<u16, str> {
+    let t = s.trim()
+    if t == "0" || t == "none" { return .Ok(0u16) }
+    if t == "all" { return .Ok(QROLE_ALL) }
+    if t == "all_enc" { return .Ok(QROLE_ALL_ENC) }
+    let parts = t.split("+")
+    let mask: u16 = 0u16
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if tok == "attn_qkv" { mask = mask | QROLE_ATTN_QKV }
+        else if tok == "attn_out" { mask = mask | QROLE_ATTN_OUT }
+        else if tok == "attn_v" { mask = mask | QROLE_ATTN_V }
+        else if tok == "ffn_gate" { mask = mask | QROLE_FFN_GATE }
+        else if tok == "ffn_up" { mask = mask | QROLE_FFN_UP }
+        else if tok == "ffn_down" { mask = mask | QROLE_FFN_DOWN }
+        else if tok == "conv_pw" { mask = mask | QROLE_CONV_PW }
+        else if tok == "cross_kv" { mask = mask | QROLE_CROSS_KV }
+        else if tok == "dec_all" { mask = mask | QROLE_DEC_ALL }
+        else if tok == "all" { mask = mask | QROLE_ALL }
+        else if tok == "all_enc" { mask = mask | QROLE_ALL_ENC }
+        else if tok == "0" || tok == "none" { () }
+        else { return .Err("unknown role '${tok}' in quant-policy mask") }
+        i += 1u64
+    }
+    .Ok(mask)
+}
+
+pub fn quant_policy_encode_spec(p: QuantPolicy) -> str {
+    if p == quant_policy_from_preset(HxmfPolicyMode.Standard) { return "std" }
+    if p == quant_policy_from_preset(HxmfPolicyMode.LegacyMixed) { return "mixed" }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxA1) { return "hmx" }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed) { return "hmx_mixed" }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxScUp) { return "sc_up" }
+    if p == quant_policy_from_preset(HxmfPolicyMode.HmxScFull) { return "sc_full" }
+    if p == quant_policy_for_asr(false) { return "asr_q8" }
+    if p == quant_policy_for_asr(true) { return "asr_hmx" }
+
+    let (prefix, base) = if p.use_hmx && !p.protect_edge_q6k {
+        ("asr", quant_policy_for_asr(true))
+    } else if p.use_hmx {
+        ("hmx", quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed))
+    } else {
+        ("hvx", quant_policy_from_preset(HxmfPolicyMode.Standard))
+    }
+    let parts: Vec<str> = [
+        prefix,
+        "e${p.edge_layers}",
+        "d${p.deep_margin}",
+    ]
+    if p.use_c_2bit {
+        parts.push("w2=c")
+    }
+    parts.push("sc_deep=${encode_role_mask(p.sc_deep_mask)}")
+    parts.push("sc_mid=${encode_role_mask(p.sc_mid_mask)}")
+    if p.n2x_edge_mask != base.n2x_edge_mask {
+        parts.push("n2x_edge=${encode_role_mask(p.n2x_edge_mask)}")
+    }
+    if p.n2x_mid_mask != base.n2x_mid_mask {
+        parts.push("n2x_mid=${encode_role_mask(p.n2x_mid_mask)}")
+    }
+    if p.downpack_mid_q6k != base.downpack_mid_q6k {
+        parts.push(if p.downpack_mid_q6k { "q6k_mid=1" } else { "q6k_mid=0" })
+    }
+    if p.protect_edge_q6k != base.protect_edge_q6k {
+        parts.push(if p.protect_edge_q6k { "q6k_edge=1" } else { "q6k_edge=0" })
+    }
+    if p.apply_to_asr_dec != base.apply_to_asr_dec {
+        parts.push(if p.apply_to_asr_dec { "dec=1" } else { "dec=0" })
+    }
+    std.text.join(parts, ":")
+}
+
+priv fn parse_u8_field(s: str, label: str) -> Result<u8, str> {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .Err("invalid ${label} integer '${s}'")
+        std.Overflow { .. } => return .Err("overflow in ${label} '${s}'")
+    }
+    if v > 255u64 { return .Err("${label} out of u8 range (${v})") }
+    .Ok(v.to_u8())
+}
+
+priv fn parse_bool_field(s: str, label: str) -> Result<bool, str> {
+    if s == "1" || s == "true" { return .Ok(true) }
+    if s == "0" || s == "false" { return .Ok(false) }
+    .Err("invalid boolean '${s}' for ${label} (expected 0 or 1)")
+}
+
+pub fn quant_policy_parse_spec(s: str) -> Result<QuantPolicy, str> {
+    let raw = s.trim()
+    if raw.len() == 0u64 { return .Err("empty quant-policy spec") }
+    if raw == "std" || raw == "standard" { return .Ok(quant_policy_from_preset(HxmfPolicyMode.Standard)) }
+    if raw == "mixed" || raw == "legacy_mixed" { return .Ok(quant_policy_from_preset(HxmfPolicyMode.LegacyMixed)) }
+    if raw == "hmx" || raw == "hmx_a1" { return .Ok(quant_policy_from_preset(HxmfPolicyMode.HmxA1)) }
+    if raw == "hmx_mixed" || raw == "hmx_a1_mixed" { return .Ok(quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed)) }
+    if raw == "sc_up" || raw == "hmx_sc_up" { return .Ok(quant_policy_from_preset(HxmfPolicyMode.HmxScUp)) }
+    if raw == "sc_full" || raw == "hmx_sc_full" { return .Ok(quant_policy_from_preset(HxmfPolicyMode.HmxScFull)) }
+    if raw == "asr_q8" { return .Ok(quant_policy_for_asr(false)) }
+    if raw == "asr_hmx" { return .Ok(quant_policy_for_asr(true)) }
+
+    let segs = raw.split(":")
+    if segs.len() == 0u64 { return .Err("empty quant-policy spec") }
+    let head = segs[0].trim()
+    let p = if head == "hmx" {
+        quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed)
+    } else if head == "asr" {
+        quant_policy_for_asr(true)
+    } else if head == "hvx" {
+        quant_policy_from_preset(HxmfPolicyMode.Standard)
+    } else {
+        return .Err("unknown quant-policy base '${head}' (expected std|mixed|hmx|hmx_mixed|sc_up|sc_full|asr_q8|asr_hmx or hmx:...|asr:...|hvx:...)")
+    }
+
+    let i: u64 = 1u64
+    while i < segs.len() {
+        let seg = segs[i].trim()
+        if seg.len() == 0u64 { i += 1u64; continue }
+        if seg.starts_with("e") && !seg.contains("=") {
+            match parse_u8_field(seg[1u64..seg.len()], "edge_layers") {
+                .Ok(v) => { p = QuantPolicy { edge_layers: v, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("d") && !seg.contains("=") {
+            match parse_u8_field(seg[1u64..seg.len()], "deep_margin") {
+                .Ok(v) => { p = QuantPolicy { deep_margin: v, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("w2=") {
+            let w2v = seg[3u64..seg.len()].trim()
+            if w2v == "c" || w2v == "hmx_c" {
+                p = QuantPolicy { use_c_2bit: true, ..p }
+            } else if w2v == "sc" || w2v == "hmx_sc" {
+                p = QuantPolicy { use_c_2bit: false, ..p }
+            } else {
+                return .Err("invalid w2 2-bit format '${w2v}' (expected sc or c)")
+            }
+        } else if seg.starts_with("sc_deep=") {
+            match parse_role_mask(seg[8u64..seg.len()]) {
+                .Ok(m) => { p = QuantPolicy { sc_deep_mask: m, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("sc_mid=") {
+            match parse_role_mask(seg[7u64..seg.len()]) {
+                .Ok(m) => { p = QuantPolicy { sc_mid_mask: m, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("n2x_edge=") {
+            match parse_role_mask(seg[9u64..seg.len()]) {
+                .Ok(m) => { p = QuantPolicy { n2x_edge_mask: m, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("n2x_mid=") {
+            match parse_role_mask(seg[8u64..seg.len()]) {
+                .Ok(m) => { p = QuantPolicy { n2x_mid_mask: m, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("q6k_mid=") {
+            match parse_bool_field(seg[8u64..seg.len()], "q6k_mid") {
+                .Ok(b) => { p = QuantPolicy { downpack_mid_q6k: b, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("q6k_edge=") {
+            match parse_bool_field(seg[9u64..seg.len()], "q6k_edge") {
+                .Ok(b) => { p = QuantPolicy { protect_edge_q6k: b, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else if seg.starts_with("dec=") {
+            match parse_bool_field(seg[4u64..seg.len()], "dec") {
+                .Ok(b) => { p = QuantPolicy { apply_to_asr_dec: b, ..p } }
+                .Err(msg) => return .Err(msg)
+            }
+        } else {
+            return .Err("unrecognized quant-policy token '${seg}'")
+        }
+        i += 1u64
+    }
+    .Ok(p)
+}
+
+// Conservative -> aggressive LLM search lattice (baseline first)
+pub fn llm_search_candidates() -> Vec<(str, QuantPolicy)> {
+    let base = quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed)
+    let ffn_all = QROLE_FFN_GATE | QROLE_FFN_UP | QROLE_FFN_DOWN
+    [
+        ("hmx_mixed", base),
+        ("sc_up_d4", quant_policy_from_preset(HxmfPolicyMode.HmxScUp)),
+        ("c_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("sc_up_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("sc_up_d1", QuantPolicy { deep_margin: 1u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("sc_gate_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
+        ("c_gate_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
+        ("sc_up_down_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP | QROLE_FFN_DOWN, ..base }),
+        ("c_up_down_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP | QROLE_FFN_DOWN, ..base }),
+        ("sc_ffn_all_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("c_ffn_all_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("sc_ffn_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
+    ]
+}
+
+// Conservative -> aggressive ASR search lattice (baseline first)
+pub fn asr_search_candidates() -> Vec<(str, QuantPolicy)> {
+    let base = quant_policy_for_asr(true)
+    let ffn_all = QROLE_FFN_GATE | QROLE_FFN_UP | QROLE_FFN_DOWN
+    [
+        ("asr_hmx", base),
+        ("asr_sc_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("asr_c_ffn_up_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("asr_sc_ffn_up_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_FFN_UP, ..base }),
+        ("asr_sc_ffn_gate_up_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP, ..base }),
+        ("asr_sc_ffn_all_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_c_ffn_all_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_sc_ffn_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_c_ffn_all_d2", QuantPolicy { use_c_2bit: true, deep_margin: 2u8, sc_deep_mask: ffn_all, ..base }),
+        ("asr_sc_ffn_conv_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW, ..base }),
+        ("asr_c_ffn_conv_d4", QuantPolicy { use_c_2bit: true, deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW, ..base }),
+        ("asr_sc_ffn_qkv_d4", QuantPolicy { deep_margin: 4u8, sc_deep_mask: ffn_all | QROLE_CONV_PW | QROLE_ATTN_QKV, ..base }),
+        ("asr_sc_enc_all_d2", QuantPolicy { deep_margin: 2u8, sc_deep_mask: QROLE_ALL_ENC, ..base }),
+    ]
+}

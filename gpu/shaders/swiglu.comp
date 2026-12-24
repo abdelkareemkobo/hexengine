@@ -1,0 +1,73 @@
+#version 450
+
+/* Elementwise activations (128-bit vec4 vectorized fast path when 4-aligned):
+ *   mode 0: SWIGLU      dst = silu(src0) * src1
+ *   mode 1: SILU        dst = silu(src0)
+ *   mode 2: RELU        dst = max(src0, 0)
+ *   mode 3: GLU         dst[r*N + j] = src0[r*2N + j] * sigmoid(src0[r*2N + N + j])
+ *   mode 4: SIGMOID_MUL dst = src0 * sigmoid(src1)
+ *   mode 5: GEGLU       dst = gelu_tanh(src0) * src1
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) buffer SlotsBuf  { float slots[]; };
+layout(set = 0, binding = 1) buffer Slots4Buf { vec4  slots4[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint src0_off;
+    uint src1_off;
+    uint dst_off;
+    uint mode;
+} pc;
+
+float sigmoid_f(float x) { return 1.0 / (1.0 + exp(-x)); }
+vec4  sigmoid_v(vec4 x)  { return 1.0 / (1.0 + exp(-x)); }
+float silu_f(float x)    { return x * sigmoid_f(x); }
+vec4  silu_v(vec4 x)     { return x * sigmoid_v(x); }
+float gelu_f(float x)    { return x * sigmoid_f(1.5957691216 * x * (1.0 + 0.044715 * x * x)); }
+vec4  gelu_v(vec4 x)     { return x * sigmoid_v(1.5957691216 * x * (1.0 + 0.044715 * x * x)); }
+
+void main() {
+    const uint total = pc.M * pc.N;
+    const uint idx   = gl_GlobalInvocationID.x;
+
+    if (pc.mode != 3u && ((total | pc.src0_off | pc.src1_off | pc.dst_off) & 3u) == 0u) {
+        const uint total4 = total >> 2;
+        if (idx >= total4) return;
+        const uint s0 = (pc.src0_off >> 2) + idx;
+        const uint s1 = (pc.src1_off >> 2) + idx;
+        const uint d0 = (pc.dst_off  >> 2) + idx;
+        if (pc.mode == 0u) {
+            slots4[d0] = silu_v(slots4[s0]) * slots4[s1];
+        } else if (pc.mode == 1u) {
+            slots4[d0] = silu_v(slots4[s0]);
+        } else if (pc.mode == 2u) {
+            slots4[d0] = max(slots4[s0], vec4(0.0));
+        } else if (pc.mode == 4u) {
+            slots4[d0] = slots4[s0] * sigmoid_v(slots4[s1]);
+        } else if (pc.mode == 5u) {
+            slots4[d0] = gelu_v(slots4[s0]) * slots4[s1];
+        }
+        return;
+    }
+
+    if (idx >= total) return;
+    if (pc.mode == 0u) {
+        slots[pc.dst_off + idx] = silu_f(slots[pc.src0_off + idx]) * slots[pc.src1_off + idx];
+    } else if (pc.mode == 1u) {
+        slots[pc.dst_off + idx] = silu_f(slots[pc.src0_off + idx]);
+    } else if (pc.mode == 2u) {
+        slots[pc.dst_off + idx] = max(slots[pc.src0_off + idx], 0.0);
+    } else if (pc.mode == 3u) {
+        const uint r = idx / pc.N;
+        const uint j = idx - r * pc.N;
+        const uint base = pc.src0_off + r * (2u * pc.N);
+        slots[pc.dst_off + idx] = slots[base + j] * sigmoid_f(slots[base + pc.N + j]);
+    } else if (pc.mode == 4u) {
+        slots[pc.dst_off + idx] = slots[pc.src0_off + idx] * sigmoid_f(slots[pc.src1_off + idx]);
+    } else if (pc.mode == 5u) {
+        slots[pc.dst_off + idx] = gelu_f(slots[pc.src0_off + idx]) * slots[pc.src1_off + idx];
+    }
+}

@@ -1,0 +1,212 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Hex2 DSP Binary Header Codec & ReadMap Cleanup Helpers!
+//   - Encodes/decodes the 168-byte DSP `Hex2Header` used inside arena 0 and `HxmfV2`.
+//   - Provides `hex2_read_emb_slice` for optional exact-vocab FP16 embedding reads.
+// ============================================================================
+
+pub fn close_readmap_checked(move m: std.ReadMap) -> i32 needs { std.os.Libc } {
+    try {
+        std.ReadMap.close(move m)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code
+    }
+}
+
+// FP16 -> FP32 embedding read from an immutable `[u8]` slice using hardware `f16x4`!
+@overflow(wrap)
+pub fn hex2_read_emb_slice(emb_bytes: [u8], dim: u64, vocab_size: u32, tok: u32, mut dst: [f32]) fails { NpuError } {
+    if tok >= vocab_size || dst.len() < dim { fail NpuError.InvalidHex2 { code: -4i32 } }
+    let base = tok.to_u64() * dim * 2u64
+    if base + dim * 2u64 > emb_bytes.len() { fail NpuError.InvalidHex2 { code: -5i32 } }
+    let d: u64 = 0u64
+    while d + 4u64 <= dim {
+        let h4 = std.simd.f16x4.load(emb_bytes, base + d * 2u64)
+        let arr = std.simd.f16x4.to_array(h4)
+        dst[d] = std.f16.to_f32(arr[0])
+        dst[d + 1u64] = std.f16.to_f32(arr[1])
+        dst[d + 2u64] = std.f16.to_f32(arr[2])
+        dst[d + 3u64] = std.f16.to_f32(arr[3])
+        d += 4u64
+    }
+    while d < dim {
+        let o = base + d * 2u64
+        let bits = emb_bytes[o].to_u16() | (emb_bytes[o + 1u64].to_u16() << 8u16)
+        dst[d] = std.f16.to_f32(std.f16.from_bits(bits))
+        d += 1u64
+    }
+}
+
+// Decode 168-byte Hex2Header using `std.bytes.Reader`
+pub fn parse_hex2_header(src: [u8]) -> Option<hexnpu_ir.Hex2Header> {
+    if src.len() < 168u64 { return .None }
+    let r = std.bytes.Reader.new(src)
+    let magic = r.u32_le() ?? 0u32
+    let version = r.u32_le() ?? 0u32
+    let n_layers = r.u32_le() ?? 0u32
+    let dim = r.u32_le() ?? 0u32
+    let ffn_dim = r.u32_le() ?? 0u32
+    let n_heads = r.u32_le() ?? 0u32
+    let n_kv_heads = r.u32_le() ?? 0u32
+    let head_dim = r.u32_le() ?? 0u32
+    let vocab_size = r.u32_le() ?? 0u32
+    let max_seq = r.u32_le() ?? 0u32
+    let rms_eps = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let rope_theta = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let manifest_off = r.u64_le() ?? 0u64
+    let manifest_bytes = r.u64_le() ?? 0u64
+    let sram_off = r.u64_le() ?? 0u64
+    let sram_bytes = r.u64_le() ?? 0u64
+    let tiles_off = r.u64_le() ?? 0u64
+    let tiles_bytes = r.u64_le() ?? 0u64
+    let vocab_off = r.u64_le() ?? 0u64
+    let vocab_bytes = r.u64_le() ?? 0u64
+    let n_instructions = r.u32_le() ?? 0u32
+    let rope_dim = r.u32_le() ?? 0u32
+    let sram_rope_freq_off = r.u32_le() ?? 0u32
+    let vocab_scales_off = r.u32_le() ?? 0u32
+    let vocab_emb_off = r.u64_le() ?? 0u64
+    let vocab_rows = r.u32_le() ?? 0u32
+    let bos_id = (r.u32_le() ?? 0u32).to_i32()
+    let eos_id = (r.u32_le() ?? 0u32).to_i32()
+    let eot_id = (r.u32_le() ?? 0u32).to_i32()
+    let max_k = r.u32_le() ?? 0u32
+    let pf_n_instructions = r.u32_le() ?? 0u32
+    let runtime_flags = r.u32_le() ?? 0u32
+    let ext_off = r.u32_le() ?? 0u32
+    .Some(hexnpu_ir.Hex2Header {
+        magic: magic, version: version, n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
+        n_heads: n_heads, n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
+        max_seq: max_seq, rms_eps: rms_eps, rope_theta: rope_theta,
+        manifest_off: manifest_off, manifest_bytes: manifest_bytes,
+        sram_off: sram_off, sram_bytes: sram_bytes,
+        tiles_off: tiles_off, tiles_bytes: tiles_bytes,
+        vocab_off: vocab_off, vocab_bytes: vocab_bytes,
+        n_instructions: n_instructions, rope_dim: rope_dim,
+        sram_rope_freq_off: sram_rope_freq_off, vocab_scales_off: vocab_scales_off,
+        vocab_emb_off: vocab_emb_off, vocab_rows: vocab_rows,
+        bos_id: bos_id, eos_id: eos_id, eot_id: eot_id, max_k: max_k,
+        pf_n_instructions: pf_n_instructions, runtime_flags: runtime_flags, ext_off: ext_off,
+    })
+}
+
+pub fn encode_hex2_header(h: hexnpu_ir.Hex2Header) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(168u64)
+    w.push_u32_le(h.magic)
+    w.push_u32_le(h.version)
+    w.push_u32_le(h.n_layers)
+    w.push_u32_le(h.dim)
+    w.push_u32_le(h.ffn_dim)
+    w.push_u32_le(h.n_heads)
+    w.push_u32_le(h.n_kv_heads)
+    w.push_u32_le(h.head_dim)
+    w.push_u32_le(h.vocab_size)
+    w.push_u32_le(h.max_seq)
+    w.push_u32_le(std.f32.to_bits(h.rms_eps))
+    w.push_u32_le(std.f32.to_bits(h.rope_theta))
+    w.push_u64_le(h.manifest_off)
+    w.push_u64_le(h.manifest_bytes)
+    w.push_u64_le(h.sram_off)
+    w.push_u64_le(h.sram_bytes)
+    w.push_u64_le(h.tiles_off)
+    w.push_u64_le(h.tiles_bytes)
+    w.push_u64_le(h.vocab_off)
+    w.push_u64_le(h.vocab_bytes)
+    w.push_u32_le(h.n_instructions)
+    w.push_u32_le(h.rope_dim)
+    w.push_u32_le(h.sram_rope_freq_off)
+    w.push_u32_le(h.vocab_scales_off)
+    w.push_u64_le(h.vocab_emb_off)
+    w.push_u32_le(h.vocab_rows)
+    w.push_u32_le(h.bos_id.to_u32())
+    w.push_u32_le(h.eos_id.to_u32())
+    w.push_u32_le(h.eot_id.to_u32())
+    w.push_u32_le(h.max_k)
+    w.push_u32_le(h.pf_n_instructions)
+    w.push_u32_le(h.runtime_flags)
+    w.push_u32_le(h.ext_off)
+    w.into_vec()
+}
+
+// Decode 128-byte "HEX3" extended header at `ext_off`
+pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<hexnpu_ir.Hex2ExtHdr> {
+    if src.len() < 128u64 { return .None }
+    let r = std.bytes.Reader.new(src)
+    let magic = r.u32_le() ?? 0u32
+    let size = r.u32_le() ?? 0u32
+    if magic != hexnpu_ir.HEX2_EXT_MAGIC || size < 128u32 { return .None }
+    let n_experts = r.u32_le() ?? 0u32
+    let n_experts_used = r.u32_le() ?? 0u32
+    let expert_ffn_dim = r.u32_le() ?? 0u32
+    let moe_table_off = r.u32_le() ?? 0u32
+    let n_moe_layers = r.u32_le() ?? 0u32
+    let moe_flags = r.u32_le() ?? 0u32
+    let enc_layers = r.u32_le() ?? 0u32
+    let enc_dim = r.u32_le() ?? 0u32
+    let enc_ffn_dim = r.u32_le() ?? 0u32
+    let enc_heads = r.u32_le() ?? 0u32
+    let enc_head_dim = r.u32_le() ?? 0u32
+    let enc_max_seq = r.u32_le() ?? 0u32
+    let enc_n_inst = r.u32_le() ?? 0u32
+    let enc_conv_kernel = r.u32_le() ?? 0u32
+    let enc_ln_eps = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let vocab_bias_off = r.u32_le() ?? 0u32
+    let vocab_pos_off = r.u32_le() ?? 0u32
+    let vocab_emb_norm_w_off = r.u32_le() ?? 0u32
+    let vocab_emb_norm_b_off = r.u32_le() ?? 0u32
+    let sliding_window = r.u32_le() ?? 0u32
+    let post_norm_eps = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let output_multiplier = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let final_logit_softcap = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let cross_kv_heads = r.u32_le() ?? 0u32
+    let enc_rope_theta = std.f32.from_bits(r.u32_le() ?? 0u32)
+    let pad: [u32; 5] = [
+        r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32, r.u32_le() ?? 0u32,
+        r.u32_le() ?? 0u32,
+    ]
+    .Some(hexnpu_ir.Hex2ExtHdr {
+        magic: magic, size: size, n_experts: n_experts, n_experts_used: n_experts_used,
+        expert_ffn_dim: expert_ffn_dim, moe_table_off: moe_table_off,
+        n_moe_layers: n_moe_layers, moe_flags: moe_flags,
+        enc_layers: enc_layers, enc_dim: enc_dim, enc_ffn_dim: enc_ffn_dim,
+        enc_heads: enc_heads, enc_head_dim: enc_head_dim, enc_max_seq: enc_max_seq,
+        enc_n_inst: enc_n_inst, enc_conv_kernel: enc_conv_kernel, enc_ln_eps: enc_ln_eps,
+        vocab_bias_off: vocab_bias_off, vocab_pos_off: vocab_pos_off,
+        vocab_emb_norm_w_off: vocab_emb_norm_w_off, vocab_emb_norm_b_off: vocab_emb_norm_b_off,
+        sliding_window: sliding_window, post_norm_eps: post_norm_eps,
+        output_multiplier: output_multiplier, final_logit_softcap: final_logit_softcap,
+        cross_kv_heads: cross_kv_heads, enc_rope_theta: enc_rope_theta,
+        pad: pad,
+    })
+}
+
+// Decode `n_insts` x 40-byte `Hex2VmInst` entries from `SEG_MANIFEST`
+pub fn parse_hex2_vm_insts(src: [u8], n_insts: u32) -> Option<Vec<hexnpu_ir.Hex2VmInst>> {
+    let n = n_insts.to_u64()
+    if src.len() < n * 40u64 { return .None }
+    let r = std.bytes.Reader.new(src)
+    let out: Vec<hexnpu_ir.Hex2VmInst> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let op = r.u16_le() ?? 0u16
+        let layer = r.u16_le() ?? 0u16
+        let fmt = r.u16_le() ?? 0u16
+        let flags = r.u16_le() ?? 0u16
+        let ni = r.u32_le() ?? 0u32
+        let ki = r.u32_le() ?? 0u32
+        let w_off = r.u64_le() ?? 0u64
+        let tile_bytes = r.u32_le() ?? 0u32
+        let aux0 = r.u32_le() ?? 0u32
+        let aux1 = r.u32_le() ?? 0u32
+        let arena = r.u32_le() ?? 0u32
+        out.push(hexnpu_ir.Hex2VmInst {
+            op: op, layer: layer, fmt: fmt, flags: flags,
+            n: ni, k: ki, w_off: w_off, tile_bytes: tile_bytes,
+            aux0: aux0, aux1: aux1, arena: arena,
+        })
+        i += 1u64
+    }
+    .Some(out)
+}

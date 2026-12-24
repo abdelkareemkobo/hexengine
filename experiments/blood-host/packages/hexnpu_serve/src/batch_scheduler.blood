@@ -1,0 +1,333 @@
+namespace hexnpu_serve
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BatchError {
+    InvalidCapacity,
+    Full,
+    DuplicateRequest,
+    InvalidTransition,
+    InvalidBatch,
+    StaleCheckpoint,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RequestPhase {
+    Prefill,
+    Decode,
+    Completed,
+}
+
+/// Generation tags protect a reused slot from a late completion, even when
+/// the client reuses a request ID.
+@derive(Copy, std.Eq, std.Show)
+pub struct RequestSlot {
+    pub index: u64,
+    pub request_id: u64,
+    priv generation: u64,
+}
+
+@derive(Copy)
+priv struct BatchEntry {
+    handle: RequestSlot,
+    phase: RequestPhase = .Completed,
+    position: u32 = 0,
+    token: u32 = 0,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DecodeRow {
+    pub slot: RequestSlot,
+    pub position: u32,
+    pub token: u32,
+}
+
+/// One input per independent KV sequence. The row index is the output
+/// scatter order. Never submit this as consecutive positions of one prompt.
+@derive(Copy)
+pub struct StepBatch {
+    pub rows: [DecodeRow],
+}
+
+/// Continuous batching inspired by https://github.com/erfanzar/inferrax.
+/// Only slot admission and prefill completion alter membership between steps.
+/// Row storage is reused across dispatches.
+pub struct BatchScheduler {
+    priv slots: Vec<BatchEntry>,
+    priv rows: Vec<DecodeRow>,
+    priv generation: u64 = 0,
+}
+
+pub fn BatchScheduler.new(max_concurrency: u16) -> BatchScheduler fails { BatchError } {
+    if max_concurrency == 0 { fail .InvalidCapacity }
+    let n = max_concurrency.to_u64()
+    let empty = RequestSlot { index: 0, request_id: 0, generation: 0 }
+    BatchScheduler { slots: Vec.filled(n, BatchEntry { handle: empty }), rows: Vec.with_capacity(n) }
+}
+
+pub fn BatchScheduler.capacity(s: BatchScheduler) -> u64 { s.slots.len() }
+
+pub fn BatchScheduler.phase(s: BatchScheduler, h: RequestSlot) -> Option<RequestPhase> {
+    if h.index >= s.capacity() || s.slots[h.index].handle != h { return .None }
+    .Some(s.slots[h.index].phase)
+}
+
+pub fn BatchScheduler.admit(mut s: BatchScheduler, request_id: u64) -> RequestSlot fails { BatchError } {
+    let free = s.capacity()
+    for i in 0..s.capacity() {
+        if s.slots[i].phase == .Completed {
+            if free == s.capacity() { free = i }
+        } else if s.slots[i].handle.request_id == request_id { fail .DuplicateRequest }
+    }
+    if free == s.capacity() { fail .Full }
+    s.generation += 1
+    let handle = RequestSlot { index: free, request_id, generation: s.generation }
+    s.slots[free] = BatchEntry { handle, phase: .Prefill }
+    handle
+}
+
+/// Enter decode with the first sampled token and the absolute post-prefill
+/// cursor (including any restored prefix).
+pub fn BatchScheduler.prefilled(mut s: BatchScheduler, h: RequestSlot, position: u32, token: u32) fails { BatchError } {
+    if s.phase(h) != .Some(.Prefill) || position == std.u32.MAX { fail .InvalidTransition }
+    s.slots[h.index] = BatchEntry { handle: h, phase: .Decode, position, token }
+}
+
+pub fn BatchScheduler.complete(mut s: BatchScheduler, h: RequestSlot) fails { BatchError } {
+    if (s.phase(h) ?? RequestPhase.Completed) == .Completed { fail .InvalidTransition }
+    s.slots[h.index].phase = .Completed
+}
+
+/// An outstanding batch stays stable across admission, cancellation and retry.
+pub fn BatchScheduler.step_batch(mut s: BatchScheduler) -> StepBatch {
+    if s.rows.is_empty() {
+        for e in s.slots {
+            if e.phase == .Decode {
+                s.rows.push(DecodeRow { slot: e.handle, position: e.position, token: e.token })
+            }
+        }
+    }
+    StepBatch { rows: s.rows.view_of() }
+}
+
+/// None ends a sequence. Discard results for canceled or recycled requests.
+pub fn BatchScheduler.finish_step(mut s: BatchScheduler, next: [Option<u32>]) fails { BatchError } {
+    if s.rows.len() != next.len() { fail .InvalidBatch }
+    for i in 0..next.len() {
+        let h = s.rows[i].slot
+        if s.phase(h) != .Some(.Decode) { continue }
+        s.slots[h.index].position += 1
+        if next[i] is .Some(token) {
+            if s.slots[h.index].position < std.u32.MAX {
+                s.slots[h.index].token = token
+                continue
+            }
+        }
+        s.slots[h.index].phase = .Completed
+    }
+    s.rows.clear()
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct KvCheckpoint {
+    pub block: u64,
+    pub position: u32,
+    priv generation: u64,
+}
+
+@derive(Copy)
+priv struct PrefixBlock {
+    parent: Option<KvCheckpoint> = .None,
+    generation: u64 = 0,
+    children: u64 = 0,
+    used: u64 = 0,
+}
+
+/// Rolling prefix KV checkpoints inspired by https://github.com/erfanzar/inferrax.
+/// Each immutable node owns one physical block index and an exact token block.
+/// Fork and rollback share ancestors. Only LRU leaves can be recycled, so a
+/// surviving checkpoint always has a complete chain back to the root.
+/// Scope the cache to one model and KV layout. Restore under the owner's lock.
+pub struct PrefixCache {
+    priv width: u64,
+    priv tokens: Vec<u32>,
+    priv blocks: Vec<PrefixBlock>,
+    priv clock: u64 = 0,
+}
+
+pub fn PrefixCache.new(max_blocks: u32, block_tokens: u32) -> PrefixCache fails { BatchError } {
+    let n = max_blocks.to_u64()
+    let width = block_tokens.to_u64()
+    if n == 0 || width == 0 || n * width > std.u32.MAX.to_u64() { fail .InvalidCapacity }
+    PrefixCache { width, tokens: Vec.filled(n * width, 0u32), blocks: Vec.filled(n, PrefixBlock {}) }
+}
+
+priv fn PrefixCache.valid(c: PrefixCache, h: KvCheckpoint) -> bool {
+    h.block < c.blocks.len() && h.generation == c.blocks[h.block].generation
+}
+
+priv fn PrefixCache.touch(mut c: PrefixCache, i: u64, position: u32) -> KvCheckpoint {
+    c.clock += 1
+    c.blocks[i].used = c.clock
+    KvCheckpoint { block: i, position, generation: c.blocks[i].generation }
+}
+
+priv fn PrefixCache.child(mut c: PrefixCache, parent: Option<KvCheckpoint>, ids: [u32]) -> Option<KvCheckpoint> {
+    for i in 0..c.blocks.len() {
+        if c.blocks[i].generation == 0 || c.blocks[i].parent != parent { continue }
+        let start = i * c.width
+        if c.tokens[start..start + c.width].eq(ids) {
+            let base = if parent is .Some(h) { h.position } else { 0u32 }
+            return .Some(c.touch(i, base + c.width.to_u32()))
+        }
+    }
+    .None
+}
+
+/// Return the longest block-aligned prefix. Pass prompt[..len-1] when
+/// prefill must regenerate the final logits. No partial block is reused.
+pub fn PrefixCache.fork(mut c: PrefixCache, prompt: [u32]) -> Option<KvCheckpoint> {
+    let parent: Option<KvCheckpoint> = .None
+    let start: u64 = 0
+    while prompt.len() - start >= c.width {
+        let .Some(h) = c.child(parent, prompt[start..start + c.width]) else { break }
+        parent = .Some(h)
+        start += c.width
+    }
+    parent
+}
+
+priv fn PrefixCache.victim(c: PrefixCache, parent: Option<KvCheckpoint>) -> u64 fails { BatchError } {
+    let slot = c.blocks.len()
+    for i in 0..c.blocks.len() {
+        if c.blocks[i].generation == 0 { return i }
+        if c.blocks[i].children != 0 { continue }
+        if parent is .Some(h) && h.block == i { continue }
+        if slot == c.blocks.len() || c.blocks[i].used < c.blocks[slot].used { slot = i }
+    }
+    // A single path fills the entire budget. Continue its suffix uncached.
+    if slot == c.blocks.len() { fail .Full }
+    slot
+}
+
+/// Publish a full block after successful prefill. Identical extensions reuse
+/// the existing node, including its physical KV index.
+pub fn PrefixCache.checkpoint(mut c: PrefixCache, parent: Option<KvCheckpoint>, ids: [u32]) -> KvCheckpoint fails { BatchError } {
+    if ids.len() != c.width { fail .InvalidBatch }
+    let base: u32 = 0
+    if parent is .Some(h) {
+        if !c.valid(h) { fail .StaleCheckpoint }
+        base = h.position
+    }
+    if c.child(parent, ids) is .Some(found) { return found }
+    let i = c.victim(parent)?
+    if c.blocks[i].parent is .Some(old) { c.blocks[old.block].children -= 1 }
+    if parent is .Some(h) { c.blocks[h.block].children += 1 }
+    for j in 0..c.width { c.tokens[i * c.width + j] = ids[j] }
+    c.blocks[i] = PrefixBlock { parent, generation: c.clock + 1 }
+    c.touch(i, base + c.width.to_u32())
+}
+
+/// Rewind to the last complete block at or before the requested token.
+/// Sibling branches and the original tail remain reusable until LRU eviction.
+pub fn PrefixCache.rollback(mut c: PrefixCache, from: KvCheckpoint, position: u32) -> Option<KvCheckpoint> fails { BatchError } {
+    if !c.valid(from) { fail .StaleCheckpoint }
+    let h = from
+    while h.position > position {
+        let .Some(prev) = c.blocks[h.block].parent else { return .None }
+        h = prev
+    }
+    .Some(c.touch(h.block, h.position))
+}
+
+@derive(std.Json)
+priv struct RequestTrace {
+    prompt: Vec<u32>,
+    decode: Vec<u32>,
+}
+
+@derive(std.Json)
+priv struct BatchTrace {
+    block_tokens: u32,
+    max_blocks: u32,
+    requests: Vec<RequestTrace>,
+}
+
+@derive(Copy, std.Json)
+priv struct BatchReport {
+    max_concurrency: u64,
+    requests: u64,
+    reused_tokens: u64 = 0,
+    prefill_tokens: u64 = 0,
+    decode_rows: u64 = 0,
+    decode_steps: u64 = 0,
+    peak_batch: u64 = 0,
+}
+
+// Reuse a full match up to the last block before the prompt tail. Prefill
+// must still produce logits for the last token, including on an exact retry.
+priv fn plan_prompt(mut cache: PrefixCache, prompt: [u32]) -> u64 fails { BatchError } {
+    let parent = cache.fork(prompt)
+    if parent is .Some(h) { parent = cache.rollback(h, (prompt.len() - 1).to_u32())? }
+    let reused = if parent is .Some(h) { h.position.to_u64() } else { 0u64 }
+    let start = reused
+    while prompt.len() - start >= cache.width {
+        let child = cache.checkpoint(parent, prompt[start..start + cache.width]) catch {
+            BatchError.Full => break
+            _ => ?
+        }
+        parent = .Some(child)
+        start += cache.width
+    }
+    reused
+}
+
+/// Offline scheduler replay for an ordered JSON workload. Each request
+/// supplies prompt tokens and a trace of decode input tokens. An empty
+/// decode trace is prefill-only. New requests fill slots between steps.
+priv fn plan_batch_trace(trace: BatchTrace, cc: u16) -> BatchReport fails { BatchError } {
+    let scheduler = BatchScheduler.new(cc)?
+    let rows: Vec<Option<u32>> = Vec.with_capacity(scheduler.capacity())
+    let report = BatchReport { max_concurrency: scheduler.capacity(), requests: trace.requests.len() }
+    let total: u64 = 0
+    for req in trace.requests {
+        if req.prompt.is_empty() || req.prompt.len() + req.decode.len() > std.u32.MAX.to_u64() { fail .InvalidBatch }
+        total += req.prompt.len()
+    }
+    if trace.block_tokens == 0 || trace.max_blocks == 0 || total == 0 { fail .InvalidCapacity }
+    // Avoid allocating more checkpoint storage than the entire input.
+    let width = std.num.min(total, trace.block_tokens.to_u64())
+    let blocks = std.num.min(total / width, trace.max_blocks.to_u64())
+    let cache = PrefixCache.new(blocks.to_u32(), width.to_u32())?
+    let next: u64 = 0
+    let active: u64 = 0
+    while next < trace.requests.len() || active != 0 {
+        while active < scheduler.capacity() && next < trace.requests.len() {
+            let req: view RequestTrace = trace.requests[next]
+            let h = scheduler.admit(next)?
+            let reused = plan_prompt(mut cache, req.prompt)?
+            report.reused_tokens += reused
+            report.prefill_tokens += req.prompt.len() - reused
+            if req.decode.is_empty() {
+                scheduler.complete(h)?
+            } else {
+                scheduler.prefilled(h, req.prompt.len().to_u32(), req.decode[0])?
+                active += 1
+            }
+            next += 1
+        }
+        if active == 0 { break }
+        let batch = scheduler.step_batch()
+        report.peak_batch = std.num.max(report.peak_batch, batch.rows.len())
+        report.decode_rows += batch.rows.len()
+        report.decode_steps += 1
+        rows.clear()
+        for row in batch.rows {
+            let req: view RequestTrace = trace.requests[row.slot.request_id]
+            let token = req.decode.get_cloned(row.position.to_u64() - req.prompt.len() + 1)
+            if token.is_none() { active -= 1 }
+            rows.push(token)
+        }
+        scheduler.finish_step(rows)?
+    }
+    report
+}

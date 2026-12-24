@@ -1,0 +1,332 @@
+namespace hexnpu_ir
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TensorDtype {
+    F32,
+    F16,
+    BF16,
+    I8,
+    U8,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TensorError {
+    InvalidHeader,
+    UnsupportedDtype,
+    InvalidShape,
+    InvalidRange,
+    InvalidIndex,
+    BudgetOverflow,
+}
+
+@derive(std.Json)
+priv struct TensorDescriptor {
+    dtype: str,
+    shape: Vec<u64>,
+    data_offsets: Vec<u64>,
+}
+
+pub struct SafeTensor {
+    pub name: str,
+    pub dtype: TensorDtype,
+    pub shape: Vec<u64>,
+    pub elements: u64,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// Borrow the file mapping. Only decoded names, dimensions and offsets are
+/// owned. No intermediate JSON tree, header string or tensor payload copy.
+pub struct SafeFile {
+    priv file: [u8],
+    pub tensors: Vec<SafeTensor>,
+}
+
+pub fn SafeFile.payload(f: SafeFile, index: u64) -> Option<[u8]> {
+    let .Some(t) = f.tensors.get_view(index) else { return .None }
+    if t.offset > f.file.len() || t.bytes > f.file.len() - t.offset { return .None }
+    .Some(f.file[t.offset..t.offset + t.bytes])
+}
+
+priv fn tensor_descriptor(move name: str, move d: TensorDescriptor, base: u64, available: u64) -> SafeTensor fails { TensorError } {
+    let (dtype, width): (TensorDtype, u64) = match d.dtype {
+        "F32" => (.F32, 4)
+        "F16" => (.F16, 2)
+        "BF16" => (.BF16, 2)
+        "I8" => (.I8, 1)
+        "U8" => (.U8, 1)
+        _ => fail .UnsupportedDtype
+    }
+    if d.data_offsets.len() != 2 { fail .InvalidRange }
+    let start = d.data_offsets[0]
+    let end = d.data_offsets[1]
+    if start > end || end > available { fail .InvalidRange }
+    let elements: u64 = 1
+    for dim in d.shape {
+        if dim != 0 && elements > std.u64.MAX / dim { fail .InvalidShape }
+        elements *= dim
+    }
+    if elements > std.u64.MAX / width || elements * width != end - start { fail .InvalidRange }
+    SafeTensor { name, dtype, shape: d.shape, elements, offset: base + start, bytes: end - start }
+}
+
+/// Read the little-endian length before constructing a bounded JSON cursor.
+/// Offsets are relative to the payload, unordered in the manifest and required
+/// to cover it exactly. Zero-length tensors sort before data at the same offset.
+pub fn parse_safetensors(file: [u8]) -> SafeFile fails { TensorError } {
+    parse_manifest(file) catch { std.json.Bad { .. } => fail .InvalidHeader, _ => ? }
+}
+
+priv fn parse_manifest(file: [u8]) -> SafeFile fails { TensorError, std.json.Bad } {
+    if file.len() < 8 { fail .InvalidHeader }
+    let len = std.bytes.load_u64_le(file, 0)
+    if len == 0 || len > 100_000_000 || len > file.len() - 8 || file[8] != '{' { fail .InvalidHeader }
+    let base = 8 + len
+    let cur = std.json.Cursor.new(file[8..base])
+    let tensors: Vec<SafeTensor> = []
+    let metadata = false
+    while true {
+        let .Some(field) = cur.next_field()? else { break }
+        if field.key_eq("__metadata__") {
+            if metadata { fail .InvalidHeader }
+            metadata = true
+            let values = field.value
+            while true {
+                let .Some(item) = values.next_field()? else { break }
+                let _ = item.value.as_str_raw()?
+            }
+            continue
+        }
+        let d = field.value.decode<TensorDescriptor>()?
+        tensors.push(tensor_descriptor(field.key_str()?, move d, base, file.len() - base)?)
+    }
+    if !cur.at_end() { fail .InvalidHeader }
+    tensors.sort_unstable_by { a, b => std.text.cmp(a.name, b.name) }
+    for i in 1..tensors.len() {
+        if tensors[i].name == tensors[i - 1].name { fail .InvalidHeader }
+    }
+    tensors.sort_unstable_by { a, b =>
+        if a.offset == b.offset { a.bytes.cmp(b.bytes) } else { a.offset.cmp(b.offset) }
+    }
+    let next = base
+    for t in tensors {
+        if t.offset != next { fail .InvalidRange }
+        next += t.bytes
+    }
+    if next != file.len() { fail .InvalidRange }
+    SafeFile { file, tensors }
+}
+
+pub struct SafeIndex {
+    pub shards: Vec<str>,
+    pub weights: std.BTreeMap<str, u64>,
+    pub total_size: Option<u64>,
+}
+
+priv fn shard_basename(s: str) -> bool {
+    if s.len() <= 12 || !s.ends_with(".safetensors") || s.starts_with(".") || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+/// Parse model.safetensors.index.json without resolving paths or opening files.
+/// Reject duplicate tensor names and require shard basenames before any joins.
+pub fn parse_safetensors_index(json: [u8]) -> SafeIndex fails { TensorError } {
+    parse_weight_map(json) catch { std.json.Bad { .. } => fail .InvalidIndex, _ => ? }
+}
+
+priv fn parse_weight_map(json: [u8]) -> SafeIndex fails { TensorError, std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let weights: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let shards: Vec<str> = []
+    let total_size: Option<u64> = .None
+    let metadata = false
+    let mapped = false
+    while true {
+        let .Some(field) = root.next_field()? else { break }
+        if field.key_eq("metadata") {
+            if metadata { fail .InvalidIndex }
+            metadata = true
+            total_size = field.value.opt_u64("total_size")?
+        }
+        if !field.key_eq("weight_map") { continue }
+        if mapped { fail .InvalidIndex }
+        mapped = true
+        let cur = field.value
+        while true {
+            let .Some(item) = cur.next_field()? else { break }
+            let name = item.key_str()?
+            let shard = item.value.as_str()?
+            if name == "__metadata__" || weights.contains(name) || !shard_basename(shard) { fail .InvalidIndex }
+            let id = ids.get_cloned(shard) ?? shards.len()
+            if id == shards.len() {
+                ids.insert(shard.clone(), id)
+                shards.push(move shard)
+            }
+            weights.insert(move name, id)
+        }
+    }
+    if !root.at_end() || weights.len() == 0 { fail .InvalidIndex }
+    SafeIndex { shards, weights, total_size }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TensorArch {
+    Unknown,
+    Llama,
+    Qwen3,
+    Qwen3MoE,
+    Inkling2Mini,
+    Qwen35,
+    Qwen4MoE,
+}
+
+pub fn TensorArch.as_str(a: TensorArch) -> str {
+    match a {
+        .Unknown => "unknown"
+        .Llama => "Llama"
+        .Qwen3 => "Qwen3"
+        .Qwen3MoE => "Qwen3MoE"
+        .Inkling2Mini => "Inkling-2-Mini"
+        .Qwen35 => "Qwen3.5"
+        .Qwen4MoE => "Qwen4MoE"
+    }
+}
+
+/// Name evidence accumulates across shards. Standard attention projections
+/// indicate a possible GQA path. Head counts require model configuration.
+@derive(Copy, std.Show)
+pub struct TensorFeatures {
+    pub linear_attn: bool = false,
+    pub self_attn: bool = false,
+    pub ple: bool = false,
+    pub shared_expert: bool = false,
+    pub routed: bool = false,
+    priv qk_norm: bool = false,
+    priv inkling: bool = false,
+    priv gated_attention: bool = false,
+}
+
+priv fn routed_weight(name: str) -> bool {
+    name.contains(".experts.") || name.starts_with("experts.") || name.contains("routed_experts.")
+}
+
+pub fn TensorFeatures.observe(mut f: TensorFeatures, name: str) {
+    f.linear_attn = f.linear_attn || name.contains("linear_attn.") || name.contains("gated_delta_net.") ||
+        name.contains("GatedDeltaNet.") || name.contains("gated_deltanet.")
+    f.self_attn = f.self_attn || name.contains("self_attn.")
+    f.gated_attention = f.gated_attention || name.contains("self_attn.gate_proj.")
+    f.qk_norm = f.qk_norm || name.contains("q_norm.") || name.contains("k_norm.")
+    f.ple = f.ple || name.contains(".ple.") || name.starts_with("ple.") || name.contains(".ple_") ||
+        name.contains("per_layer_") || name.contains("embed_tokens_per_layer")
+    f.shared_expert = f.shared_expert || name.contains("shared_expert")
+    f.routed = f.routed || routed_weight(name)
+    f.inkling = f.inkling || name.contains("inkling") || name.contains("mix_weight") || name.contains(".loop_")
+}
+
+pub fn TensorFeatures.arch(f: TensorFeatures) -> TensorArch {
+    if f.linear_attn {
+        if f.routed && f.ple { return .Qwen4MoE }
+        return .Qwen35
+    }
+    if f.routed { return if f.inkling { .Inkling2Mini } else { .Qwen3MoE } }
+    // Gated self-attention also has q/k/v projections (e.g. Muse-Glimmer).
+    // Those names alone do not establish a Llama or Qwen3 decoder.
+    if f.gated_attention { return .Unknown }
+    if f.qk_norm { return .Qwen3 }
+    if f.self_attn { return .Llama }
+    .Unknown
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TensorPrecision {
+    KeepNative,
+    Q8_0,
+    Q4_0,
+    HmxWeightC2Bit,
+}
+
+/// Sensitivity split adapted from https://github.com/erfanzar/inferrax.
+/// Route/gate decisions, MTP, norms and mixed recurrence weights stay native.
+/// Aligned bulk FFN weights may use Hexagon v81 weight.c {0, +1, -2, -1}.
+/// Check each matrix independently, even in a stacked expert tensor.
+pub fn tensor_precision(name: str, dtype: TensorDtype, shape: [u64]) -> TensorPrecision {
+    if dtype == .I8 || dtype == .U8 || shape.len() < 2 || shape.len() > 3 { return .KeepNative }
+    let rows = shape[shape.len() - 2]
+    let cols = shape[shape.len() - 1]
+    if rows == 0 || cols == 0 || rows % 32 != 0 || cols % 64 != 0 { return .KeepNative }
+    if name.contains("gate") || name.contains("router") || name.contains("norm") || name.contains("mix_weight") ||
+        name.starts_with("mtp.") || name.contains(".mtp.") { return .KeepNative }
+    if name.contains("embed") || name.contains("lm_head") { return .Q8_0 }
+    let bulk = name.contains("up_proj") || name.contains("down_proj") ||
+        name.ends_with(".w2.weight") || name.ends_with(".w3.weight")
+    if bulk {
+        if rows % 64 == 0 && cols % 128 == 0 { return .HmxWeightC2Bit }
+        return .Q4_0
+    }
+    if name.contains("self_attn.") { .Q8_0 } else { .KeepNative }
+}
+
+pub fn SafeTensor.planned_bytes(t: SafeTensor) -> u64 {
+    let fmt: TileFmt = match tensor_precision(t.name, t.dtype, t.shape) {
+        .KeepNative => return t.bytes
+        .Q8_0 => .Q8_0
+        .Q4_0 => .Q4_0
+        .HmxWeightC2Bit => .HmxC
+    }
+    let cols = t.shape[t.shape.len() - 1]
+    tile_fmt_tensor_bytes(fmt, t.elements / cols, cols)
+}
+
+/// All experts on disk at the planned precision, independent of the resident
+/// SLRU capacity. Shared includes shared experts. Tile sizes include scales.
+@derive(Copy, std.Show)
+pub struct TensorPlan {
+    pub features: TensorFeatures = TensorFeatures {},
+    pub tensors: u64 = 0,
+    pub source_bytes: u64 = 0,
+    pub fp16_bytes: u64 = 0,
+    pub shared_bytes: u64 = 0,
+    pub expert_bytes: u64 = 0,
+}
+
+pub fn TensorPlan.total_bytes(p: TensorPlan) -> u64 { p.shared_bytes + p.expert_bytes }
+
+pub fn TensorPlan.savings_bytes(p: TensorPlan) -> i64 {
+    p.fp16_bytes.to_i64() - p.total_bytes().to_i64()
+}
+
+/// Add one validated mapping, then release it before mapping the next shard.
+/// Commit only when every tensor and both signed byte totals are valid.
+pub fn TensorPlan.add(mut plan: TensorPlan, file: SafeFile) fails { TensorError } {
+    let p = plan
+    for t in file.tensors {
+        p.features.observe(t.name)
+        let size = t.planned_bytes()
+        let max = std.i64.MAX.to_u64()
+        if size > max - p.total_bytes() || t.elements > (max - p.fp16_bytes) / 2 ||
+            t.bytes > std.u64.MAX - p.source_bytes { fail .BudgetOverflow }
+        if routed_weight(t.name) { p.expert_bytes += size } else { p.shared_bytes += size }
+        p.fp16_bytes += t.elements * 2
+        p.source_bytes += t.bytes
+        p.tensors += 1
+    }
+    plan = p
+}
+
+pub fn SafeIndex.check_shard(idx: SafeIndex, shard: u64, file: SafeFile) fails { TensorError } {
+    if shard >= idx.shards.len() { fail .InvalidIndex }
+    for t in file.tensors {
+        if idx.weights.get_cloned(t.name) != .Some(shard) { fail .InvalidIndex }
+    }
+}
+
+pub fn SafeIndex.check_plan(idx: SafeIndex, plan: TensorPlan) fails { TensorError } {
+    if idx.weights.len() != plan.tensors || (idx.total_size ?? plan.source_bytes) != plan.source_bytes {
+        fail .InvalidIndex
+    }
+}

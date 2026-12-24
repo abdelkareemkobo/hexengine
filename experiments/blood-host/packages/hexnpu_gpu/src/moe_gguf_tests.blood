@@ -1,0 +1,255 @@
+namespace hexnpu_gpu
+
+test "MoE GGUF Inkling-2-Mini real header" {
+    provide { std.sys.Host } {
+        let path = "/home/kobo/hexagon/models/Inkling-2-Mini-Q2K-hybrid.gguf"
+        if !std.sys.Fs.exists(path)? { return }
+        let start = std.sys.Clock.now()
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let result = inkling_header(file.view_of())
+        std.ReadMap.close(move file)?
+        let us = (std.sys.Clock.now() - start) / 1000
+        if result is .Err(msg) { std.sys.Stdio.eprintln(msg) }
+        let .Ok((s, plan)) = result else { assert false; return }
+        assert s.arch == .InklingMoe && s.n_layers == 24 && s.leading_dense_layers == 0
+        assert s.dim == 2304 && s.n_heads == 24 && s.n_kv_heads == 8 && s.head_dim == 128
+        assert s.vocab_size == 201024 && s.max_ctx == 1048576 && s.expert_ffn_dim == 1152
+        assert s.n_experts == 128 && s.top_k == 8 && s.stacked_expert_tensors
+        assert !s.has_shared_expert && !s.has_qk_norm && s.expert_weights_scale == 8.0f32
+        assert plan.dense_attn_bytes == 1_190_163_456 && plan.router_bytes == 28_323_840
+        assert plan.shared_expert_bytes == 0 && plan.routed_expert_bytes == 11_211_395_072
+        assert plan.total_bytes == 12_429_882_368 && plan.active_bytes_per_tok == 1_919_199_488
+        assert plan.n_gpu_ssbos == 12 && !plan.fits_npu_va && plan.recommended_regime == "ADRENO_GPU_UMA"
+        assert std.f64.abs(plan.est_tok_s_at_140gbs - 72.94708073619495) < 1.0e-10
+        assert bounded_chunks(plan)
+        std.sys.Stdio.write_out("Inkling header + plan ${us} us\n${format_moe_plan(s, plan)}\n")?
+    }
+}
+
+priv fn bounded_chunks(plan: MoeMemoryPlan) -> bool {
+    let end: u64 = 0
+    for chunk in plan.gpu_ssbos {
+        if chunk.seg_off != end || chunk.seg_bytes == 0 || chunk.seg_bytes > ADRENO_DEFAULT_CHUNK_BYTES { return false }
+        end += chunk.seg_bytes
+    }
+    end == plan.total_bytes && plan.n_gpu_ssbos == plan.gpu_ssbos.len()
+}
+
+priv fn inkling_header(bytes: [u8]) -> Result<(MoeModelSpec, MoeMemoryPlan), str> {
+    let gf = inspect_moe_gguf(bytes, bytes.len())?
+    if gf.info.tensor_count != 744 || gf.info.kv_count != 59 || gf.info.data_offset != 11979744 {
+        return .Err("Unexpected Inkling header")
+    }
+    let s = parse_moe_gguf_spec(gf)?
+    let plan = plan_moe_memory(s, gf)?
+    .Ok((s, plan))
+}
+
+priv fn moe_string(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn moe_kv(mut b: std.bytes.Bytes, name: str, n: u32) {
+    moe_string(mut b, name)
+    b.push_u32_le(4)
+    b.push_u32_le(n)
+}
+
+priv fn moe_tensor(mut b: std.bytes.Bytes, name: str, dims: [u64], mut offset: u64) {
+    moe_string(mut b, name)
+    b.push_u32_le(dims.len().to_u32())
+    let bytes: u64 = 4
+    for d in dims {
+        b.push_u64_le(d)
+        bytes *= d
+    }
+    b.push_u32_le(0)
+    b.push_u64_le(offset)
+    offset += (bytes + 31) / 32 * 32
+}
+
+// Real wire-format GGUF v3 prefixes. No dummy multi-GiB allocations needed.
+priv fn moe_fixture(arch: str, split: bool, shared: bool, k: u32, extra: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let l = if shared { 1u32 } else { 0u32 }
+    let n: u64 = if split { 12 } else { 3 }
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(n + 3 + 6 * l.to_u64() + (if extra > 0 { 1u64 } else { 0u64 }))
+    b.push_u64_le(11)
+    moe_string(mut b, "general.architecture")
+    b.push_u32_le(8)
+    moe_string(mut b, arch)
+    moe_kv(mut b, "$arch.block_count", l + 1)
+    moe_kv(mut b, "$arch.leading_dense_block_count", l)
+    moe_kv(mut b, "$arch.embedding_length", 64)
+    moe_kv(mut b, "$arch.context_length", 4096)
+    moe_kv(mut b, "$arch.feed_forward_length", 128)
+    moe_kv(mut b, "$arch.expert_feed_forward_length", 32)
+    moe_kv(mut b, "$arch.attention.head_count", 4)
+    moe_kv(mut b, "$arch.attention.head_count_kv", 2)
+    moe_kv(mut b, "$arch.expert_count", 4)
+    moe_kv(mut b, "$arch.expert_used_count", k)
+    let off: u64 = 0
+    moe_tensor(mut b, "token_embd.weight", [64, 100], mut off)
+    moe_tensor(mut b, "blk.0.attn_q_norm.weight", [16], mut off)
+    let p = "blk.$l.ffn"
+    if shared {
+        moe_tensor(mut b, "blk.0.ffn_gate.weight", [64, 128], mut off)
+        moe_tensor(mut b, "blk.0.ffn_up.weight", [64, 128], mut off)
+        moe_tensor(mut b, "blk.0.ffn_down.weight", [128, 64], mut off)
+        moe_tensor(mut b, "${p}_gate_shexp.weight", [64, 96], mut off)
+        moe_tensor(mut b, "${p}_up_shexp.weight", [64, 96], mut off)
+        moe_tensor(mut b, "${p}_down_shexp.weight", [96, 64], mut off)
+    }
+    moe_tensor(mut b, "${p}_gate_inp.weight", [64, 4], mut off)
+    if split {
+        for id in 0..4u64 {
+            moe_tensor(mut b, "${p}_gate.$id.weight", [64, 32], mut off)
+            moe_tensor(mut b, "${p}_up.$id.weight", [64, 32], mut off)
+            moe_tensor(mut b, "${p}_down.$id.weight", [32, 64], mut off)
+        }
+    } else {
+        moe_tensor(mut b, "${p}_gate_exps.weight", [64, 32, 4], mut off)
+        moe_tensor(mut b, "${p}_up_exps.weight", [64, 32, 4], mut off)
+        moe_tensor(mut b, "${p}_down_exps.weight", [32, 64, 4], mut off)
+    }
+    if extra > 0 { moe_tensor(mut b, "extra.weight", [1, extra / 4], mut off) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn moe_synthetic(bytes: [u8]) -> Result<(MoeModelSpec, MoeMemoryPlan), str> {
+    let gf = inspect_moe_gguf(bytes, 64 * 1073741824u64)?
+    let spec = parse_moe_gguf_spec(gf)?
+    let plan = plan_moe_memory(spec, gf)?
+    .Ok((spec, plan))
+}
+
+test "MoE GGUF stacked Qwen3 and split Mixtral have identical byte costs" {
+    let .Ok((s, a)) = moe_synthetic(moe_fixture("qwen3moe", false, false, 2, 0)) else { assert false; return }
+    assert s.arch == .Qwen3Moe && s.has_qk_norm && s.norm_weights_softmax && s.stacked_expert_tensors
+    assert s.head_dim == 16 && s.expert_ffn_dim == 32 && s.ffn_dim == 128
+    assert a.dense_attn_bytes == 25664 && a.routed_expert_bytes == 98304 && a.router_bytes == 1024
+    assert a.total_bytes == 124992 && a.active_bytes_per_tok == 75840
+    assert a.fits_npu_va && a.recommended_regime == "NPU_HEX3_REGIME1" && bounded_chunks(a)
+    let .Ok((m, b)) = moe_synthetic(moe_fixture("mixtral", true, false, 2, 0)) else { assert false; return }
+    assert m.arch == .Mixtral && !m.stacked_expert_tensors && m.norm_weights_softmax
+    assert a == b
+}
+
+test "MoE GGUF Inkling leading dense block and shared expert are always active" {
+    let .Ok((s, p)) = moe_synthetic(moe_fixture("inkling2_loop", false, true, 1, 0)) else { assert false; return }
+    assert s.arch == .InklingMoe && s.leading_dense_layers == 1 && s.n_layers == 2
+    assert s.has_shared_expert && s.n_shared_experts == 1 && s.shared_ffn_dim == 96
+    assert p.shared_expert_bytes == 73728 && p.dense_attn_bytes == 123968
+    assert p.active_bytes_per_tok == 223296 && p.total_bytes == 297024
+    assert format_moe_plan(s, p).contains("top-1/4")
+}
+
+test "MoE GGUF architecture prefixes and malformed metadata" {
+    let arches: Vec<str> = ["llama", "qwen2moe", "deepseek2", "bailingmoe"]
+    let kinds: Vec<MoeArch> = [.Mixtral, .Qwen2Moe, .DeepSeek2, .GenericMoe]
+    for i in 0..arches.len() {
+        let .Ok((s, p)) = moe_synthetic(moe_fixture(arches[i], false, false, 4, 0)) else { assert false; return }
+        assert s.arch == kinds[i] && p.active_bytes_per_tok == p.total_bytes
+    }
+    assert moe_synthetic(moe_fixture("llama", true, false, 0, 0)).is_err()
+    assert moe_synthetic(moe_fixture("llama", true, false, 5, 0)).is_err()
+    let data = moe_fixture("deepseek2", false, true, 2, 0)
+    assert inspect_moe_gguf(data, data.len()).is_err()
+    assert inspect_moe_gguf(data.view_of()[0..data.len() - 1], 0).is_err()
+}
+
+test "MoE GGUF Adreno binding bounds and placement at exact thresholds" {
+    let sizes: Vec<u64> = [3_750_000_000, 3_750_000_004, 34_359_738_368, 34_359_738_372]
+    for size in sizes {
+        let .Ok((_, p)) = moe_synthetic(moe_fixture("qwen3moe", false, false, 2, size - 124992)) else { assert false; return }
+        assert p.total_bytes == size
+        assert p.fits_npu_va == (size <= 3_750_000_000)
+        if size > 34_359_738_368 {
+            assert p.recommended_regime == "CPU_SME_STREAM" && p.n_gpu_ssbos == 33
+        } else {
+            assert bounded_chunks(p) && p.n_gpu_ssbos == (size + 1073741823) / 1073741824
+            if !p.fits_npu_va { assert p.recommended_regime == "ADRENO_GPU_UMA" }
+        }
+    }
+}
+
+test "MoE GGUF router full softmax vs top-k renormalization and sigmoid" {
+    let logits: Vec<f32> = [0.0f32, 2.0f32, -1.0f32, 1.0f32]
+    let all = moe_route_topk_f32(logits, 2, .Softmax, false)
+    let (id0, w0) = all[0]
+    let (id1, w1) = all[1]
+    assert id0 == 1 && id1 == 3 && std.f32.abs(w0 - 0.6439143f32) < 0.000001f32
+    assert w0 + w1 < 0.89f32
+    let soft = moe_route_topk_f32(logits, 2, .Softmax, true)
+    let (_, a) = soft[0]
+    let (_, b) = soft[1]
+    assert std.f32.abs(a - 0.7310586f32) < 0.000001f32 && std.f32.abs(a + b - 1.0f32) < 0.000001f32
+    let sig = moe_route_topk_f32(logits, 2, .Sigmoid, false)
+    let (_, c) = sig[0]
+    assert std.f32.abs(c - 0.8807971f32) < 0.000001f32
+    let norm = moe_route_topk_f32([-10001.0f32, -10000.0f32], 2, .Sigmoid, true)
+    let (best, prob) = norm[0]
+    assert best == 1 && std.f32.abs(prob - a) < 0.000001f32
+}
+
+test "MoE GGUF router ties, NaNs, infinities and invalid k" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    let inf = std.f32.from_bits(0x7f800000)
+    let r = moe_route_topk_f32([nan, inf, -inf, inf], 2, .Softmax, true)
+    assert r.len() == 2 && r[0] == (1u32, 0.5f32) && r[1] == (3u32, 0.5f32)
+    let tie = moe_route_topk_f32([10000.0f32, 10000.0f32, 10000.0f32], 2, .Softmax, true)
+    assert tie[0] == (0u32, 0.5f32) && tie[1] == (1u32, 0.5f32)
+    assert moe_route_topk_f32([nan, nan], 1, .Sigmoid, true).is_empty()
+    assert moe_route_topk_f32([1.0f32], 0, .Softmax, true).is_empty()
+    assert moe_route_topk_f32([1.0f32], 2, .Sigmoid, true).is_empty()
+}
+
+test "MoE GGUF rejects zero, overflowing and contradictory dimensions" {
+    let changes: Vec<(str, u32)> = [
+        ("expert_count", 1), ("expert_count", std.u32.MAX), ("leading_dense_block_count", 1),
+        ("attention.head_count", 0), ("attention.head_count_kv", 8), ("attention.head_count_kv", 0),
+        ("embedding_length", 0), ("expert_feed_forward_length", 16), ("feed_forward_length", 0),
+        ("block_count", std.u32.MAX), ("context_length", 0),
+    ]
+    for change in move changes {
+        let (key, bad) = change
+        let data = moe_fixture("qwen3moe", false, false, 2, 0)
+        let .Some(entry) = gguf.find_kv(data, "qwen3moe.$key") else { assert false; return }
+        std.bytes.store_u32_le(mut data.items, entry.value_offset, bad)
+        assert moe_synthetic(data).is_err()
+    }
+    let data = moe_fixture("mixtral", false, false, 2, 0)
+    let info = gguf.inspect(data, 0)
+    let .Some(t) = gguf.find_tensor(data, info, "blk.0.ffn_gate_exps.weight") else { assert false; return }
+    // Skip the name, rank and first two dimensions, then corrupt the E axis.
+    let at = t.name.offset + t.name.len + 4 + 16
+    std.bytes.store_u64_le(mut data.items, at, 3)
+    assert moe_synthetic(data).is_err()
+}
+
+test "MoE GGUF moe_chunks guards zero dims, zero byte_len and sub-unit row sizes" {
+    let empty: Vec<u8> = []
+    let tensors: Map<str, gguf.TensorInfo> = Map.new()
+    tensors.insert("empty.weight", gguf.TensorInfo {
+        name: gguf.Span { offset: 0, len: 0 }, n_dims: 1, elem_type: 0,
+        dims: [0, 0, 0, 0], offset: 0, byte_len: 0,
+    })
+    tensors.insert("zero_dims.weight", gguf.TensorInfo {
+        name: gguf.Span { offset: 0, len: 0 }, n_dims: 1, elem_type: 0,
+        dims: [16, 0, 0, 0], offset: 0, byte_len: 64,
+    })
+    tensors.insert("tiny_unit.weight", gguf.TensorInfo {
+        name: gguf.Span { offset: 0, len: 0 }, n_dims: 4, elem_type: 0,
+        dims: [1, 8, 8, 8], offset: 64, byte_len: 4,
+    })
+    let gf = GgufFile {
+        info: gguf.inspect(empty, 0), bytes: empty, kv: Map.new(), tensors: tensors,
+    }
+    let .Ok(c0) = moe_chunks(gf, false) else { assert false; return }
+    assert c0.len() == 1 && c0[0].seg_off == 0 && c0[0].seg_bytes == 68
+    let .Ok(c1) = moe_chunks(gf, true) else { assert false; return }
+    assert c1.len() == 1 && c1[0].seg_off == 0 && c1[0].seg_bytes == 68
+}

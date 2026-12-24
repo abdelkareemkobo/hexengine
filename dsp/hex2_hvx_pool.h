@@ -8,6 +8,7 @@
 
 #define HEX2_HVX_WORKERS 8U
 #define HEX2_GEMV_MAX_ITEMS 64U  /* split-K work items per chunk */
+#define HEX2_ABLK_PER_ROW 1U     /* per-row whole-K symmetric int8 (native HMX N2X / SC / C GEMV) */
 
 typedef enum {
     HEX2_JOB_NONE    = 0,
@@ -31,6 +32,14 @@ typedef enum {
     HEX2_JOB_PF_ATT_ACCUM = 16,
     HEX2_JOB_ATTN_PREP = 17,
     HEX2_JOB_ATTN_TILE = 18,
+    HEX2_JOB_LAYERNORM = 19,      /* Track C ASR: FP32 LayerNorm (gamma + optional beta) */
+    HEX2_JOB_CONV_DW   = 20,      /* Track C ASR: 1D depthwise conv + folded BN + optional SiLU */
+    HEX2_JOB_ROUTER_TOPK = 21,
+    HEX2_JOB_REL_POS_ATTN = 22,   /* Track C ASR: Transformer-XL relative-position bidirectional MHSA */
+    HEX2_JOB_CROSS_KV_WRITE = 23, /* Track C ASR: quantize K/V rows into VTCM KV staging buffer */
+    HEX2_JOB_PF_QUANT_U8_SM = 24, /* Prefill native HMX: FP32/FP16 tiles -> optional FWHT-128 -> U8 spatial-major */
+    HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC & C 3-plane digits -> FP32 or FP16 tiles */
+    HEX2_JOB_BIDIR_ATTN     = 26, /* Track C ASR: bidirectional QK-Norm + NeoX-RoPE encoder MHSA (any hd % 32 == 0) */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -44,6 +53,7 @@ typedef struct {
     const float *src0;
     const float *src1;
     const float *gamma;
+    const float *beta;
     float       *dst;
     float        eps;
 
@@ -62,10 +72,26 @@ typedef struct {
     uint32_t       row0;
     uint32_t       dst_stride;  /* floats between token rows of dst */
     uint32_t       accumulate;  /* dst += y */
+    uint32_t       half_res;    /* scale output (+ bias) by 0.5f before store/add */
     const uint8_t *tiles;
     const float   *bias;        /* FP32 [N] (indexed by absolute row) or NULL */
     uint32_t       ksplit;      /* > 1: each tile's superblocks are split over this many work items */
     void          *part;        /* split-K partial sums: 128-byte vectors [HEX2_GEMV_MAX_ITEMS][M] */
+
+    /* Sparse MoE & Track C ASR extensions (NULL / 0 on dense fast path) */
+    uint32_t          act;          /* SWIGLU activation: HEX2_ACT_* (mode 0) or CONV_DW HEX2_CONV_SILU */
+    uint32_t          swiglu_mode;  /* HEX2_SWIGLU_SWIGLU / SILU / RELU / GLU */
+    const uint32_t   *src_tok;      /* GEMV: optional token indirection for quantized src [M] (cached DDR) */
+    const uint32_t   *dst_tok;      /* GEMV: optional token indirection for FP32 dst [M] (cached DDR) */
+    const float      *out_scale;    /* GEMV: optional per-token output scale [M] (cached DDR) */
+    uint32_t          router_E;     /* total experts */
+    uint32_t          router_e0;    /* first expert row in this DMA chunk */
+    uint32_t          router_topk;
+    uint32_t          router_flags;
+    uint32_t          router_finalize;
+    float             router_scale;
+    float            *router_logits;/* cached DDR [M x E] */
+    hex2_moe_route_t *moe_route;    /* cached DDR [M] (128-B aligned per token) */
 
     /* Prefill */
     uint8_t       *a_out;       /* FP16 activation tiles [M_pad/32][K/32][2048 B] */
@@ -80,13 +106,25 @@ typedef struct {
     float         *att_state;   /* (max, sum, alpha) per query, (max, sum) for decode */
     uint32_t       att_online;
     uint8_t       *att_qt;      /* [n_kv][rep * M_pad / 32][hd / 32][2048 B] */
-    uint8_t       *att_kt;      /* [att_nb][att_lt][hd / 32][2048 B] (weight tiles: k = dim, n = position) */
-    uint8_t       *att_vt;      /* [att_nb][hd / 32][att_lt][2048 B] (weight tiles: k = position, n = dim) */
+    uint8_t       *att_kt;      /* [att_nb][att_lt][hd / 32][2048 B] (or BIDIR_ATTN VTCM K_hf scratch, size att_lt B) */
+    uint8_t       *att_vt;      /* [att_nb][hd / 32][att_lt][2048 B] (or BIDIR_ATTN VTCM V_hf scratch, size att_lt B) */
     uint8_t       *att_s;       /* [att_nb][rep * M_pad / 32][att_lt][2048 B] scores -> probabilities */
     uint32_t       att_kh0, att_nb, att_lt, kv_len;
 
+    /* Native HMX bit-pipeline (HEX2_W4_HMX_N2X / HEX2_W2_HMX_SC / HEX2_W2_HMX_C) + FWHT-128 */
+    uint32_t       bits_fwht;       /* != 0: apply deterministic randomized FWHT-128 before quant */
+    uint32_t       bits_src_fp16;   /* PF_QUANT_U8_SM: 1 = read FP16 HMX tiles (bits_a_fp16), 0 = FP32 (src0) */
+    uint32_t       bits_src_stride; /* PF_QUANT_U8_SM: full source width (elements) */
+    uint32_t       bits_k0;         /* PF_QUANT_U8_SM: starting K column offset (multiple of 32) */
+    const uint8_t *bits_a_fp16;     /* PF_QUANT_U8_SM: FP16 HMX activation tiles */
+    float         *bits_a_scale;    /* [M] cached DDR: per-row U8 activation scale */
+    uint32_t       bits_shift;      /* PF_BITS_OUT: N2X two-plane shift (0 for SC) */
+    uint32_t       bits_round_shift;/* PF_BITS_OUT: N2X truncation bias compensation (1 for N2X) */
+    uint32_t       bits_out_fp16;   /* PF_BITS_OUT: 1 = write FP16 HMX tiles (bits_dst_fp16), 0 = FP32 (dst) */
+    uint8_t       *bits_dst_fp16;   /* PF_BITS_OUT: FP16 HMX destination tiles (pf_g / pf_u) */
+
     /* Attention */
-    uint32_t        n_heads, n_kv, hd, neox, qk_norm, group;
+    uint32_t        n_heads, n_kv, hd, neox, qk_norm, no_rope, non_causal, group, kv_fmt;
     uint32_t        pos0;
     const float    *rope_c;     /* [M][head_dim]: x' = x*rope_c + swap(x)*rope_s (swap = pair or half swap) */
     const float    *rope_s;

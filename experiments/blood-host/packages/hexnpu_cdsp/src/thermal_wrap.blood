@@ -1,0 +1,165 @@
+namespace hexnpu_cdsp
+
+// ============================================================================
+// Pure-Blood `ThermalWrap` Composable `ComputeBackend` Layer (M4b)
+//   - Wraps ANY `ComputeBackend` (Hexagon NPU, Co-Stream, Adreno GPU, Mock)
+//     with cached-path sysfs thermal surfing + Guard hysteresis.
+//   - Zero CDSP teardown/restart on thermal ramp!
+//   - Deterministically verifiable via `std.sys.MemFs` + `std.tasks.SimClock`.
+// ============================================================================
+
+pub struct ThermalZoneEntry {
+    pub path: str,
+    pub kind: hexnpu_ir.ThermalZoneKind,
+}
+
+pub struct ThermalMonitor {
+    pub zones: Vec<ThermalZoneEntry>,
+    pub thresholds: hexnpu_ir.ThermalThresholds,
+    pub state: hexnpu_ir.ThermalState,
+    pub poll_every: u32,
+    pub step_counter: u32,
+    pub last_reading: hexnpu_ir.ThermalReading,
+    pub peak_cpu_c: i32,
+    pub peak_npu_c: i32,
+    pub peak_gpu_c: i32,
+    pub surf_events: u64,
+    pub guard_events: u64,
+    pub total_backoff_ms: u64,
+}
+
+pub fn thermal_monitor_init_dir(sysfs_dir: str, poll_every: u32) -> ThermalMonitor needs { std.sys.Fs } {
+    let zones: Vec<ThermalZoneEntry> = Vec.new()
+    let entries = try { std.sys.Fs.list(sysfs_dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.starts_with("thermal_zone") {
+            let type_path = "${sysfs_dir}/${nm}/type"
+            let raw_opt: Option<str> = try { std.sys.Fs.read_text(type_path)? }
+            if raw_opt is .Some(raw_type) {
+                let kind = hexnpu_ir.thermal_classify_zone_type(raw_type)
+                if kind != hexnpu_ir.ThermalZoneKind.Other {
+                    zones.push(ThermalZoneEntry { path: "${sysfs_dir}/${nm}/temp", kind: kind })
+                }
+            }
+        }
+        i += 1u64
+    }
+    ThermalMonitor {
+        zones: zones,
+        thresholds: hexnpu_ir.default_thermal_thresholds(),
+        state: hexnpu_ir.ThermalState.Cool,
+        poll_every: if poll_every == 0u32 { 1u32 } else { poll_every },
+        step_counter: 0u32,
+        last_reading: hexnpu_ir.ThermalReading { cpu_c: -1i32, npu_c: -1i32, gpu_c: -1i32 },
+        peak_cpu_c: -1i32,
+        peak_npu_c: -1i32,
+        peak_gpu_c: -1i32,
+        surf_events: 0u64,
+        guard_events: 0u64,
+        total_backoff_ms: 0u64,
+    }
+}
+
+pub fn thermal_monitor_init(poll_every: u32) -> ThermalMonitor needs { std.sys.Fs } {
+    thermal_monitor_init_dir("/sys/class/thermal", poll_every)
+}
+
+pub fn thermal_monitor_poll(mut mon: ThermalMonitor) -> hexnpu_ir.ThermalReading needs { std.sys.Fs } {
+    let cpu = -1i32
+    let npu = -1i32
+    let gpu = -1i32
+    let i: u64 = 0u64
+    while i < mon.zones.len() {
+        let z = mon.zones[i]
+        let raw_opt: Option<str> = try { std.sys.Fs.read_text(z.path)? }
+        if raw_opt is .Some(raw) {
+            if hexnpu_ir.thermal_parse_millicelsius(raw) is .Some(deg) {
+                match z.kind {
+                    hexnpu_ir.ThermalZoneKind.Cpu => { if deg > cpu { cpu = deg } }
+                    hexnpu_ir.ThermalZoneKind.Npu => { if deg > npu { npu = deg } }
+                    hexnpu_ir.ThermalZoneKind.Gpu => { if deg > gpu { gpu = deg } }
+                    hexnpu_ir.ThermalZoneKind.Other => ()
+                }
+            }
+        }
+        i += 1u64
+    }
+    let r = hexnpu_ir.ThermalReading { cpu_c: cpu, npu_c: npu, gpu_c: gpu }
+    mon.last_reading = r
+    if cpu > mon.peak_cpu_c { mon.peak_cpu_c = cpu }
+    if npu > mon.peak_npu_c { mon.peak_npu_c = npu }
+    if gpu > mon.peak_gpu_c { mon.peak_gpu_c = gpu }
+    r
+}
+
+pub fn thermal_monitor_step(mut mon: ThermalMonitor, force_poll: bool) -> hexnpu_ir.ThermalDecision needs { std.sys.Fs, std.sys.Clock } {
+    mon.step_counter += 1u32
+    if !force_poll && mon.state == hexnpu_ir.ThermalState.Cool && (mon.step_counter % mon.poll_every != 0u32) {
+        return hexnpu_ir.ThermalDecision { state: hexnpu_ir.ThermalState.Cool, sleep_ms: 0u32, worker_cap: 0u32 }
+    }
+    let r = thermal_monitor_poll(mut mon)
+    let dec = hexnpu_ir.thermal_eval_hysteresis(mon.state, r, mon.thresholds)
+    mon.state = dec.state
+    if dec.state == hexnpu_ir.ThermalState.Surf {
+        mon.surf_events += 1u64
+    } else if dec.state == hexnpu_ir.ThermalState.Guard {
+        mon.guard_events += 1u64
+    }
+    if dec.sleep_ms > 0u32 {
+        mon.total_backoff_ms += dec.sleep_ms.to_u64()
+        std.sys.Clock.sleep(std.time.millis(dec.sleep_ms.to_i64()))
+    }
+    dec
+}
+
+priv fn drop_thermal_shared(move s: std.sync.Shared<std.sync.Mutex<ThermalMonitor>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+// WRAPPING LAYER: Smoothly paces ANY `ComputeBackend` without closing or restarting CDSP/GPU!
+pub layer ThermalWrap(
+    move mon_s: std.sync.Shared<std.sync.Mutex<ThermalMonitor>>,
+    enabled: bool,
+): ComputeBackend needs { ComputeBackend, std.sys.Clock, std.sys.Fs } {
+    defer drop_thermal_shared(move mon_s)
+
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        if enabled {
+            let _ = std.sync.Shared.with_mutex(mon_s) { mut m => thermal_monitor_step(mut m, true) }
+        }
+        ComputeBackend.prefill(in_h, n_prompt, mut out_h)?
+    }
+
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
+        if enabled {
+            let _ = std.sync.Shared.with_mutex(mon_s) { mut m => thermal_monitor_step(mut m, false) }
+        }
+        ComputeBackend.decode_step(in_h, pos, mut out_h)?
+    }
+
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        flags: u32,
+        tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut out_taps: [f32],
+    ) -> StepMetrics fails { NpuError } {
+        if enabled {
+            let _ = std.sync.Shared.with_mutex(mon_s) { mut mon => thermal_monitor_step(mut mon, m > 1u32) }
+        }
+        ComputeBackend.forward_batch(in_h, m, pos0, flags, tap_layers, n_taps, mut out_h, mut out_taps)?
+    }
+
+    fn max_verify_m() -> u32 {
+        ComputeBackend.max_verify_m()
+    }
+
+    fn last_profile() -> StepProfile {
+        ComputeBackend.last_profile()
+    }
+}

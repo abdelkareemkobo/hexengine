@@ -1,0 +1,604 @@
+namespace hexnpu_ir
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LogitPair {
+    pub id: u32,
+    pub logit: f32,
+}
+
+// ============================================================================
+// Single-Source-of-Truth Shared Host / Hexagon DSP / Adreno GPU Binary ABIs!
+//   - `@repr(C) @derive(abi.C)` emits layout-asserted C11 declarations via `abi.c_header`
+//     so `host/`, `dsp/`, and `c_src/` can NEVER drift!
+//   - `@repr(C) @derive(abi.Wgsl)` emits layout-verified WGSL structs for Adreno GPU shaders!
+//   - `@derive(bind.Pack)` gives canonical varint wire serialization for Blood-native metadata!
+// ============================================================================
+
+pub const HEX2_MAGIC: u32 = 0x32584548u32
+pub const HEX2_VERSION: u32 = 3u32
+pub const HEX2_TILE_ROWS: u32 = 32u32
+pub const HEX2_MAX_ARENAS: u64 = 24u64
+pub const HEX2_MAX_LAYERS: u64 = 128u64
+pub const HEX2_ARENA_MAX_BYTES: u64 = 268435456u64 // 256 MiB
+
+pub const HEX2_OP_HALT: u16 = 0u16
+pub const HEX2_OP_RMSNORM: u16 = 1u16
+pub const HEX2_OP_MATMUL: u16 = 2u16
+pub const HEX2_OP_ATTENTION: u16 = 3u16
+pub const HEX2_OP_SWIGLU: u16 = 4u16
+pub const HEX2_OP_CPU_EXPORT: u16 = 5u16
+pub const HEX2_OP_CPU_ADD: u16 = 6u16
+pub const HEX2_OP_ROUTER_TOPK: u16 = 7u16
+pub const HEX2_OP_EXPERT_FFN: u16 = 8u16
+pub const HEX2_OP_REL_POS_ATTN: u16 = 9u16
+pub const HEX2_OP_CONV_DW: u16 = 10u16
+pub const HEX2_OP_CROSS_ATTN: u16 = 11u16
+
+pub const HEX2_W4G32_Q4_0: u16 = 1u16
+pub const HEX2_W4G32_Q4_1: u16 = 2u16
+pub const HEX2_W4G32_Q4_K: u16 = 3u16
+pub const HEX2_W6G16_Q6_K: u16 = 4u16
+pub const HEX2_W8G32_Q8_0: u16 = 5u16
+pub const HEX2_W_FP32: u16 = 6u16
+pub const HEX2_W_FP16: u16 = 7u16
+pub const HEX2_W4_HMX_N2X: u16 = 8u16
+pub const HEX2_W2_HMX_SC: u16 = 9u16
+pub const HEX2_W2_HMX_C: u16 = 10u16
+
+pub fn hex2_fmt_tile_rows(fmt: u16) -> u32 {
+    if fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC || fmt == HEX2_W2_HMX_C {
+        64u32
+    } else {
+        HEX2_TILE_ROWS
+    }
+}
+
+pub fn hex2_fmt_is_hmx(fmt: u16) -> bool {
+    fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC || fmt == HEX2_W2_HMX_C
+}
+
+pub fn hex2_hmx_tile_bytes(fmt: u16, k: u64) -> u64 {
+    if fmt == HEX2_W4_HMX_N2X {
+        32u64 * k + 1024u64
+    } else if fmt == HEX2_W2_HMX_SC || fmt == HEX2_W2_HMX_C {
+        16u64 * k + 384u64
+    } else {
+        0u64
+    }
+}
+
+pub fn hex2_fmt_w_align(fmt: u16) -> u64 {
+    if fmt == HEX2_W4_HMX_N2X { 1024u64 } else { 128u64 }
+}
+
+pub const GGML_T_F32: u32 = 0u32
+pub const GGML_T_F16: u32 = 1u32
+pub const GGML_T_Q4_0: u32 = 2u32
+pub const GGML_T_Q4_1: u32 = 3u32
+pub const GGML_T_Q8_0: u32 = 8u32
+pub const GGML_T_Q4_K: u32 = 12u32
+pub const GGML_T_Q6_K: u32 = 14u32
+pub const GGML_T_BF16: u32 = 30u32
+
+pub const HEX2_SLOT_X: u16 = 0u16
+pub const HEX2_SLOT_XNORM: u16 = 1u16
+pub const HEX2_SLOT_Q: u16 = 2u16
+pub const HEX2_SLOT_K: u16 = 3u16
+pub const HEX2_SLOT_V: u16 = 4u16
+pub const HEX2_SLOT_OUT: u16 = 5u16
+pub const HEX2_SLOT_POS: u16 = 6u16
+pub const HEX2_SLOT_POS_P: u16 = 7u16
+pub const HEX2_NORM_INPLACE: u16 = 1u16
+pub const HEX2_NORM_LAYERNORM: u16 = 2u16
+pub const HEX2_NORM_POST_EPS: u16 = 4u16
+pub const HEX2_NORM_ADD_TO_X: u16 = 8u16
+pub const HEX2_MM_ADD_TO_DST: u16 = 256u16 // 1 << 8
+pub const HEX2_MM_BIAS: u16 = 512u16       // 1 << 9
+pub const HEX2_MM_HALF_RES: u16 = 1024u16  // 1 << 10
+pub const HEX2_MM_FWHT128: u16 = 2048u16   // 1 << 11
+pub const HEX2_SWIGLU_SWIGLU: u16 = 0u16
+pub const HEX2_SWIGLU_SILU: u16 = 1u16
+pub const HEX2_SWIGLU_RELU: u16 = 2u16
+pub const HEX2_SWIGLU_GLU: u16 = 3u16
+pub const HEX2_SWIGLU_SIGMOID_MUL: u16 = 4u16
+pub const HEX2_CONV_SILU: u16 = 1u16
+pub const HEX2_XATTN_WRITE_KV: u16 = 1u16
+pub const HEX2_ATT_NEOX: u16 = 1u16
+pub const HEX2_ATT_QK_NORM: u16 = 2u16
+pub const HEX2_ATT_NO_ROPE: u16 = 4u16
+pub const HEX2_ATT_SWA: u16 = 8u16
+pub const HEX2_ATT_BIDIR: u16 = 16u16 // 1 << 4
+
+// Sparse MoE flags & extended header constants (exact match to dsp/out/libhex2_skel.so)
+pub const HEX2_RTR_SIGMOID: u16 = 16u16       // 1 << 4
+pub const HEX2_RTR_RENORM: u16 = 32u16        // 1 << 5
+pub const HEX2_ACT_SWIGLU: u16 = 0u16
+
+pub const HEX2_STEP_PREFILL: u32 = 2u32
+pub const HEX2_STEP_ENCODE: u32 = 4u32
+pub const HEX2_STEP_TAP_HIDDEN: u32 = 8u32
+pub const HEX2_STEP_PROFILE: u32 = 16u32
+pub const HEX2_KV_Q8_0: u32 = 0u32
+pub const HEX2_KV_Q4_0: u32 = 1u32
+pub const HEX2_HDR_ASR: u32 = 4u32            // 1 << 2
+pub const HEX2_HDR_MOE: u32 = 16u32           // 1 << 4
+pub const HEX2_HDR_SRAM_STREAM: u32 = 32u32   // 1 << 5
+pub const HEX2_EXT_MAGIC: u32 = 0x33584548u32 // "HEX3"
+pub const HEX2_EXT_OFF_STD: u32 = 192u32      // 64-B aligned right after 168-B Hex2Header
+pub const HEX2_MOE_MAX_TOPK: u64 = 16u64
+
+pub fn hex2_exp_route_off(m: u32, n: u32) -> u32 {
+    let raw = m * n * 4u32
+    ((raw + 127u32) / 128u32) * 128u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum KvFmt {
+    Q8_0,
+    Q4_0,
+}
+
+pub fn kv_fmt_flag(f: KvFmt) -> u32 {
+    match f {
+        KvFmt.Q8_0 => HEX2_KV_Q8_0
+        KvFmt.Q4_0 => HEX2_KV_Q4_0
+    }
+}
+
+pub fn kv_fmt_bits(f: KvFmt) -> u32 {
+    match f {
+        KvFmt.Q8_0 => 8u32
+        KvFmt.Q4_0 => 4u32
+    }
+}
+
+pub fn kv_fmt_name(f: KvFmt) -> str {
+    match f {
+        KvFmt.Q8_0 => "Q8_0"
+        KvFmt.Q4_0 => "Q4_0"
+    }
+}
+
+// Exact match to `include/hex2_format.h` (`hex2_kv_plane`, `hex2_kv_q_stride`, `hex2_kv_layer_bytes_fmt`),
+// computed in `u64` to avoid `u32` multiplication overflow on large `ctx_len`!
+pub fn kv_plane_bytes_u64(rows: u32, stride: u32) -> u64 {
+    let prod = rows.to_u64() * stride.to_u64()
+    ((prod + 4095u64) / 4096u64) * 4096u64
+}
+
+pub fn kv_q_stride(kv_dim: u32, f: KvFmt) -> u32 {
+    match f {
+        KvFmt.Q4_0 => kv_dim >> 1u32
+        KvFmt.Q8_0 => kv_dim
+    }
+}
+
+pub fn kv_layer_bytes_u64(rows: u32, kv_dim: u32, f: KvFmt) -> u64 {
+    let q_plane = kv_plane_bytes_u64(rows, kv_q_stride(kv_dim, f))
+    let s_plane = kv_plane_bytes_u64(rows, kv_dim >> 4u32)
+    2u64 * (q_plane + s_plane)
+}
+
+pub fn kv_layer_bytes(rows: u32, kv_dim: u32, f: KvFmt) -> u32 {
+    let lb = kv_layer_bytes_u64(rows, kv_dim, f)
+    if lb > 0xFFFFFFFFu64 { return 0u32 }
+    lb.to_u32()
+}
+
+// Workspace dma-buf byte offsets (must match dsp/hex2_dsp.c!)
+pub const HEX2_WORK_STEP_OFF: u64 = 0u64
+pub const HEX2_WORK_OP_PROF_OFF: u64 = 1024u64
+pub const HEX2_WORK_OP_PROF_BYTES: u64 = 1024u64
+pub const HEX2_OP_PROF_MAGIC: u32 = 0x504F3248u32
+pub const HEX2_OP_PROF_VERSION: u32 = 1u32
+pub const HEX2_OP_PROF_OPS: u64 = 16u64
+pub const HEX2_OP_PROF_FMTS: u64 = 16u64
+pub const HEX2_WORK_MBOX_OFF: u64 = 4096u64
+pub const HEX2_WORK_ARENA_OFF: u64 = 8192u64
+pub const HEX2_WORK_KV_TABLE_OFF: u64 = 12288u64
+pub const HEX2_WORK_TAP_OFF: u64 = 65536u64        // 64 KiB: 3-layer EAGLE-3 hidden taps [3][M][dim] FP32
+pub const HEX2_WORK_TAP_BYTES: u64 = 983040u64     // 960 KiB (fits [64 KiB .. 1 MiB) before WORK_IN_OFF)
+pub const HEX2_WORK_IN_OFF: u64 = 1048576u64       // 1 MiB
+pub const HEX2_WORK_OUT_OFF: u64 = 3145728u64      // 3 MiB
+pub const HEX2_WORK_EXP_OFF: u64 = 5242880u64      // 5 MiB
+pub const HEX2_WORK_PART_OFF: u64 = 7340032u64     // 7 MiB
+pub const HEX2_WORK_KV_OFF: u64 = 9437184u64       // 9 MiB
+
+// Mailbox field offsets inside HEX2_WORK_MBOX_OFF
+pub const MBOX_OFF_GO_SEQ: u64 = 0u64
+pub const MBOX_OFF_CPU_EVT: u64 = 8u64
+pub const MBOX_OFF_DONE_SEQ: u64 = 128u64
+pub const MBOX_OFF_STATUS: u64 = 132u64
+pub const MBOX_OFF_DSP_EVT: u64 = 136u64
+
+// Step descriptor field offsets inside HEX2_WORK_STEP_OFF
+pub const STEP_OFF_T_TOTAL: u64 = 80u64
+pub const STEP_OFF_ENC_LEN: u64 = 92u64
+
+// 1. Hex2Header (exact 168-byte binary header shared with dsp/ — borrowed by view, not Copy!)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2Header {
+    pub magic: u32,
+    pub version: u32,
+    pub n_layers: u32,
+    pub dim: u32,
+    pub ffn_dim: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub max_seq: u32,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub manifest_off: u64,
+    pub manifest_bytes: u64,
+    pub sram_off: u64,
+    pub sram_bytes: u64,
+    pub tiles_off: u64,
+    pub tiles_bytes: u64,
+    pub vocab_off: u64,
+    pub vocab_bytes: u64,
+    pub n_instructions: u32,
+    pub rope_dim: u32,
+    pub sram_rope_freq_off: u32,
+    pub vocab_scales_off: u32,
+    pub vocab_emb_off: u64,
+    pub vocab_rows: u32,
+    pub bos_id: i32,
+    pub eos_id: i32,
+    pub eot_id: i32,
+    pub max_k: u32,
+    pub pf_n_instructions: u32,
+    pub runtime_flags: u32,
+    pub ext_off: u32,
+}
+
+// 1b. Hex2ExtHdr (exact 128-byte "HEX3" extended header at offset 192 in arena 0)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2ExtHdr {
+    pub magic: u32,
+    pub size: u32,
+    pub n_experts: u32,
+    pub n_experts_used: u32,
+    pub expert_ffn_dim: u32,
+    pub moe_table_off: u32,
+    pub n_moe_layers: u32,
+    pub moe_flags: u32,
+    pub enc_layers: u32,
+    pub enc_dim: u32,
+    pub enc_ffn_dim: u32,
+    pub enc_heads: u32,
+    pub enc_head_dim: u32,
+    pub enc_max_seq: u32,
+    pub enc_n_inst: u32,
+    pub enc_conv_kernel: u32,
+    pub enc_ln_eps: f32,
+    pub vocab_bias_off: u32,
+    pub vocab_pos_off: u32,
+    pub vocab_emb_norm_w_off: u32,
+    pub vocab_emb_norm_b_off: u32,
+    pub sliding_window: u32,
+    pub post_norm_eps: f32,
+    pub output_multiplier: f32,
+    pub final_logit_softcap: f32,
+    pub cross_kv_heads: u32,
+    pub enc_rope_theta: f32,
+    pub pad: [u32; 5],
+}
+
+pub fn hex2_ext_hdr_empty() -> Hex2ExtHdr {
+    Hex2ExtHdr {
+        magic: HEX2_EXT_MAGIC, size: 128u32,
+        n_experts: 0u32, n_experts_used: 0u32, expert_ffn_dim: 0u32,
+        moe_table_off: 0u32, n_moe_layers: 0u32, moe_flags: 0u32,
+        enc_layers: 0u32, enc_dim: 0u32, enc_ffn_dim: 0u32, enc_heads: 0u32,
+        enc_head_dim: 0u32, enc_max_seq: 0u32, enc_n_inst: 0u32, enc_conv_kernel: 0u32,
+        enc_ln_eps: 0.0f32, vocab_bias_off: 0u32, vocab_pos_off: 0u32,
+        vocab_emb_norm_w_off: 0u32, vocab_emb_norm_b_off: 0u32,
+        sliding_window: 0u32, post_norm_eps: 0.0f32, output_multiplier: 0.0f32,
+        final_logit_softcap: 0.0f32, cross_kv_heads: 0u32, enc_rope_theta: 0.0f32,
+        pad: [0u32; 5],
+    }
+}
+
+// 1c. Per-(moe_layer, expert) tile location (exact 24-byte struct in arena 0 at moe_table_off)
+@repr(C)
+@derive(Copy, std.Eq, abi.C)
+pub struct Hex2ExpertLoc {
+    pub gate_arena: u32,
+    pub gate_off: u32,
+    pub up_arena: u32,
+    pub up_off: u32,
+    pub down_arena: u32,
+    pub down_off: u32,
+}
+
+// 1d. Compact per-token MoE routing result (exact 128-byte struct matching hex2_moe_route_t)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2MoeRoute {
+    pub exp_id: [u16; 16],
+    pub weight: [f32; 16],
+    pub n_used: u32,
+    pub pad: [u32; 7],
+}
+
+// 2. Hex2VmInst (exact 40-byte DSP layer-VM instruction)
+@repr(C)
+@derive(Copy, std.Eq, abi.C)
+pub struct Hex2VmInst {
+    pub op: u16,
+    pub layer: u16,
+    pub fmt: u16,
+    pub flags: u16,
+    pub n: u32,
+    pub k: u32,
+    pub w_off: u64,
+    pub tile_bytes: u32,
+    pub aux0: u32,
+    pub aux1: u32,
+    pub arena: u32,
+}
+
+// 3. Hex2Mbox (exact 256-byte dual-cacheline mailbox between Oryon CPU and Hexagon CDSP)
+@repr(C)
+@derive(abi.C)
+pub struct Hex2Mbox {
+    pub go_seq: u32,
+    pub stop: u32,
+    pub cpu_evt: u32,
+    pub pad0: [u32; 29],
+    pub done_seq: u32,
+    pub status: i32,
+    pub dsp_evt: u32,
+    pub serving: u32,
+    pub pad1: [u32; 28],
+}
+
+// 4. Hex2StepDesc (exact 112-byte step descriptor + QTimer telemetry)
+@repr(C)
+@derive(abi.C)
+pub struct Hex2StepDesc {
+    pub m: u32,
+    pub kv_len: u32,
+    pub flags: u32,
+    pub dump_pc: u32,
+    pub t_norm: u32,
+    pub t_quant: u32,
+    pub t_mat: u32,
+    pub t_attn: u32,
+    pub t_swiglu: u32,
+    pub t_mat_wait: u32,
+    pub t_mat_hvx: u32,
+    pub t_first: u32,
+    pub weight_bytes: u64,
+    pub n_chunks: u32,
+    pub layers_executed: u32,
+    pub t_dma_idle: u32,
+    pub t_sync_wait: u32,
+    pub t_sync_job: u32,
+    pub n_sync: u32,
+    pub t_total: u32,
+    pub t_hmx: u32,
+    pub t_pf_out: u32,
+    pub enc_len: u32,
+    pub tap_layers: [u32; 3],
+    pub n_taps: u32,
+}
+
+// 4b. Hex2OpProfile (exact 1024-byte per-op / per-format roofline profile at HEX2_WORK_OP_PROF_OFF)
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2OpProfile {
+    pub magic: u32,
+    pub version: u32,
+    pub step_kind: u32,
+    pub m_tokens: u32,
+    pub op_ticks: [u64; 16],
+    pub op_calls: [u32; 16],
+    pub fmt_ticks: [u64; 16],
+    pub fmt_hmx: [u64; 16],
+    pub fmt_wait: [u64; 16],
+    pub fmt_bytes: [u64; 16],
+    pub fmt_macs: [u64; 16],
+    pub fmt_calls: [u32; 16],
+    pub pad: [u32; 28],
+}
+
+// Pure Blood per-op roofline profile decoded from the 1024-B `hex2_op_profile_t` ABI
+@derive(std.Eq)
+pub struct OpProfile {
+    pub magic: u32,
+    pub version: u32,
+    pub step_kind: u32,
+    pub m_tokens: u32,
+    pub op_ticks: [u64; 16],
+    pub op_calls: [u32; 16],
+    pub fmt_ticks: [u64; 16],
+    pub fmt_hmx: [u64; 16],
+    pub fmt_wait: [u64; 16],
+    pub fmt_bytes: [u64; 16],
+    pub fmt_macs: [u64; 16],
+    pub fmt_calls: [u32; 16],
+}
+
+priv fn op_prof_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1u64].to_u32() << 8u32) |
+    (b[off + 2u64].to_u32() << 16u32) |
+    (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn op_prof_read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = op_prof_read_u32_le(b, off).to_u64()
+    let hi = op_prof_read_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn op_profile_decode_bytes(raw: [u8]) -> Option<OpProfile> {
+    if raw.len() < HEX2_WORK_OP_PROF_BYTES { return .None }
+    let magic = op_prof_read_u32_le(raw, 0u64)
+    let version = op_prof_read_u32_le(raw, 4u64)
+    if magic != HEX2_OP_PROF_MAGIC || version != HEX2_OP_PROF_VERSION {
+        return .None
+    }
+    let step_kind = op_prof_read_u32_le(raw, 8u64)
+    let m_tokens = op_prof_read_u32_le(raw, 12u64)
+    let op_ticks: [u64; 16] = [0u64; 16]
+    let op_calls: [u32; 16] = [0u32; 16]
+    let fmt_ticks: [u64; 16] = [0u64; 16]
+    let fmt_hmx: [u64; 16] = [0u64; 16]
+    let fmt_wait: [u64; 16] = [0u64; 16]
+    let fmt_bytes: [u64; 16] = [0u64; 16]
+    let fmt_macs: [u64; 16] = [0u64; 16]
+    let fmt_calls: [u32; 16] = [0u32; 16]
+    let i: u64 = 0u64
+    while i < HEX2_OP_PROF_OPS {
+        op_ticks[i] = op_prof_read_u64_le(raw, 16u64 + i * 8u64)
+        op_calls[i] = op_prof_read_u32_le(raw, 144u64 + i * 4u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < HEX2_OP_PROF_FMTS {
+        fmt_ticks[i] = op_prof_read_u64_le(raw, 208u64 + i * 8u64)
+        fmt_hmx[i] = op_prof_read_u64_le(raw, 336u64 + i * 8u64)
+        fmt_wait[i] = op_prof_read_u64_le(raw, 464u64 + i * 8u64)
+        fmt_bytes[i] = op_prof_read_u64_le(raw, 592u64 + i * 8u64)
+        fmt_macs[i] = op_prof_read_u64_le(raw, 720u64 + i * 8u64)
+        fmt_calls[i] = op_prof_read_u32_le(raw, 848u64 + i * 4u64)
+        i += 1u64
+    }
+    .Some(OpProfile {
+        magic: magic,
+        version: version,
+        step_kind: step_kind,
+        m_tokens: m_tokens,
+        op_ticks: op_ticks,
+        op_calls: op_calls,
+        fmt_ticks: fmt_ticks,
+        fmt_hmx: fmt_hmx,
+        fmt_wait: fmt_wait,
+        fmt_bytes: fmt_bytes,
+        fmt_macs: fmt_macs,
+        fmt_calls: fmt_calls,
+    })
+}
+
+pub fn op_prof_step_kind_name(step_kind: u32) -> str {
+    if step_kind == 0u32 { return "decode" }
+    if step_kind == 1u32 { return "prefill" }
+    if step_kind == 2u32 { return "encode" }
+    "step(${step_kind})"
+}
+
+// Matches `hex2_vm_op_t` in `include/hex2_format.h` (0..11) + auxiliary profiling slots (12..15)
+pub fn op_prof_slot_name(idx: u64) -> str {
+    if idx == 0u64 { return "HALT" }
+    if idx == 1u64 { return "RMSNORM" }
+    if idx == 2u64 { return "MATMUL" }
+    if idx == 3u64 { return "ATTENTION" }
+    if idx == 4u64 { return "SWIGLU" }
+    if idx == 5u64 { return "CPU_EXPORT" }
+    if idx == 6u64 { return "CPU_ADD" }
+    if idx == 7u64 { return "ROUTER_TOPK" }
+    if idx == 8u64 { return "EXPERT_FFN" }
+    if idx == 9u64 { return "REL_POS_ATTN" }
+    if idx == 10u64 { return "CONV_DW" }
+    if idx == 11u64 { return "CROSS_ATTN" }
+    if idx == 12u64 { return "QUANT" }
+    if idx == 13u64 { return "PF_OUT" }
+    if idx == 14u64 { return "SYNC_WAIT" }
+    if idx == 15u64 { return "OTHER" }
+    "OP_${idx}"
+}
+
+// Matches `hex2_wfmt_t` in `include/hex2_format.h` (1..10)
+pub fn op_prof_fmt_name(fmt: u64) -> str {
+    if fmt == 0u64 { return "NONE" }
+    if fmt == 1u64 { return "W4G32_Q4_0" }
+    if fmt == 2u64 { return "W4G32_Q4_1" }
+    if fmt == 3u64 { return "W4G32_Q4_K" }
+    if fmt == 4u64 { return "W6G16_Q6_K" }
+    if fmt == 5u64 { return "W8G32_Q8_0" }
+    if fmt == 6u64 { return "W_FP32" }
+    if fmt == 7u64 { return "W_FP16" }
+    if fmt == 8u64 { return "W4_HMX_N2X" }
+    if fmt == 9u64 { return "W2_HMX_SC" }
+    if fmt == 10u64 { return "W2_HMX_C" }
+    "FMT_${fmt}"
+}
+
+// 5. Arena & KV table entries shared with Hexagon CDSP
+@repr(C)
+@derive(Copy, abi.C)
+pub struct Hex2ArenaEntry {
+    pub fd: i32,
+    pub pad: u32,
+    pub bytes: u64,
+}
+
+@repr(C)
+@derive(abi.C)
+pub struct Hex2ArenaTable {
+    pub n: u32,
+    pub pad: u32,
+    pub a: [Hex2ArenaEntry; 24],
+}
+
+@repr(C)
+@derive(abi.C)
+pub struct Hex2KvTable {
+    pub slabs: Hex2ArenaTable,
+    pub arena: [u32; 128],
+    pub off: [u32; 128],
+}
+
+// 6. Adreno GPU uniform descriptor (shared Blood -> WGSL via @derive(abi.Wgsl)!)
+@repr(C)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct Hex2GpuMatmulUniform {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub fmt: u32,
+}
+
+// 7. Blood-native wire metadata (`@derive(bind.Pack)`) for sketch cache / hot-reload session snapshots!
+@derive(Copy, std.Eq, std.Show, bind.Pack)
+pub struct SketchCacheMeta {
+    pub magic: u32,
+    pub dim: u64,
+    pub vocab_size: u64,
+    pub g_nib: u64,
+    pub nblk: u64,
+    pub k_global: u64,
+}
+
+// Generate C11 header with compile-time _Static_assert layout guards directly from Blood structs!
+pub fn generate_c11_abi_header() -> str {
+    let decls: Vec<str> = [
+        abi.C.c_decl(Option<Hex2Header>.None),
+        abi.C.c_decl(Option<Hex2ExtHdr>.None),
+        abi.C.c_decl(Option<Hex2ExpertLoc>.None),
+        abi.C.c_decl(Option<Hex2MoeRoute>.None),
+        abi.C.c_decl(Option<Hex2VmInst>.None),
+        abi.C.c_decl(Option<Hex2Mbox>.None),
+        abi.C.c_decl(Option<Hex2StepDesc>.None),
+        abi.C.c_decl(Option<Hex2OpProfile>.None),
+        abi.C.c_decl(Option<Hex2ArenaEntry>.None),
+        abi.C.c_decl(Option<Hex2ArenaTable>.None),
+        abi.C.c_decl(Option<Hex2KvTable>.None),
+        abi.C.c_decl(Option<Hex2GpuMatmulUniform>.None),
+    ]
+    abi.c_header("HEX2_BLOOD_ABI_H", decls)
+}
+
+// Generate WGSL storage/uniform buffer declarations directly from Blood structs!
+pub fn generate_wgsl_abi_header() -> str {
+    let decls: Vec<str> = [
+        abi.Wgsl.wgsl_decl(Option<Hex2GpuMatmulUniform>.None),
+    ]
+    abi.wgsl_header(decls)
+}

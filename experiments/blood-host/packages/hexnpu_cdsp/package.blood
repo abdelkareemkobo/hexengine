@@ -1,0 +1,44 @@
+Package {
+    name: "hexnpu_cdsp",
+    deps: [
+        Dep { name: "hexnpu_ir", source: .Path { path: "../hexnpu_ir" } },
+        Dep { name: "hexnpu_tok", source: .Path { path: "../hexnpu_tok" } },
+        Dep { name: "abi", source: .Blood },
+        Dep { name: "gguf", source: .Blood },
+    ],
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
+    ffi: Ffi {
+        symbols: [
+            "oryon_*",
+            "dlopen",
+            "dlsym",
+            "dlclose",
+            "getenv",
+            "setenv",
+            "strnlen",
+            "access",
+            "malloc",
+            "free",
+            "memset",
+            "memcpy",
+        ],
+        linux: Link {
+            c_sources: [
+                "c_src/oryon_isa.c",
+            ],
+            include_dirs: [
+                "c_src",
+            ],
+            c_flags: [
+                "-std=c23",
+                "-O3",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ],
+            libs: ["dl", "pthread", "m"],
+        },
+    },
+}

@@ -1,0 +1,358 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+/* Coalesced GQA-grouped Flash Attention with dp4acc Q8_0 Q*K + sliding window + gated output.
+ * Grid: (n_heads / bq, M, 1), local_size_x = 64 (1 Adreno subgroup).
+ * Processes bq (1, 2, or 4) Q heads sharing the same KV head kh in parallel:
+ *   - 4x fewer KV cache reads via GQA grouping (rep % bq == 0).
+ *   - 100% coalesced 16-lane cooperative loads of 16-token K & V tiles into shared memory.
+ *   - dp4acc Q*K scoring for Q8_0 KV (quantizes Q to int8 per-32 once per workgroup).
+ *   - Zero-barrier 16-lane subgroup-shuffle online softmax per Q head.
+ *   - Coalesced P*V accumulation over 16-token tiles with hoisted (w * v_scale).
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+layout(set = 0, binding = 5) readonly buffer GateBuf  { float gate[]; };
+layout(set = 1, binding = 0) readonly buffer KvBuf    { uint  kv[]; };
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  pos0;
+    uint  n_heads;
+    uint  n_kv;
+    uint  head_dim;
+    uint  q_off;
+    uint  out_off;
+    uint  kv_base_u32;
+    uint  kv_stride_u32;
+    uint  kv_rows;
+    uint  sliding_window; /* 0 = full causal, >0 = windowed causal */
+    uint  flags;          /* bits[1:0]: kv_type (0=Q8_0,1=Q4_0,2=FP16), bit2: gated, bits[5:3]: bq, bit6: ring */
+    uint  gate_off;
+    float scale;
+} pc;
+
+shared float sh_q[4][256];
+shared int   sh_q8[4][64];
+shared float sh_qs[4][8];
+shared uint  sh_kv[16][128];
+shared float sh_w[4][16];
+
+void main() {
+    const uint bq  = max(1u, (pc.flags >> 3) & 7u);
+    const uint h0  = gl_WorkGroupID.x * bq;
+    const uint m   = gl_WorkGroupID.y;
+    const uint lid = gl_LocalInvocationID.x;
+    if (m >= pc.M || h0 >= pc.n_heads) return;
+
+    const uint hd      = pc.head_dim;
+    const uint q_dim   = pc.n_heads * hd;
+    const uint rep     = pc.n_heads / pc.n_kv;
+    const uint kh      = h0 / rep;
+    const uint kv_type = pc.flags & 3u;
+    const bool gated   = (pc.flags & 4u) != 0u;
+    const uint head_u32 = (kv_type == 2u) ? (hd >> 1)
+                        : (kv_type == 1u) ? ((hd >> 5) * 5u)
+                                          : ((hd >> 5) * 9u);
+
+    /* 1. Cooperatively load bq Q heads into sh_q and (for Q8_0 KV) quantize Q to int8 per-32 */
+    for (uint q = 0u; q < bq; ++q) {
+        const uint q_base = pc.q_off + m * q_dim + (h0 + q) * hd;
+        for (uint d = lid; d < hd; d += 64u) {
+            const float v = slots[q_base + d];
+            sh_q[q][d] = v;
+            if (kv_type == 0u) {
+                float amax = abs(v);
+                amax = max(amax, subgroupShuffleXor(amax, 16u));
+                amax = max(amax, subgroupShuffleXor(amax, 8u));
+                amax = max(amax, subgroupShuffleXor(amax, 4u));
+                amax = max(amax, subgroupShuffleXor(amax, 2u));
+                amax = max(amax, subgroupShuffleXor(amax, 1u));
+                const float inv = (amax > 1e-12) ? (127.0 / amax) : 0.0;
+                const int   iq  = clamp(int(round(v * inv)), -127, 127);
+                const int   iq1 = subgroupShuffleXor(iq, 1u);
+                const int   iq2 = subgroupShuffleXor(iq, 2u);
+                const int   iq3 = subgroupShuffleXor(iq, 3u);
+                if ((lid & 3u) == 0u) {
+                    const uint word = (uint(iq)  & 0xFFu)
+                                    | ((uint(iq1) & 0xFFu) << 8)
+                                    | ((uint(iq2) & 0xFFu) << 16)
+                                    | ((uint(iq3) & 0xFFu) << 24);
+                    sh_q8[q][d >> 2] = int(word);
+                }
+                if ((lid & 31u) == 0u) {
+                    sh_qs[q][d >> 5] = amax * (1.0 / 127.0) * pc.scale;
+                }
+            }
+        }
+    }
+    barrier();
+
+    const uint ti = lid & 15u; /* 0..15: K token lane in Phase 1, D-slice lane in Phase 2 */
+    const uint qi = lid >> 4;  /* 0..3:  Q head index */
+    const uint lk_t = lid >> 4;
+    const uint lk_w = lid & 15u;
+
+    const uint q_pos    = pc.pos0 + m;
+    const uint t_end    = q_pos + 1u;
+    const uint t_start  = (pc.sliding_window > 0u && t_end > pc.sliding_window)
+                        ? (t_end - pc.sliding_window) : 0u;
+    const bool use_ring = (pc.flags & 64u) != 0u;
+
+    const uint n_blk     = hd >> 5;
+    const uint elems_per = hd >> 4; /* 4 for hd=64, 8 for hd=128, 16 for hd=256 */
+    const uint d_start   = ti * elems_per;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+    float run_max = -1e30;
+    float run_sum = 0.0;
+
+    for (uint t0 = t_start; t0 < t_end; t0 += 16u) {
+        const uint cnt = min(16u, t_end - t0);
+
+        /* 2A. Coalesced cooperative load of K tile [cnt x head_u32] into sh_kv */
+        for (uint jt = lk_t; jt < cnt; jt += 4u) {
+            const uint slot   = use_ring ? ((t0 + jt) % pc.kv_rows) : (t0 + jt);
+            const uint k_head = pc.kv_base_u32 + slot * pc.kv_stride_u32 + kh * head_u32;
+            for (uint w = lk_w; w < head_u32; w += 16u) {
+                sh_kv[jt][w] = kv[k_head + w];
+            }
+        }
+        barrier();
+
+        /* 2B. Score bq Q heads x cnt K tokens in parallel */
+        float s = -1e30;
+        if (qi < bq && ti < cnt) {
+            if (kv_type == 0u) {
+                float dot = 0.0;
+                for (uint b = 0u; b < n_blk; ++b) {
+                    const uint ob = b * 9u;
+                    const uint qb = b * 8u;
+                    const float dk = uintBitsToFloat(sh_kv[ti][ob]);
+                    int i0 = dotPacked4x8EXT(sh_q8[qi][qb + 0u], int(sh_kv[ti][ob + 1u]));
+                    int i1 = dotPacked4x8EXT(sh_q8[qi][qb + 1u], int(sh_kv[ti][ob + 2u]));
+                    int i2 = dotPacked4x8EXT(sh_q8[qi][qb + 2u], int(sh_kv[ti][ob + 3u]));
+                    int i3 = dotPacked4x8EXT(sh_q8[qi][qb + 3u], int(sh_kv[ti][ob + 4u]));
+                    i0 += dotPacked4x8EXT(sh_q8[qi][qb + 4u], int(sh_kv[ti][ob + 5u]));
+                    i1 += dotPacked4x8EXT(sh_q8[qi][qb + 5u], int(sh_kv[ti][ob + 6u]));
+                    i2 += dotPacked4x8EXT(sh_q8[qi][qb + 6u], int(sh_kv[ti][ob + 7u]));
+                    i3 += dotPacked4x8EXT(sh_q8[qi][qb + 7u], int(sh_kv[ti][ob + 8u]));
+                    dot += float((i0 + i1) + (i2 + i3)) * (dk * sh_qs[qi][b]);
+                }
+                s = dot;
+            } else if (kv_type == 2u) {
+                float dot = 0.0;
+                const uint n_pairs = hd >> 1;
+                for (uint i = 0u; i < n_pairs; ++i) {
+                    vec2 kp = unpackHalf2x16(sh_kv[ti][i]);
+                    dot += sh_q[qi][2u * i] * kp.x + sh_q[qi][2u * i + 1u] * kp.y;
+                }
+                s = dot * pc.scale;
+            } else {
+                float dot = 0.0;
+                for (uint b = 0u; b < n_blk; ++b) {
+                    const uint ob = b * 5u;
+                    const float dk = uintBitsToFloat(sh_kv[ti][ob]);
+                    const uint qb = b * 32u;
+                    float bsum = 0.0;
+                    for (uint w = 0u; w < 4u; ++w) {
+                        const uint p = sh_kv[ti][ob + 1u + w];
+                        const uint di = qb + w * 8u;
+                        bsum += sh_q[qi][di + 0u] * float(int(bitfieldExtract(p,  0, 4)) - 8);
+                        bsum += sh_q[qi][di + 1u] * float(int(bitfieldExtract(p,  4, 4)) - 8);
+                        bsum += sh_q[qi][di + 2u] * float(int(bitfieldExtract(p,  8, 4)) - 8);
+                        bsum += sh_q[qi][di + 3u] * float(int(bitfieldExtract(p, 12, 4)) - 8);
+                        bsum += sh_q[qi][di + 4u] * float(int(bitfieldExtract(p, 16, 4)) - 8);
+                        bsum += sh_q[qi][di + 5u] * float(int(bitfieldExtract(p, 20, 4)) - 8);
+                        bsum += sh_q[qi][di + 6u] * float(int(bitfieldExtract(p, 24, 4)) - 8);
+                        bsum += sh_q[qi][di + 7u] * float(int(bitfieldExtract(p, 28, 4)) - 8);
+                    }
+                    dot += dk * bsum;
+                }
+                s = dot * pc.scale;
+            }
+        }
+
+        /* Zero-barrier 16-lane subgroup online softmax independently per Q head qi */
+        float tile_max = s;
+        tile_max = max(tile_max, subgroupShuffleXor(tile_max, 8u));
+        tile_max = max(tile_max, subgroupShuffleXor(tile_max, 4u));
+        tile_max = max(tile_max, subgroupShuffleXor(tile_max, 2u));
+        tile_max = max(tile_max, subgroupShuffleXor(tile_max, 1u));
+
+        const float new_max = (t0 == t_start) ? tile_max : max(run_max, tile_max);
+        const float alpha   = (t0 == t_start) ? 0.0      : exp(run_max - new_max);
+        const float w_val   = (qi < bq && ti < cnt) ? exp(s - new_max) : 0.0;
+
+        float tile_sum = w_val;
+        tile_sum += subgroupShuffleXor(tile_sum, 8u);
+        tile_sum += subgroupShuffleXor(tile_sum, 4u);
+        tile_sum += subgroupShuffleXor(tile_sum, 2u);
+        tile_sum += subgroupShuffleXor(tile_sum, 1u);
+
+        run_sum = run_sum * alpha + tile_sum;
+        run_max = new_max;
+        if (qi < bq) sh_w[qi][ti] = w_val;
+
+        acc0 *= alpha;
+        acc1 *= alpha;
+        acc2 *= alpha;
+        acc3 *= alpha;
+        barrier();
+
+        /* 2C. Coalesced cooperative load of V tile [cnt x head_u32] into sh_kv */
+        for (uint jt = lk_t; jt < cnt; jt += 4u) {
+            const uint slot   = use_ring ? ((t0 + jt) % pc.kv_rows) : (t0 + jt);
+            const uint v_head = pc.kv_base_u32 + (pc.kv_rows + slot) * pc.kv_stride_u32 + kh * head_u32;
+            for (uint w = lk_w; w < head_u32; w += 16u) {
+                sh_kv[jt][w] = kv[v_head + w];
+            }
+        }
+        barrier();
+
+        /* 2D. Accumulate P * V: lane (qi, ti) owns elems_per contiguous dims [d_start .. d_start+elems_per) */
+        if (qi < bq) {
+            if (kv_type == 0u) {
+                const uint b   = d_start >> 5;
+                const uint ob  = b * 9u;
+                const uint w0i = ob + 1u + ((d_start & 31u) >> 2);
+                for (uint j = 0u; j < cnt; ++j) {
+                    const float ws = sh_w[qi][j] * uintBitsToFloat(sh_kv[j][ob]);
+                    const int p0 = int(sh_kv[j][w0i + 0u]);
+                    acc0 += ws * vec4(float(bitfieldExtract(p0,  0, 8)),
+                                      float(bitfieldExtract(p0,  8, 8)),
+                                      float(bitfieldExtract(p0, 16, 8)),
+                                      float(bitfieldExtract(p0, 24, 8)));
+                    if (elems_per >= 8u) {
+                        const int p1 = int(sh_kv[j][w0i + 1u]);
+                        acc1 += ws * vec4(float(bitfieldExtract(p1,  0, 8)),
+                                          float(bitfieldExtract(p1,  8, 8)),
+                                          float(bitfieldExtract(p1, 16, 8)),
+                                          float(bitfieldExtract(p1, 24, 8)));
+                    }
+                    if (elems_per >= 16u) {
+                        const int p2 = int(sh_kv[j][w0i + 2u]);
+                        const int p3 = int(sh_kv[j][w0i + 3u]);
+                        acc2 += ws * vec4(float(bitfieldExtract(p2,  0, 8)),
+                                          float(bitfieldExtract(p2,  8, 8)),
+                                          float(bitfieldExtract(p2, 16, 8)),
+                                          float(bitfieldExtract(p2, 24, 8)));
+                        acc3 += ws * vec4(float(bitfieldExtract(p3,  0, 8)),
+                                          float(bitfieldExtract(p3,  8, 8)),
+                                          float(bitfieldExtract(p3, 16, 8)),
+                                          float(bitfieldExtract(p3, 24, 8)));
+                    }
+                }
+            } else if (kv_type == 2u) {
+                const uint w0i = d_start >> 1;
+                for (uint j = 0u; j < cnt; ++j) {
+                    const float wj = sh_w[qi][j];
+                    acc0 += wj * vec4(unpackHalf2x16(sh_kv[j][w0i + 0u]),
+                                      unpackHalf2x16(sh_kv[j][w0i + 1u]));
+                    if (elems_per >= 8u) {
+                        acc1 += wj * vec4(unpackHalf2x16(sh_kv[j][w0i + 2u]),
+                                          unpackHalf2x16(sh_kv[j][w0i + 3u]));
+                    }
+                    if (elems_per >= 16u) {
+                        acc2 += wj * vec4(unpackHalf2x16(sh_kv[j][w0i + 4u]),
+                                          unpackHalf2x16(sh_kv[j][w0i + 5u]));
+                        acc3 += wj * vec4(unpackHalf2x16(sh_kv[j][w0i + 6u]),
+                                          unpackHalf2x16(sh_kv[j][w0i + 7u]));
+                    }
+                }
+            } else {
+                const uint b   = d_start >> 5;
+                const uint ob  = b * 5u;
+                const uint inb = d_start & 31u;
+                const uint w0i = ob + 1u + (inb >> 3);
+                const int  sh0 = int((inb & 7u) * 4u);
+                for (uint j = 0u; j < cnt; ++j) {
+                    const float ws = sh_w[qi][j] * uintBitsToFloat(sh_kv[j][ob]);
+                    const uint p0  = sh_kv[j][w0i];
+                    acc0 += ws * vec4(float(int(bitfieldExtract(p0, sh0 +  0, 4)) - 8),
+                                      float(int(bitfieldExtract(p0, sh0 +  4, 4)) - 8),
+                                      float(int(bitfieldExtract(p0, sh0 +  8, 4)) - 8),
+                                      float(int(bitfieldExtract(p0, sh0 + 12, 4)) - 8));
+                    if (elems_per >= 8u) {
+                        acc1 += ws * vec4(float(int(bitfieldExtract(p0, 16, 4)) - 8),
+                                          float(int(bitfieldExtract(p0, 20, 4)) - 8),
+                                          float(int(bitfieldExtract(p0, 24, 4)) - 8),
+                                          float(int(bitfieldExtract(p0, 28, 4)) - 8));
+                    }
+                    if (elems_per >= 16u) {
+                        const uint p1 = sh_kv[j][w0i + 1u];
+                        acc2 += ws * vec4(float(int(bitfieldExtract(p1,  0, 4)) - 8),
+                                          float(int(bitfieldExtract(p1,  4, 4)) - 8),
+                                          float(int(bitfieldExtract(p1,  8, 4)) - 8),
+                                          float(int(bitfieldExtract(p1, 12, 4)) - 8));
+                        acc3 += ws * vec4(float(int(bitfieldExtract(p1, 16, 4)) - 8),
+                                          float(int(bitfieldExtract(p1, 20, 4)) - 8),
+                                          float(int(bitfieldExtract(p1, 24, 4)) - 8),
+                                          float(int(bitfieldExtract(p1, 28, 4)) - 8));
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (qi < bq) {
+        const float inv_sum = (run_sum > 0.0) ? (1.0 / run_sum) : 0.0;
+        const uint out_base = pc.out_off + m * q_dim + (h0 + qi) * hd + d_start;
+        const uint g_base   = pc.gate_off + m * q_dim + (h0 + qi) * hd + d_start;
+
+        vec4 y0 = acc0 * inv_sum;
+        if (gated) {
+            y0 *= vec4(1.0 / (1.0 + exp(-gate[g_base + 0u])),
+                       1.0 / (1.0 + exp(-gate[g_base + 1u])),
+                       1.0 / (1.0 + exp(-gate[g_base + 2u])),
+                       1.0 / (1.0 + exp(-gate[g_base + 3u])));
+        }
+        slots[out_base + 0u] = y0.x;
+        slots[out_base + 1u] = y0.y;
+        slots[out_base + 2u] = y0.z;
+        slots[out_base + 3u] = y0.w;
+
+        if (elems_per >= 8u) {
+            vec4 y1 = acc1 * inv_sum;
+            if (gated) {
+                y1 *= vec4(1.0 / (1.0 + exp(-gate[g_base + 4u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 5u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 6u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 7u])));
+            }
+            slots[out_base + 4u] = y1.x;
+            slots[out_base + 5u] = y1.y;
+            slots[out_base + 6u] = y1.z;
+            slots[out_base + 7u] = y1.w;
+        }
+        if (elems_per >= 16u) {
+            vec4 y2 = acc2 * inv_sum;
+            vec4 y3 = acc3 * inv_sum;
+            if (gated) {
+                y2 *= vec4(1.0 / (1.0 + exp(-gate[g_base +  8u])),
+                           1.0 / (1.0 + exp(-gate[g_base +  9u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 10u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 11u])));
+                y3 *= vec4(1.0 / (1.0 + exp(-gate[g_base + 12u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 13u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 14u])),
+                           1.0 / (1.0 + exp(-gate[g_base + 15u])));
+            }
+            slots[out_base +  8u] = y2.x;
+            slots[out_base +  9u] = y2.y;
+            slots[out_base + 10u] = y2.z;
+            slots[out_base + 11u] = y2.w;
+            slots[out_base + 12u] = y3.x;
+            slots[out_base + 13u] = y3.y;
+            slots[out_base + 14u] = y3.z;
+            slots[out_base + 15u] = y3.w;
+        }
+    }
+}

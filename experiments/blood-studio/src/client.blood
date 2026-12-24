@@ -1,0 +1,252 @@
+namespace studio
+
+priv fn health_check(endpoint: str) -> Option<Health> needs { http.Client } fails { http.ClientError } {
+    let request = http.ClientRequest.get("$endpoint/health")
+        .with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 })
+        .with_max_response_bytes(65536)
+    let reply = http.Client.execute(request)?
+    if reply.status != 200 { return .None }
+    parse_health(reply.text()?)
+}
+
+priv fn list_models(endpoint: str) -> Option<Vec<DiskModelCard>> needs { http.Client } fails { http.ClientError } {
+    let request = http.ClientRequest.get("$endpoint/v1/models")
+        .with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 })
+        .with_max_response_bytes(65536)
+    let reply = http.Client.execute(request)?
+    if reply.status != 200 { return .None }
+    let body = reply.text()?
+    let cards = parse_models(body)
+    // An empty catalog is distinct from an unreachable server. In particular
+    // it must never expose local filenames as remote load targets.
+    if cards.is_empty() {
+        let bytes = std.bytes.of_str(body)
+        let root = std.json.Cursor.new(bytes)
+        let data = root.field("data") catch { std.json.Bad { .. } => return .None }
+        if (data.kind() ?? .Null) != .Array { return .None }
+    }
+    .Some(move cards)
+}
+
+priv fn server_error(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    if (root.opt_field("error") ?? .None) is .Some(err) {
+        if (try err.as_str()) is .Ok(message) { return move message }
+        return err.str_or("message", "") ?? ""
+    }
+    ""
+}
+
+priv fn load_model_remote(req: ModelSwitchReq) -> Result<(), str> needs { http.Client } fails { http.ClientError } {
+    let body = "{\"model\":${std.json.encode(req.model_file)}}"
+    let request = http.ClientRequest.post("${req.endpoint}/v1/models/load")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 30000, idle_ms: 15000, total_ms: 60000 })
+        .with_max_response_bytes(65536)
+    let reply = http.Client.execute(request)?
+    let text = reply.text() ?? ""
+    let reason = server_error(text)
+    // OpenAI-style servers route by request model and may not expose a load route.
+    let lower = std.text.ascii_lower_str(text)
+    if reply.status == 405 || reply.status == 501 ||
+        (reply.status == 404 && (!lower.contains("model") || lower.contains("unknown endpoint") || lower.contains("cannot post"))) {
+        return .Ok(())
+    }
+    if reply.status >= 200 && reply.status < 300 && reason.is_empty() { return .Ok(()) }
+    let detail = if reason.is_empty() { text.trim() } else { reason }
+    .Err("Could not load ${short_model_label(req.model_file)} (HTTP ${reply.status}). $detail")
+}
+
+priv fn http_error(status: u16) -> str {
+    match status {
+        400 => "400 · Check the prompt and response format."
+        404 => "404 · Check the selected model and server endpoint."
+        429 => "429 · Engine busy. Retry after the active turn."
+        503 => "503 · Engine unavailable. Check the server."
+        _ => "HTTP $status · Chat request failed."
+    }
+}
+
+priv enum Piece { Content(Delta), Done, Error(str), Invalid }
+
+priv fn parse_choice(root: std.json.Cursor, stream: bool) -> Piece fails { std.json.Bad } {
+    if root.opt_field("error")? is .Some(err) {
+        let reason = if err.kind()? == .Str { err.as_str()? } else { err.str_or("message", "Server error.")? }
+        return .Error(if reason.is_empty() { "Server error." } else { reason })
+    }
+    let usage: Option<u64> = if root.opt_field("usage")? is .Some(stats) { stats.opt_u64("completion_tokens")? } else { .None }
+    let choices = root.field("choices")?
+    let .Some(choice) = choices.next_elem()? else {
+        if stream && usage.is_some() { return .Content(Delta { usage }) }
+        return .Invalid
+    }
+    let finish = choice.str_or("finish_reason", "")?
+    let data = choice.field(if stream { "delta" } else { "message" })?
+    let calls: Vec<ToolCall> = []
+    if data.opt_field("tool_calls")? is .Some(items) {
+        while items.next_elem()? is .Some(item) {
+            let index = item.u64_or("index", calls.len())?
+            let function = item.field("function")?
+            calls.push(ToolCall {
+                index,
+                name: function.str_or("name", "")?,
+                arguments: function.str_or("arguments", "")?,
+            })
+        }
+    }
+    let text = data.str_or("content", "")?
+    let reasoning = data.str_or("reasoning_content", "")?
+    if !stream && text.is_empty() && reasoning.is_empty() && calls.is_empty() { return .Invalid }
+    .Content(Delta { text, reasoning, calls, finish, usage })
+}
+
+priv fn parse_piece(json: str, stream: bool) -> Piece {
+    if stream && json == "[DONE]" { return .Done }
+    let bytes = std.bytes.of_str(json)
+    let cursor = std.json.Cursor.new(bytes)
+    let root = std.json.Cursor.new(bytes)
+    let .Some(_) = cursor.next_doc() ?? .None else { return .Invalid }
+    if !cursor.at_end() { return .Invalid }
+    parse_choice(root, stream) ?? .Invalid
+}
+
+// Split bytes before decoding so a network read may end inside a UTF-8 scalar.
+priv fn feed(mut pending: std.bytes.Bytes, bytes: [u8]) -> Vec<Piece> {
+    let events: Vec<Piece> = []
+    for b in bytes {
+        if b != '\n' {
+            if pending.len() >= 65536 {
+                events.push(.Invalid)
+                break
+            }
+            pending.push_byte(b)
+            continue
+        }
+        let line = pending.to_str() catch {
+            std.Malformed { .. } => {
+                events.push(.Invalid)
+                break
+            }
+        }
+        pending.clear()
+        if line.starts_with("data:") {
+            events.push(parse_piece(line[5..line.len()].trim(), true))
+        }
+    }
+    move events
+}
+
+priv fn complete(req: Request, events: std.sync.Channel<Update>, current: std.sync.Atomic<u64>) -> Reply
+    needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let request = http.ClientRequest.post("${req.endpoint}/v1/chat/completions")
+        .with_json_body(req.body)
+        .with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 20000, idle_ms: 10000, total_ms: 90000 })
+        .with_max_response_bytes(1048576)
+    if current.load(.Acquire) != req.id { return .Failed("Stopped.") }
+    // A disk selection made offline has no server to acknowledge it until Send.
+    if !req.load_first.is_empty() {
+        let load = ModelSwitchReq { id: req.id, endpoint: req.endpoint.clone(), model_file: req.load_first.clone() }
+        if load_model_remote(load)? is .Err(reason) { return .Failed(move reason) }
+        if current.load(.Acquire) != req.id { return .Failed("Stopped.") }
+    }
+    let opened = http.Client.open(request)?
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.BodyHandle.close_quiet(move body)
+    let pending = std.bytes.Bytes.new()
+    let read_size: u64 = if req.stream { 512 } else { 8192 }
+    loop {
+        if current.load(.Acquire) != req.id { return .Failed("Stopped.") }
+        let chunk = http.Client.read_body(mut body, read_size)?
+        let now = std.sys.Clock.now()
+        if status != 200 {
+            pending.push_bytes(chunk.data)
+            if chunk.done || pending.len() >= 8192 {
+                let detail = server_error(pending.to_str() ?? "")
+                return .Failed("${http_error(status)} $detail")
+            }
+        } else if req.stream {
+            for piece in move feed(mut pending, chunk.data) {
+                match move piece {
+                    .Content(delta) => {
+                        if events.send(.Chat { id: req.id, reply: .Text { delta, at: now } }).is_err() {
+                            return .Failed("Window closed.")
+                        }
+                    }
+                    .Done => return .Complete
+                    .Error(reason) => return .Failed(move reason)
+                    .Invalid => return .Failed("Malformed event from server.")
+                }
+            }
+        } else {
+            pending.push_bytes(chunk.data)
+        }
+        if chunk.done { break }
+    }
+    if req.stream { return .Failed("Stream ended before [DONE].") }
+    let text = pending.to_str() catch { std.Malformed { .. } => return .Failed("Invalid UTF-8 in reply.") }
+    match parse_piece(text, false) {
+        .Content(delta) => {
+            let _ = events.send(.Chat { id: req.id, reply: .Text { delta, at: std.sys.Clock.now() } })
+            .Complete
+        }
+        .Error(reason) => .Failed(move reason)
+        _ => .Failed("Invalid completion response.")
+    }
+}
+
+priv fn monitor(polls: std.sync.Channel<str>, events: std.sync.Channel<Update>, dirs: Vec<str>)
+    needs { std.sys.Fs, http.Client } {
+    while (try polls.recv()) is .Ok(endpoint) {
+        if events.send(.Sample(sample())).is_err() { break }
+        if loopback(endpoint).is_none() { continue }
+        let value = health_check(endpoint) ?? .None
+        let catalog = list_models(endpoint) ?? .None
+        let remote = catalog.is_some()
+        let models = match move catalog {
+            .Some(cards) => move cards
+            .None => if value.is_none() { local_models(dirs) } else { [] }
+        }
+        if events.send(.Status { endpoint, value, models, remote }).is_err() { break }
+    }
+}
+
+// Cancelling the losing task also wakes a reactor blocked on response headers
+// or an idle socket. Checking the epoch only between body reads is insufficient.
+priv fn cancelled(id: u64, current: std.sync.Atomic<u64>) -> Reply needs { std.tasks.Tasks } {
+    while current.load(.Acquire) == id {
+        std.tasks.sleep(std.time.millis(16)) catch { std.tasks.Cancelled {} => break }
+    }
+    .Failed("Stopped.")
+}
+
+priv fn chat_response(req: Request, events: std.sync.Channel<Update>, current: std.sync.Atomic<u64>) -> Reply
+    needs { http.Client, std.sys.Clock } {
+    match (try complete(req, events, current)) {
+        .Ok(result) => move result
+        .Err(e) => Reply.Failed("Check the local server. ${e.describe()}")
+    }
+}
+
+// Serialize loads with generation and skip queued work superseded by a more recent click.
+priv fn worker(work: std.sync.Channel<Work>, events: std.sync.Channel<Update>, current: std.sync.Atomic<u64>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    while (try work.recv()) is .Ok(job) {
+        let event = match move job {
+            .Load(req) => {
+                if req.id != current.load(.Acquire) { continue }
+                let result = match (try load_model_remote(req)) {
+                    .Ok(outcome) => move outcome
+                    .Err(e) => Result<(), str>.Err("Load failed. ${e.describe()}")
+                }
+                Update.Loaded { id: req.id, result }
+            }
+            .Chat(req) => {
+                if req.id != current.load(.Acquire) { continue }
+                let reply = race { chat_response(req, events, current), cancelled(req.id, current) }
+                Update.Chat { id: req.id, reply }
+            }
+        }
+        if events.send(move event).is_err() { break }
+    }
+}

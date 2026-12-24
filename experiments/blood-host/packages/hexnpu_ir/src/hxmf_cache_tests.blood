@@ -1,0 +1,235 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` Verification Proofs for M4c + Audit Hardening:
+//   1. Native DSP `HEX2_KV_Q4_0` vs `HEX2_KV_Q8_0` slab sizing, u64 overflow safety & preflight accounting
+//   2. `HxmfV2Manifest` `@derive(bind.Pack)` round-trip, decode fault paths (empty, truncated, trailing,
+//      corrupt varint), and validation rejection of zero/oversized/unaligned arenas, stale mtime/ctime/path,
+//      chip/config/k_global/codec mismatches, and corrupt checksums!
+// ============================================================================
+
+test "verify: M4c HEX2_KV_Q4_0 vs HEX2_KV_Q8_0 exact slab sizing and preflight accounting" {
+    assert kv_fmt_flag(KvFmt.Q8_0) == HEX2_KV_Q8_0
+    assert kv_fmt_flag(KvFmt.Q4_0) == HEX2_KV_Q4_0
+    assert kv_fmt_bits(KvFmt.Q8_0) == 8u32
+    assert kv_fmt_bits(KvFmt.Q4_0) == 4u32
+
+    let lb_q8 = kv_layer_bytes(1024u32, 1024u32, KvFmt.Q8_0)
+    let lb_q4 = kv_layer_bytes(1024u32, 1024u32, KvFmt.Q4_0)
+    assert lb_q8 == 2228224u32
+    assert lb_q4 == 1179648u32
+    assert lb_q4 < lb_q8
+
+    // P1-6: Huge ctx_len does not trap u32 mul overflow; u64 stays exact and u32 returns 0!
+    assert kv_layer_bytes_u64(4194304u32, 1024u32, KvFmt.Q8_0) > 0xFFFFFFFFu64
+    assert kv_layer_bytes(4194304u32, 1024u32, KvFmt.Q8_0) == 0u32
+
+    let tot_q8 = estimate_kv_bytes(36u32, 1024u32, 1024u32, 8u32)
+    let tot_q4 = estimate_kv_bytes(36u32, 1024u32, 1024u32, 4u32)
+    assert tot_q8 == 36u64 * 2228224u64
+    assert tot_q4 == 36u64 * 1179648u64
+
+    assert kv_layer_bytes(1024u32, 512u32, KvFmt.Q8_0) == 1114112u32
+    assert kv_layer_bytes(1024u32, 512u32, KvFmt.Q4_0) == 589824u32
+
+    let caps = snapdragon_x2_elite_caps()
+    let spec_8b = ModelSpec {
+        n_layers: 36u32, dim: 4096u32, ffn_dim: 12288u32,
+        n_kv_heads: 8u32, head_dim: 128u32, vocab_size: 151936u32,
+        sram_bytes: 1200000u64, tiles_bytes: 4300000000u64, vocab_bytes: 150000000u64,
+    }
+    let fit_q8 = preflight_estimate(caps, spec_8b, 1024u32, 8u32)
+    let fit_q4 = preflight_estimate(caps, spec_8b, 1024u32, 4u32)
+    match (fit_q8, fit_q4) {
+        (ModelFit.CoStream { kv_bytes: kv8, .. }, ModelFit.CoStream { kv_bytes: kv4, .. }) => {
+            assert kv8 == tot_q8
+            assert kv4 == tot_q4
+            assert kv4 < kv8
+        }
+        _ => assert false
+    }
+}
+
+priv fn make_sample_hxmf_manifest(exp: HxmfExpectedKey) -> HxmfV2Manifest {
+    let hdr: Vec<u8> = Vec.with_capacity(168u64)
+    let i: u64 = 0u64
+    while i < 168u64 { hdr.push((i & 0xFFu64).to_u8()); i += 1u64 }
+    let m = HxmfV2Manifest {
+        magic: HXMF_V2_MAGIC,
+        version: HXMF_V2_VERSION,
+        src_path: exp.src_path.clone(),
+        src_size: exp.src_size,
+        src_mtime_ns: exp.src_mtime_ns,
+        src_ctime_ns: exp.src_ctime_ns,
+        chip_hash: exp.chip_hash,
+        ctx_len: exp.ctx_len,
+        req_cpu_r: exp.req_cpu_r,
+        cpu_r_explicit: if exp.cpu_r_explicit { 1u32 } else { 0u32 },
+        cpu_r: 3584u32,
+        kv_fmt_flag: exp.kv_fmt_flag,
+        policy_id: exp.policy_id,
+        mixed_tensors: 32u32,
+        mixed_saved_bytes: 169345024u64,
+        hmx_n2x_tensors: if exp.policy_id >= 2u32 { 180u32 } else { 0u32 },
+        hmx_sc_tensors: if exp.policy_id >= 4u32 { 28u32 } else { 0u32 },
+        hmx_saved_bytes: if exp.policy_id >= 2u32 { 400000000u64 } else { 0u64 },
+        pf_full: 0u32,
+        rope_neox: 1u32,
+        n_arenas: 2u32,
+        arena_sizes: [268435456u64, 134217728u64],
+        arena_checksums: [0x1111u64, 0x2222u64],
+        n_ops: 470u32,
+        n_matmuls: 252u32,
+        n_sync_pairs: 36u32,
+        vtcm_peak: 5200000u64,
+        dsp_bytes: 3100000000u64,
+        cpu_bytes: 1100000000u64,
+        kv_bytes: 42467328u64,
+        sketch_codec: HXMF_SKETCH_CODEC_RAW,
+        sketch_raw_bytes: hxmf_expected_sketch_raw_bytes(4096u64, 151936u64),
+        sketch_disk_bytes: hxmf_expected_sketch_raw_bytes(4096u64, 151936u64),
+        sketch_k_global: exp.sketch_k_global,
+        sketch_checksum: 0x3333u64,
+        costream_bytes: 1100000000u64,
+        costream_checksum: 0x4444u64,
+        oracle_verified: 1u32,
+        hdr_bytes: hdr,
+        payload_checksum: 0u64,
+    }
+    hxmf_manifest_finalize(mut m)
+    m
+}
+
+test "verify: M4c HxmfV2Manifest bind.Pack round-trip, decode faults, and validation hardening" {
+    let prof = snapdragon_x2_elite_profile()
+    let exp = HxmfExpectedKey {
+        src_path: "/models/qwen3-8b.gguf",
+        src_size: 5027784800u64,
+        src_mtime_ns: 1734900000123456789i64,
+        src_ctime_ns: 1734900000987654321i64,
+        chip_hash: chip_profile_hash(prof),
+        ctx_len: 1024u32,
+        req_cpu_r: 0u32,
+        cpu_r_explicit: false,
+        kv_fmt_flag: HEX2_KV_Q4_0,
+        policy_id: hxmf_policy_id(HxmfPolicyMode.Standard),
+        sketch_k_global: 256u64,
+    }
+
+    let m = make_sample_hxmf_manifest(exp)
+    let raw = hxmf_manifest_encode(m)
+    assert raw.len() > 200u64
+    let dec = try { hxmf_manifest_decode(raw)? } catch { _ => { assert false; m } }
+    assert dec == m
+    assert (try { hxmf_manifest_validate(dec, exp)? }) is .Ok(_)
+
+    // P1-7: Decode error paths (empty, truncated, trailing garbage, corrupt varint)
+    let empty: Vec<u8> = []
+    assert (try { hxmf_manifest_decode(empty)? }) is .Err(HxmfCacheError.DecodeFailed)
+    assert (try { hxmf_manifest_decode(raw.view_of()[0u64..16u64])? }) is .Err(HxmfCacheError.DecodeFailed)
+    let trailing = raw.clone()
+    trailing.push(0xAAu8)
+    assert (try { hxmf_manifest_decode(trailing)? }) is .Err(HxmfCacheError.DecodeFailed)
+    let corrupt_varint: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert (try { hxmf_manifest_decode(corrupt_varint)? }) is .Err(HxmfCacheError.DecodeFailed)
+
+    // 1. Bad magic / version / checksum rejected
+    let bad_magic = dec.clone()
+    bad_magic.magic = 0xDEADBEEFu32
+    assert (try { hxmf_manifest_validate(bad_magic, exp)? }) is .Err(HxmfCacheError.BadMagic { .. })
+
+    let bad_ver = dec.clone()
+    bad_ver.version = 99u32
+    assert (try { hxmf_manifest_validate(bad_ver, exp)? }) is .Err(HxmfCacheError.BadVersion { .. })
+
+    let corrupt = dec.clone()
+    corrupt.dsp_bytes += 1u64
+    assert (try { hxmf_manifest_validate(corrupt, exp)? }) is .Err(HxmfCacheError.CorruptChecksum { .. })
+
+    // 2. P0-1: Zero / oversized / unaligned arena sizes rejected even with recomputed checksum!
+    let zero_ar = dec.clone()
+    zero_ar.arena_sizes[1] = 0u64
+    hxmf_manifest_finalize(mut zero_ar)
+    assert (try { hxmf_manifest_validate(zero_ar, exp)? }) is .Err(HxmfCacheError.InvalidArenaSize { .. })
+
+    let huge_ar = dec.clone()
+    huge_ar.arena_sizes[1] = HEX2_ARENA_MAX_BYTES + 4096u64
+    hxmf_manifest_finalize(mut huge_ar)
+    assert (try { hxmf_manifest_validate(huge_ar, exp)? }) is .Err(HxmfCacheError.InvalidArenaSize { .. })
+
+    let unaligned_ar = dec.clone()
+    unaligned_ar.arena_sizes[1] = 65537u64
+    hxmf_manifest_finalize(mut unaligned_ar)
+    assert (try { hxmf_manifest_validate(unaligned_ar, exp)? }) is .Err(HxmfCacheError.InvalidArenaSize { .. })
+
+    let bad_hdr = dec.clone()
+    bad_hdr.hdr_bytes.pop() catch { std.NotFound { .. } => 0u8 }
+    hxmf_manifest_finalize(mut bad_hdr)
+    assert (try { hxmf_manifest_validate(bad_hdr, exp)? }) is .Err(HxmfCacheError.DecodeFailed)
+
+    let bad_codec = dec.clone()
+    bad_codec.sketch_codec = 99u32
+    hxmf_manifest_finalize(mut bad_codec)
+    assert (try { hxmf_manifest_validate(bad_codec, exp)? }) is .Err(HxmfCacheError.InvalidSketchCodec { .. })
+
+    // 3. Stale path / mtime / ctime / size / chip / config / k_global rejected
+    let stale_path = HxmfExpectedKey { src_path: "/models/other.gguf", ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, stale_path)? }) is .Err(HxmfCacheError.StaleSource)
+    let stale_mtime = HxmfExpectedKey { src_mtime_ns: exp.src_mtime_ns + 1i64, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, stale_mtime)? }) is .Err(HxmfCacheError.StaleSource)
+    let stale_ctime = HxmfExpectedKey { src_ctime_ns: exp.src_ctime_ns + 1i64, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, stale_ctime)? }) is .Err(HxmfCacheError.StaleSource)
+    let stale_size = HxmfExpectedKey { src_size: exp.src_size + 4096u64, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, stale_size)? }) is .Err(HxmfCacheError.StaleSource)
+
+    let other_chip = HxmfExpectedKey { chip_hash: exp.chip_hash ^ 1u64, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, other_chip)? }) is .Err(HxmfCacheError.ChipMismatch)
+
+    let diff_kv = HxmfExpectedKey { kv_fmt_flag: HEX2_KV_Q8_0, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, diff_kv)? }) is .Err(HxmfCacheError.ConfigMismatch)
+    let diff_pol = HxmfExpectedKey { policy_id: hxmf_policy_id(HxmfPolicyMode.HmxA1), ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, diff_pol)? }) is .Err(HxmfCacheError.ConfigMismatch)
+    let diff_exp_r = HxmfExpectedKey { cpu_r_explicit: true, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, diff_exp_r)? }) is .Err(HxmfCacheError.ConfigMismatch)
+    let diff_k = HxmfExpectedKey { sketch_k_global: 64u64, ..exp.clone() }
+    assert (try { hxmf_manifest_validate(dec, diff_k)? }) is .Err(HxmfCacheError.ConfigMismatch)
+
+    // 4. Chunked payload hash sensitivity & cache key separation across ALL 6 policy modes + explicit costream=0!
+    let b1: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    let b2: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 10u8]
+    assert hxmf_hash_chunk_u64(b1) != hxmf_hash_chunk_u64(b2)
+    assert hxmf_combine_chunk_hashes([hxmf_hash_chunk_u64(b1)]) != hxmf_combine_chunk_hashes([hxmf_hash_chunk_u64(b2)])
+
+    let k1 = hxmf_cache_key(exp)
+    let k2 = hxmf_cache_key(exp)
+    let k3 = hxmf_cache_key(diff_k)
+    let k_exp_r = hxmf_cache_key(diff_exp_r)
+    assert k1.len() == 16u64 && k1 == k2 && k1 != k3 && k1 != k_exp_r
+
+    let policies: Vec<HxmfPolicyMode> = [
+        HxmfPolicyMode.Standard,
+        HxmfPolicyMode.LegacyMixed,
+        HxmfPolicyMode.HmxA1,
+        HxmfPolicyMode.HmxA1Mixed,
+        HxmfPolicyMode.HmxScUp,
+        HxmfPolicyMode.HmxScFull,
+    ]
+    let keys: Vec<str> = Vec.with_capacity(6u64)
+    let pi: u64 = 0u64
+    while pi < policies.len() {
+        let ep = HxmfExpectedKey { policy_id: hxmf_policy_id(policies[pi]), ..exp.clone() }
+        let kp = hxmf_cache_key(ep)
+        assert kp.len() == 16u64
+        keys.push(kp)
+        pi += 1u64
+    }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let j: u64 = i + 1u64
+        while j < keys.len() {
+            assert keys[i] != keys[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+}

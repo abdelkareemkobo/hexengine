@@ -1,0 +1,373 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// M4a Pure `caps: []` Speculative Decoding & `StepBatch(M)` Core!
+//   - `@derive(std.SoA)` `SpecSlot.SoA` actively populated during `StepBatch(M)` verification
+//   - `Suffix64` zero-memory longest-suffix n-gram drafter (`min_n=2..max_n=8`)
+//   - Lossless exact greedy & Leviathan rejection-sampling verifier (`M = 1 + K`)
+//   - Exact KV cursor commit/rollback on partial acceptance (formally proven via `pkg/verify`!)
+// ============================================================================
+
+pub const SPEC_MAX_DRAFT: u64 = 15u64
+pub const SPEC_DEFAULT_K: u64 = 7u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SpecMode {
+    None,
+    Suffix64,
+    Eagle3,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SpecStopKind {
+    None,
+    StopToken,
+    MaxTokens,
+    MaxSeq,
+}
+
+// Compiler-generated Struct-of-Arrays for StepBatch(M) verification slots (`ARCHITECTURE.md §12B.3`)!
+@derive(Copy, std.Eq, std.Show, std.SoA)
+pub struct SpecSlot {
+    pub draft_tok: u32,
+    pub target_tok: u32,
+    pub draft_prob: f32,
+    pub target_logit: f32,
+    pub accepted: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Suffix64Config {
+    pub min_n: u64,
+    pub max_n: u64,
+    pub window: u64,
+}
+
+pub fn default_suffix64_config() -> Suffix64Config {
+    Suffix64Config { min_n: 2u64, max_n: 8u64, window: 4096u64 }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SpecStats {
+    pub verify_calls: u64,
+    pub fallback_calls: u64,
+    pub drafted_tokens: u64,
+    pub accepted_tokens: u64,
+    pub emitted_tokens: u64,
+    pub forced_grammar_tokens: u64,
+}
+
+pub fn spec_stats_new() -> SpecStats {
+    SpecStats {
+        verify_calls: 0u64,
+        fallback_calls: 0u64,
+        drafted_tokens: 0u64,
+        accepted_tokens: 0u64,
+        emitted_tokens: 0u64,
+        forced_grammar_tokens: 0u64,
+    }
+}
+
+pub struct SpecVerifyResult {
+    pub emitted: Vec<u32>,
+    pub slots: SpecSlot.SoA,
+    pub n_drafted: u64,
+    pub n_accepted: u64,
+    pub new_kv_len: u32,
+    pub stop: SpecStopKind,
+}
+
+// Zero-memory Suffix64 longest-suffix n-gram drafter (pure `caps: []`!):
+// Finds the most recent exact match of the longest suffix `history[len-n .. len]`
+// inside the trailing `window` tokens and proposes up to `max_k` continuation tokens!
+pub fn suffix64_propose(cfg: Suffix64Config, history: [u32], max_k: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(max_k)
+    let hlen = history.len()
+    if max_k == 0u64 || cfg.min_n == 0u64 || cfg.window <= cfg.min_n || hlen < cfg.min_n + 1u64 {
+        return out
+    }
+
+    let cap_k = if max_k > SPEC_MAX_DRAFT { SPEC_MAX_DRAFT } else { max_k }
+    let max_n = if cfg.max_n < hlen - 1u64 { cfg.max_n } else { hlen - 1u64 }
+    let win_start = if hlen > cfg.window { hlen - cfg.window } else { 0u64 }
+
+    let n = max_n
+    while n >= cfg.min_n {
+        let suf_start = hlen - n
+        if suf_start > win_start {
+            let pos = suf_start - 1u64
+            while true {
+                let eq = true
+                let j: u64 = 0u64
+                while j < n {
+                    if history[pos + j] != history[suf_start + j] {
+                        eq = false
+                        break
+                    }
+                    j += 1u64
+                }
+                if eq {
+                    let cont_start = pos + n
+                    let avail = hlen - cont_start
+                    let take = if avail < cap_k { avail } else { cap_k }
+                    let k: u64 = 0u64
+                    while k < take {
+                        out.push(history[cont_start + k])
+                        k += 1u64
+                    }
+                    return out
+                }
+                if pos <= win_start { break }
+                pos -= 1u64
+            }
+        }
+        if n == cfg.min_n { break }
+        n -= 1u64
+    }
+    out
+}
+
+priv fn spec_id_in_stops(stops: [u32], tok: u32) -> bool {
+    let i: u64 = 0u64
+    while i < stops.len() {
+        if stops[i] == tok { return true }
+        i += 1u64
+    }
+    false
+}
+
+// Lossless exact greedy verifier for `StepBatch(M = 1 + K)` backed by `@derive(std.SoA)` `SpecSlot.SoA`!
+// Given `draft[0..K]` and target greedy argmax `target_argmax[0..K+1]` (for rows `0..M-1`):
+//   - Row `i` (`0 <= i < K`) predicts the token AFTER `input[i]` (compared against `draft[i]`).
+//   - Records every verified slot in `SpecSlot.SoA` (draft_tok, target_tok, accepted).
+//   - On first mismatch `i`, emits `target_argmax[i]` (exact target token!) and rolls back KV to `base_kv_len + n_acc + 1`.
+//   - If ALL `K` match, emits all `K` draft tokens PLUS bonus `target_argmax[K]` -> `K + 1` tokens emitted!
+//   - Exact greedy equivalence theorem: emitted token sequence is 100% BIT-EXACT to M=1 greedy decode!
+pub fn spec_verify_greedy(
+    draft: [u32],
+    target_argmax: [u32],
+    stop_ids: [u32],
+    base_kv_len: u32,
+    rem_tokens: u32,
+    max_seq: u32,
+    mut stats: SpecStats,
+) -> SpecVerifyResult fails { SpecError } {
+    let k = draft.len()
+    let m = k + 1u64
+    if target_argmax.len() < m {
+        fail SpecError.InvalidRowCount { got: target_argmax.len(), want: m }
+    }
+
+    let emitted: Vec<u32> = Vec.with_capacity(m)
+    let slots = SpecSlot.SoA.with_capacity(m)
+    let n_acc: u64 = 0u64
+    let stop = SpecStopKind.None
+    let rem = rem_tokens.to_u64()
+
+    if k > 0u64 {
+        stats.verify_calls += 1u64
+        stats.drafted_tokens += k
+    } else {
+        stats.fallback_calls += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < k {
+        let tgt = target_argmax[i]
+        let matched = tgt == draft[i]
+        slots.push(SpecSlot {
+            draft_tok: draft[i],
+            target_tok: tgt,
+            draft_prob: 1.0f32,
+            target_logit: 0.0f32,
+            accepted: matched,
+        })
+        if emitted.len() >= rem {
+            stop = SpecStopKind.MaxTokens
+            break
+        }
+        if base_kv_len.to_u64() + emitted.len() >= max_seq.to_u64() {
+            stop = SpecStopKind.MaxSeq
+            break
+        }
+        if spec_id_in_stops(stop_ids, tgt) {
+            stop = SpecStopKind.StopToken
+            break
+        }
+        emitted.push(tgt)
+        if matched {
+            n_acc += 1u64
+            i += 1u64
+        } else {
+            // First mismatch: emitted exact target token `tgt` and reject remaining draft[i+1..k]!
+            break
+        }
+    }
+
+    // All K drafts accepted -> emit bonus token from row K!
+    if n_acc == k && stop == SpecStopKind.None {
+        let bonus = target_argmax[k]
+        slots.push(SpecSlot {
+            draft_tok: bonus,
+            target_tok: bonus,
+            draft_prob: 1.0f32,
+            target_logit: 0.0f32,
+            accepted: true,
+        })
+        if emitted.len() >= rem {
+            stop = SpecStopKind.MaxTokens
+        } else if base_kv_len.to_u64() + emitted.len() >= max_seq.to_u64() {
+            stop = SpecStopKind.MaxSeq
+        } else if spec_id_in_stops(stop_ids, bonus) {
+            stop = SpecStopKind.StopToken
+        } else {
+            emitted.push(bonus)
+        }
+    }
+
+    stats.accepted_tokens += n_acc
+    stats.emitted_tokens += emitted.len()
+
+    // Exact KV rollback invariant:
+    //   Verify wrote `[last_tok, draft[0], ..., draft[K-1]]` at KV positions `[pos0 .. pos0 + K]`.
+    //   `n_acc` drafts matched -> positions `[pos0 .. pos0 + n_acc]` hold valid committed KV for
+    //   `[last_tok, draft[0], ..., draft[n_acc - 1]]`, while rejected slots `[pos0 + n_acc + 1 .. pos0 + K]`
+    //   are discarded cleanly because the next step writes starting at `new_kv_len = base_kv_len + n_acc + 1`!
+    let new_kv_len = std.num.min(base_kv_len.to_u64() + n_acc + 1, max_seq.to_u64()).to_u32()
+
+    SpecVerifyResult {
+        emitted: emitted,
+        slots: slots,
+        n_drafted: k,
+        n_accepted: n_acc,
+        new_kv_len: new_kv_len,
+        stop: stop,
+    }
+}
+
+// Pure lossless Leviathan rejection-sampling verifier for one draft token (`temp > 0`):
+// Given full normalized target distribution `p_target[0..n]` AND full draft distribution `q_draft[0..n]`,
+// `draft_idx`, and uniform random `u01`, `u_res` in `[0, 1)`:
+//   - Accepts if `u01 * q_draft[draft_idx] < p_target[draft_idx]`
+//   - Otherwise resamples from exact normalized residual `max(0, p_target[j] - q_draft[j])`!
+//   - Rejects NaN/non-positive `q_draft[draft_idx]` and guarantees fallback stays strictly in positive residual support.
+pub fn spec_verify_rejection_one(
+    p_target: [f32],
+    q_draft: [f32],
+    draft_idx: u64,
+    u01: f64,
+    u_res: f64,
+) -> (bool, u64) fails { SpecError } {
+    if p_target.len() == 0u64 || draft_idx >= p_target.len() {
+        fail SpecError.EmptyDraft
+    }
+    if q_draft.len() != p_target.len() {
+        fail SpecError.InvalidRowCount { got: q_draft.len(), want: p_target.len() }
+    }
+    let q_f = q_draft[draft_idx]
+    let p_f = p_target[draft_idx]
+    // Negated comparisons catch BOTH `<= 0` AND `NaN`!
+    if !(q_f > 0.0f32) || !(p_f >= 0.0f32) || !(u01 >= 0.0) || !(u_res >= 0.0) {
+        fail SpecError.InvalidDraftProb
+    }
+    let p_d = p_f.to_f64()
+    let q_d = q_f.to_f64()
+    if u01 * q_d < p_d {
+        return (true, draft_idx)
+    }
+    let sum: f64 = 0.0
+    let last_pos_idx: u64 = draft_idx
+    let has_pos = false
+    let j: u64 = 0u64
+    while j < p_target.len() {
+        let diff = p_target[j].to_f64() - q_draft[j].to_f64()
+        if diff > 0.0 {
+            sum += diff
+            last_pos_idx = j
+            has_pos = true
+        }
+        j += 1u64
+    }
+    if !has_pos || !(sum > 0.0) {
+        return (false, draft_idx)
+    }
+    let u_clamped = if u_res > 1.0 { 1.0 } else { u_res }
+    let target = u_clamped * sum
+    let acc: f64 = 0.0
+    j = 0u64
+    while j < p_target.len() {
+        let diff = p_target[j].to_f64() - q_draft[j].to_f64()
+        if diff > 0.0 {
+            acc += diff
+            if acc >= target { return (false, j) }
+        }
+        j += 1u64
+    }
+    (false, last_pos_idx)
+}
+
+/// Deferred speculative state correction for MTP and DFlash2, adapted from
+/// https://github.com/erfanzar/inferrax. Consume once at the next draft launch.
+/// rollback_pos includes the previous input and all accepted drafts. The
+/// correction or bonus is the next input, never a row already in the KV cache.
+@derive(Copy, std.Eq, std.Show)
+pub struct DeferredRollback {
+    pub accepted_len: u64,
+    pub rollback_pos: u32,
+    pub bonus_token: Option<u32>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DraftSource {
+    Mtp,
+    DFlash2,
+}
+
+/// One controller per sequence and drafter. The acceptance EMA weights the
+/// most recent verification round by 1/4. A stopped trace is censored.
+@derive(Copy)
+pub struct DraftController {
+    pub source: DraftSource,
+    priv acceptance: f64 = 0.5,
+    priv pending: Option<DeferredRollback> = .None,
+}
+
+/// With eight possible depths, evaluate the fractional objective directly.
+/// Expected useful tokens = 1 + p + ... + p^k. Costs are fixed target time
+/// and incremental time per draft row in the same units. Ties favor less work.
+pub fn DraftController.depth(c: DraftController, target_cost: u64, row_cost: u64) -> u64 {
+    let best: u64 = 1
+    let rate = 0.0
+    let probability = 1.0
+    let useful = 1.0
+    for k in 1..=8 {
+        probability *= c.acceptance
+        useful += probability
+        let cost = target_cost.to_f64() + k.to_f64() * row_cost.to_f64()
+        if useful > rate * cost && cost > 0.0 {
+            rate = useful / cost
+            best = k
+        }
+    }
+    best
+}
+
+/// Publish only scalar metadata. No device wait or KV copies. Refuse to
+/// overwrite an unconsumed correction on a second verification callback.
+pub fn DraftController.defer_result(mut c: DraftController, result: SpecVerifyResult) -> bool {
+    if c.pending.is_some() || result.n_accepted > result.n_drafted { return false }
+    if result.n_drafted > 0 && result.stop == .None {
+        let fraction = result.n_accepted.to_f64() / result.n_drafted.to_f64()
+        c.acceptance += 0.25 * (fraction - c.acceptance)
+    }
+    c.pending = .Some(DeferredRollback {
+        accepted_len: result.n_accepted,
+        rollback_pos: result.new_kv_len,
+        bonus_token: result.emitted.get_cloned(result.n_accepted),
+    })
+    true
+}
+
+pub fn DraftController.take_rollback(mut c: DraftController) -> Option<DeferredRollback> {
+    c.pending.take()
+}

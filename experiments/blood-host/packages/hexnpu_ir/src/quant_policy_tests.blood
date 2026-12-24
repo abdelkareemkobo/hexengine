@@ -1,0 +1,165 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `caps: []` Unit Tests for Unified `QuantPolicy` (LLM + ASR)
+// ============================================================================
+
+test "quant_policy: 100% preset compatibility, hash stability, and HmxSc divisibility guard" {
+    let presets: Vec<HxmfPolicyMode> = [
+        HxmfPolicyMode.Standard,
+        HxmfPolicyMode.LegacyMixed,
+        HxmfPolicyMode.HmxA1,
+        HxmfPolicyMode.HmxA1Mixed,
+        HxmfPolicyMode.HmxScUp,
+        HxmfPolicyMode.HmxScFull,
+    ]
+    let i: u64 = 0u64
+    while i < presets.len() {
+        let m = presets[i]
+        let p = quant_policy_from_preset(m)
+        assert quant_policy_hash_u32(p) == hxmf_policy_id(m)
+        let enc = quant_policy_encode_spec(p)
+        match quant_policy_parse_spec(enc) {
+            .Ok(parsed) => assert parsed == p
+            .Err(_) => assert false
+        }
+        i += 1u64
+    }
+
+    // ASR presets round-trip and get custom high-bit hashes (>= 0x80000000) so they never collide with LLM 0..5
+    let asr_q8 = quant_policy_for_asr(false)
+    let asr_hmx = quant_policy_for_asr(true)
+    assert quant_policy_encode_spec(asr_q8) == "asr_q8"
+    assert quant_policy_encode_spec(asr_hmx) == "asr_hmx"
+    assert quant_policy_hash_u32(asr_q8) >= 0x80000000u32
+    assert quant_policy_hash_u32(asr_hmx) >= 0x80000000u32
+    assert quant_policy_hash_u32(asr_q8) != quant_policy_hash_u32(asr_hmx)
+    assert quant_policy_parse_spec("asr_q8") is .Ok(_)
+    assert quant_policy_parse_spec("asr_hmx") is .Ok(_)
+
+    // Custom spec round-trip
+    let spec1 = "hmx:e1:d4:sc_deep=ffn_up+ffn_down:sc_mid=0"
+    match quant_policy_parse_spec(spec1) {
+        .Ok(p1) => {
+            assert p1.use_hmx && p1.edge_layers == 1u8 && p1.deep_margin == 4u8
+            assert p1.sc_deep_mask == (QROLE_FFN_UP | QROLE_FFN_DOWN) && p1.sc_mid_mask == 0u16
+            assert quant_policy_hash_u32(p1) >= 0x80000000u32
+            let re = quant_policy_encode_spec(p1)
+            match quant_policy_parse_spec(re) {
+                .Ok(p2) => assert p2 == p1
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let spec2 = "asr:e1:d2:sc_deep=ffn_gate+ffn_up+ffn_down+conv_pw:sc_mid=0:dec=1"
+    match quant_policy_parse_spec(spec2) {
+        .Ok(p1) => {
+            assert p1.use_hmx && !p1.protect_edge_q6k && p1.apply_to_asr_dec
+            let re = quant_policy_encode_spec(p1)
+            match quant_policy_parse_spec(re) {
+                .Ok(p2) => assert p2 == p1
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    // Custom spec with :w2=c round-trip & distinct hash from :w2=sc
+    let spec_c = "hmx:e1:d4:w2=c:sc_deep=ffn_up"
+    match quant_policy_parse_spec(spec_c) {
+        .Ok(pc) => {
+            assert pc.use_hmx && pc.use_c_2bit && pc.edge_layers == 1u8 && pc.deep_margin == 4u8
+            assert pc.sc_deep_mask == QROLE_FFN_UP && pc.sc_mid_mask == 0u16
+            let sc_equiv = quant_policy_from_preset(HxmfPolicyMode.HmxScUp)
+            assert quant_policy_hash_u32(pc) >= 0x80000000u32
+            assert quant_policy_hash_u32(pc) != quant_policy_hash_u32(sc_equiv)
+            let enc_c = quant_policy_encode_spec(pc)
+            assert enc_c.contains(":w2=c:")
+            match quant_policy_parse_spec(enc_c) {
+                .Ok(pc2) => assert pc2 == pc
+                .Err(_) => assert false
+            }
+            let (tf_c, _, fl_c) = quant_policy_select(pc, 10u64, 36u64, QROLE_FFN_UP, GGML_T_Q4_K, TileFmt.Q4_K, 12288u64, 4096u64, false)
+            let (tf_c_bn, _, _) = quant_policy_select(pc, 10u64, 36u64, QROLE_FFN_UP, GGML_T_Q4_K, TileFmt.Q4_K, 4000u64, 4096u64, false)
+            let (tf_c_gate, _, _) = quant_policy_select(pc, 10u64, 36u64, QROLE_FFN_GATE, GGML_T_Q4_K, TileFmt.Q4_K, 12288u64, 4096u64, false)
+            assert tf_c == TileFmt.HmxC && fl_c == HEX2_MM_FWHT128
+            assert tf_c_bn == TileFmt.Q4_K
+            assert tf_c_gate == TileFmt.HmxN2x
+        }
+        .Err(_) => assert false
+    }
+
+    // Invalid spec must return .Err
+    assert quant_policy_parse_spec("") is .Err(_)
+    assert quant_policy_parse_spec("bogus_mode") is .Err(_)
+    assert quant_policy_parse_spec("hmx:sc_deep=not_a_role") is .Err(_)
+    assert quant_policy_parse_spec("hmx:w2=invalid") is .Err(_)
+
+    // HmxSc divisibility guard (must fall back to tf_orig when N % 64 != 0 or K % 128 != 0)
+    let sc_p = quant_policy_from_preset(HxmfPolicyMode.HmxScUp)
+    let (tf_ok, _, fl_ok) = quant_policy_select(sc_p, 10u64, 36u64, QROLE_FFN_UP, GGML_T_Q4_K, TileFmt.Q4_K, 12288u64, 4096u64, false)
+    let (tf_bad_n, _, fl_bn) = quant_policy_select(sc_p, 10u64, 36u64, QROLE_FFN_UP, GGML_T_Q4_K, TileFmt.Q4_K, 4000u64, 4096u64, false)
+    let (tf_bad_k, _, fl_bk) = quant_policy_select(sc_p, 10u64, 36u64, QROLE_FFN_UP, GGML_T_Q4_K, TileFmt.Q4_K, 12288u64, 192u64, false)
+    assert tf_ok == TileFmt.HmxSc && fl_ok == HEX2_MM_FWHT128
+    assert tf_bad_n == TileFmt.Q4_K && fl_bn == 0u16
+    assert tf_bad_k == TileFmt.Q4_K && fl_bk == 0u16
+}
+
+test "quant_policy: LLM and ASR candidate lattices round-trip with distinct hashes" {
+    let llm = llm_search_candidates()
+    assert llm.len() == 12u64
+    assert llm[0].0 == "hmx_mixed"
+    let i: u64 = 0u64
+    while i < llm.len() {
+        let p = llm[i].1
+        let spec = quant_policy_encode_spec(p)
+        match quant_policy_parse_spec(spec) {
+            .Ok(q) => assert q == p
+            .Err(_) => assert false
+        }
+        let j = i + 1u64
+        while j < llm.len() {
+            assert quant_policy_hash_u32(p) != quant_policy_hash_u32(llm[j].1)
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let asr = asr_search_candidates()
+    assert asr.len() == 13u64
+    assert asr[0].0 == "asr_hmx"
+    i = 0u64
+    while i < asr.len() {
+        let p = asr[i].1
+        let spec = quant_policy_encode_spec(p)
+        match quant_policy_parse_spec(spec) {
+            .Ok(q) => assert q == p
+            .Err(_) => assert false
+        }
+        let j = i + 1u64
+        while j < asr.len() {
+            assert quant_policy_hash_u32(p) != quant_policy_hash_u32(asr[j].1)
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // Verify ASR Q8_0 encoder deep-middle ffn_up -> HmxSc / HmxC while edge L0 & decoder stay HmxN2x!
+    let asr_c1 = asr[1].1 // asr_sc_up_d4
+    let (e_mid, _, e_fl) = quant_policy_select(asr_c1, 10u64, 48u64, QROLE_FFN_UP, GGML_T_Q8_0, TileFmt.Q8_0, 4096u64, 1024u64, false)
+    let (e_l0, _, _) = quant_policy_select(asr_c1, 0u64, 48u64, QROLE_FFN_UP, GGML_T_Q8_0, TileFmt.Q8_0, 4096u64, 1024u64, false)
+    let (d_mid, _, _) = quant_policy_select(asr_c1, 4u64, 8u64, QROLE_FFN_UP, GGML_T_Q8_0, TileFmt.Q8_0, 4096u64, 1024u64, true)
+    assert e_mid == TileFmt.HmxSc && e_fl == HEX2_MM_FWHT128
+    assert e_l0 == TileFmt.HmxN2x
+    assert d_mid == TileFmt.HmxN2x
+
+    let asr_c2 = asr[2].1 // asr_c_ffn_up_d4
+    let (ec_mid, _, ec_fl) = quant_policy_select(asr_c2, 10u64, 48u64, QROLE_FFN_UP, GGML_T_Q8_0, TileFmt.Q8_0, 4096u64, 1024u64, false)
+    let (ec_l0, _, _) = quant_policy_select(asr_c2, 0u64, 48u64, QROLE_FFN_UP, GGML_T_Q8_0, TileFmt.Q8_0, 4096u64, 1024u64, false)
+    let (dc_mid, _, _) = quant_policy_select(asr_c2, 4u64, 8u64, QROLE_FFN_UP, GGML_T_Q8_0, TileFmt.Q8_0, 4096u64, 1024u64, true)
+    assert ec_mid == TileFmt.HmxC && ec_fl == HEX2_MM_FWHT128
+    assert ec_l0 == TileFmt.HmxN2x
+    assert dc_mid == TileFmt.HmxN2x
+}

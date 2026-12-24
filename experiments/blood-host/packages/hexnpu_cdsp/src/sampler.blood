@@ -1,0 +1,271 @@
+namespace hexnpu_cdsp
+
+// 100% Pure Blood Token Sampler:
+// - SplitMix64 + xoshiro256** PRNG
+// - Greedy, Temperature, Top-K (min-heap), Min-P, Top-P (nucleus), Repeat Penalty ring
+// - Zero heap allocations on greedy & top-K <= 256 hot path (`@budget(max_heap_allocs: 0)` verified!)
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SamplerError {
+    EmptyInput,
+    NanLogit { token_id: u32 },
+}
+
+@derive(Copy)
+pub struct SamplerParams {
+    pub temp: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: u32,
+    pub seed: u64,
+}
+
+pub fn default_greedy_params() -> SamplerParams {
+    SamplerParams {
+        temp: 0.0f32,
+        top_k: 0u32,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.0f32,
+        repeat_last_n: 0u32,
+        seed: 42u64,
+    }
+}
+
+pub struct Sampler {
+    pub p: SamplerParams,
+    pub rng_s: Vec<u64>,
+    pub ring: Vec<u32>,
+    pub ring_cap: u64,
+    pub ring_len: u64,
+    pub ring_pos: u64,
+    pub scratch: Vec<hexnpu_ir.LogitPair>,
+}
+
+@inline @overflow(wrap)
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}
+
+@overflow(wrap)
+pub fn sampler_new(p: SamplerParams) -> Sampler {
+    let seed = if p.seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { p.seed }
+    let s: Vec<u64> = Vec.with_capacity(4u64)
+    let st = seed
+    let i: u64 = 0u64
+    while i < 4u64 {
+        st = st + 0x9e3779b97f4a7c15u64
+        let z = st
+        z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+        z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+        s.push(z ^ (z >> 31u64))
+        i += 1u64
+    }
+    let cap: u64 = if p.repeat_penalty > 1.0f32 && p.repeat_last_n > 0u32 {
+        p.repeat_last_n.to_u64()
+    } else {
+        0u64
+    }
+    let ring: Vec<u32> = Vec.with_capacity(cap)
+    i = 0u64
+    while i < cap { ring.push(0u32); i += 1u64 }
+
+    let scratch: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(256u64)
+    i = 0u64
+    while i < 256u64 { scratch.push(hexnpu_ir.LogitPair { id: 0u32, logit: 0.0f32 }); i += 1u64 }
+
+    Sampler {
+        p: p,
+        rng_s: s,
+        ring: ring,
+        ring_cap: cap,
+        ring_len: 0u64,
+        ring_pos: 0u64,
+        scratch: scratch,
+    }
+}
+
+pub fn sampler_accept(mut s: Sampler, id: u32) {
+    if s.ring_cap == 0u64 { return }
+    s.ring[s.ring_pos] = id
+    s.ring_pos += 1u64
+    if s.ring_pos == s.ring_cap { s.ring_pos = 0u64 }
+    if s.ring_len < s.ring_cap { s.ring_len += 1u64 }
+}
+
+// Replace the most recently accepted token in the repeat-penalty ring (keeps OracleGateLayer fallback in sync!).
+pub fn sampler_replace_last(mut s: Sampler, id: u32) {
+    if s.ring_cap == 0u64 || s.ring_len == 0u64 { return }
+    let last_pos = if s.ring_pos == 0u64 { s.ring_cap - 1u64 } else { s.ring_pos - 1u64 }
+    s.ring[last_pos] = id
+}
+
+@overflow(wrap)
+pub fn sampler_uniform01(mut rng_s: [u64]) -> f64
+    requires rng_s.len >= 4u64
+{
+    let x = rng_s[1] * 5u64
+    let result = rotl64(x, 7u64) * 9u64
+    let t = rng_s[1] << 17u64
+    rng_s[2] = rng_s[2] ^ rng_s[0]
+    rng_s[3] = rng_s[3] ^ rng_s[1]
+    rng_s[1] = rng_s[1] ^ rng_s[2]
+    rng_s[0] = rng_s[0] ^ rng_s[3]
+    rng_s[2] = rng_s[2] ^ t
+    rng_s[3] = rotl64(rng_s[3], 45u64)
+    (result >> 11u64).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+@inline
+priv fn pair_better(a: hexnpu_ir.LogitPair, b: hexnpu_ir.LogitPair) -> bool {
+    a.logit > b.logit || (a.logit == b.logit && a.id < b.id)
+}
+
+priv fn in_ring(ring: [u32], ring_len: u64, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < ring_len && i < ring.len() {
+        if ring[i] == id { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sift_down(mut a: [hexnpu_ir.LogitPair], start: u64, n: u64)
+    requires a.len >= n
+{
+    let i = start
+    let x = a[i]
+    while i < n / 2u64 {
+        let j = 2u64 * i + 1u64
+        if j + 1u64 < n && pair_better(a[j], a[j + 1u64]) {
+            j += 1u64
+        }
+        if !pair_better(x, a[j]) { break }
+        a[i] = a[j]
+        i = j
+    }
+    a[i] = x
+}
+
+priv fn sort_pairs_desc(mut a: [hexnpu_ir.LogitPair], n: u64)
+    requires a.len >= n
+{
+    let i: u64 = 1u64
+    while i < n {
+        let key = a[i]
+        let j = i
+        while j > 0u64 && pair_better(key, a[j - 1u64]) {
+            a[j] = a[j - 1u64]
+            j -= 1u64
+        }
+        a[j] = key
+        i += 1u64
+    }
+}
+
+pub fn sampler_sample_candidates(mut s: Sampler, cands: [hexnpu_ir.LogitPair]) -> hexnpu_ir.LogitPair fails { SamplerError } {
+    let n = cands.len()
+    if n == 0u64 { fail SamplerError.EmptyInput }
+    let greedy = s.p.temp <= 0.0f32
+    let k: u64 = if greedy {
+        1u64
+    } else if s.p.top_k > 0u32 && s.p.top_k.to_u64() < n {
+        s.p.top_k.to_u64()
+    } else {
+        n
+    }
+    let k_eff: u64 = if k > 256u64 { 256u64 } else { k }
+
+    let i: u64 = 0u64
+    while i < n {
+        let x = cands[i]
+        if std.f32.is_nan(x.logit) {
+            fail SamplerError.NanLogit { token_id: x.id }
+        }
+        if s.ring_len > 0u64 && in_ring(s.ring, s.ring_len, x.id) {
+            let nl = if x.logit > 0.0f32 {
+                x.logit / s.p.repeat_penalty
+            } else {
+                x.logit * s.p.repeat_penalty
+            }
+            x = hexnpu_ir.LogitPair { id: x.id, logit: nl }
+        }
+        if i < k_eff {
+            s.scratch[i] = x
+            if i + 1u64 == k_eff && k_eff < n && k_eff > 1u64 {
+                let j = k_eff / 2u64
+                while j > 0u64 {
+                    j -= 1u64
+                    sift_down(mut s.scratch, j, k_eff)
+                }
+            }
+        } else if pair_better(x, s.scratch[0]) {
+            s.scratch[0] = x
+            if k_eff > 1u64 {
+                sift_down(mut s.scratch, 0u64, k_eff)
+            }
+        }
+        i += 1u64
+    }
+
+    if greedy {
+        return s.scratch[0]
+    }
+
+    sort_pairs_desc(mut s.scratch, k_eff)
+    let mx = s.scratch[0].logit
+    let temp = s.p.temp
+    let keep = k_eff
+    let sum: f64 = 0.0
+    i = 0u64
+    while i < k_eff {
+        let w = if s.scratch[i].logit == mx {
+            1.0f32
+        } else {
+            std.f32.exp((s.scratch[i].logit - mx) / temp)
+        }
+        if i > 0u64 && w < s.p.min_p {
+            keep = i
+            break
+        }
+        s.scratch[i] = hexnpu_ir.LogitPair { id: s.scratch[i].id, logit: w }
+        sum += w.to_f64()
+        i += 1u64
+    }
+
+    if s.p.top_p < 1.0f32 && keep > 1u64 {
+        let target = s.p.top_p.to_f64() * sum
+        sum = 0.0
+        i = 0u64
+        while i < keep {
+            sum += s.scratch[i].logit.to_f64()
+            if sum >= target {
+                keep = i + 1u64
+                break
+            }
+            i += 1u64
+        }
+    }
+
+    let u = sampler_uniform01(mut s.rng_s) * sum
+    let chosen_id = s.scratch[keep - 1u64].id
+    i = 0u64
+    while i < keep {
+        u -= s.scratch[i].logit.to_f64()
+        if u < 0.0 {
+            chosen_id = s.scratch[i].id
+            break
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        if cands[i].id == chosen_id {
+            return cands[i]
+        }
+        i += 1u64
+    }
+    hexnpu_ir.LogitPair { id: chosen_id, logit: mx }
+}

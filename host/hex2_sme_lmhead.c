@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -145,7 +146,10 @@ typedef struct {
 #define LMSK_LOCAL_R 16    /* candidates per slice rescored by the worker itself */
 #define LMSK_EXACT_CH 8
 #define LMSK_AMAX 21
-#define LMSK_CHUNK 8       /* 32-row blocks per scan claim */
+#define LMSK_CHUNK_PRIME 8U /* 32-row blocks per scan claim on Prime cores (cpu6-17) */
+#define LMSK_CHUNK_PERF  4U /* 32-row blocks per scan claim on Perf cores (cpu0-5) */
+#define LMSK_CHUNK_TAIL  2U /* tapered claim size near the end of the vocabulary */
+#define LMSK_HUGEPAGE_BYTES (2U * 1024U * 1024U)
 
 struct hex2_lmsk {
     int K, N, k_slice, k_global;
@@ -171,11 +175,11 @@ struct hex2_lmsk {
     float *all;            /* caller scratch for the global threshold */
     /* second phase: the global top-k_global candidates no slice rescored, sorted by id (candidates of
      * one 16-row B8 block are read together), claimed by all threads in chunks of 4 */
-    volatile uint32_t claim;  /* next 32-row block to scan */
-    int *x_ids;
+    _Alignas(64) volatile uint32_t claim;  /* next 32-row block to scan */
+    _Alignas(64) volatile uint32_t x_claim;
+    _Alignas(64) int *x_ids;
     int x_n;
-    volatile uint32_t x_claim;
-    sme_best_t x_best[SME_MAX_THREADS];
+    _Alignas(64) sme_best_t x_best[SME_MAX_THREADS];
     /* Sampling only. Slice prefixes and extra claims own disjoint slots. */
     int collect;
     hex2_logit_pair_t local[SME_MAX_THREADS][LMSK_LOCAL_R];
@@ -251,7 +255,7 @@ void lmsk_rescore(const hex2_lmsk_t *sk, const int *id, int n, sme_best_t *out, 
     if (out) { out->id = bi; out->val = bv; }
 }
 
-static void lmsk_slice(hex2_lmsk_t *sk, int tid, sme_best_t *out) {
+static void lmsk_slice(hex2_lmsk_t *sk, int tid, int cpu, sme_best_t *out) {
     /* A single worker can claim the entire vocabulary. Keep enough rows
      * locally for a complete global shortlist even in that case. */
     const int k = sk->collect && sk->k_global > sk->k_slice ? sk->k_global : sk->k_slice;
@@ -264,13 +268,22 @@ static void lmsk_slice(hex2_lmsk_t *sk, int tid, sme_best_t *out) {
     float sc[32];
     const uint8x16_t m0f = vdupq_n_u8(0x0F);
     const float32x4_t ratio = vdupq_n_f32(sk->ex_ratio);
-    /* chunks of LMSK_CHUNK blocks claimed dynamically: Prime cores scan more of them than Perf cores
-     * (equal static slices measured 530 us on cpu1-5 vs 450 us on cpu6-11, Llama-3.2-1B) */
+    /* Dynamic chunks with smaller Perf-core (cpu0-5) claims and tail tapering:
+     * keeps Prime cores busy while preventing a cold Perf core waking from idle clocks
+     * from stalling all 12 Prime cores at the end-of-scan barrier. */
+    const uint32_t base_chunk = (cpu < 6) ? LMSK_CHUNK_PERF : LMSK_CHUNK_PRIME;
+    const uint32_t nblk = (uint32_t)sk->nblk;
     for (int b = 0, b_end = 0;; ++b) {
         if (b >= b_end) {
-            b = (int)__atomic_fetch_add(&sk->claim, LMSK_CHUNK, __ATOMIC_RELAXED);
+            const uint32_t cur = __atomic_load_n(&sk->claim, __ATOMIC_RELAXED);
+            if (cur >= nblk) break;
+            const uint32_t rem = nblk - cur;
+            uint32_t chunk = base_chunk;
+            if (rem <= 64U) chunk = 1U;
+            else if (rem <= 256U && chunk > LMSK_CHUNK_TAIL) chunk = LMSK_CHUNK_TAIL;
+            b = (int)__atomic_fetch_add(&sk->claim, chunk, __ATOMIC_RELAXED);
             if (b >= sk->nblk) break;
-            b_end = (b + LMSK_CHUNK < sk->nblk) ? b + LMSK_CHUNK : sk->nblk;
+            b_end = (b + (int)chunk < sk->nblk) ? b + (int)chunk : sk->nblk;
         }
         const uint8_t *w = sk->codes + (size_t)b * (size_t)G * 16U;
         int32x4_t c[8], e[8];
@@ -378,12 +391,13 @@ typedef struct {
     hex2_lmsk_t *sk;
     int32_t *C;
     int M, K, N, n_threads;
-    uint32_t epoch;
-    uint32_t done;
-    uint64_t spin_after_ns;   /* 0 = sleep until woken; else spin from this time */
     int inited;
     pthread_t th[SME_MAX_THREADS - 1];
-    sme_best_t best[SME_MAX_THREADS];
+    _Alignas(64) uint32_t epoch;
+    uint64_t spin_after_ns;   /* 0 = sleep until woken; else spin from this time */
+    _Alignas(64) uint32_t done;
+    _Alignas(64) uint32_t started;
+    _Alignas(64) sme_best_t best[SME_MAX_THREADS];
 } sme_pool_t;
 
 static sme_pool_t g_pool;
@@ -395,14 +409,19 @@ static int g_main_cpu = 0;
 static int g_nwork = SME_MAX_THREADS - 1;       /* pool workers */
 static int g_cpu[SME_MAX_THREADS];              /* g_cpu[tid]: core of worker tid (1..g_nwork) */
 
+static void sme_pool_ensure_init(void);
+
 void hex2_sme_set_main_cpu(int cpu) {
-    if (!g_pool.inited && cpu >= 0 && cpu < SME_MAX_THREADS) g_main_cpu = cpu;
+    if (!g_pool.inited && cpu >= 0 && cpu < SME_MAX_THREADS) {
+        g_main_cpu = cpu;
+        sme_pool_ensure_init();
+    }
 }
 
 static void run_slice(int tid) {
     const int n_threads = g_pool.n_threads;
     if (g_pool.mode == 3) {
-        lmsk_slice(g_pool.sk, tid, &g_pool.best[tid]);
+        lmsk_slice(g_pool.sk, tid, tid ? g_cpu[tid] : g_main_cpu, &g_pool.best[tid]);
         return;
     }
     if (g_pool.mode == 4) {
@@ -449,6 +468,7 @@ static void *sme_pool_worker(void *arg) {
     CPU_ZERO(&cs);
     CPU_SET(g_cpu[tid], &cs);
     sched_setaffinity(0, sizeof(cs), &cs);
+    __atomic_add_fetch(&g_pool.started, 1U, __ATOMIC_RELEASE);
     const uint32_t bit = 1U << tid;
     uint32_t my_ep = 0U;
     for (;;) {
@@ -473,7 +493,7 @@ static void *sme_pool_worker(void *arg) {
         __atomic_add_fetch(&g_pool.done, 1U, __ATOMIC_ACQ_REL);
         if (scan) {
             /* the sketch's rescoring phase follows within microseconds: stay awake for it */
-            const uint64_t limit = now_ns() + 100000ULL;
+            const uint64_t limit = now_ns() + 250000ULL;
             while (__atomic_load_n(&g_pool.epoch, __ATOMIC_ACQUIRE) == my_ep && now_ns() < limit)
                 __asm__ volatile("yield" ::: "memory");
         }
@@ -490,12 +510,39 @@ static void sme_pool_ensure_init(void) {
     for (int c = 0; c < SME_MAX_THREADS; ++c)
         if (c != g_main_cpu && (c != 0 || use_cpu0)) g_cpu[++g_nwork] = c;
     for (int t = 1; t <= g_nwork; ++t) {
-        if (pthread_create(&g_pool.th[t - 1], NULL, sme_pool_worker, (void *)(intptr_t)t)) {
+        pthread_attr_t attr;
+        int rc = -1;
+        if (pthread_attr_init(&attr) == 0) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            CPU_SET(g_cpu[t], &cs);
+            (void)pthread_attr_setaffinity_np(&attr, sizeof(cs), &cs);
+            rc = pthread_create(&g_pool.th[t - 1], &attr, sme_pool_worker, (void *)(intptr_t)t);
+            pthread_attr_destroy(&attr);
+        }
+        if (rc != 0)
+            rc = pthread_create(&g_pool.th[t - 1], NULL, sme_pool_worker, (void *)(intptr_t)t);
+        if (rc != 0) {
             g_nwork = t - 1;
             break;
         }
     }
+    while (__atomic_load_n(&g_pool.started, __ATOMIC_ACQUIRE) < (uint32_t)g_nwork)
+        sched_yield();
     g_pool.inited = 1;
+}
+
+/* Overlap worker futex wake / C-state exit with host preparation (lmsk_prepare). */
+static void pool_prewake_now(int n_threads) {
+    if (n_threads <= 1) return;
+    const uint64_t now = now_ns();
+    const uint64_t sa = __atomic_load_n(&g_pool.spin_after_ns, __ATOMIC_ACQUIRE);
+    if (sa && now >= sa && now < sa + 2500000ULL) return;
+    __atomic_store_n(&g_pool.spin_after_ns, now, __ATOMIC_RELEASE);
+    const uint32_t active = (1U << n_threads) - 1U;
+    const uint32_t ep = __atomic_load_n(&g_pool.epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pool.epoch, ep + (1U << SME_MAX_THREADS), __ATOMIC_RELEASE);
+    syscall(SYS_futex, &g_pool.epoch, FUTEX_WAKE_BITSET_PRIVATE, n_threads - 1, NULL, NULL, active);
 }
 
 /* Tell the pool the NPU result is expected in `eta_ns`; workers start spinning
@@ -652,6 +699,23 @@ void hex2_lmsk_free(hex2_lmsk_t *sk) {
 
 static void *alloc64(size_t n) { return aligned_alloc(64, (n + 63U) & ~(size_t)63U); }
 
+static void *alloc_huge(size_t n) {
+    if (n >= LMSK_HUGEPAGE_BYTES) {
+        const size_t huge = LMSK_HUGEPAGE_BYTES;
+        const size_t sz = (n + huge - 1U) & ~(huge - 1U);
+        if (sz >= n) {
+            void *p = aligned_alloc(huge, sz);
+            if (p) {
+#ifdef MADV_HUGEPAGE
+                (void)madvise(p, sz, MADV_HUGEPAGE);
+#endif
+                return p;
+            }
+        }
+    }
+    return alloc64(n);
+}
+
 /* Build the sketch head from the SME-packed INT8 head B8 ([ceil(N/16)][K/4][16][4], hex2_compile
  * pack_sme_i8 layout, at least ceil(N/32)*32 rows with zero pad rows) and its per-row scales s8[N].
  * Greedy uses k_slice per worker. Sampling can retain all k_global rows in
@@ -662,8 +726,9 @@ hex2_lmsk_t *hex2_lmsk_build(const int8_t *B8_packed, const float *s8, int K, in
     if (!B8_packed || !s8 || K < 128 || (K & 127) || N <= 0 || N > INT32_MAX / 4 ||
         k_slice < 1 || k_global < 1)
         return NULL;
-    hex2_lmsk_t *sk = (hex2_lmsk_t *)calloc(1, sizeof(*sk));
+    hex2_lmsk_t *sk = (hex2_lmsk_t *)alloc64(sizeof(*sk));
     if (!sk) return NULL;
+    memset(sk, 0, sizeof(*sk));
     sk->K = K; sk->N = N;
     sk->k_slice = k_slice < N ? k_slice : N;
     sk->k_global = k_global < N ? k_global : N;
@@ -678,9 +743,9 @@ hex2_lmsk_t *hex2_lmsk_build(const int8_t *B8_packed, const float *s8, int K, in
     sk->G = K / 2;
     sk->nblk = (N + 31) / 32;
     sk->npad = sk->nblk * 32;
-    sk->codes = (uint8_t *)alloc64((size_t)sk->nblk * (size_t)sk->G * 16U);
-    sk->alpha = (float *)alloc64((size_t)sk->npad * sizeof(float));
-    sk->s8p = (float *)alloc64((size_t)sk->npad * sizeof(float));
+    sk->codes = (uint8_t *)alloc_huge((size_t)sk->nblk * (size_t)sk->G * 16U);
+    sk->alpha = (float *)alloc_huge((size_t)sk->npad * sizeof(float));
+    sk->s8p = (float *)alloc_huge((size_t)sk->npad * sizeof(float));
     sk->B8 = B8_packed;
     sk->tab = (int8_t *)alloc64((size_t)sk->G * 16U);
     sk->hrot = (float *)alloc64((size_t)K * sizeof(float));
@@ -750,6 +815,7 @@ static void lmsk_prepare(hex2_lmsk_t *sk, const float *h, const int8_t *a_raw, f
 
 static void lmsk_run(hex2_lmsk_t *sk, const float *h, const int8_t *a_raw, const float a_scale[2],
                      int n_threads) {
+    pool_prewake_now(n_threads);
     lmsk_prepare(sk, h, a_raw, a_scale[0]);
     sk->a_raw = a_raw;
     sk->a_scale[0] = a_scale[0];

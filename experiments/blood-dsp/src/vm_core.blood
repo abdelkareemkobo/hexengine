@@ -1,0 +1,769 @@
+namespace blood_dsp.vm_core
+
+// Pure Hexagon DSP VM planner & weight-stream chunker (Slice 1 of Blood-on-DSP).
+// Mirrors dsp/hex2_vm.c (pick_ksplit, layout_bytes, pf_roles, pf_plan, build_chunks)
+// 1:1 with caps: [] and zero heap allocation.
+
+// Format and runtime constants matching include/hex2_format.h and dsp/hex2_hvx_pool.h.
+pub const HEX2_TILE_ROWS: u32 = 32
+pub const HEX2_NATIVE_TILE_ROWS: u32 = 64
+pub const HEX2_HMX_TILE_BYTES: u32 = 2048
+pub const HEX2_HVX_WORKERS: u32 = 8
+pub const HEX2_GEMV_MAX_ITEMS: u32 = 64
+pub const HEX2_PF_RING_SLOTS: u32 = 2
+pub const HEX2_PF_LT_BLK: u32 = 16
+pub const HEX2_WORK_ROWS_BYTES: u32 = 2_097_152
+
+// Weight formats (hex2_wfmt_t).
+pub const HEX2_W4G32_Q4_0: u16 = 1
+pub const HEX2_W4G32_Q4_1: u16 = 2
+pub const HEX2_W4G32_Q4_K: u16 = 3
+pub const HEX2_W6G16_Q6_K: u16 = 4
+pub const HEX2_W8G32_Q8_0: u16 = 5
+pub const HEX2_W_FP32: u16 = 6
+pub const HEX2_W_FP16: u16 = 7
+pub const HEX2_W4_HMX_N2X: u16 = 8
+pub const HEX2_W2_HMX_SC: u16 = 9
+
+// VM opcodes (hex2_vm_op_t).
+pub const HEX2_OP_HALT: u16 = 0
+pub const HEX2_OP_RMSNORM: u16 = 1
+pub const HEX2_OP_MATMUL: u16 = 2
+pub const HEX2_OP_ATTENTION: u16 = 3
+pub const HEX2_OP_SWIGLU: u16 = 4
+pub const HEX2_OP_CPU_EXPORT: u16 = 5
+pub const HEX2_OP_CPU_ADD: u16 = 6
+pub const HEX2_OP_ROUTER_TOPK: u16 = 7
+pub const HEX2_OP_EXPERT_FFN: u16 = 8
+pub const HEX2_OP_REL_POS_ATTN: u16 = 9
+pub const HEX2_OP_CONV_DW: u16 = 10
+pub const HEX2_OP_CROSS_ATTN: u16 = 11
+
+// Matmul flags.
+pub const HEX2_MM_ADD_TO_DST: u16 = 256
+pub const HEX2_MM_BIAS: u16 = 512
+pub const HEX2_MM_FWHT128: u16 = 2048
+
+// Activation slot IDs.
+pub const HEX2_SLOT_X: u32 = 0
+pub const HEX2_SLOT_XNORM: u32 = 1
+pub const HEX2_SLOT_Q: u32 = 2
+pub const HEX2_SLOT_K: u32 = 3
+pub const HEX2_SLOT_V: u32 = 4
+pub const HEX2_SLOT_OUT: u32 = 5
+
+// Prefill roles.
+pub const HEX2_PF_FP32: u8 = 0
+pub const HEX2_PF_GATE: u8 = 1
+pub const HEX2_PF_UP: u8 = 2
+
+// KV cache formats.
+pub const HEX2_KV_Q8_0: u32 = 0
+pub const HEX2_KV_Q4_0: u32 = 1
+
+/// C ABI layout matching hex2_header_t (168 bytes, 8-byte aligned).
+@repr(C)
+@derive(Eq)
+pub struct Hex2Header {
+    pub magic: u32
+    pub version: u32
+    pub n_layers: u32
+    pub dim: u32
+    pub ffn_dim: u32
+    pub n_heads: u32
+    pub n_kv_heads: u32
+    pub head_dim: u32
+    pub vocab_size: u32
+    pub max_seq: u32
+    pub rms_eps: f32
+    pub rope_theta: f32
+    pub manifest_off: u64
+    pub manifest_bytes: u64
+    pub sram_off: u64
+    pub sram_bytes: u64
+    pub tiles_off: u64
+    pub tiles_bytes: u64
+    pub vocab_off: u64
+    pub vocab_bytes: u64
+    pub n_instructions: u32
+    pub rope_dim: u32
+    pub sram_rope_freq_off: u32
+    pub vocab_scales_off: u32
+    pub vocab_emb_off: u64
+    pub vocab_rows: u32
+    pub bos_id: i32
+    pub eos_id: i32
+    pub eot_id: i32
+    pub max_k: u32
+    pub pf_n_instructions: u32
+    pub runtime_flags: u32
+    pub ext_off: u32
+}
+
+/// C ABI layout matching hex2_vm_inst_t (40 bytes, 8-byte aligned).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Hex2VmInst {
+    pub op: u16
+    pub layer: u16
+    pub fmt: u16
+    pub flags: u16
+    pub n: u32
+    pub k: u32
+    pub w_off: u64
+    pub tile_bytes: u32
+    pub aux0: u32
+    pub aux1: u32
+    pub arena: u32
+}
+
+/// C ABI layout matching hex2_pf_plan_t (72 bytes, 4-byte aligned).
+@repr(C)
+@derive(Eq)
+pub struct Hex2PfPlan {
+    pub mp: u32
+    pub kv_staged: u32
+    pub e_bytes: u32
+    pub slot_bytes: u32
+    pub ring_slots: u32
+    pub off_x: u32
+    pub off_q: u32
+    pub off_k: u32
+    pub off_v: u32
+    pub off_g: u32
+    pub off_u: u32
+    pub off_a: u32
+    pub off_au8: u32
+    pub off_c: u32
+    pub off_bias: u32
+    pub off_kv: u32
+    pub off_e: u32
+    pub off_ring: u32
+}
+
+/// C ABI chunk descriptor returned by build_chunks (32 bytes, 8-byte aligned).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Hex2BloodChunk {
+    pub arena: u32
+    pub pad: u32
+    pub w_off: u64
+    pub bytes: u32
+    pub tile0: u32
+    pub ntiles: u32
+    pub ksplit: u32
+}
+
+priv fn umax(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn align4k(x: u32) -> u32 {
+    (x + 4095) & 0xFFFF_F000
+}
+
+priv fn is_native_hmx_fmt(fmt: u16) -> bool {
+    fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC
+}
+
+priv fn tile_rows(fmt: u16) -> u32 {
+    if is_native_hmx_fmt(fmt) { HEX2_NATIVE_TILE_ROWS } else { HEX2_TILE_ROWS }
+}
+
+priv fn mm_src(flags: u16) -> u32 {
+    (flags & 0xF).to_u32()
+}
+
+priv fn mm_dst(flags: u16) -> u32 {
+    ((flags >> 4) & 0xF).to_u32()
+}
+
+priv fn kv_q_stride(dim: u32, kv_fmt: u32) -> u32 {
+    if kv_fmt == HEX2_KV_Q4_0 { dim >> 1 } else { dim }
+}
+
+priv fn kv_layer_bytes_fmt(rows: u32, dim: u32, kv_fmt: u32) -> u32 {
+    let q_plane: u32 = align4k(rows * kv_q_stride(dim, kv_fmt))
+    let s_plane: u32 = align4k(rows * (dim >> 4))
+    2 * (q_plane + s_plane)
+}
+
+priv fn zero_pf_plan() -> Hex2PfPlan {
+    Hex2PfPlan {
+        mp: 0,
+        kv_staged: 0,
+        e_bytes: 0,
+        slot_bytes: 0,
+        ring_slots: 0,
+        off_x: 0,
+        off_q: 0,
+        off_k: 0,
+        off_v: 0,
+        off_g: 0,
+        off_u: 0,
+        off_a: 0,
+        off_au8: 0,
+        off_c: 0,
+        off_bias: 0,
+        off_kv: 0,
+        off_e: 0,
+        off_ring: 0,
+    }
+}
+
+/// Split-K factor for a chunk of `nt` tiles with `nblk` superblocks each.
+/// Exact integer cross-multiplication equivalent to pick_ksplit in dsp/hex2_vm.c.
+pub fn pick_ksplit(nt: u32, nblk: u32) -> u32 {
+    if nt >= HEX2_HVX_WORKERS || nblk == 0 { return 1 }
+    let best: u32 = 1
+    let best_r: u32 = (nt + HEX2_HVX_WORKERS - 1) / HEX2_HVX_WORKERS
+    let best_ks: u32 = 1
+    let limit: u32 = if nblk < HEX2_HVX_WORKERS { nblk } else { HEX2_HVX_WORKERS }
+    let ks: u32 = 2
+    while ks <= limit {
+        let items: u32 = nt * ks
+        if items > HEX2_GEMV_MAX_ITEMS { break }
+        let r: u32 = (items + HEX2_HVX_WORKERS - 1) / HEX2_HVX_WORKERS
+        if r * best_ks < best_r * ks {
+            best_r = r
+            best_ks = ks
+            best = ks
+        }
+        ks += 1
+    }
+    best
+}
+
+/// VTCM bytes required for everything except the weight ring, for `m_cap` tokens.
+/// Matches layout_bytes in dsp/hex2_vm.c 1:1.
+pub fn layout_bytes(
+    sram_pin_bytes: u32,
+    m_cap: u32,
+    dim: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    ffn: u32,
+    n_heads: u32,
+    kv_stage_bytes: u32,
+) -> u32 {
+    let w_xn: u32 = umax(dim, ffn)
+    let w_q: u32 = umax(q_dim, ffn)
+    let w_k: u32 = umax(kv_dim, ffn)
+    let b: u32 = align4k(sram_pin_bytes) + 4096
+    b += align4k(m_cap * dim * 4)
+    b += align4k(m_cap * w_xn * 4)
+    b += align4k(m_cap * w_q * 4)
+    b += align4k(m_cap * w_k * 4)
+    b += align4k(m_cap * kv_dim * 4)
+    b += align4k(m_cap * q_dim * 4)
+    b += kv_stage_bytes + align4k(m_cap * n_heads * 8)
+    b
+}
+
+/// Assign prefill roles (FP32 / GATE / UP) and validate prefill program structure.
+/// Matches pf_roles in dsp/hex2_vm.c 1:1.
+pub fn pf_roles(prog: [Hex2VmInst], mut role_out: [u8]) -> i32 {
+    let n: u64 = prog.len()
+    if role_out.len() < n { return -1 }
+    let pc: u64 = 0
+    while pc < n {
+        let ins: Hex2VmInst = prog[pc]
+        role_out[pc] = HEX2_PF_FP32
+        if ins.op == HEX2_OP_ROUTER_TOPK
+            || ins.op == HEX2_OP_EXPERT_FFN
+            || ins.op == HEX2_OP_REL_POS_ATTN
+            || ins.op == HEX2_OP_CONV_DW
+            || ins.op == HEX2_OP_CROSS_ATTN
+        {
+            return -1
+        }
+        if ins.op == HEX2_OP_CPU_EXPORT {
+            if pc == 0 { return -1 }
+            let prev: Hex2VmInst = prog[pc - 1]
+            if prev.op != HEX2_OP_RMSNORM || (prev.flags & 1) != 0 { return -1 }
+        }
+        if ins.op != HEX2_OP_MATMUL {
+            pc += 1
+            continue
+        }
+        let s_id: u32 = mm_src(ins.flags)
+        let d_id: u32 = mm_dst(ins.flags)
+        if s_id != HEX2_SLOT_XNORM
+            && s_id != HEX2_SLOT_OUT
+            && !(is_native_hmx_fmt(ins.fmt) && s_id == HEX2_SLOT_X)
+        {
+            return -1
+        }
+        if pc + 2 < n
+            && prog[pc + 1].op == HEX2_OP_MATMUL
+            && prog[pc + 2].op == HEX2_OP_SWIGLU
+        {
+            let up: Hex2VmInst = prog[pc + 1]
+            let sw: Hex2VmInst = prog[pc + 2]
+            let combined_flags: u16 = ins.flags | up.flags
+            if d_id != HEX2_SLOT_Q
+                || mm_dst(up.flags) != HEX2_SLOT_K
+                || s_id != HEX2_SLOT_XNORM
+                || mm_src(up.flags) != HEX2_SLOT_XNORM
+                || up.n != ins.n
+                || sw.n != ins.n
+                || up.k != ins.k
+                || (combined_flags & (HEX2_MM_ADD_TO_DST | HEX2_MM_BIAS)) != 0
+            {
+                return -1
+            }
+            role_out[pc] = HEX2_PF_GATE
+            role_out[pc + 1] = HEX2_PF_UP
+            pc += 2
+            continue
+        }
+        if d_id == HEX2_SLOT_XNORM || d_id == HEX2_SLOT_OUT { return -1 }
+        pc += 1
+    }
+    0
+}
+
+/// Compute prefill (HMX) VTCM layout above `base` within `usable` bytes.
+/// Matches pf_plan in dsp/hex2_vm.c 1:1.
+pub fn pf_plan(
+    hdr: Hex2Header,
+    prog: [Hex2VmInst],
+    role: [u8],
+    base: u32,
+    usable: u32,
+    mp: u32,
+    kv_staged: u32,
+    e_floor: u32,
+    mut plan_out: Hex2PfPlan,
+) -> i32 {
+    plan_out = zero_pf_plan()
+    let n_inst: u64 = prog.len()
+    if role.len() < n_inst || hdr.n_kv_heads == 0 { return -1 }
+
+    let q_dim: u32 = hdr.n_heads * hdr.head_dim
+    let kv_dim: u32 = hdr.n_kv_heads * hdr.head_dim
+    let dim: u32 = hdr.dim
+    let kv_fmt: u32 = hdr.runtime_flags & 3
+
+    let ffn_n: u32 = 0
+    let c_n: u32 = 0
+    let max_fp16_k: u32 = 0
+    let max_tile: u32 = 0
+    let has_native: u32 = 0
+    let has_fp16_mm: u32 = 0
+    let max_native_non_ffn_k: u32 = 0
+    let after_swiglu: u32 = 0
+
+    let pc: u64 = 0
+    while pc < n_inst {
+        let ins: Hex2VmInst = prog[pc]
+        if ins.op == HEX2_OP_SWIGLU {
+            after_swiglu = 1
+            pc += 1
+            continue
+        }
+        if ins.op == HEX2_OP_RMSNORM || ins.op == HEX2_OP_ATTENTION {
+            after_swiglu = 0
+            pc += 1
+            continue
+        }
+        if ins.op != HEX2_OP_MATMUL {
+            pc += 1
+            continue
+        }
+        max_tile = umax(max_tile, ins.tile_bytes)
+        if is_native_hmx_fmt(ins.fmt) {
+            has_native = 1
+            let s_id: u32 = mm_src(ins.flags)
+            if !(s_id == HEX2_SLOT_XNORM && after_swiglu != 0) {
+                max_native_non_ffn_k = umax(max_native_non_ffn_k, ins.k)
+            }
+        } else {
+            has_fp16_mm = 1
+            max_fp16_k = umax(max_fp16_k, ins.k)
+        }
+        if role[pc] == HEX2_PF_FP32 {
+            c_n = umax(c_n, ins.n)
+        } else {
+            ffn_n = umax(ffn_n, ins.n)
+        }
+        pc += 1
+    }
+
+    if mp.to_u64() * dim.to_u64() * 4 > HEX2_WORK_ROWS_BYTES.to_u64() { return -1 }
+
+    let mt64: u32 = (mp + 63) / 64
+    let off: u32 = base
+    plan_out.off_x = off
+    off += align4k(mp * dim * 4)
+
+    let u1: u32 = off
+    plan_out.off_q = u1
+    plan_out.off_k = plan_out.off_q + align4k(mp * q_dim * 4)
+    plan_out.off_v = plan_out.off_k + align4k(mp * kv_dim * 4)
+    let qkv_end: u32 = plan_out.off_v + align4k(mp * kv_dim * 4)
+
+    plan_out.off_g = u1
+    let g_bytes: u32 = align4k(mp * ffn_n * 2)
+    plan_out.off_u = plan_out.off_g + g_bytes
+    let gu_end: u32 = plan_out.off_u + g_bytes
+
+    plan_out.off_c = umax(qkv_end, plan_out.off_u)
+    let c_end: u32 = plan_out.off_c + align4k(mp * c_n * 2)
+    off = umax(gu_end, c_end)
+
+    plan_out.off_kv = c_end
+    if kv_staged == 0 {
+        off = umax(off, plan_out.off_kv + kv_layer_bytes_fmt(32 * HEX2_PF_LT_BLK, kv_dim, kv_fmt))
+    }
+
+    plan_out.off_a = off
+    off += align4k(mp * umax(dim, q_dim) * 2)
+
+    if max_native_non_ffn_k != 0 {
+        plan_out.off_au8 = off
+        off += align4k(mt64 * 64 * max_native_non_ffn_k)
+    }
+
+    plan_out.off_bias = off
+    off += 4096
+
+    if kv_staged != 0 {
+        plan_out.off_kv = off
+        off += kv_layer_bytes_fmt(hdr.max_seq, kv_dim, kv_fmt)
+    }
+
+    if off >= usable { return -1 }
+    let rem: u32 = usable - off
+
+    let mqt: u32 = (hdr.n_heads / hdr.n_kv_heads) * (mp / 32)
+    let nv: u32 = hdr.head_dim / 32
+    let att: u32 = mp * q_dim * 2
+        + (2 * nv + mqt) * HEX2_PF_LT_BLK * HEX2_HMX_TILE_BYTES
+        + mqt * nv * 4096
+        + align4k(mqt * 32 * 3 * 4)
+    let e_mm: u32 = if has_fp16_mm != 0 { HEX2_TILE_ROWS * max_fp16_k * 2 } else { mt64 * 12288 }
+    let e_min: u32 = umax(umax(e_mm, e_floor), (att + 1) / 2)
+
+    let rs_hi: u32 = if has_native != 0 { 3 } else { HEX2_PF_RING_SLOTS }
+    let rs: u32 = rs_hi
+    while rs >= HEX2_PF_RING_SLOTS {
+        let n_pass: u32 = if has_native != 0 && has_fp16_mm == 0 { 2 } else { 1 }
+        let pass: u32 = 0
+        while pass < n_pass {
+            let s_floor: u32 = if pass == 0 && has_native != 0 && has_fp16_mm == 0 {
+                umax(max_tile, 512 * 1024)
+            } else {
+                max_tile
+            }
+            let e: u32 = (rem / 2) & 0xFFFF_0000
+            while e >= e_min && e >= 65536 {
+                let s: u32 = s_floor
+                if has_fp16_mm != 0 {
+                    let ipc: u64 = 0
+                    while ipc < n_inst {
+                        let ins: Hex2VmInst = prog[ipc]
+                        if ins.op == HEX2_OP_MATMUL && !is_native_hmx_fmt(ins.fmt) && ins.k != 0 {
+                            let t_cap: u32 = e / (HEX2_TILE_ROWS * ins.k * 2)
+                            let nt_max: u32 = ins.n / HEX2_TILE_ROWS
+                            let t: u32 = if t_cap > nt_max { nt_max } else { t_cap }
+                            s = umax(s, t * ins.tile_bytes)
+                        }
+                        ipc += 1
+                    }
+                }
+                s = align4k(s)
+                let e_gap: u32 = if (e & (e - 1)) == 0 { 4096 } else { 0 }
+                let total_need: u64 = 2 * e.to_u64() + e_gap.to_u64() + rs.to_u64() * s.to_u64()
+                if total_need <= rem.to_u64() {
+                    plan_out.mp = mp
+                    plan_out.kv_staged = kv_staged
+                    plan_out.e_bytes = e
+                    plan_out.ring_slots = rs
+                    plan_out.slot_bytes = if has_native != 0 {
+                        ((rem - 2 * e - e_gap) / rs) & 0xFFFF_F000
+                    } else {
+                        s
+                    }
+                    plan_out.off_e = off
+                    plan_out.off_ring = off + 2 * e + e_gap
+                    return 0
+                }
+                e -= 65536
+            }
+            pass += 1
+        }
+        if rs == HEX2_PF_RING_SLOTS { break }
+        rs -= 1
+    }
+    -1
+}
+
+/// Two-pass zero-malloc weight-stream chunk builder matching build_chunks in dsp/hex2_vm.c 1:1.
+/// Pass 1 (count): pass empty `chunks_out` and `inst_chunk0_out` slices (`NULL, 0` from C).
+/// Pass 2 (fill):  pass caller-sized `chunks_out` (len >= total) and `inst_chunk0_out` (len >= n_inst + 1).
+pub fn build_chunks(
+    prog: [Hex2VmInst],
+    arena_bytes: [u64],
+    slot_bytes: u32,
+    e_bytes: u32,
+    pf_mp: u32,
+    native_only_e: u32,
+    mut chunks_out: [Hex2BloodChunk],
+    mut inst_chunk0_out: [u32],
+    mut total_out: u32,
+) -> i32 {
+    let n_inst: u64 = prog.len()
+    let n_arenas: u64 = arena_bytes.len()
+    let fill_chunks: bool = chunks_out.len() > 0
+    let fill_inst0: bool = inst_chunk0_out.len() > 0
+    if fill_inst0 && inst_chunk0_out.len() <= n_inst { return -1 }
+
+    let mt64: u32 = (pf_mp + 63) / 64
+    let c: u32 = 0
+    let pc: u64 = 0
+    while pc < n_inst {
+        if fill_inst0 { inst_chunk0_out[pc] = c }
+        let ins: Hex2VmInst = prog[pc]
+
+        if ins.op == HEX2_OP_ROUTER_TOPK {
+            let nrows: u32 = ins.n
+            let arena_i: u64 = ins.arena.to_u64()
+            if arena_i >= n_arenas || nrows == 0 || ins.tile_bytes == 0 { return -1 }
+            let span: u64 = nrows.to_u64() * ins.tile_bytes.to_u64()
+            let ab: u64 = arena_bytes[arena_i]
+            if ins.w_off > ab || span > ab - ins.w_off { return -1 }
+            let rpc: u32 = slot_bytes / ins.tile_bytes
+            if rpc == 0 { return -1 }
+            let e0: u32 = 0
+            while e0 < nrows {
+                let rem_r: u32 = nrows - e0
+                if fill_chunks {
+                    let ci: u64 = c.to_u64()
+                    if ci >= chunks_out.len() { return -1 }
+                    let ne: u32 = if rem_r < rpc { rem_r } else { rpc }
+                    chunks_out[ci] = Hex2BloodChunk {
+                        arena: ins.arena,
+                        pad: 0,
+                        w_off: ins.w_off + e0.to_u64() * ins.tile_bytes.to_u64(),
+                        bytes: ne * ins.tile_bytes,
+                        tile0: e0,
+                        ntiles: ne,
+                        ksplit: 1,
+                    }
+                }
+                c += 1
+                if rem_r <= rpc { break }
+                e0 += rpc
+            }
+            pc += 1
+            continue
+        }
+
+        if ins.op != HEX2_OP_MATMUL {
+            pc += 1
+            continue
+        }
+
+        if ins.fmt < HEX2_W4G32_Q4_0
+            || ins.fmt > HEX2_W2_HMX_SC
+            || ins.fmt == HEX2_W_FP32
+            || ins.fmt == HEX2_W_FP16
+        {
+            return -1
+        }
+        let is_native: bool = is_native_hmx_fmt(ins.fmt)
+        let trows: u32 = tile_rows(ins.fmt)
+        let arena_i: u64 = ins.arena.to_u64()
+        if arena_i >= n_arenas
+            || ins.n == 0
+            || ins.k == 0
+            || (ins.k % 32) != 0
+            || (ins.n % trows) != 0
+            || ins.tile_bytes == 0
+        {
+            return -1
+        }
+        let ntiles: u32 = ins.n / trows
+        let span: u64 = ntiles.to_u64() * ins.tile_bytes.to_u64()
+        let ab: u64 = arena_bytes[arena_i]
+        if ins.w_off > ab || span > ab - ins.w_off { return -1 }
+
+        if (ins.flags & HEX2_MM_FWHT128) != 0 && (!is_native || (ins.k % 128) != 0) { return -1 }
+        if ins.fmt == HEX2_W4_HMX_N2X && ins.tile_bytes != 32 * ins.k + 1024 { return -1 }
+        if ins.fmt == HEX2_W2_HMX_SC && ins.tile_bytes != 16 * ins.k + 384 { return -1 }
+
+        let tpc: u32 = slot_bytes / ins.tile_bytes
+        let use_e: bool = e_bytes != 0 && (is_native || native_only_e == 0)
+        if use_e {
+            let tile_e: u32 = if is_native {
+                let m_blocks: u32 = if mt64 != 0 { mt64 } else { 1 }
+                let plane_bytes: u32 = if ins.fmt == HEX2_W4_HMX_N2X { 8192 } else { 12288 }
+                m_blocks * plane_bytes
+            } else {
+                HEX2_TILE_ROWS * ins.k * 2
+            }
+            if tile_e == 0 { return -1 }
+            let te: u32 = e_bytes / tile_e
+            if te < tpc { tpc = te }
+        } else if tpc >= HEX2_HVX_WORKERS {
+            tpc = tpc & 0xFFFF_FFF8
+        }
+        if tpc == 0 { return -1 }
+
+        let nc: u32 = (ntiles + tpc - 1) / tpc
+        let per: u32 = (ntiles + nc - 1) / nc
+        if !use_e && per >= HEX2_HVX_WORKERS {
+            per = (per + HEX2_HVX_WORKERS - 1) & 0xFFFF_FFF8
+        }
+        if per > tpc { per = tpc }
+
+        let sb_k: u32 = if ins.fmt == HEX2_W4G32_Q4_K || ins.fmt == HEX2_W6G16_Q6_K { 256 } else { 64 }
+        let t0: u32 = 0
+        while t0 < ntiles {
+            let rem_t: u32 = ntiles - t0
+            if fill_chunks {
+                let ci: u64 = c.to_u64()
+                if ci >= chunks_out.len() { return -1 }
+                let nt: u32 = if rem_t < per { rem_t } else { per }
+                let ks: u32 = if is_native { 1 } else { pick_ksplit(nt, ins.k / sb_k) }
+                chunks_out[ci] = Hex2BloodChunk {
+                    arena: ins.arena,
+                    pad: 0,
+                    w_off: ins.w_off + t0.to_u64() * ins.tile_bytes.to_u64(),
+                    bytes: nt * ins.tile_bytes,
+                    tile0: t0,
+                    ntiles: nt,
+                    ksplit: ks,
+                }
+            }
+            c += 1
+            if rem_t <= per { break }
+            t0 += per
+        }
+        pc += 1
+    }
+
+    if fill_inst0 { inst_chunk0_out[n_inst] = c }
+    total_out = c
+    0
+}
+
+/// Pass-1 helper for Blood callers: count chunks without allocating output storage.
+pub fn build_chunks_count(
+    prog: [Hex2VmInst],
+    arena_bytes: [u64],
+    slot_bytes: u32,
+    e_bytes: u32,
+    pf_mp: u32,
+    native_only_e: u32,
+    mut total_out: u32,
+) -> i32 {
+    let empty_chunks: [Hex2BloodChunk; 0] = []
+    let empty_inst0: [u32; 0] = []
+    build_chunks(
+        prog,
+        arena_bytes,
+        slot_bytes,
+        e_bytes,
+        pf_mp,
+        native_only_e,
+        mut empty_chunks,
+        mut empty_inst0,
+        mut total_out,
+    )
+}
+
+/// Pass-2 helper for Blood callers: populate pre-allocated chunk and index arrays.
+pub fn build_chunks_fill(
+    prog: [Hex2VmInst],
+    arena_bytes: [u64],
+    slot_bytes: u32,
+    e_bytes: u32,
+    pf_mp: u32,
+    native_only_e: u32,
+    mut chunks_out: [Hex2BloodChunk],
+    mut inst_chunk0_out: [u32],
+    mut total_out: u32,
+) -> i32 {
+    build_chunks(
+        prog,
+        arena_bytes,
+        slot_bytes,
+        e_bytes,
+        pf_mp,
+        native_only_e,
+        mut chunks_out,
+        mut inst_chunk0_out,
+        mut total_out,
+    )
+}
+
+// ============================================================================
+// C ABI Exports (ILP32-clean for elf32-hexagon -mv81 and -mv79)
+// ============================================================================
+
+@export("hex2_blood_pick_ksplit")
+pub fn hex2_blood_pick_ksplit(nt: u32, nblk: u32) -> u32 {
+    pick_ksplit(nt, nblk)
+}
+
+@export("hex2_blood_layout_bytes")
+pub fn hex2_blood_layout_bytes(
+    sram_pin_bytes: u32,
+    m_cap: u32,
+    dim: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    ffn: u32,
+    n_heads: u32,
+    kv_stage_bytes: u32,
+) -> u32 {
+    layout_bytes(sram_pin_bytes, m_cap, dim, q_dim, kv_dim, ffn, n_heads, kv_stage_bytes)
+}
+
+@export("hex2_blood_pf_roles")
+pub fn hex2_blood_pf_roles(prog: [Hex2VmInst], mut role_out: [u8]) -> i32 {
+    pf_roles(prog, mut role_out)
+}
+
+@export("hex2_blood_pf_plan")
+pub fn hex2_blood_pf_plan(
+    hdr: Hex2Header,
+    prog: [Hex2VmInst],
+    role: [u8],
+    base: u32,
+    usable: u32,
+    mp: u32,
+    kv_staged: u32,
+    e_floor: u32,
+    mut plan_out: Hex2PfPlan,
+) -> i32 {
+    pf_plan(hdr, prog, role, base, usable, mp, kv_staged, e_floor, mut plan_out)
+}
+
+@export("hex2_blood_build_chunks")
+pub fn hex2_blood_build_chunks(
+    prog: [Hex2VmInst],
+    arena_bytes: [u64],
+    slot_bytes: u32,
+    e_bytes: u32,
+    pf_mp: u32,
+    native_only_e: u32,
+    mut chunks_out: [Hex2BloodChunk],
+    mut inst_chunk0_out: [u32],
+    mut total_out: u32,
+) -> i32 {
+    build_chunks(
+        prog,
+        arena_bytes,
+        slot_bytes,
+        e_bytes,
+        pf_mp,
+        native_only_e,
+        mut chunks_out,
+        mut inst_chunk0_out,
+        mut total_out,
+    )
+}

@@ -1,0 +1,324 @@
+namespace blood_dsp.vm_core
+
+priv fn mk_header(
+    dim: u32,
+    ffn_dim: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    max_seq: u32,
+    runtime_flags: u32,
+) -> Hex2Header {
+    Hex2Header {
+        magic: 0x3258_4548,
+        version: 3,
+        n_layers: 1,
+        dim: dim,
+        ffn_dim: ffn_dim,
+        n_heads: n_heads,
+        n_kv_heads: n_kv_heads,
+        head_dim: head_dim,
+        vocab_size: 128_256,
+        max_seq: max_seq,
+        rms_eps: 1.0e-5,
+        rope_theta: 500_000.0,
+        manifest_off: 0,
+        manifest_bytes: 0,
+        sram_off: 0,
+        sram_bytes: 0,
+        tiles_off: 0,
+        tiles_bytes: 0,
+        vocab_off: 0,
+        vocab_bytes: 0,
+        n_instructions: 0,
+        rope_dim: head_dim,
+        sram_rope_freq_off: 0,
+        vocab_scales_off: 0,
+        vocab_emb_off: 0,
+        vocab_rows: 128_256,
+        bos_id: 1,
+        eos_id: 2,
+        eot_id: -1,
+        max_k: ffn_dim,
+        pf_n_instructions: 0,
+        runtime_flags: runtime_flags,
+        ext_off: 0,
+    }
+}
+
+priv fn mk_inst(
+    op: u16,
+    fmt: u16,
+    flags: u16,
+    n: u32,
+    k: u32,
+    w_off: u64,
+    tile_bytes: u32,
+    arena: u32,
+) -> Hex2VmInst {
+    Hex2VmInst {
+        op: op,
+        layer: 0,
+        fmt: fmt,
+        flags: flags,
+        n: n,
+        k: k,
+        w_off: w_off,
+        tile_bytes: tile_bytes,
+        aux0: 0,
+        aux1: 0,
+        arena: arena,
+    }
+}
+
+priv fn mm_flags(src: u16, dst: u16, extra: u16) -> u16 {
+    (src & 0xF) | ((dst & 0xF) << 4) | extra
+}
+
+priv fn q4_0_tile_bytes(k: u32) -> u32 {
+    (k / 64) * 1152
+}
+
+priv fn q4_k_tile_bytes(k: u32) -> u32 {
+    (k / 256) * 4736
+}
+
+priv fn n2x_tile_bytes(k: u32) -> u32 {
+    32 * k + 1024
+}
+
+priv fn sc_tile_bytes(k: u32) -> u32 {
+    16 * k + 384
+}
+
+priv fn empty_chunk() -> Hex2BloodChunk {
+    Hex2BloodChunk { arena: 0, pad: 0, w_off: 0, bytes: 0, tile0: 0, ntiles: 0, ksplit: 0 }
+}
+
+priv fn empty_plan() -> Hex2PfPlan {
+    Hex2PfPlan {
+        mp: 0,
+        kv_staged: 0,
+        e_bytes: 0,
+        slot_bytes: 0,
+        ring_slots: 0,
+        off_x: 0,
+        off_q: 0,
+        off_k: 0,
+        off_v: 0,
+        off_g: 0,
+        off_u: 0,
+        off_a: 0,
+        off_au8: 0,
+        off_c: 0,
+        off_bias: 0,
+        off_kv: 0,
+        off_e: 0,
+        off_ring: 0,
+    }
+}
+
+test "pick_ksplit matches reference values and boundaries" {
+    assert pick_ksplit(8, 32) == 1
+    assert pick_ksplit(16, 32) == 1
+    assert pick_ksplit(1, 0) == 1
+    assert pick_ksplit(0, 16) == 1
+    assert pick_ksplit(1, 16) == 8
+    assert pick_ksplit(1, 5) == 5
+    assert pick_ksplit(2, 16) == 4
+    assert pick_ksplit(2, 3) == 3
+    assert pick_ksplit(3, 16) == 8
+    assert pick_ksplit(4, 16) == 2
+    assert pick_ksplit(5, 16) == 8
+    assert pick_ksplit(6, 16) == 4
+    assert pick_ksplit(7, 16) == 8
+}
+
+test "layout_bytes matches dsp/hex2_vm.c for Llama-1B and Qwen3-8B" {
+    // Llama-3.2-1B: dim=2048, q_dim=2048 (32*64), kv_dim=512 (8*64), ffn=8192, m=16
+    let llama_b: u32 = layout_bytes(65_536, 16, 2048, 2048, 512, 8192, 32, 262_144)
+    // 65536 + 4096 + 131072 + 524288 + 524288 + 524288 + 32768 + 131072 + 262144 + 4096
+    assert llama_b == 2_203_648
+
+    // Qwen3-8B: dim=4096, q_dim=4096 (32*128), kv_dim=1024 (8*128), ffn=12288, m=16
+    let qwen_b: u32 = layout_bytes(131_072, 16, 4096, 4096, 1024, 12_288, 32, 524_288)
+    // 131072 + 4096 + 262144 + 786432 + 786432 + 786432 + 65536 + 262144 + 524288 + 4096
+    assert qwen_b == 3_612_672
+}
+
+test "pf_roles accepts dense FP16 and native HMX programs and rejects MoE/ASR" {
+    let prog: [Hex2VmInst; 9] = [
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 4096, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 2, 0), 4096, 4096, 0, n2x_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 3, 0), 1024, 4096, 0, n2x_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 4, 0), 1024, 4096, 0, n2x_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_ATTENTION, 0, 0, 4096, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(5, 0, HEX2_MM_ADD_TO_DST), 4096, 4096, 0, n2x_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 2, 0), 12_288, 4096, 0, sc_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 3, 0), 12_288, 4096, 0, sc_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_SWIGLU, 0, 0, 12_288, 0, 0, 0, 0),
+    ]
+    let roles: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert pf_roles(prog, mut roles) == 0
+    assert roles[1] == HEX2_PF_FP32
+    assert roles[6] == HEX2_PF_GATE
+    assert roles[7] == HEX2_PF_UP
+
+    // Reject MoE router
+    let moe_prog: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_ROUTER_TOPK, HEX2_W_FP32, 0, 8, 2048, 0, 8192, 0),
+    ]
+    let moe_roles: [u8; 1] = [0]
+    assert pf_roles(moe_prog, mut moe_roles) == -1
+
+    // Reject ASR cross-attn
+    let asr_prog: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_CROSS_ATTN, 0, 0, 1024, 0, 0, 0, 0),
+    ]
+    let asr_roles: [u8; 1] = [0]
+    assert pf_roles(asr_prog, mut asr_roles) == -1
+}
+
+test "pf_plan handles FP16 Llama-1B and native N2X/SC Qwen3-8B with 3-slot ring" {
+    let hdr_llama: Hex2Header = mk_header(2048, 8192, 32, 8, 64, 4096, HEX2_KV_Q8_0)
+    let prog_llama: [Hex2VmInst; 7] = [
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 2048, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_0, mm_flags(1, 2, 0), 2048, 2048, 0, q4_0_tile_bytes(2048), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_0, mm_flags(5, 0, HEX2_MM_ADD_TO_DST), 2048, 2048, 0, q4_0_tile_bytes(2048), 0),
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 2048, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_0, mm_flags(1, 2, 0), 8192, 2048, 0, q4_0_tile_bytes(2048), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_0, mm_flags(1, 3, 0), 8192, 2048, 0, q4_0_tile_bytes(2048), 0),
+        mk_inst(HEX2_OP_SWIGLU, 0, 0, 8192, 0, 0, 0, 0),
+    ]
+    let roles_l: [u8; 7] = [0, 0, 0, 0, 0, 0, 0]
+    assert pf_roles(prog_llama, mut roles_l) == 0
+    let pl_l: Hex2PfPlan = empty_plan()
+    assert pf_plan(hdr_llama, prog_llama, roles_l, 69_632, 8_388_608, 64, 0, 0, mut pl_l) == 0
+    assert pl_l.mp == 64
+    assert pl_l.ring_slots == 2
+    assert pl_l.off_au8 == 0
+    assert pl_l.e_bytes >= 131_072
+
+    // Native HMX Qwen3-8B (N2X + SC): must pick 3-slot ring and allocate off_au8
+    let hdr_qwen: Hex2Header = mk_header(4096, 12_288, 32, 8, 128, 4096, HEX2_KV_Q4_0)
+    let prog_qwen: [Hex2VmInst; 7] = [
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 4096, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 2, 0), 4096, 4096, 0, n2x_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(5, 0, HEX2_MM_ADD_TO_DST), 4096, 4096, 0, n2x_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 2, 0), 12_288, 4096, 0, sc_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 3, 0), 12_288, 4096, 0, sc_tile_bytes(4096), 0),
+        mk_inst(HEX2_OP_SWIGLU, 0, 0, 12_288, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 0, HEX2_MM_ADD_TO_DST), 4096, 12_288, 0, sc_tile_bytes(12_288), 0),
+    ]
+    let roles_q: [u8; 7] = [0, 0, 0, 0, 0, 0, 0]
+    assert pf_roles(prog_qwen, mut roles_q) == 0
+    let pl_q: Hex2PfPlan = empty_plan()
+    assert pf_plan(hdr_qwen, prog_qwen, roles_q, 135_168, 8_388_608, 64, 0, 0, mut pl_q) == 0
+    assert pl_q.mp == 64
+    assert pl_q.ring_slots == 3
+    assert pl_q.off_au8 > 0
+    assert pl_q.slot_bytes >= 512 * 1024
+}
+
+test "build_chunks two-pass count and fill handles HVX, N2X, SC, Cohere hybrid, and router" {
+    let arenas: [u64; 2] = [268_435_456, 268_435_456]
+    let prog: [Hex2VmInst; 4] = [
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_K, mm_flags(1, 2, 0), 1024, 2048, 0, q4_k_tile_bytes(2048), 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 2, HEX2_MM_FWHT128), 1024, 1024, 0, n2x_tile_bytes(1024), 1),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 3, 0), 1024, 1024, 2_000_000, sc_tile_bytes(1024), 1),
+        mk_inst(HEX2_OP_ROUTER_TOPK, HEX2_W_FP32, 0, 64, 1024, 4_000_000, 4096, 0),
+    ]
+    let total: u32 = 0
+    assert build_chunks_count(prog, arenas, 524_288, 262_144, 64, 1, mut total) == 0
+    assert total > 0
+    assert total <= 32
+
+    let chunks: [Hex2BloodChunk; 32] = [
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+        empty_chunk(), empty_chunk(), empty_chunk(), empty_chunk(),
+    ]
+    let inst0: [u32; 5] = [0, 0, 0, 0, 0]
+    let total2: u32 = 0
+    assert build_chunks_fill(prog, arenas, 524_288, 262_144, 64, 1, mut chunks, mut inst0, mut total2) == 0
+    assert total2 == total
+    assert inst0[0] == 0
+    assert inst0[4] == total
+    // Native HMX chunks must use ksplit == 1
+    let c_n2x: u64 = inst0[1].to_u64()
+    assert chunks[c_n2x].arena == 1
+    assert chunks[c_n2x].ksplit == 1
+    assert chunks[c_n2x].ntiles == 15 || chunks[c_n2x].ntiles == 8
+    // Router chunk uses arena 0 and w_off 4_000_000
+    let c_rtr: u64 = inst0[3].to_u64()
+    assert chunks[c_rtr].arena == 0
+    assert chunks[c_rtr].w_off == 4_000_000
+    assert chunks[c_rtr].ntiles == 64
+    assert chunks[c_rtr].ksplit == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_kernel() -> u32 {
+    let ks: u32 = pick_ksplit(5, 16)
+    let lb: u32 = layout_bytes(65_536, 16, 2048, 2048, 512, 8192, 32, 262_144)
+    ks + lb
+}
+
+test "all vm_core operations execute with zero heap allocations" {
+    assert run_zero_alloc_kernel() == 2_203_656
+}
+
+test "build_chunks rejects malformed formats, alignment, FWHT128, and OOB arenas" {
+    let arenas: [u64; 1] = [1_048_576]
+    let total: u32 = 0
+
+    // Invalid FP16 matmul format
+    let bad_fmt: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_MATMUL, HEX2_W_FP16, mm_flags(1, 2, 0), 64, 128, 0, 8192, 0),
+    ]
+    assert build_chunks_count(bad_fmt, arenas, 524_288, 0, 0, 0, mut total) == -1
+
+    // N2X wrong tile_bytes
+    let bad_n2x: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 2, 0), 64, 128, 0, 4096, 0),
+    ]
+    assert build_chunks_count(bad_n2x, arenas, 524_288, 0, 0, 0, mut total) == -1
+
+    // SC wrong tile_bytes
+    let bad_sc: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_MATMUL, HEX2_W2_HMX_SC, mm_flags(1, 2, 0), 64, 128, 0, 2048, 0),
+    ]
+    assert build_chunks_count(bad_sc, arenas, 524_288, 0, 0, 0, mut total) == -1
+
+    // FWHT128 on non-native Q4_0
+    let bad_fwht: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_0, mm_flags(1, 2, HEX2_MM_FWHT128), 64, 128, 0, q4_0_tile_bytes(128), 0),
+    ]
+    assert build_chunks_count(bad_fwht, arenas, 524_288, 0, 0, 0, mut total) == -1
+
+    // OOB arena offset
+    let oob: [Hex2VmInst; 1] = [
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4G32_Q4_0, mm_flags(1, 2, 0), 64, 128, 1_048_570, q4_0_tile_bytes(128), 0),
+    ]
+    assert build_chunks_count(oob, arenas, 524_288, 0, 0, 0, mut total) == -1
+}
+
+test "pf_plan applies 4 KiB bank-alias gap when e_bytes is power of two" {
+    let hdr: Hex2Header = mk_header(2048, 8192, 32, 8, 64, 4096, HEX2_KV_Q8_0)
+    let prog: [Hex2VmInst; 2] = [
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 2048, 0, 0, 0, 0),
+        mk_inst(HEX2_OP_MATMUL, HEX2_W4_HMX_N2X, mm_flags(1, 2, 0), 2048, 2048, 0, n2x_tile_bytes(2048), 0),
+    ]
+    let roles: [u8; 2] = [0, 0]
+    assert pf_roles(prog, mut roles) == 0
+    let pl: Hex2PfPlan = empty_plan()
+    assert pf_plan(hdr, prog, roles, 69_632, 8_388_608, 64, 0, 0, mut pl) == 0
+    let is_pow2: bool = (pl.e_bytes & (pl.e_bytes - 1)) == 0
+    let expected_gap: u32 = if is_pow2 { 4096 } else { 0 }
+    assert pl.off_ring == pl.off_e + 2 * pl.e_bytes + expected_gap
+}

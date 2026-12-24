@@ -61,29 +61,107 @@ typedef enum {
     HEX2_W6G16_Q6_K = 4,
     /* SB = 64 k:  PACK8 codes (2 groups, 2048 B) | f16 d[2][32]                          w = d*(q-128)     */
     HEX2_W8G32_Q8_0 = 5,
+    /* Unquantized row-major weights (e.g. exact MoE router gates [E x dim]) */
+    HEX2_W_FP32     = 6,
+    HEX2_W_FP16     = 7,
+    /* Native Hexagon v81 HMX 64-row tile formats:
+     *   HEX2_W4_HMX_N2X (1024-B aligned, tile_bytes = 32*K + 1024):
+     *     [0 .. 32*K - 1]           : weight.n:2x [K/32][1024 B] (lo32 low nibble, hi32 high nibble)
+     *     [32*K .. 32*K + 127]      : FP16 w_scale[64] (128 B)
+     *     [32*K + 128 .. 32*K + 383]: INT32 w_sum[64] (256 B)
+     *     [32*K + 384 .. 32*K + 1023]: 640 B zero pad
+     *   HEX2_W2_HMX_SC (128-B aligned, tile_bytes = 16*K + 384):
+     *     [0 .. 8*K - 1]            : weight.sc lo32 [K/32][256 B] (codes {0:+2, 1:+1, 2:-2, 3:-1})
+     *     [8*K .. 16*K - 1]         : weight.sc hi32 [K/32][256 B]
+     *     [16*K .. 16*K + 127]      : FP16 w_scale[64] (128 B)
+     *     [16*K + 128 .. 16*K + 383]: INT32 w_sum[64] (256 B)
+     *   HEX2_W2_HMX_C (128-B aligned, tile_bytes = 16*K + 384):
+     *     [0 .. 8*K - 1]            : weight.c lo32 [K/32][256 B] (codes {0:0, 1:+1, 2:-2, 3:-1})
+     *     [8*K .. 16*K - 1]         : weight.c hi32 [K/32][256 B]
+     *     [16*K .. 16*K + 127]      : FP16 w_scale[64] (128 B)
+     *     [16*K + 128 .. 16*K + 383]: INT32 w_sum[64] (256 B) */
+    HEX2_W4_HMX_N2X = 8,
+    HEX2_W2_HMX_SC  = 9,
+    HEX2_W2_HMX_C   = 10,
 } hex2_wfmt_t;
+
+static inline uint32_t hex2_is_native_hmx_fmt(uint32_t fmt) {
+    return fmt == HEX2_W4_HMX_N2X || fmt == HEX2_W2_HMX_SC || fmt == HEX2_W2_HMX_C;
+}
+
+static inline uint32_t hex2_tile_rows(uint32_t fmt) {
+    return hex2_is_native_hmx_fmt(fmt) ? 64U : HEX2_TILE_ROWS;
+}
 
 typedef enum {
     HEX2_OP_HALT        = 0,
     HEX2_OP_RMSNORM     = 1, /* x -> xnorm (flags bit0: in place on x, used for output_norm); aux0 = gamma */
     HEX2_OP_MATMUL      = 2, /* GEMV/GEMM over a weight tile stream, see HEX2_MM_* flags */
-    HEX2_OP_ATTENTION   = 3, /* [q/k RMSNorm] + RoPE + Q8_0 KV append + causal GQA softmax attention */
+    HEX2_OP_ATTENTION   = 3, /* [q/k RMSNorm] + RoPE + Q8_0/Q4_0 KV append + causal GQA softmax attention */
     HEX2_OP_SWIGLU      = 4, /* SiLU(gate slot Q) * up slot K -> xnorm, width n */
     HEX2_OP_CPU_EXPORT  = 5, /* copy slot HEX2_MM_SRC(flags) [M x n] to the workspace export buffer, publish dsp_evt */
     HEX2_OP_CPU_ADD     = 6, /* wait for the next cpu_evt, slot HEX2_MM_DST(flags) [M x n] += workspace partial buffer */
+    HEX2_OP_ROUTER_TOPK = 7, /* DMA-streamed MoE router [E x dim] -> softmax/sigmoid + Top-K -> moe_route[M] */
+    HEX2_OP_EXPERT_FFN  = 8, /* On-DSP resident MoE FFN over routed experts (Regime 1) */
+    HEX2_OP_REL_POS_ATTN = 9, /* Bidirectional Transformer-XL relative-position MHSA (enc_head_dim % 32 == 0) */
+    HEX2_OP_CONV_DW     = 10, /* 1D depthwise conv over [T x D] with folded BN (aux0 = w[k x D], aux1 = b[D]) */
+    HEX2_OP_CROSS_ATTN  = 11, /* bit0 WRITE_KV: encoder writes cross_kv[layer]; bit0=0: decoder cross-attn */
 } hex2_vm_op_t;
+
+/* RMSNORM / LayerNorm flags */
+#define HEX2_NORM_INPLACE   (1U << 0)  /* write back to SLOT_X */
+#define HEX2_NORM_LAYERNORM (1U << 1)  /* LayerNorm(x, gamma=aux0, beta=aux1) instead of RMSNorm */
+#define HEX2_NORM_POST_EPS  (1U << 2)  /* use ext_hdr.post_norm_eps instead of hdr->rms_eps */
+#define HEX2_NORM_ADD_TO_X  (1U << 3)  /* residual add: SLOT_X += norm(SLOT_SRC) */
+#define HEX2_NORM_SRC(f)    (((f) >> 4) & 0xFU) /* source slot (0 = SLOT_X default) */
 
 /* MATMUL flags */
 #define HEX2_MM_SRC(f)      ((f) & 0xFU)
 #define HEX2_MM_DST(f)      (((f) >> 4) & 0xFU)
 #define HEX2_MM_ADD_TO_DST  (1U << 8)  /* dst += W x (residual add) */
 #define HEX2_MM_BIAS        (1U << 9)  /* + FP32 bias[n] at SEG_SRAM offset aux0 */
+#define HEX2_MM_HALF_RES    (1U << 10) /* scale matmul (+ bias) output by 0.5f before store/add (Macaron FF) */
+#define HEX2_MM_FWHT128     (1U << 11) /* deterministic randomized FWHT-128 on activations before quant (K % 128 == 0) */
+
+/* SWIGLU flags[3:0] activation mode */
+#define HEX2_SWIGLU_MODE(f) ((f) & 0xFU)
+#define HEX2_SWIGLU_SWIGLU  0U /* SiLU(Q) * K -> XNORM (default v0.2) */
+#define HEX2_SWIGLU_SILU    1U /* SiLU(Q) -> Q (in-place, Conformer FF) */
+#define HEX2_SWIGLU_RELU        2U /* ReLU(Q) -> XNORM (ASR decoder FFN) */
+#define HEX2_SWIGLU_GLU         3U /* Q[0..D) * sigmoid(Q[D..2D)) -> XNORM (Conformer conv) */
+#define HEX2_SWIGLU_SIGMOID_MUL 4U /* OUT[0..n) *= sigmoid(Q[0..n)) (gated attention) */
+
+/* CONV_DW flags */
+#define HEX2_CONV_SILU      (1U << 0)  /* apply SiLU after depthwise conv + folded BN */
+
+/* CROSS_ATTN flags */
+#define HEX2_XATTN_WRITE_KV (1U << 0)  /* encoder tail: quantize K/V and write cross_kv[layer] */
+
+/* CPU_EXPORT flags (bits [3:0] = src slot) */
+#define HEX2_EXP_MOE_ROUTE  (1U << 8)  /* append moe_route[0..M-1] after FP32 activations (Regime 2) */
+
+/* ROUTER_TOPK flags (bits [3:0] = src slot) */
+#define HEX2_RTR_SIGMOID     (1U << 4) /* sigmoid gating instead of softmax */
+#define HEX2_RTR_RENORM      (1U << 5) /* renormalize top-K weights to sum to 1 */
+#define HEX2_RTR_TOPK_FIRST  (1U << 6) /* select top-K on logits before softmax/sigmoid */
+#define HEX2_RTR_CPU_OFFLOAD (1U << 7) /* Regime 2: host executes routed experts */
+
+/* EXPERT_FFN fmt & flags (flags[3:0]=src, [7:4]=dst, bit 8=ADD_TO_DST, [11:10]=act) */
+#define HEX2_EFFN_GU_FMT(f)  ((uint32_t)(f) & 0xFFU)
+#define HEX2_EFFN_DN_FMT(f)  (((uint32_t)(f) >> 8) & 0xFFU)
+#define HEX2_EFFN_ACT(f)     (((uint32_t)(f) >> 10) & 3U)
+#define HEX2_ACT_SWIGLU      0U
+#define HEX2_ACT_GEGLU       1U
+#define HEX2_ACT_RELU        2U
 
 /* ATTENTION flags */
 #define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
 #define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */
+#define HEX2_ATT_NO_ROPE    (1U << 2)  /* skip RoPE (ASR decoder with additive sinusoidal/learned pos emb) */
+#define HEX2_ATT_SWA        (1U << 3)  /* sliding-window causal attention (window = ext_hdr.sliding_window) */
+#define HEX2_ATT_BIDIR      (1U << 4)  /* bidirectional encoder self-attention (no causal mask, no KV cache) */
 
-/* VTCM activation slot IDs (FP32, [M x width]) */
+/* VTCM / DDR activation slot IDs (FP32, [M x width]) */
 #define HEX2_SLOT_X         0U /* residual stream, width dim */
 #define HEX2_SLOT_XNORM     1U /* normalized input / SwiGLU output, width max(dim, ffn) */
 #define HEX2_SLOT_Q         2U /* q / gate, width max(q_dim, ffn) */
@@ -91,6 +169,8 @@ typedef enum {
 #define HEX2_SLOT_V         4U /* v, width kv_dim */
 #define HEX2_SLOT_OUT       5U /* attention output, width q_dim */
 #define HEX2_N_SLOTS        6U
+#define HEX2_SLOT_POS       6U /* encoder-only: sinusoidal pos_emb [(2*T-1) x enc_dim] */
+#define HEX2_SLOT_POS_P     7U /* encoder-only: projected pos_emb [(2*T-1) x enc_dim] */
 /* Prefill (HMX) steps keep X, Q, K, V, OUT as FP32 rows; XNORM exists only as FP16 HMX activation tiles
  * (RMSNorm output or the SwiGLU result), and gate/up write FP16 tiles consumed by SWIGLU. */
 
@@ -125,8 +205,79 @@ typedef struct {
     uint32_t max_k;                     /* largest matmul K (activation quant buffer width) */
     uint32_t pf_n_instructions;         /* DSP image only: prefill program right after the main manifest (0: none,
                                            prefill steps run the main program); 0 in .hex2 files */
-    uint32_t reserved[2];
+    uint32_t runtime_flags;             /* v0.2 = 0 -> Q8_0 KV, dense decoder */
+    uint32_t ext_off;                   /* v0.2 = 0 -> no ext header */
 } hex2_header_t;
+
+/* Header runtime_flags (bits [1:0]: KV cache format; bit 2: ASR; bit 4: MoE; bit 5: stream SEG_SRAM) */
+#define HEX2_KV_Q8_0         0U
+#define HEX2_KV_Q4_0         1U
+#define HEX2_HDR_KV_FMT(f)   ((f) & 3U)
+#define HEX2_HDR_ASR         (1U << 2)
+#define HEX2_HDR_MOE         (1U << 4)
+#define HEX2_HDR_SRAM_STREAM (1U << 5)
+
+/* Extended header (64-B aligned in arena 0 at hdr->ext_off; absent when ext_off == 0) */
+#define HEX2_EXT_MAGIC      0x33584548U /* "HEX3" */
+#define HEX2_EXT_OFF_STD    192U        /* standard 64-B aligned offset right after 168-B header */
+#define HEX2_MOE_MAX_TOPK   16U
+
+typedef struct {
+    uint32_t magic;            /* HEX2_EXT_MAGIC ("HEX3") */
+    uint32_t size;             /* sizeof(hex2_ext_hdr_t) == 128 */
+    /* Track B: Sparse MoE */
+    uint32_t n_experts;
+    uint32_t n_experts_used;
+    uint32_t expert_ffn_dim;
+    uint32_t moe_table_off;    /* byte offset of hex2_expert_loc_t[n_moe_layers * n_experts] in arena 0 / file */
+    uint32_t n_moe_layers;
+    uint32_t moe_flags;
+    /* Track C: Encoder / ASR (zero-initialized for MoE-only models) */
+    uint32_t enc_layers;
+    uint32_t enc_dim;
+    uint32_t enc_ffn_dim;
+    uint32_t enc_heads;
+    uint32_t enc_head_dim;
+    uint32_t enc_max_seq;
+    uint32_t enc_n_inst;
+    uint32_t enc_conv_kernel;
+    float    enc_ln_eps;
+    /* Host SEG_VOCAB extensions for ASR decoder (0 when absent) */
+    uint32_t vocab_bias_off;       /* FP32[vocab_rows] head.bias in SEG_VOCAB */
+    uint32_t vocab_pos_off;        /* FP32[max_seq x dim] dec.embed.pos_enc in SEG_VOCAB */
+    uint32_t vocab_emb_norm_w_off; /* FP32[dim] dec.embed.norm.weight in SEG_VOCAB */
+    uint32_t vocab_emb_norm_b_off; /* FP32[dim] dec.embed.norm.bias in SEG_VOCAB */
+    /* Generic hybrid-SWA / sandwich-norm / logit-cap decoder extensions (0 when unused) */
+    uint32_t sliding_window;       /* SWA window size for layers with HEX2_ATT_SWA */
+    float    post_norm_eps;        /* epsilon for HEX2_NORM_POST_EPS (0 -> hdr->rms_eps) */
+    float    output_multiplier;    /* pre-softcap logit multiplier (0 -> 1.0) */
+    float    final_logit_softcap;  /* T * tanh(z / T) softcap (0 -> disabled) */
+    uint32_t cross_kv_heads;       /* bytes 100..103: 0 -> hdr->n_kv_heads (v1 compat); 8 for cohere_v2 */
+    float    enc_rope_theta;       /* bytes 104..107: 0.0f -> 10000.0f */
+    uint32_t _pad[5];              /* bytes 108..127 */
+} hex2_ext_hdr_t;
+
+/* Per-(moe_layer, expert) tile location (24 B).
+ * In .hex2 files: 64-bit SEG_TILES offset split as ((uint64_t)*_arena << 32) | *_off.
+ * In DSP images (arena 0): *_arena is the DSP arena index and *_off is the arena-relative byte offset. */
+typedef struct {
+    uint32_t gate_arena, gate_off;
+    uint32_t up_arena,   up_off;
+    uint32_t down_arena, down_off;
+} hex2_expert_loc_t;
+
+/* Compact per-token MoE routing result (100 B payload, padded to 128 B stride in DDR). */
+typedef struct {
+    uint16_t exp_id[HEX2_MOE_MAX_TOPK];
+    float    weight[HEX2_MOE_MAX_TOPK];
+    uint32_t n_used;
+    uint32_t _pad[7];
+} __attribute__((aligned(128))) hex2_moe_route_t;
+
+/* Byte offset of moe_route[0..m-1] inside HEX2_WORK_EXP_OFF after [m x n] FP32 activations (128-B aligned). */
+static inline uint32_t hex2_exp_route_off(uint32_t m, uint32_t n) {
+    return (m * n * 4U + 127U) & ~127U;
+}
 
 typedef struct {
     uint16_t op;            /* hex2_vm_op_t */
@@ -150,10 +301,13 @@ typedef struct {
  * HEX2_WORK_ROWS_BYTES (M = 64 up to dim 8192).
  */
 #define HEX2_WORK_ROWS_BYTES (2U * 1024U * 1024U)
-#define HEX2_WORK_STEP_OFF  0U                    /* hex2_step_desc_t */
-#define HEX2_WORK_MBOX_OFF  4096U                 /* hex2_mbox_t */
+#define HEX2_WORK_STEP_OFF    0U                  /* hex2_step_desc_t */
+#define HEX2_WORK_OP_PROF_OFF 1024U               /* hex2_op_profile_t (inside [0..4096) step page & VTCM ctx->step) */
+#define HEX2_WORK_MBOX_OFF    4096U               /* hex2_mbox_t */
 #define HEX2_WORK_ARENA_OFF 8192U                 /* hex2_arena_table_t */
 #define HEX2_WORK_KV_TABLE_OFF 12288U             /* hex2_kv_table_t */
+#define HEX2_WORK_TAP_OFF   (64U * 1024U)         /* 3-layer hidden-state tap [3][M][dim] FP32 */
+#define HEX2_WORK_TAP_BYTES (960U * 1024U)        /* 64 KiB .. 1 MiB (0 extra workspace RAM) */
 #define HEX2_WORK_IN_OFF    (1U * 1024U * 1024U)  /* FP32 input hidden [M x dim] */
 #define HEX2_WORK_OUT_OFF   (3U * 1024U * 1024U)  /* FP32 output hidden [M x dim] (+ debug dump) */
 #define HEX2_WORK_EXP_OFF   (5U * 1024U * 1024U)  /* FP32 [M x n] DSP -> CPU (CPU_EXPORT) */
@@ -186,25 +340,76 @@ typedef struct {
     uint32_t arena[HEX2_MAX_LAYERS], off[HEX2_MAX_LAYERS];
 } hex2_kv_table_t;
 
-/* Q8_0 split planes in one layer (or one DMA window), each starting on a page.
+/* KV split planes in one layer (or one DMA window), each starting on a page:
+ *   Q8_0: kq [rows x dim],     ks [rows x dim/16], vq [rows x dim],     vs [rows x dim/16] (1.0625 B/elem)
+ *   Q4_0: kq [rows x dim / 2], ks [rows x dim/16], vq [rows x dim / 2], vs [rows x dim/16] (0.5625 B/elem)
  * All offsets are slab-relative. Only the sum across slabs needs 64 bits. */
 static inline uint32_t hex2_kv_plane(uint32_t rows, uint32_t stride) {
     return (rows * stride + 4095U) & ~4095U;
 }
+static inline uint32_t hex2_kv_q_stride(uint32_t dim, uint32_t kv_fmt) {
+    return (kv_fmt == HEX2_KV_Q4_0) ? (dim >> 1) : dim;
+}
+static inline uint32_t hex2_kv_q_plane(uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    return hex2_kv_plane(rows, hex2_kv_q_stride(dim, kv_fmt));
+}
+static inline uint32_t hex2_kv_s_plane(uint32_t rows, uint32_t dim) {
+    return hex2_kv_plane(rows, dim >> 4);
+}
+static inline uint32_t hex2_kv_layer_bytes_fmt(uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    return 2U * (hex2_kv_q_plane(rows, dim, kv_fmt) + hex2_kv_s_plane(rows, dim));
+}
 static inline uint32_t hex2_kv_layer_bytes(uint32_t rows, uint32_t dim) {
-    return 2U * (hex2_kv_plane(rows, dim) + hex2_kv_plane(rows, dim / 16U));
+    return hex2_kv_layer_bytes_fmt(rows, dim, HEX2_KV_Q8_0);
+}
+typedef struct { uint32_t kq, ks, vq, vs; } hex2_kv_offsets_t;
+static inline hex2_kv_offsets_t hex2_kv_plane_offsets(uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    const uint32_t q = hex2_kv_q_plane(rows, dim, kv_fmt);
+    const uint32_t s = hex2_kv_s_plane(rows, dim);
+    const hex2_kv_offsets_t off = { 0U, q, q + s, 2U * q + s };
+    return off;
 }
 typedef struct { int8_t *kq, *vq; uint16_t *ks, *vs; } hex2_kv_t;
-static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
-    uint32_t q = hex2_kv_plane(rows, dim), s = hex2_kv_plane(rows, dim / 16U);
-    int8_t *k = (int8_t *)base, *v = k + q + s;
-    hex2_kv_t view = { k, v, (uint16_t *)(k + q), (uint16_t *)(v + q) };
+static inline hex2_kv_t hex2_kv_view_fmt(void *base, uint32_t rows, uint32_t dim, uint32_t kv_fmt) {
+    const hex2_kv_offsets_t o = hex2_kv_plane_offsets(rows, dim, kv_fmt);
+    int8_t *b = (int8_t *)base;
+    hex2_kv_t view = { b + o.kq, b + o.vq, (uint16_t *)(b + o.ks), (uint16_t *)(b + o.vs) };
     return view;
+}
+static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
+    return hex2_kv_view_fmt(base, rows, dim, HEX2_KV_Q8_0);
 }
 
 /* run_step flags */
-#define HEX2_STEP_DUMP      (1U << 0)  /* stop after instruction dump_pc; copy its dst slot + quantized src to out */
-#define HEX2_STEP_PREFILL   (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
+#define HEX2_STEP_DUMP       (1U << 0)  /* stop after instruction dump_pc; copy its dst slot + quantized src to out */
+#define HEX2_STEP_PREFILL    (1U << 1)  /* HMX path: exact codes dequantized to FP16 in VTCM, FP16 activations, M <= prefill cap */
+#define HEX2_STEP_ENCODE     (1U << 2)  /* Track C ASR: run encoder program on [enc_len x enc_dim] input & populate cross_kv */
+#define HEX2_STEP_TAP_HIDDEN (1U << 3)  /* DMA SLOT_X at input to layers tap_layers[0..2] into HEX2_WORK_TAP_OFF */
+#define HEX2_STEP_PROFILE    (1U << 4)  /* opt-in per-op & per-wfmt roofline profile at HEX2_WORK_OP_PROF_OFF */
+
+#define HEX2_OP_PROF_MAGIC          0x504F3248U /* "H2OP" */
+#define HEX2_OP_PROF_OPS            16U         /* [0..11]=hex2_vm_op_t, 12=QUANT, 13=PF_OUT, 14=SYNC_WAIT, 15=OTHER */
+#define HEX2_OP_PROF_FMTS           16U         /* indexed by hex2_wfmt_t (1..10) */
+#define HEX2_OP_PROF_SLOT_QUANT     12U
+#define HEX2_OP_PROF_SLOT_PF_OUT    13U
+#define HEX2_OP_PROF_SLOT_SYNC_WAIT 14U
+#define HEX2_OP_PROF_SLOT_OTHER     15U
+
+typedef struct {
+    uint32_t magic;                          /* HEX2_OP_PROF_MAGIC */
+    uint32_t version;                        /* 1U */
+    uint32_t step_kind;                      /* 0=decode, 1=prefill, 2=encode */
+    uint32_t m_tokens;                       /* M or enc_len */
+    uint64_t op_ticks[HEX2_OP_PROF_OPS];     /* 128 B */
+    uint32_t op_calls[HEX2_OP_PROF_OPS];     /*  64 B */
+    uint64_t fmt_ticks[HEX2_OP_PROF_FMTS];   /* 128 B: total MATMUL wall ticks */
+    uint64_t fmt_hmx[HEX2_OP_PROF_FMTS];     /* 128 B: HMX issue ticks */
+    uint64_t fmt_wait[HEX2_OP_PROF_FMTS];    /* 128 B: DMA wait ticks */
+    uint64_t fmt_bytes[HEX2_OP_PROF_FMTS];   /* 128 B: exact weight bytes streamed */
+    uint64_t fmt_macs[HEX2_OP_PROF_FMTS];    /* 128 B: exact M_mm * N * K */
+    uint32_t fmt_calls[HEX2_OP_PROF_FMTS];   /*  64 B */
+    uint32_t _pad[28];                       /* 112 B -> exact 1024 B (8 x 128B cachelines) */
+} hex2_op_profile_t;
 
 typedef struct {
     uint32_t m;                          /* tokens in this step, positions kv_len - m .. kv_len - 1 */
@@ -227,6 +432,26 @@ typedef struct {
     /* prefill (HMX) steps: t_quant = activation packing, t_mat_hvx = VM waiting for dequant jobs */
     uint32_t t_hmx;                      /* HMX issue time (VM thread) */
     uint32_t t_pf_out;                   /* FP16 C -> FP32 row conversion */
+    uint32_t enc_len;                    /* Track C ASR: encoder sequence length (frames in cross_kv) */
+    uint32_t tap_layers[3];              /* 0-indexed layer IDs whose input SLOT_X is tapped (when HEX2_STEP_TAP_HIDDEN) */
+    uint32_t n_taps;                     /* number of valid entries in tap_layers (0..3) */
 } hex2_step_desc_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(HEX2_WORK_KV_TABLE_OFF + sizeof(hex2_kv_table_t) <= HEX2_WORK_TAP_OFF,
+               "hex2_kv_table_t overlaps HEX2_WORK_TAP_OFF");
+_Static_assert(HEX2_WORK_TAP_OFF + HEX2_WORK_TAP_BYTES == HEX2_WORK_IN_OFF,
+               "HEX2_WORK_TAP buffer must fit inside [64 KiB, 1 MiB) before HEX2_WORK_IN_OFF");
+_Static_assert(sizeof(hex2_step_desc_t) == 112U,
+               "hex2_step_desc_t ABI size");
+_Static_assert(sizeof(hex2_step_desc_t) <= HEX2_WORK_MBOX_OFF,
+               "hex2_step_desc_t overlaps HEX2_WORK_MBOX_OFF");
+_Static_assert(sizeof(hex2_op_profile_t) == 1024U,
+               "hex2_op_profile_t must be 1024 B");
+_Static_assert(HEX2_WORK_OP_PROF_OFF >= sizeof(hex2_step_desc_t),
+               "op_prof overlaps step_desc");
+_Static_assert(HEX2_WORK_OP_PROF_OFF + sizeof(hex2_op_profile_t) <= HEX2_WORK_MBOX_OFF,
+               "op_prof overlaps mbox");
+#endif
 
 #endif /* HEX2_FORMAT_H */

@@ -1,0 +1,28 @@
+Package {
+    name: "hexnpu_serve",
+    entry: "hexnpu_serve.main",
+    deps: [
+        Dep { name: "hexnpu_ir", source: .Path { path: "../hexnpu_ir" } },
+        Dep { name: "hexnpu_tok", source: .Path { path: "../hexnpu_tok" } },
+        Dep { name: "gguf", source: .Blood },
+        Dep {
+            name: "hexnpu_cdsp",
+            source: .Path { path: "../hexnpu_cdsp" },
+            allow_ffi: true,
+            caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio],
+        },
+        Dep {
+            name: "hexnpu_gpu",
+            source: .Path { path: "../hexnpu_gpu" },
+            allow_ffi: true,
+            caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio],
+        },
+        Dep { name: "trie", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ],
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
+    // Empty `symbols: []` admits zero C symbols / zero `@export` — solely authorizes root `main()` to wire `std.os.Libc` for `hexnpu_cdsp` zero-copy `mmap_ro`.
+    ffi: Ffi {},
+}
