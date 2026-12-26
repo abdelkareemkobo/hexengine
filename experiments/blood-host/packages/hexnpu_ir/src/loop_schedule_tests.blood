@@ -1,0 +1,78 @@
+namespace hexnpu_ir
+
+test "identity visits each physical layer once" {
+    let .Ok(visits) = build_visit_schedule(loop_schedule_identity(24)) else { assert false; return }
+    assert visits.len() == 24
+    for i in 0..visits.len() {
+        assert visits[i] == LayerVisit { physical_layer: i.to_u32(), pass: 0, kv_slot: i.to_u32() }
+    }
+}
+
+test "Nanbeige4.2 3B Q4_0 fits v81 with 22 physical layers and 44 KV slots" {
+    let s = LoopSchedule { loop_count: 2, ..loop_schedule_identity(22) }
+    let .Ok(visits) = build_visit_schedule(s) else { assert false; return }
+    assert visits.len() == 44
+    for i in 0..visits.len() {
+        assert visits[i] == LayerVisit { physical_layer: (i % 22).to_u32(), pass: (i / 22).to_u32(), kv_slot: i.to_u32() }
+    }
+    // Budget all 3B weights at 18 bytes per 32 values and an 8K Q8 KV cache.
+    let caps = snapdragon_x2_elite_caps()
+    let spec = ModelSpec {
+        n_layers: s.physical_layers, dim: 3072, ffn_dim: 11008, n_kv_heads: 8, head_dim: 128,
+        vocab_size: 128256, sram_bytes: 1_048_576, tiles_bytes: 3_000_000_000u64 / 32 * 18, vocab_bytes: 400_000_000,
+    }
+    let looped = ModelSpec { kv_slots: visits.len().to_u32(), ..spec }
+    let .PureNpu { dsp_bytes, kv_bytes, .. } = preflight_estimate_for_policy(caps, looped, 8192, 8, .Standard, false)
+        else { assert false; return }
+    assert dsp_bytes == spec.tiles_bytes + spec.sram_bytes
+    assert kv_bytes == 2 * estimate_kv_bytes(spec.n_layers, 8192, 1024, 8)
+    assert dsp_bytes + kv_bytes + HEX2_WORK_KV_OFF <= caps.cdsp_va_budget
+    assert 2 * spec.tiles_bytes + kv_bytes + HEX2_WORK_KV_OFF > caps.cdsp_va_budget
+    for slots in [21u32, 129u32] {
+        assert preflight_estimate(caps, ModelSpec { kv_slots: slots, ..spec }, 8192, 8) is .Unsafe(.InvalidModelDims)
+    }
+}
+
+test "Inkling repeats only layers 6 through 17 with fresh KV slots" {
+    let s = LoopSchedule { physical_layers: 24, loop_start: 6, loop_end: 18, loop_count: 3 }
+    let .Ok(visits) = build_visit_schedule(s) else { assert false; return }
+    assert visits.len() == 48
+    for i in 0..visits.len() {
+        assert visits[i].kv_slot == i
+        if i < 6 {
+            assert visits[i].physical_layer == i && visits[i].pass == 0
+        } else if i < 42 {
+            assert visits[i].physical_layer == 6 + (i - 6) % 12 && visits[i].pass == (i - 6) / 12
+        } else {
+            assert visits[i].physical_layer == i - 24 && visits[i].pass == 0
+        }
+    }
+}
+
+test "loop schedules reject invalid ranges and oversized visit counts before allocation" {
+    let s = loop_schedule_identity(24)
+    assert loop_schedule_visits(loop_schedule_identity(0)).is_err()
+    assert loop_schedule_visits(LoopSchedule { loop_count: 0, ..s }).is_err()
+    assert loop_schedule_visits(LoopSchedule { loop_start: 7, loop_end: 6, ..s }).is_err()
+    assert loop_schedule_visits(LoopSchedule { loop_end: 25, ..s }).is_err()
+    assert loop_schedule_visits(LoopSchedule { loop_end: 0, ..s }) is .Ok(24)
+    assert loop_schedule_visits(LoopSchedule { loop_count: 2, loop_end: 0, ..s }).is_err()
+    assert loop_schedule_visits(loop_schedule_identity(128)) is .Ok(128)
+    assert loop_schedule_visits(loop_schedule_identity(129)).is_err()
+    assert build_visit_schedule(LoopSchedule { loop_count: std.u32.MAX, ..loop_schedule_identity(std.u32.MAX) }).is_err()
+}
+
+test "only causal attention needs exclusive KV slots, shared matrix offsets are valid" {
+    let caps = snapdragon_x2_elite_caps()
+    let mm = NpuOp.MatMul {
+        layer: 0, fmt: HEX2_W4G32_Q4_0, flags: 0, n: 32, k: 64, arena: 0,
+        w_off: 128, tile_bytes: 1152, aux0: 0, aux1: 0,
+    }
+    let att = NpuOp.Attention { layer: 0, flags: 0, n: 64, k: 64, q_norm_off: 0, k_norm_off: 0 }
+    let second = NpuOp.Attention { layer: 127, flags: 0, n: 64, k: 64, q_norm_off: 0, k_norm_off: 0 }
+    let bidir = NpuOp.Attention { layer: 0, flags: HEX2_ATT_BIDIR, n: 64, k: 64, q_norm_off: 0, k_norm_off: 0 }
+    let bad = NpuOp.Attention { layer: 128, flags: 0, n: 64, k: 64, q_norm_off: 0, k_norm_off: 0 }
+    assert verify_npu_ir([mm, att, mm, second, bidir], caps, [2048], 0, 64, 64).is_ok()
+    assert verify_npu_ir([mm, att, mm, att], caps, [2048], 0, 64, 64) is .Err(.DuplicateKvSlot { pc: 3, layer: 0 })
+    assert verify_npu_ir([bad], caps, [2048], 0, 64, 64) is .Err(.KvSlotOutOfBounds { pc: 0, layer: 128 })
+}

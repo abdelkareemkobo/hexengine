@@ -204,3 +204,24 @@ test "quant_policy: LLM and ASR candidate lattices round-trip with distinct hash
     assert ec_l0 == TileFmt.HmxN2x
     assert dc_mid == TileFmt.HmxN2x
 }
+
+test "asymmetric edges round-trip and protect one head layer and four tail layers" {
+    let .Ok(p) = quant_policy_parse_spec("hmx:e1:4:d4") else { assert false; return }
+    let .Ok(sym) = quant_policy_parse_spec("hmx:e1:d4") else { assert false; return }
+    assert sym.edge_layers == 1 && sym.tail_edge_layers == 1
+    assert p.edge_layers == 1 && p.tail_edge_layers == 4
+    assert quant_policy_hash_u32(p) != quant_policy_hash_u32(sym)
+    let encoded = quant_policy_encode_spec(p)
+    assert encoded.contains(":e1:4:d4:")
+    assert quant_policy_parse_spec(encoded) is .Ok(parsed) && parsed == p
+    for layer in 0..24u64 {
+        let (fmt, _, _) = quant_policy_select(p, layer, 24, QROLE_FFN_DOWN, GGML_T_Q6_K, .Q6_K, 3072, 4096, false)
+        assert fmt == (if layer == 0 || layer >= 20 { TileFmt.Q6_K } else { TileFmt.HmxN2x })
+    }
+    let .Ok(head) = quant_policy_parse_spec("hmx:e2:0:d0:sc_deep=ffn_up") else { assert false; return }
+    let (first, _, _) = quant_policy_select(head, 1, 24, QROLE_FFN_UP, GGML_T_Q4_K, .Q4_K, 4096, 3072, false)
+    let (last, _, _) = quant_policy_select(head, 23, 24, QROLE_FFN_UP, GGML_T_Q4_K, .Q4_K, 4096, 3072, false)
+    assert first == .HmxN2x && last == .HmxSc
+    assert quant_policy_parse_spec("hmx:e1:4294967296").is_err()
+    assert quant_policy_parse_spec("hmx:e1:4:2").is_err()
+}

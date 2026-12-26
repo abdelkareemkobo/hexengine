@@ -1656,22 +1656,190 @@ priv fn plan_weight_arenas(
     (sram_off, prefix, packer)
 }
 
-// Plan item describing a tensor slice to pack directly from mmap'd GGUF into a CDSP rpcmem arena!
+// Jobs are both the physical tile descriptors and the packing work list.
 priv struct GgufPackJob {
-    fmt: hexnpu_ir.TileFmt,
-    src_wtype: u32,
-    use_fwht: bool,
-    downpack_q6k: bool,
-    file_off: u64,
-    file_bytes: u64,
-    row_stride: u64,
-    row0: u64,
-    nrows: u64,
-    col_off: u64,
-    k_cols: u64,
-    tile_bytes: u64,
-    arena: u32,
-    dst_off: u64,
+    priv fmt: hexnpu_ir.TileFmt,
+    priv src_wtype: u32,
+    priv flags: u16,
+    priv downpack_q6k: bool,
+    priv file_off: u64,
+    priv file_bytes: u64,
+    priv row_stride: u64,
+    priv nrows: u64,
+    priv col_off: u64,
+    priv k_cols: u64,
+    priv tile_bytes: u64,
+    priv arena: u32,
+    priv dst_off: u64,
+}
+
+@derive(Copy)
+priv struct DenseTileStats {
+    priv max_k: u32,
+    priv mixed_tensors: u32 = 0,
+    priv mixed_saved_bytes: u64 = 0,
+    priv hmx_n2x_tensors: u32 = 0,
+    priv hmx_sc_tensors: u32 = 0,
+    priv hmx_c_tensors: u32 = 0,
+    priv hmx_saved_bytes: u64 = 0,
+}
+
+priv struct DenseGgufPlan {
+    priv hdr: hexnpu_ir.Hex2Header,
+    priv manifest: Vec<u8>,
+    priv sram: GgufSram,
+    priv prefix: u64,
+    priv arena_sizes: Vec<u64>,
+    priv jobs: Vec<GgufPackJob>,
+    priv stats: DenseTileStats,
+    priv data_off: u64,
+    priv emb: gguf.TensorInfo,
+    priv output: gguf.TensorInfo,
+    priv fit: hexnpu_ir.ModelFit,
+    priv ir_proof: hexnpu_ir.IrProof,
+    priv cpu_r: u32,
+}
+
+priv fn dense_loop_value(bytes: [u8], key: str, fallback: u32) -> u32 fails { NpuError } {
+    let .Some(entry) = gguf.find_kv(bytes, key) else { return fallback }
+    if entry.as_u32(bytes) is .Some(v) { return v }
+    if entry.as_u64(bytes) is .Some(v) && v <= std.u32.MAX { return v.to_u32() }
+    fail NpuError.GgufFailed(-32)
+}
+
+priv fn dense_gguf_layout(bytes: [u8]) -> (str, u32, Vec<hexnpu_ir.LayerVisit>) fails { NpuError } {
+    let arch = gguf.get_str(bytes, "general.architecture") ?? ""
+    if !hexnpu_ir.is_supported_dense_arch(arch) { fail NpuError.GgufFailed(-37) }
+    let n_layers = gguf.get_u32(bytes, "$arch.block_count") ?? 0
+    let s = hexnpu_ir.loop_schedule_identity(n_layers)
+    s.loop_count = dense_loop_value(bytes, "$arch.loop.count", s.loop_count)?
+    s.loop_start = dense_loop_value(bytes, "$arch.loop.start", s.loop_start)?
+    s.loop_end = dense_loop_value(bytes, "$arch.loop.end", s.loop_end)?
+    let .Ok(visits) = hexnpu_ir.build_visit_schedule(s) else { fail NpuError.GgufFailed(-32) }
+    (arch, n_layers, visits)
+}
+
+priv fn plan_dense_matrix(
+    mut jobs: Vec<GgufPackJob>, mut packer: hexnpu_ir.ArenaPacker, mut stats: DenseTileStats,
+    ti: gguf.TensorInfo, data_off: u64, kind: str, layer: u64, n_layers: u64,
+    qp: hexnpu_ir.QuantPolicy, f_dsp: u64, pf_full: bool,
+) fails { NpuError } {
+    let .Some(orig) = tile_fmt_from_ggml(ti.elem_type) else { fail NpuError.GgufFailed(-36) }
+    let gu = kind == "ffn_gate" || kind == "ffn_up"
+    let down = kind == "ffn_down"
+    let full_k = ti.dims[0]
+    let full_n = ti.dims[1]
+    let k = if down { f_dsp } else { full_k }
+    let n = if gu { f_dsp } else { full_n }
+    if k > full_k || n > full_n { fail NpuError.InvalidHex2(-9) }
+    let packed_n = if pf_full { full_n } else { n }
+    // The decode prefix and optional full prefill share the same tile format.
+    let check_n = if gu && full_n % 64 != 0 { 0u64 } else { n }
+    let check_k = if down && pf_full && (full_k - k) % 128 != 0 { 0u64 } else { k }
+    let (fmt, downpack_q6k, flags) = select_matmul_tile_fmt_qp(
+        layer, n_layers, kind, ti.elem_type, orig, check_n, check_k, qp,
+    )
+    let (_, src_block, _, bk, bb) = tile_fmt_spec(orig)
+    let (wire, block, _, _, _) = tile_fmt_spec(fmt)
+    if k % src_block != 0 || k % block != 0 { fail NpuError.InvalidHex2(-9) }
+    let alignment = hexnpu_ir.hex2_fmt_w_align(wire)
+    let packed = hexnpu_ir.tile_fmt_tensor_bytes(fmt, packed_n, k)
+    let decode = hexnpu_ir.tile_fmt_tensor_bytes(fmt, n, k)
+    let (arena, dst_off) = packer.reserve_split(packed, alignment, decode) catch { _ => fail NpuError.InvalidHex2(-10) }
+    let job = GgufPackJob {
+        fmt, src_wtype: ti.elem_type, flags, downpack_q6k,
+        file_off: data_off + ti.offset, file_bytes: ti.byte_len,
+        row_stride: ggml_tensor_row_bytes(ti.elem_type, full_k),
+        nrows: packed_n, col_off: 0, k_cols: k, tile_bytes: hexnpu_ir.tile_fmt_tile_bytes(fmt, k),
+        arena, dst_off,
+    }
+    if down && pf_full {
+        let suffix = full_k - k
+        let bytes = hexnpu_ir.tile_fmt_tensor_bytes(fmt, n, suffix)
+        let (a, off) = packer.reserve_split(bytes, alignment, 0) catch { _ => fail NpuError.InvalidHex2(-11) }
+        let tail = GgufPackJob {
+            arena: a, dst_off: off, file_bytes: 0, col_off: (k / bk) * bb,
+            k_cols: suffix, tile_bytes: hexnpu_ir.tile_fmt_tile_bytes(fmt, suffix), ..job
+        }
+        jobs.push(job)
+        jobs.push(tail)
+    } else {
+        jobs.push(job)
+    }
+    stats.max_k = std.num.max(stats.max_k, full_k.to_u32())
+    let original = hexnpu_ir.tile_fmt_tensor_bytes(orig, n, k)
+    let saved = if original > decode { original - decode } else { 0u64 }
+    if downpack_q6k {
+        stats.mixed_tensors += 1
+        stats.mixed_saved_bytes += saved
+    } else if hexnpu_ir.hex2_fmt_is_hmx(wire) {
+        if fmt == .HmxN2x { stats.hmx_n2x_tensors += 1 }
+        if fmt == .HmxSc { stats.hmx_sc_tensors += 1 }
+        if fmt == .HmxC { stats.hmx_c_tensors += 1 }
+        stats.hmx_saved_bytes += saved
+    }
+}
+
+priv fn GgufPackJob.matmul(j: GgufPackJob, layer: u16, flags: u16, n: u32, aux0: u32, aux1: u32) -> hexnpu_ir.NpuOp {
+    .MatMul {
+        layer, fmt: hexnpu_ir.tile_fmt_wire(j.fmt).to_u16(), flags: flags | j.flags, n, k: j.k_cols.to_u32(),
+        arena: j.arena, w_off: j.dst_off, tile_bytes: j.tile_bytes.to_u32(), aux0, aux1,
+    }
+}
+
+priv fn dense_program(
+    visits: [hexnpu_ir.LayerVisit], jobs: [GgufPackJob], sram: GgufSram,
+    dim: u32, q_dim: u32, kv_dim: u32, f_dsp: u32, ffn_dim: u32, prefill: bool,
+) -> Vec<hexnpu_ir.NpuOp> {
+    let split = !prefill && f_dsp < ffn_dim
+    let width = if prefill { ffn_dim } else { f_dsp }
+    let stride = jobs.len() / sram.layers.len()
+    let ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(visits.len() * 13 + 2)
+    let dst = [hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_K, hexnpu_ir.HEX2_SLOT_V]
+    let add_x = (hexnpu_ir.HEX2_SLOT_X << 4) | hexnpu_ir.HEX2_MM_ADD_TO_DST
+    for visit in visits {
+        let layer = visit.kv_slot.to_u16()
+        let physical = visit.physical_layer.to_u64()
+        let norm = sram.layers[physical]
+        // Physical order is Q, K, V, output, gate, up, down, optional down suffix.
+        let w = jobs[physical * stride..(physical + 1) * stride]
+        ops.push(.RmsNorm { layer, flags: 0, n: 0, gamma_off: norm.attn_norm, beta_off: 0 })
+        for i in 0..3u64 {
+            let bias = norm.bias[i]
+            let flags = hexnpu_ir.HEX2_SLOT_XNORM | (dst[i] << 4)
+            if bias != 0 { flags |= hexnpu_ir.HEX2_MM_BIAS }
+            ops.push(w[i].matmul(layer, flags, w[i].nrows.to_u32(), bias, 0))
+        }
+        ops.push(.Attention {
+            layer, flags: sram.att_flags, n: q_dim, k: kv_dim,
+            q_norm_off: norm.q_norm, k_norm_off: norm.k_norm,
+        })
+        ops.push(w[3].matmul(layer, hexnpu_ir.HEX2_SLOT_OUT | add_x, w[3].nrows.to_u32(), 0, 0))
+        ops.push(.RmsNorm { layer, flags: 0, n: 0, gamma_off: norm.ffn_norm, beta_off: 0 })
+        if split { ops.push(.CpuExport { layer, flags: hexnpu_ir.HEX2_SLOT_XNORM, n: dim }) }
+        for i in 0..2u64 {
+            ops.push(w[4 + i].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | (dst[i] << 4), width, 0, 0))
+        }
+        ops.push(.SwiGlu { layer, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: width })
+        let down_flags = hexnpu_ir.HEX2_SLOT_XNORM | add_x
+        ops.push(w[6].matmul(layer, down_flags, w[6].nrows.to_u32(), 0, 0))
+        if prefill { ops.push(w[7].matmul(layer, down_flags, w[7].nrows.to_u32(), 0, f_dsp)) }
+        if split { ops.push(.CpuAdd { layer, flags: hexnpu_ir.HEX2_SLOT_X << 4, n: dim }) }
+    }
+    ops.push(.RmsNorm {
+        layer: visits.len().to_u16(), flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0, gamma_off: sram.output_norm, beta_off: 0,
+    })
+    ops.push(.Halt { layer: 0 })
+    ops
+}
+
+priv fn pack_dense_job(job: GgufPackJob, bytes: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
+    let rows = hexnpu_ir.tile_fmt_rows(job.fmt)
+    std.tasks.par_for_chunks_mut(mut dst, job.tile_bytes) { i, mut tile =>
+        let base = job.file_off + i * rows * job.row_stride
+        pack_one_tile_ex(job.fmt, job.src_wtype, (job.flags & hexnpu_ir.HEX2_MM_FWHT128) != 0,
+            bytes, base, job.row_stride, job.col_off, job.k_cols, job.downpack_q6k, mut tile)
+    }
 }
 
 // Shared CDSP Session Initializer (used by cold LLM, warm `HxmfV2`, AND Track C ASR with `2 * dec_layers` KV slabs!):
@@ -1849,34 +2017,22 @@ pub fn cdsp_init_session_from_mapped_arenas(
     cdsp_init_session_with_kv_layers(handle, move work, move arenas, n_layers, dim, kv_dim, ctx_len, kv_fmt)?
 }
 
-// ============================================================================
-// Direct `.gguf -> NPU` Compiler Entrypoint (ZERO Python, ZERO `.hex2` cache!)
-// ============================================================================
-pub fn compile_gguf_to_npu_opts(
-    gguf_path: str,
-    profile: hexnpu_ir.ChipProfile,
-    opts: CompileOptions,
-) -> CompiledGgufNpu needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+// Build and verify both programs before opening FastRPC or allocating any DMA memory.
+priv fn plan_dense_gguf(
+    gbytes: [u8], caps: hexnpu_ir.HwCaps, opts: CompileOptions,
+) -> DenseGgufPlan fails { NpuError } {
     let ctx_len = opts.ctx_len
     let kv_fmt = opts.kv_fmt
     let kv_bits = hexnpu_ir.kv_fmt_bits(kv_fmt)
     let qp = compile_opts_effective_policy(opts)
 
-    fastrpc_rpcmem_init()
-    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
-    errdefer close_readmap_quiet(move gmap)
-    let gbytes = gmap.view_of()
     let info = gguf.inspect(gbytes, gbytes.len())
     if !info.is_ok() {
         fail NpuError.GgufFailed { code: -22i32 }
     }
 
     // 1. Parse GGUF architecture metadata & fail loudly on unsupported arch/types/alignment!
-    let arch = gguf.get_str(gbytes, "general.architecture") ?? ""
-    if !hexnpu_ir.is_supported_dense_arch(arch) {
-        fail NpuError.GgufFailed { code: -37i32 }
-    }
-    let n_layers = gguf.get_u32(gbytes, "${arch}.block_count") ?? 0u32
+    let (arch, n_layers, visits) = dense_gguf_layout(gbytes)?
     let dim = gguf.get_u32(gbytes, "${arch}.embedding_length") ?? 0u32
     let ffn_dim = gguf.get_u32(gbytes, "${arch}.feed_forward_length") ?? 0u32
     let n_heads = gguf.get_u32(gbytes, "${arch}.attention.head_count") ?? 0u32
@@ -1897,7 +2053,7 @@ pub fn compile_gguf_to_npu_opts(
     let vocab_rows = align_up_u64(vocab_size.to_u64(), 64u64).to_u32()
     let ti_out = gguf.find_tensor(gbytes, info, "output.weight") ?? ti_emb
 
-    if n_layers == 0u32 || dim == 0u32 || ffn_dim == 0u32 || n_heads == 0u32 || head_dim == 0u32 {
+    if dim == 0u32 || ffn_dim == 0u32 || n_heads == 0u32 || head_dim == 0u32 {
         fail NpuError.GgufFailed { code: -32i32 }
     }
     if dim % 128u32 != 0u32 || ffn_dim % 32u32 != 0u32 {
@@ -1929,42 +2085,29 @@ pub fn compile_gguf_to_npu_opts(
         t_map.insert(nm, ti)
     }
 
-    // Estimate exact full-model tile bytes + SRAM bytes + on-demand vocab bytes for Pure Pre-Flight ModelFit!
-    let pure_tiles_est: u64 = 0u64
+    let n_kv_slots = visits.len().to_u32()
     let nl_u = n_layers.to_u64()
-    let l_est: u64 = 0u64
-    while l_est < nl_u {
-        let p = "blk.${l_est}."
-        let names: Vec<str> = [
-            "${p}attn_q.weight", "${p}attn_k.weight", "${p}attn_v.weight", "${p}attn_output.weight",
-            "${p}ffn_gate.weight", "${p}ffn_up.weight", "${p}ffn_down.weight",
-        ]
-        let kinds: Vec<str> = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
-        let ni: u64 = 0u64
-        while ni < names.len() {
-            let .Some(ti) = t_map.lookup(names[ni]) else {
-                fail NpuError.GgufFailed { code: -33i32 }
+    let kinds: Vec<str> = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+    let pure_tiles_est: u64 = 0
+    for l in 0..nl_u {
+        for kind in kinds {
+            let .Some(ti) = t_map.get_view("blk.$l.$kind.weight") else { fail NpuError.GgufFailed(-33) }
+            let .Some(orig) = tile_fmt_from_ggml(ti.elem_type) else { fail NpuError.GgufFailed(-34) }
+            let (_, src_block, _, _, _) = tile_fmt_spec(orig)
+            let k = ti.dims[0]
+            let n = ti.dims[1]
+            let (fmt, _, _) = select_matmul_tile_fmt_qp(l, nl_u, kind, ti.elem_type, orig, n, k, qp)
+            let (_, block, _, _, _) = tile_fmt_spec(fmt)
+            let row = ggml_tensor_row_bytes(ti.elem_type, k)
+            if ti.n_dims != 2 || k == 0 || row == 0 || k % src_block != 0 || k % block != 0 ||
+               k % 64 != 0 || n == 0 || n % hexnpu_ir.tile_fmt_rows(fmt) != 0 {
+                fail NpuError.GgufFailed(-41)
             }
-            let .Some(tf_orig) = tile_fmt_from_ggml(ti.elem_type) else {
-                fail NpuError.GgufFailed { code: -34i32 }
+            if !check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, hexnpu_ir.sat_mul_u64(n, row)) {
+                fail NpuError.GgufFailed(-43)
             }
-            let (_, sbk_orig, _, _, _) = tile_fmt_spec(tf_orig)
-            let k_e = ti.dims[0]
-            let n_e = ti.dims[1]
-            let (tf_eff, _, _) = select_matmul_tile_fmt_qp(l_est, nl_u, kinds[ni], ti.elem_type, tf_orig, n_e, k_e, qp)
-            let (_, sbk, _, _, _) = tile_fmt_spec(tf_eff)
-            let tr_eff = hexnpu_ir.tile_fmt_rows(tf_eff)
-            let r_str_e = ggml_tensor_row_bytes(ti.elem_type, k_e)
-            if ti.n_dims != 2u32 || k_e == 0u64 || r_str_e == 0u64 || k_e % sbk_orig != 0u64 || k_e % sbk != 0u64 || k_e % 64u64 != 0u64 || n_e == 0u64 || n_e % tr_eff != 0u64 {
-                fail NpuError.GgufFailed { code: -41i32 }
-            }
-            if !check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, hexnpu_ir.sat_mul_u64(n_e, r_str_e)) {
-                fail NpuError.GgufFailed { code: -43i32 }
-            }
-            pure_tiles_est += hexnpu_ir.tile_fmt_tensor_bytes(tf_eff, n_e, k_e)
-            ni += 1u64
+            pure_tiles_est += hexnpu_ir.tile_fmt_tensor_bytes(fmt, n, k)
         }
-        l_est += 1u64
     }
 
     let sram_est = (nl_u * 4u64 + 4u64) * align_up_u64(dim.to_u64() * 4u64, 128u64)
@@ -1976,15 +2119,14 @@ pub fn compile_gguf_to_npu_opts(
         sketch_est
     }
     let spec = hexnpu_ir.ModelSpec {
-        n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
+        n_layers, kv_slots: n_kv_slots, dim, ffn_dim,
         n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
         sram_bytes: sram_est, tiles_bytes: pure_tiles_est, vocab_bytes: vocab_bytes_est,
     }
-    let caps = profile.caps
     let fit = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, ctx_len, kv_bits, qp, opts.cpu_r_explicit)
     let r_cpu = compile_cpu_rows(opts, fit, ffn_dim)?
     let f_dsp = ffn_dim - r_cpu
-    let kv_bytes = hexnpu_ir.estimate_kv_bytes(n_layers, ctx_len, n_kv_heads * head_dim, kv_bits)
+    let kv_bytes = hexnpu_ir.estimate_kv_bytes(n_kv_slots, ctx_len, n_kv_heads * head_dim, kv_bits)
     let is_hmx_pol = qp.use_hmx
     let pf_split_meta: u64 = if r_cpu > 0u32 && is_hmx_pol {
         nl_u * ((dim.to_u64() + 63u64) / 64u64) * 1024u64
@@ -2000,306 +2142,75 @@ pub fn compile_gguf_to_npu_opts(
     let q_dim = n_heads * head_dim
     let kv_dim = n_kv_heads * head_dim
 
-    // 4. Plan Arenas & Emit Typed `NpuOp` IR (Decode program `ir_ops` + optional `pf_ops`)
-    let n_split: u32 = if r_cpu > 0u32 { n_layers } else { 0u32 }
-    let base_insts = n_layers * 11u32 + 2u32
-    let n_max = base_insts + 2u32 * n_split
-    let np_max: u32 = if pf_full { base_insts + n_split } else { 0u32 }
-    let manifest_off: u64 = 4096u64
-    let manifest_capacity = (n_max.to_u64() + np_max.to_u64()) * 40
+    // Reserve manifest space for every visit, then place physical tensors once.
+    let split = r_cpu > 0
+    let decode_count = visits.len() * (if split { 13u64 } else { 11u64 }) + 2
+    let prefill_count = if pf_full { visits.len() * 12 + 2 } else { 0u64 }
+    let manifest_off: u64 = 4096
+    let manifest_capacity = (decode_count + prefill_count) * 40
     let (sram_off, prefix, packer) = plan_weight_arenas(manifest_off, manifest_capacity, sram_bytes)?
-
-    let ir_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(n_max.to_u64())
-    let pf_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(np_max.to_u64())
-    let jobs: Vec<GgufPackJob> = Vec.with_capacity(nl_u * 9u64)
-
-    let max_k: u32 = dim
-    let mixed_tensors: u32 = 0u32
-    let mixed_saved_bytes: u64 = 0u64
-    let hmx_n2x_tensors: u32 = 0u32
-    let hmx_sc_tensors: u32 = 0u32
-    let hmx_c_tensors: u32 = 0u32
-    let hmx_saved_bytes: u64 = 0u64
-
-    let l: u64 = 0u64
-    while l < nl_u {
-        let l16 = l.to_u16()
-        let p = "blk.${l}."
-
-        let op_an = hexnpu_ir.NpuOp.RmsNorm { layer: l16, flags: 0u16, n: 0u32, gamma_off: sram.layers[l].attn_norm, beta_off: 0u32 }
-        ir_ops.push(op_an)
-        if pf_full { pf_ops.push(op_an) }
-
-        let qkv_names: Vec<str> = ["${p}attn_q.weight", "${p}attn_k.weight", "${p}attn_v.weight"]
-        let qkv_kinds: Vec<str> = ["attn_q", "attn_k", "attn_v"]
-        let qkv_dsts: [u16; 3] = [hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_K, hexnpu_ir.HEX2_SLOT_V]
-        let qi: u64 = 0u64
-        while qi < 3u64 {
-            let .Some(ti) = t_map.lookup(qkv_names[qi]) else { fail NpuError.GgufFailed { code: -35i32 } }
-            let .Some(tf_orig) = tile_fmt_from_ggml(ti.elem_type) else { fail NpuError.GgufFailed { code: -36i32 } }
-            let k_u = ti.dims[0]
-            let n_u = ti.dims[1]
-            let (tf, dp, extra_fl) = select_matmul_tile_fmt_qp(l, nl_u, qkv_kinds[qi], ti.elem_type, tf_orig, n_u, k_u, qp)
-            let (hfmt, _, _, _, _) = tile_fmt_spec(tf)
-            if k_u.to_u32() > max_k { max_k = k_u.to_u32() }
-            let tb = hexnpu_ir.tile_fmt_tile_bytes(tf, k_u)
-            let tr = hexnpu_ir.tile_fmt_rows(tf)
-            let nbytes = (n_u / tr) * tb
-            let orig_nb = hexnpu_ir.tile_fmt_tensor_bytes(tf_orig, n_u, k_u)
-            if dp {
-                mixed_tensors += 1u32
-                if orig_nb > nbytes { mixed_saved_bytes += (orig_nb - nbytes) }
-            } else if tf == hexnpu_ir.TileFmt.HmxN2x {
-                hmx_n2x_tensors += 1u32
-                if orig_nb > nbytes { hmx_saved_bytes += (orig_nb - nbytes) }
-            } else if tf == hexnpu_ir.TileFmt.HmxSc {
-                hmx_sc_tensors += 1u32
-                if orig_nb > nbytes { hmx_saved_bytes += (orig_nb - nbytes) }
-            } else if tf == hexnpu_ir.TileFmt.HmxC {
-                hmx_c_tensors += 1u32
-                if orig_nb > nbytes { hmx_saved_bytes += (orig_nb - nbytes) }
-            }
-            let w_align = hexnpu_ir.hex2_fmt_w_align(hfmt)
-            let (arena, off) = packer.reserve(nbytes, w_align) catch { _ => fail NpuError.InvalidHex2 { code: -10 } }
-            jobs.push(GgufPackJob {
-                fmt: tf, src_wtype: ti.elem_type, use_fwht: (extra_fl & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
-                downpack_q6k: dp, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
-                row_stride: ggml_tensor_row_bytes(ti.elem_type, k_u),
-                row0: 0u64, nrows: n_u, col_off: 0u64, k_cols: k_u, tile_bytes: tb,
-                arena, dst_off: off,
-            })
-            let b_off = sram.layers[l].bias[qi]
-            let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (qkv_dsts[qi] << 4u16) | (if b_off != 0u32 { hexnpu_ir.HEX2_MM_BIAS } else { 0u16 }) | extra_fl
-            let mm_op = hexnpu_ir.NpuOp.MatMul {
-                layer: l16, fmt: hfmt, flags: mm_fl, n: n_u.to_u32(), k: k_u.to_u32(),
-                arena, w_off: off, tile_bytes: tb.to_u32(), aux0: b_off, aux1: 0u32,
-            }
-            ir_ops.push(mm_op)
-            if pf_full { pf_ops.push(mm_op) }
-            qi += 1u64
-        }
-
-        let op_att = hexnpu_ir.NpuOp.Attention {
-            layer: l16, flags: sram.att_flags, n: q_dim, k: kv_dim,
-            q_norm_off: sram.layers[l].q_norm, k_norm_off: sram.layers[l].k_norm,
-        }
-        ir_ops.push(op_att)
-        if pf_full { pf_ops.push(op_att) }
-
-        let .Some(ti_o) = t_map.lookup("${p}attn_output.weight") else { fail NpuError.GgufFailed { code: -35i32 } }
-        let .Some(tf_o_orig) = tile_fmt_from_ggml(ti_o.elem_type) else { fail NpuError.GgufFailed { code: -36i32 } }
-        let ko_u = ti_o.dims[0]
-        let no_u = ti_o.dims[1]
-        let (tf_o, dp_o, extra_fl_o) = select_matmul_tile_fmt_qp(l, nl_u, "attn_output", ti_o.elem_type, tf_o_orig, no_u, ko_u, qp)
-        let (hfmt_o, _, _, _, _) = tile_fmt_spec(tf_o)
-        if ko_u.to_u32() > max_k { max_k = ko_u.to_u32() }
-        let tb_o = hexnpu_ir.tile_fmt_tile_bytes(tf_o, ko_u)
-        let tr_o = hexnpu_ir.tile_fmt_rows(tf_o)
-        let nb_o = (no_u / tr_o) * tb_o
-        let orig_nb_o = hexnpu_ir.tile_fmt_tensor_bytes(tf_o_orig, no_u, ko_u)
-        if tf_o == hexnpu_ir.TileFmt.HmxN2x {
-            hmx_n2x_tensors += 1u32
-            if orig_nb_o > nb_o { hmx_saved_bytes += (orig_nb_o - nb_o) }
-        } else if tf_o == hexnpu_ir.TileFmt.HmxSc {
-            hmx_sc_tensors += 1u32
-            if orig_nb_o > nb_o { hmx_saved_bytes += (orig_nb_o - nb_o) }
-        } else if tf_o == hexnpu_ir.TileFmt.HmxC {
-            hmx_c_tensors += 1u32
-            if orig_nb_o > nb_o { hmx_saved_bytes += (orig_nb_o - nb_o) }
-        }
-        let w_align_o = hexnpu_ir.hex2_fmt_w_align(hfmt_o)
-        let (arena_o, off_o) = packer.reserve(nb_o, w_align_o) catch { _ => fail NpuError.InvalidHex2 { code: -10 } }
-        jobs.push(GgufPackJob {
-            fmt: tf_o, src_wtype: ti_o.elem_type, use_fwht: (extra_fl_o & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
-            downpack_q6k: dp_o, file_off: info.data_offset + ti_o.offset, file_bytes: ti_o.byte_len,
-            row_stride: ggml_tensor_row_bytes(ti_o.elem_type, ko_u),
-            row0: 0u64, nrows: no_u, col_off: 0u64, k_cols: ko_u, tile_bytes: tb_o,
-            arena: arena_o, dst_off: off_o,
-        })
-        let op_ao = hexnpu_ir.NpuOp.MatMul {
-            layer: l16, fmt: hfmt_o, flags: hexnpu_ir.HEX2_SLOT_OUT | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST | extra_fl_o,
-            n: no_u.to_u32(), k: ko_u.to_u32(), arena: arena_o, w_off: off_o, tile_bytes: tb_o.to_u32(), aux0: 0u32, aux1: 0u32,
-        }
-        ir_ops.push(op_ao)
-        if pf_full { pf_ops.push(op_ao) }
-
-        let op_fn = hexnpu_ir.NpuOp.RmsNorm { layer: l16, flags: 0u16, n: 0u32, gamma_off: sram.layers[l].ffn_norm, beta_off: 0u32 }
-        ir_ops.push(op_fn)
-        if pf_full { pf_ops.push(op_fn) }
-        if r_cpu > 0u32 {
-            ir_ops.push(hexnpu_ir.NpuOp.CpuExport { layer: l16, flags: hexnpu_ir.HEX2_SLOT_XNORM, n: dim })
-        }
-
-        let gu_names: Vec<str> = ["${p}ffn_gate.weight", "${p}ffn_up.weight"]
-        let gu_kinds: Vec<str> = ["ffn_gate", "ffn_up"]
-        let gu_dsts: [u16; 2] = [hexnpu_ir.HEX2_SLOT_Q, hexnpu_ir.HEX2_SLOT_K]
-        let gui: u64 = 0u64
-        while gui < 2u64 {
-            let .Some(ti) = t_map.lookup(gu_names[gui]) else { fail NpuError.GgufFailed { code: -35i32 } }
-            let .Some(tf_orig) = tile_fmt_from_ggml(ti.elem_type) else { fail NpuError.GgufFailed { code: -36i32 } }
-            let k_u = ti.dims[0]
-            let n_full = ti.dims[1]
-            let n_pack = if pf_full { n_full } else { f_dsp.to_u64() }
-            // Ensure both decode N_dsp (`f_dsp`) and full prefill N (`n_full`) align to 64 before HMX selection
-            let n_check_gu: u64 = if f_dsp.to_u64() % 64u64 == 0u64 && n_full % 64u64 == 0u64 { n_pack } else { 0u64 }
-            let (tf, dp_gu, extra_fl_gu) = select_matmul_tile_fmt_qp(l, nl_u, gu_kinds[gui], ti.elem_type, tf_orig, n_check_gu, k_u, qp)
-            let (hfmt, _, _, _, _) = tile_fmt_spec(tf)
-            let tb = hexnpu_ir.tile_fmt_tile_bytes(tf, k_u)
-            let tr = hexnpu_ir.tile_fmt_rows(tf)
-            let nb_pack = (n_pack / tr) * tb
-            let nb_dec = (f_dsp.to_u64() / tr) * tb
-            let orig_nb_dec = hexnpu_ir.tile_fmt_tensor_bytes(tf_orig, f_dsp.to_u64(), k_u)
-            if tf == hexnpu_ir.TileFmt.HmxN2x {
-                hmx_n2x_tensors += 1u32
-                if orig_nb_dec > nb_dec { hmx_saved_bytes += (orig_nb_dec - nb_dec) }
-            } else if tf == hexnpu_ir.TileFmt.HmxSc {
-                hmx_sc_tensors += 1u32
-                if orig_nb_dec > nb_dec { hmx_saved_bytes += (orig_nb_dec - nb_dec) }
-            } else if tf == hexnpu_ir.TileFmt.HmxC {
-                hmx_c_tensors += 1u32
-                if orig_nb_dec > nb_dec { hmx_saved_bytes += (orig_nb_dec - nb_dec) }
-            }
-            let w_align = hexnpu_ir.hex2_fmt_w_align(hfmt)
-            let (arena, off) = packer.reserve_split(nb_pack, w_align, nb_dec) catch { _ => fail NpuError.InvalidHex2 { code: -10 } }
-            jobs.push(GgufPackJob {
-                fmt: tf, src_wtype: ti.elem_type, use_fwht: (extra_fl_gu & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
-                downpack_q6k: dp_gu, file_off: info.data_offset + ti.offset, file_bytes: ti.byte_len,
-                row_stride: ggml_tensor_row_bytes(ti.elem_type, k_u),
-                row0: 0u64, nrows: n_pack, col_off: 0u64, k_cols: k_u, tile_bytes: tb,
-                arena, dst_off: off,
-            })
-            let mm_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (gu_dsts[gui] << 4u16) | extra_fl_gu
-            ir_ops.push(hexnpu_ir.NpuOp.MatMul {
-                layer: l16, fmt: hfmt, flags: mm_fl, n: f_dsp, k: k_u.to_u32(),
-                arena, w_off: off, tile_bytes: tb.to_u32(), aux0: 0u32, aux1: 0u32,
-            })
-            if pf_full {
-                pf_ops.push(hexnpu_ir.NpuOp.MatMul {
-                    layer: l16, fmt: hfmt, flags: mm_fl, n: n_full.to_u32(), k: k_u.to_u32(),
-                    arena, w_off: off, tile_bytes: tb.to_u32(), aux0: 0u32, aux1: 0u32,
-                })
-            }
-            gui += 1u64
-        }
-
-        ir_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: f_dsp })
-        if pf_full { pf_ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: l16, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: ffn_dim }) }
-
-        let .Some(ti_d) = t_map.lookup("${p}ffn_down.weight") else { fail NpuError.GgufFailed { code: -35i32 } }
-        let .Some(tf_d_orig) = tile_fmt_from_ggml(ti_d.elem_type) else { fail NpuError.GgufFailed { code: -36i32 } }
-        let kd_full = ti_d.dims[0]
-        let nd_u = ti_d.dims[1]
-        if kd_full < f_dsp.to_u64() { fail NpuError.InvalidHex2 { code: -9 } }
-        let k_suf_check = kd_full - f_dsp.to_u64()
-        let k_check_dn: u64 = if f_dsp.to_u64() % 128u64 == 0u64 && (!pf_full || k_suf_check % 128u64 == 0u64) { f_dsp.to_u64() } else { 0u64 }
-        let (tf_d, dp_d, extra_fl_d) = select_matmul_tile_fmt_qp(l, nl_u, "ffn_down", ti_d.elem_type, tf_d_orig, nd_u, k_check_dn, qp)
-        let (_, sbk_d_orig, _, bk_d_orig, bb_d_orig) = tile_fmt_spec(tf_d_orig)
-        let (hfmt_d, sbk_d, _, _, _) = tile_fmt_spec(tf_d)
-        if kd_full.to_u32() > max_k { max_k = kd_full.to_u32() }
-        if f_dsp.to_u64() % sbk_d_orig != 0u64 || f_dsp.to_u64() % sbk_d != 0u64 {
-            fail NpuError.InvalidHex2 { code: -9i32 }
-        }
-        let tb_d = hexnpu_ir.tile_fmt_tile_bytes(tf_d, f_dsp.to_u64())
-        let tr_d = hexnpu_ir.tile_fmt_rows(tf_d)
-        let nb_d = (nd_u / tr_d) * tb_d
-        let orig_nb_d = hexnpu_ir.tile_fmt_tensor_bytes(tf_d_orig, nd_u, f_dsp.to_u64())
-        if dp_d {
-            mixed_tensors += 1u32
-            if orig_nb_d > nb_d { mixed_saved_bytes += (orig_nb_d - nb_d) }
-        } else if tf_d == hexnpu_ir.TileFmt.HmxN2x {
-            hmx_n2x_tensors += 1u32
-            if orig_nb_d > nb_d { hmx_saved_bytes += (orig_nb_d - nb_d) }
-        } else if tf_d == hexnpu_ir.TileFmt.HmxSc {
-            hmx_sc_tensors += 1u32
-            if orig_nb_d > nb_d { hmx_saved_bytes += (orig_nb_d - nb_d) }
-        } else if tf_d == hexnpu_ir.TileFmt.HmxC {
-            hmx_c_tensors += 1u32
-            if orig_nb_d > nb_d { hmx_saved_bytes += (orig_nb_d - nb_d) }
-        }
-        let w_align_d = hexnpu_ir.hex2_fmt_w_align(hfmt_d)
-        let (arena_d, off_d) = packer.reserve(nb_d, w_align_d) catch { _ => fail NpuError.InvalidHex2 { code: -10 } }
-        jobs.push(GgufPackJob {
-            fmt: tf_d, src_wtype: ti_d.elem_type, use_fwht: (extra_fl_d & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
-            downpack_q6k: dp_d, file_off: info.data_offset + ti_d.offset, file_bytes: ti_d.byte_len,
-            row_stride: ggml_tensor_row_bytes(ti_d.elem_type, kd_full),
-            row0: 0u64, nrows: nd_u, col_off: 0u64, k_cols: f_dsp.to_u64(), tile_bytes: tb_d,
-            arena: arena_d, dst_off: off_d,
-        })
-        let dn_fl: u16 = hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_X << 4u16) | hexnpu_ir.HEX2_MM_ADD_TO_DST | extra_fl_d
-        let op_dn = hexnpu_ir.NpuOp.MatMul {
-            layer: l16, fmt: hfmt_d, flags: dn_fl, n: nd_u.to_u32(), k: f_dsp,
-            arena: arena_d, w_off: off_d, tile_bytes: tb_d.to_u32(), aux0: 0u32, aux1: 0u32,
-        }
-        ir_ops.push(op_dn)
-        if pf_full {
-            pf_ops.push(op_dn)
-            let k_suf = kd_full - f_dsp.to_u64()
-            let tb_s = hexnpu_ir.tile_fmt_tile_bytes(tf_d, k_suf)
-            let nb_s = (nd_u / tr_d) * tb_s
-            let (arena_s, off_s) = packer.reserve_split(nb_s, w_align_d, 0) catch { _ => fail NpuError.InvalidHex2 { code: -11 } }
-            jobs.push(GgufPackJob {
-                fmt: tf_d, src_wtype: ti_d.elem_type, use_fwht: (extra_fl_d & hexnpu_ir.HEX2_MM_FWHT128) != 0u16,
-                downpack_q6k: dp_d, file_off: info.data_offset + ti_d.offset, file_bytes: 0u64,
-                row_stride: ggml_tensor_row_bytes(ti_d.elem_type, kd_full),
-                row0: 0u64, nrows: nd_u, col_off: (f_dsp.to_u64() / bk_d_orig) * bb_d_orig, k_cols: k_suf, tile_bytes: tb_s,
-                arena: arena_s, dst_off: off_s,
-            })
-            pf_ops.push(hexnpu_ir.NpuOp.MatMul {
-                layer: l16, fmt: hfmt_d, flags: dn_fl, n: nd_u.to_u32(), k: k_suf.to_u32(),
-                arena: arena_s, w_off: off_s, tile_bytes: tb_s.to_u32(), aux0: 0u32, aux1: f_dsp,
-            })
-        }
-
-        if r_cpu > 0u32 {
-            ir_ops.push(hexnpu_ir.NpuOp.CpuAdd { layer: l16, flags: hexnpu_ir.HEX2_SLOT_X << 4u16, n: dim })
-        }
-        l += 1u64
-    }
-
-    let op_final = hexnpu_ir.NpuOp.RmsNorm { layer: n_layers.to_u16(), flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0u32, gamma_off: sram.output_norm, beta_off: 0u32 }
-    let op_halt = hexnpu_ir.NpuOp.Halt { layer: 0u16 }
-    ir_ops.push(op_final)
-    ir_ops.push(op_halt)
-    if pf_full {
-        pf_ops.push(op_final)
-        pf_ops.push(op_halt)
-    }
-
-    let (arena_sizes, tile_bytes_tot) = hexnpu_ir.ArenaPacker.finish(move packer)
-    let n_arenas = arena_sizes.len()
-
-    // 5. PURE `needs {}` IR VERIFICATION GATE BEFORE TOUCHING CDSP OR DMA!
-    let ir_proof = match hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim) {
-        .Ok(pr) => pr
-        .Err(_) => {
-            fail NpuError.InvalidHex2 { code: -18i32 }
+    let jobs: Vec<GgufPackJob> = Vec.with_capacity(nl_u * 8)
+    let stats = DenseTileStats { max_k: dim }
+    for l in 0..nl_u {
+        for kind in kinds {
+            let .Some(ti) = t_map.get_view("blk.$l.$kind.weight") else { fail NpuError.GgufFailed(-35) }
+            plan_dense_matrix(mut jobs, mut packer, mut stats, ti, info.data_offset, kind, l, nl_u, qp, f_dsp.to_u64(), pf_full)?
         }
     }
-    if pf_full {
-        if hexnpu_ir.verify_npu_ir(pf_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim) is .Err(_) {
-            fail NpuError.InvalidHex2 { code: -17i32 }
-        }
+    let (arena_sizes, tiles_bytes) = hexnpu_ir.ArenaPacker.finish(move packer)
+    let ir_ops = dense_program(visits, jobs, sram, dim, q_dim, kv_dim, f_dsp, ffn_dim, false)
+    let pf_ops: Vec<hexnpu_ir.NpuOp> = if pf_full {
+        dense_program(visits, jobs, sram, dim, q_dim, kv_dim, f_dsp, ffn_dim, true)
+    } else { [] }
+    let .Ok(ir_proof) = hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim) else {
+        fail NpuError.InvalidHex2(-18)
     }
+    if pf_full && hexnpu_ir.verify_npu_ir(pf_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim).is_err() {
+        fail NpuError.InvalidHex2(-17)
+    }
+    let manifest = hexnpu_ir.encode_vm_insts(hexnpu_ir.lower_npu_ir(ir_ops), hexnpu_ir.lower_npu_ir(pf_ops))
+    if manifest.len() != manifest_capacity { fail NpuError.InvalidHex2(-10) }
+    let exact_rows = if opts.need_exact_vocab { vocab_rows.to_u64() } else { 0u64 }
+    let vocab_scales_off = align_up_u64(exact_rows * dim.to_u64(), 128).to_u32()
+    let vocab_emb_off = align_up_u64(vocab_scales_off.to_u64() + exact_rows * 4, 4096)
+    let hdr = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION, n_layers: n_kv_slots, dim, ffn_dim,
+        n_heads, n_kv_heads, head_dim, vocab_size, max_seq: ctx_len, rms_eps, rope_theta,
+        manifest_off, manifest_bytes: manifest.len(), sram_off, sram_bytes,
+        tiles_off: 0, tiles_bytes, vocab_off: 0, vocab_bytes: 0,
+        n_instructions: ir_proof.n_ops, rope_dim, sram_rope_freq_off: sram.rope,
+        vocab_scales_off, vocab_emb_off, vocab_rows, bos_id, eos_id, eot_id, max_k: stats.max_k,
+        pf_n_instructions: pf_ops.len().to_u32(), runtime_flags: hexnpu_ir.kv_fmt_flag(kv_fmt), ext_off: 0,
+    }
+    DenseGgufPlan {
+        hdr, manifest, sram, prefix, arena_sizes, jobs, stats, data_off: info.data_offset,
+        emb: ti_emb, output: ti_out, fit, ir_proof, cpu_r: r_cpu,
+    }
+}
 
-    let prog = hexnpu_ir.lower_npu_ir(ir_ops)
-    let pprog = hexnpu_ir.lower_npu_ir(pf_ops)
-
-    // 6. Zero-Copy On-Demand Vocab! Only materialize exact INT8 `b8`/`s8` when explicitly requested (`exact-lm`/`verify-sketch`/`diagnose`)!
-    // `token_embd` ALWAYS stays zero-copy in `mmap_ro` `.gguf` (-1.19 GiB RSS on Qwen3-8B)!
+// ============================================================================
+// Direct `.gguf -> NPU` Compiler Entrypoint (ZERO Python, ZERO `.hex2` cache!)
+// ============================================================================
+pub fn compile_gguf_to_npu_opts(
+    gguf_path: str,
+    profile: hexnpu_ir.ChipProfile,
+    opts: CompileOptions,
+) -> CompiledGgufNpu needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
+    errdefer close_readmap_quiet(move gmap)
+    let gbytes = gmap.view_of()
+    let plan = plan_dense_gguf(gbytes, profile.caps, opts)?
     let (b8, s8): (Vec<u8>, Vec<u8>) = if opts.need_exact_vocab {
+        let off = plan.data_off + plan.output.offset
         let pair = build_exact_b8_s8_from_gguf(
-            gbytes,
-            info.data_offset + ti_out.offset, ti_out.elem_type,
-            vocab_size.to_u64(), vocab_rows.to_u64(), dim.to_u64(),
+            gbytes, off, plan.output.elem_type, plan.hdr.vocab_size.to_u64(),
+            plan.hdr.vocab_rows.to_u64(), plan.hdr.dim.to_u64(),
         )
-        safe_madv_dontneed(gbytes, info.data_offset + ti_out.offset, ti_out.byte_len)
+        safe_madv_dontneed(gbytes, off, plan.output.byte_len)
         pair
-    } else {
-        (Vec.new(), Vec.new())
-    }
-    let emb: Vec<u8> = Vec.new()
+    } else { ([], []) }
 
-    // 7. Open CDSP handle, allocate & map linear DMA arenas!
+    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
     let rc_open = fastrpc_cdsp_open(mut h_out)
     if rc_open != 0i32 {
@@ -2319,8 +2230,8 @@ pub fn compile_gguf_to_npu_opts(
 
     let arenas: Vec<MappedArena> = Vec.new_linear()
     let a: u64 = 0u64
-    while a < n_arenas {
-        let abytes = arena_sizes[a]
+    while a < plan.arena_sizes.len() {
+        let abytes = plan.arena_sizes[a]
         let abuf = try { rpcmem_alloc_linear(abytes)? } catch { e => {
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
@@ -2337,98 +2248,41 @@ pub fn compile_gguf_to_npu_opts(
         a += 1u64
     }
 
-    // 8. Write Header (with `runtime_flags = kv_fmt_flag`!) + Manifest + SRAM into Arena 0!
+    // Arena 0 begins with the header, both programs and physical SRAM.
     let av = arenas.view_linear()
-    let a0_addr = av[0].addr
-    fastrpc_rpcmem_zero(a0_addr, 0, prefix)
+    let a0 = av[0].addr
+    fastrpc_rpcmem_zero(a0, 0, plan.prefix)
+    let hdr_bytes = hexnpu_ir.encode_hex2_header(plan.hdr)
+    fastrpc_rpcmem_write(a0, 0, hdr_bytes, hdr_bytes.len())
+    fastrpc_rpcmem_write(a0, plan.hdr.manifest_off, plan.manifest, plan.hdr.manifest_bytes)
+    fastrpc_rpcmem_write(a0, plan.hdr.sram_off, plan.sram.bytes, plan.hdr.sram_bytes)
 
-    let vocab_scales_off = align_up_u64(b8.len(), 128u64).to_u32()
-    let vocab_emb_off = align_up_u64(vocab_scales_off.to_u64() + s8.len(), 4096u64)
-    let hdr = hexnpu_ir.Hex2Header {
-        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION, n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
-        n_heads: n_heads, n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size, max_seq: ctx_len,
-        rms_eps: rms_eps, rope_theta: rope_theta,
-        manifest_off: manifest_off, manifest_bytes: (prog.len() + pprog.len()) * 40u64,
-        sram_off: sram_off, sram_bytes: sram_bytes,
-        tiles_off: 0u64, tiles_bytes: tile_bytes_tot,
-        vocab_off: 0u64, vocab_bytes: 0u64,
-        n_instructions: prog.len().to_u32(), rope_dim: rope_dim,
-        sram_rope_freq_off: sram.rope, vocab_scales_off: vocab_scales_off,
-        vocab_emb_off: vocab_emb_off, vocab_rows: vocab_rows,
-        bos_id: bos_id, eos_id: eos_id, eot_id: eot_id, max_k: max_k,
-        pf_n_instructions: pprog.len().to_u32(), runtime_flags: hexnpu_ir.kv_fmt_flag(kv_fmt), ext_off: 0u32,
+    let scratch: Vec<u8> = []
+    for job in plan.jobs {
+        let size = job.nrows / hexnpu_ir.tile_fmt_rows(job.fmt) * job.tile_bytes
+        if size > scratch.len() { scratch.resize_u8(size, 0) }
+        pack_dense_job(job, gbytes, mut scratch.items.slice_mut(0, size))
+        fastrpc_rpcmem_write(av[job.arena.to_u64()].addr, job.dst_off, scratch[..size], size)
+        if job.file_bytes > 0 { safe_madv_dontneed(gbytes, job.file_off, job.file_bytes) }
     }
-    let hdr_bytes = hexnpu_ir.encode_hex2_header(hdr)
-    fastrpc_rpcmem_write(a0_addr, 0u64, hdr_bytes, hdr_bytes.len())
+    safe_madv_dontneed(gbytes, 0, gbytes.len())
 
-    let mbytes = hexnpu_ir.encode_vm_insts(prog, pprog)
-    fastrpc_rpcmem_write(a0_addr, manifest_off, mbytes, mbytes.len())
-    fastrpc_rpcmem_write(a0_addr, sram_off, sram.bytes, sram_bytes)
-
-    // 9. Parallel 18C HVX / HMX Tile Packing Directly into CDSP Rpcmem Arenas + `MADV_DONTNEED`!
-    let tile_scratch: Vec<u8> = Vec.new()
-    let ji: u64 = 0u64
-    while ji < jobs.len() {
-        let tr = hexnpu_ir.tile_fmt_rows(jobs[ji].fmt)
-        let n_tiles = jobs[ji].nrows / tr
-        let need_bytes = n_tiles * jobs[ji].tile_bytes
-        if need_bytes > tile_scratch.len() {
-            tile_scratch.reserve(need_bytes - tile_scratch.len())
-            while tile_scratch.len() < need_bytes { tile_scratch.push(0u8) }
-        }
-
-        let dst_slice = tile_scratch.items.slice_mut(0u64, need_bytes)
-        let tb = jobs[ji].tile_bytes
-        let fmt = jobs[ji].fmt
-        let src_wt = jobs[ji].src_wtype
-        let use_fwht = jobs[ji].use_fwht
-        let dp_j = jobs[ji].downpack_q6k
-        let f_off = jobs[ji].file_off
-        let r_str = jobs[ji].row_stride
-        let r0 = jobs[ji].row0
-        let c_off = jobs[ji].col_off
-        let k_c = jobs[ji].k_cols
-        std.tasks.par_for_chunks_mut(mut dst_slice, tb) { t_idx, mut t_buf =>
-            let base = f_off + (r0 + t_idx * tr) * r_str
-            pack_one_tile_ex(fmt, src_wt, use_fwht, gbytes, base, r_str, c_off, k_c, dp_j, mut t_buf)
-        }
-
-        let dst_addr = av[jobs[ji].arena.to_u64()].addr
-        fastrpc_rpcmem_write(dst_addr, jobs[ji].dst_off, tile_scratch.view_of()[0u64..need_bytes], need_bytes)
-        if jobs[ji].file_bytes > 0u64 {
-            safe_madv_dontneed(gbytes, jobs[ji].file_off, jobs[ji].file_bytes)
-        }
-        ji += 1u64
-    }
-    safe_madv_dontneed(gbytes, 0u64, gbytes.len())
-
-    // 10. Flush Arenas, Build Arena Table + KV Slabs (`kv_fmt`), CDSP Init + Serve!
-    let sess = cdsp_init_session_from_mapped_arenas(handle, move work, move arenas, n_layers, dim, kv_dim, ctx_len, kv_fmt)?
-
-    let gguf_src: Vec<GgufVocabSource> = Vec.new_linear()
-    gguf_src.push_linear(GgufVocabSource {
-        map: gmap,
-        emb_off: info.data_offset + ti_emb.offset,
-        emb_wtype: ti_emb.elem_type,
-        emb_row_bytes: emb_row_bytes,
-        out_off: info.data_offset + ti_out.offset,
-        out_wtype: ti_out.elem_type,
-        out_row_bytes: out_row_bytes,
-    })
-
+    let kv_dim = plan.hdr.n_kv_heads * plan.hdr.head_dim
+    let sess = cdsp_init_session_from_mapped_arenas(
+        handle, move work, move arenas, plan.hdr.n_layers, plan.hdr.dim, kv_dim, opts.ctx_len, opts.kv_fmt,
+    )?
+    let dim = plan.hdr.dim.to_u64()
+    let vocab = compiled_vocab_from_gguf_map(
+        plan.hdr, move b8, move s8, move gmap,
+        plan.data_off + plan.emb.offset, plan.emb.elem_type, ggml_tensor_row_bytes(plan.emb.elem_type, dim),
+        plan.data_off + plan.output.offset, plan.output.elem_type, ggml_tensor_row_bytes(plan.output.elem_type, dim),
+    )
     CompiledGgufNpu {
-        sess: sess,
-        vocab: CompiledVocab { hdr: hdr, b8: b8, s8: s8, emb: emb, gguf_src: gguf_src, hex2_src: Vec.new_linear() },
-        fit: fit,
-        ir_proof: ir_proof,
-        cpu_r: r_cpu,
-        pf_full: pf_full,
-        rope_neox: (sram.att_flags & hexnpu_ir.HEX2_ATT_NEOX) != 0,
-        mixed_tensors: mixed_tensors,
-        mixed_saved_bytes: mixed_saved_bytes,
-        hmx_n2x_tensors: hmx_n2x_tensors,
-        hmx_sc_tensors: hmx_sc_tensors,
-        hmx_c_tensors: hmx_c_tensors,
-        hmx_saved_bytes: hmx_saved_bytes,
+        sess, vocab, fit: plan.fit, ir_proof: plan.ir_proof, cpu_r: plan.cpu_r,
+        pf_full: plan.hdr.pf_n_instructions > 0,
+        rope_neox: (plan.sram.att_flags & hexnpu_ir.HEX2_ATT_NEOX) != 0,
+        mixed_tensors: plan.stats.mixed_tensors, mixed_saved_bytes: plan.stats.mixed_saved_bytes,
+        hmx_n2x_tensors: plan.stats.hmx_n2x_tensors, hmx_sc_tensors: plan.stats.hmx_sc_tensors,
+        hmx_c_tensors: plan.stats.hmx_c_tensors, hmx_saved_bytes: plan.stats.hmx_saved_bytes,
     }
 }

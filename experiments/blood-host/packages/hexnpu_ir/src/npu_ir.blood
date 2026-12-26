@@ -8,6 +8,7 @@ namespace hexnpu_ir
 //       2. Every `CpuExport` is balanced 1:1 with a matching `CpuAdd` in the same layer
 //       3. Every `MatMul` arena index & DMA byte range fits inside `arena_sizes[arena]`
 //       4. Every `MatMul` and `SwiGlu` width aligns to `HEX2_TILE_ROWS` (32)
+//       5. Causal attention visits have distinct, bounded KV slots.
 // ============================================================================
 
 @derive(Copy, std.Eq, std.Show)
@@ -76,6 +77,8 @@ pub enum IrError {
     InvalidMatMulFmt { pc: u32, fmt: u16 },
     InvalidTileBytes { pc: u32, fmt: u16, got: u32, expected: u32 },
     UnalignedWeightOffset { pc: u32, w_off: u64, align: u64 },
+    KvSlotOutOfBounds { pc: u32, layer: u16 },
+    DuplicateKvSlot { pc: u32, layer: u16 },
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -205,6 +208,7 @@ pub fn verify_npu_ir(
     let n_sync_pairs: u32 = 0u32
     let export_open = false
     let export_layer: u16 = 0u16
+    let seen_kv: [bool; 128] = [false; 128]  // Hex2KvTable.arena
 
     let pc: u64 = 0u64
     while pc < ops.len() {
@@ -225,9 +229,15 @@ pub fn verify_npu_ir(
                     }
                 }
             }
-            NpuOp.Attention { flags, q_norm_off, k_norm_off, .. } => {
+            NpuOp.Attention { layer, flags, q_norm_off, k_norm_off, .. } => {
                 if (flags & HEX2_ATT_SWA) != 0 {
                     return .Err(IrError.UnsupportedFlag { pc: pc.to_u32(), op: HEX2_OP_ATTENTION, flags })
+                }
+                if (flags & HEX2_ATT_BIDIR) == 0 {
+                    let slot = layer.to_u64()
+                    if slot >= HEX2_MAX_LAYERS { return .Err(.KvSlotOutOfBounds { pc: pc.to_u32(), layer }) }
+                    if seen_kv[slot] { return .Err(.DuplicateKvSlot { pc: pc.to_u32(), layer }) }
+                    seen_kv[slot] = true
                 }
                 if (flags & HEX2_ATT_QK_NORM) != 0u16 {
                     if q_norm_off.to_u64() >= sram_bytes {

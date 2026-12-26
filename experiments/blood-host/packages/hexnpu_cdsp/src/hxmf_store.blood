@@ -371,6 +371,17 @@ priv fn hxmf_try_load_cached(
         .Err(_) => return .None
     }
 
+    // Reject stale single-pass images before opening the device. CPU slices
+    // are stored by physical layer, including when the DSP visits them again.
+    let (physical, visits) = match (try dense_gguf_layout(vsrc.map.view_of())) {
+        .Ok((_, layers, schedule)) if schedule.len() == hdr.n_layers => (layers, schedule)
+        _ => {
+            let GgufVocabSource { map, .. } = vsrc
+            close_readmap_quiet(move map)
+            return .None
+        }
+    }
+
     fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
     if fastrpc_cdsp_open(mut h_out) != 0i32 {
@@ -535,7 +546,7 @@ priv fn hxmf_try_load_cached(
     let t_cs0 = std.perf.now_ns()
     let cs = if man.cpu_r > 0u32 {
         let .Some(loaded_cs) = costream_load_bin(
-            "${cache_dir}/costream.bin", hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(), man.costream_checksum,
+            "${cache_dir}/costream.bin", physical.to_u64(), visits, dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(), man.costream_checksum,
         ) else {
             let _ = cdsp_session_close(move sess)
             let GgufVocabSource { map, .. } = vsrc

@@ -75,3 +75,101 @@ test "GGUF vocabulary rejects a mismatched shape and transfers the live map on s
         assert emb_row_bytes == 128 && map.len() - emb_off >= 32 * emb_row_bytes
     }
 }
+
+priv fn dense_loop_fixture(count: u32) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le(20)
+    let keys: Vec<(str, u32)> = [
+        ("block_count", 2), ("embedding_length", 128), ("attention.head_count", 2),
+        ("feed_forward_length", 256), ("loop.start", 0), ("loop.end", 2), ("loop.count", count),
+    ]
+    w.push_u64_le(keys.len() + 1)
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, "llama")
+    for key in keys {
+        moe_test_string(mut w, "llama.${key.0}")
+        w.push_u32_le(4)
+        w.push_u32_le(key.1)
+    }
+    moe_test_tensor(mut w, mut data, "token_embd", [128, 64], 1, 0)
+    moe_test_tensor(mut w, mut data, "output_norm", [128], 0, 0)
+    for l in 0..2u64 {
+        let marker = (l + 1).to_u8()
+        moe_test_tensor(mut w, mut data, "blk.$l.attn_norm", [128], 0, marker)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_norm", [128], 0, marker)
+        for role in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+            moe_test_tensor(mut w, mut data, "blk.$l.$role", [128, 128], 2, marker)
+        }
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_gate", [128, 256], 2, marker)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_up", [128, 256], 2, marker)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_down", [256, 128], 2, marker)
+    }
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data)
+    w
+}
+
+priv fn dense_loop_options() -> CompileOptions {
+    CompileOptions {
+        ctx_len: 128, kv_fmt: .Q8_0, req_cpu_r: 0, cpu_r_explicit: false, need_exact_vocab: false,
+        use_cache: false, policy: .Standard, has_custom_policy: false, quant_policy: hexnpu_ir.quant_policy_from_preset(.Standard),
+    }
+}
+
+test "dense GGUF packs two physical layers into HEX2 with four independent KV slots" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = dense_loop_options()
+    let bytes = dense_loop_fixture(2)
+    let plan = plan_dense_gguf(bytes, caps, opts)?
+    let once = plan_dense_gguf(dense_loop_fixture(1), caps, opts)?
+    assert plan.jobs.len() == 14 && plan.hdr.tiles_bytes == once.hdr.tiles_bytes
+    assert plan.sram.bytes == once.sram.bytes && plan.arena_sizes == once.arena_sizes
+    assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == hexnpu_ir.estimate_kv_bytes(4, 128, 128, 8)
+    assert plan.arena_sizes.len() == 1
+    let image = std.bytes.Bytes.zeroed(plan.arena_sizes[0])
+    image.copy_from_slice(0, hexnpu_ir.encode_hex2_header(plan.hdr), 0, 168)
+    image.copy_from_slice(plan.hdr.manifest_off, plan.manifest, 0, plan.hdr.manifest_bytes)
+    image.copy_from_slice(plan.hdr.sram_off, plan.sram.bytes, 0, plan.hdr.sram_bytes)
+    provide { std.tasks.PoolTasks } {
+        for job in plan.jobs {
+            let end = job.dst_off + job.nrows / hexnpu_ir.tile_fmt_rows(job.fmt) * job.tile_bytes
+            let dst = image.slice_mut(job.dst_off, end)
+            pack_dense_job(job, bytes, mut dst)
+        }
+    }
+    let .Some(hdr) = hexnpu_ir.parse_hex2_header(image) else { assert false; return }
+    assert hdr.n_layers == 4 && hdr.n_instructions == 46
+    let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(image.view_of()[hdr.manifest_off..], hdr.n_instructions)
+        else { assert false; return }
+    let slots: Vec<u16> = []
+    let ops: Vec<hexnpu_ir.NpuOp> = []
+    for ins in prog {
+        if ins.op == hexnpu_ir.HEX2_OP_ATTENTION { slots.push(ins.layer) }
+        ops.push(hexnpu_ir.lift_vm_inst(ins))
+    }
+    assert slots == [0, 1, 2, 3]
+    assert hexnpu_ir.verify_npu_ir(ops, caps, plan.arena_sizes, hdr.sram_bytes, hdr.dim, hdr.ffn_dim).is_ok()
+    assert prog[1].op == hexnpu_ir.HEX2_OP_MATMUL && prog[1].w_off != prog[12].w_off
+    assert image.view_of()[prog[1].w_off] != image.view_of()[prog[12].w_off]
+    for i in 0..22u64 {
+        let first = prog[i]
+        assert prog[i + 22] == hexnpu_ir.Hex2VmInst { layer: first.layer + 2, ..first }
+    }
+}
+
+test "dense GGUF validates the loop and schedules split decode and full prefill independently" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = CompileOptions { req_cpu_r: 128, cpu_r_explicit: true, ..dense_loop_options() }
+    assert (try plan_dense_gguf(dense_loop_fixture(0), caps, opts)) is .Err(NpuError.GgufFailed(-32))
+    assert (try plan_dense_gguf(dense_loop_fixture(65), caps, opts)) is .Err(NpuError.GgufFailed(-32))
+    let plan = plan_dense_gguf(dense_loop_fixture(2), caps, opts)?
+    assert plan.jobs.len() == 16 && plan.ir_proof.n_sync_pairs == 4
+    assert plan.hdr.n_instructions == 54 && plan.hdr.pf_n_instructions == 50
+    let .Some(prefill) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest[54 * 40..], 50) else { assert false; return }
+    assert prefill[4].layer == 0 && prefill[28].layer == 2 && prefill[1].w_off == prefill[25].w_off
+    assert prefill[11].aux1 == 128 && prefill[11].w_off == prefill[35].w_off
+}

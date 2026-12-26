@@ -25,7 +25,8 @@ pub const QROLE_ALL: u16 = 511u16        // all 9 role bits
 pub struct QuantPolicy {
     pub use_hmx: bool,
     pub use_c_2bit: bool,
-    pub edge_layers: u8,
+    pub edge_layers: u32,
+    pub tail_edge_layers: u32,
     pub deep_margin: u8,
     pub n2x_edge_mask: u16,
     pub n2x_mid_mask: u16,
@@ -47,56 +48,20 @@ pub fn qrole_from_llm_kind(kind: str) -> u16 {
 }
 
 pub fn quant_policy_from_preset(mode: HxmfPolicyMode) -> QuantPolicy {
-    match mode {
-        HxmfPolicyMode.Standard => QuantPolicy {
-            use_hmx: false, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: 0u16, n2x_mid_mask: 0u16, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
-            downpack_mid_q6k: false, protect_edge_q6k: true, apply_to_asr_dec: false,
-        }
-        HxmfPolicyMode.LegacyMixed => QuantPolicy {
-            use_hmx: false, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: 0u16, n2x_mid_mask: 0u16, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
-            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
-        }
-        HxmfPolicyMode.HmxA1 => QuantPolicy {
-            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
-            downpack_mid_q6k: false, protect_edge_q6k: true, apply_to_asr_dec: false,
-        }
-        HxmfPolicyMode.HmxA1Mixed => QuantPolicy {
-            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
-            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
-        }
-        HxmfPolicyMode.HmxScUp => QuantPolicy {
-            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: QROLE_FFN_UP,
-            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
-        }
-        HxmfPolicyMode.HmxScFull => QuantPolicy {
-            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL,
-            sc_mid_mask: QROLE_FFN_GATE | QROLE_FFN_UP,
-            sc_deep_mask: QROLE_FFN_GATE | QROLE_FFN_UP,
-            downpack_mid_q6k: true, protect_edge_q6k: true, apply_to_asr_dec: false,
-        }
+    let use_hmx = !(mode is .Standard | .LegacyMixed)
+    let n2x: u16 = if use_hmx { QROLE_ALL } else { 0 }
+    let sc_mid: u16 = if mode == .HmxScFull { QROLE_FFN_GATE | QROLE_FFN_UP } else { 0 }
+    QuantPolicy {
+        use_hmx, use_c_2bit: false, edge_layers: 1, tail_edge_layers: 1, deep_margin: 4,
+        n2x_edge_mask: n2x, n2x_mid_mask: n2x, sc_mid_mask: sc_mid,
+        sc_deep_mask: if mode == .HmxScUp { QROLE_FFN_UP } else { sc_mid },
+        downpack_mid_q6k: hxmf_policy_uses_mixed_q6k(mode), protect_edge_q6k: true, apply_to_asr_dec: false,
     }
 }
 
 pub fn quant_policy_for_asr(use_hmx: bool) -> QuantPolicy {
-    if use_hmx {
-        QuantPolicy {
-            use_hmx: true, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: QROLE_ALL, n2x_mid_mask: QROLE_ALL, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
-            downpack_mid_q6k: false, protect_edge_q6k: false, apply_to_asr_dec: true,
-        }
-    } else {
-        QuantPolicy {
-            use_hmx: false, use_c_2bit: false, edge_layers: 1u8, deep_margin: 4u8,
-            n2x_edge_mask: 0u16, n2x_mid_mask: 0u16, sc_mid_mask: 0u16, sc_deep_mask: 0u16,
-            downpack_mid_q6k: false, protect_edge_q6k: false, apply_to_asr_dec: false,
-        }
-    }
+    let base = quant_policy_from_preset(if use_hmx { .HmxA1 } else { .Standard })
+    QuantPolicy { protect_edge_q6k: false, apply_to_asr_dec: use_hmx, ..base }
 }
 
 priv fn is_supported_dequant_wtype_ir(elem_type: u32) -> bool {
@@ -119,20 +84,10 @@ pub fn quant_policy_select(
     k_cols: u64,
     is_asr_dec: bool,
 ) -> (TileFmt, bool, u16) {
-    let e = p.edge_layers.to_u64()
+    let is_mid = layer >= p.edge_layers && layer < n_layers && n_layers - layer > p.tail_edge_layers
     let d = p.deep_margin.to_u64()
-    let is_mid = if e == 0u64 {
-        true
-    } else {
-        n_layers > 2u64 * e && layer >= e && layer + e < n_layers
-    }
-    let is_deep_mid = if d == 0u64 {
-        true
-    } else if (n_layers >= 16u64 || d < 4u64) && n_layers > 2u64 * d {
-        layer >= d && layer + d < n_layers
-    } else {
-        is_mid
-    }
+    let use_margin = (n_layers >= 16 || d < 4) && n_layers > 2 * d
+    let is_deep_mid = is_mid && (!use_margin || (layer >= d && n_layers - layer > d))
 
     if !p.use_hmx {
         if !is_asr_dec && p.downpack_mid_q6k && elem_type == GGML_T_Q6_K &&
@@ -212,7 +167,8 @@ priv fn quant_policy_fnv32(p: QuantPolicy) -> u32 {
     let h: u32 = 2166136261u32
     h = fnv32_mix(h, if p.use_hmx { 1u32 } else { 0u32 })
     h = fnv32_mix(h, if p.use_c_2bit { 1u32 } else { 0u32 })
-    h = fnv32_mix(h, p.edge_layers.to_u32())
+    h = fnv32_mix(h, p.edge_layers)
+    h = fnv32_mix(h, p.tail_edge_layers)
     h = fnv32_mix(h, p.deep_margin.to_u32())
     h = fnv32_mix(h, p.n2x_edge_mask.to_u32())
     h = fnv32_mix(h, p.n2x_mid_mask.to_u32())
@@ -297,11 +253,9 @@ pub fn quant_policy_encode_spec(p: QuantPolicy) -> str {
     } else {
         ("hvx", quant_policy_from_preset(HxmfPolicyMode.Standard))
     }
-    let parts: Vec<str> = [
-        prefix,
-        "e${p.edge_layers}",
-        "d${p.deep_margin}",
-    ]
+    let edge = "e${p.edge_layers}"
+    if p.tail_edge_layers != p.edge_layers { edge.push(":${p.tail_edge_layers}") }
+    let parts: Vec<str> = [prefix, edge, "d${p.deep_margin}"]
     if p.use_c_2bit {
         parts.push("w2=c")
     }
@@ -325,13 +279,13 @@ pub fn quant_policy_encode_spec(p: QuantPolicy) -> str {
     std.text.join(parts, ":")
 }
 
-priv fn parse_u8_field(s: str, label: str) -> Result<u8, str> {
+priv fn parse_u32_field(s: str, label: str) -> Result<u32, str> {
     let v = try { std.num.parse_u64(s)? } catch {
         std.Malformed { .. } => return .Err("invalid ${label} integer '${s}'")
         std.Overflow { .. } => return .Err("overflow in ${label} '${s}'")
     }
-    if v > 255u64 { return .Err("${label} out of u8 range (${v})") }
-    .Ok(v.to_u8())
+    if v > std.u32.MAX { return .Err("${label} out of u32 range (${v})") }
+    .Ok(v.to_u32())
 }
 
 priv fn parse_bool_field(s: str, label: str) -> Result<bool, str> {
@@ -370,15 +324,20 @@ pub fn quant_policy_parse_spec(s: str) -> Result<QuantPolicy, str> {
         let seg = segs[i].trim()
         if seg.len() == 0u64 { i += 1u64; continue }
         if seg.starts_with("e") && !seg.contains("=") {
-            match parse_u8_field(seg[1u64..seg.len()], "edge_layers") {
-                .Ok(v) => { p = QuantPolicy { edge_layers: v, ..p } }
-                .Err(msg) => return .Err(msg)
+            p.edge_layers = parse_u32_field(seg[1..], "edge_layers")?
+            p.tail_edge_layers = p.edge_layers
+            if i + 1 < segs.len() {
+                let tail = segs[i + 1].trim_view()
+                if tail.is_empty() { return .Err("missing tail edge count") }
+                if tail.byte(0) >= '0' && tail.byte(0) <= '9' {
+                    p.tail_edge_layers = parse_u32_field(tail, "tail_edge_layers")?
+                    i += 1
+                }
             }
         } else if seg.starts_with("d") && !seg.contains("=") {
-            match parse_u8_field(seg[1u64..seg.len()], "deep_margin") {
-                .Ok(v) => { p = QuantPolicy { deep_margin: v, ..p } }
-                .Err(msg) => return .Err(msg)
-            }
+            let margin = parse_u32_field(seg[1..], "deep_margin")?
+            if margin > std.u8.MAX { return .Err("deep_margin out of u8 range ($margin)") }
+            p.deep_margin = margin.to_u8()
         } else if seg.starts_with("w2=") {
             let w2v = seg[3u64..seg.len()].trim()
             if w2v == "c" || w2v == "hmx_c" {

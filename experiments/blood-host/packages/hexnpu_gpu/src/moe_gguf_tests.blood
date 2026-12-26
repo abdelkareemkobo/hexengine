@@ -18,15 +18,19 @@ test "MoE GGUF Inkling-2-Mini real header" {
         if result is .Err(msg) { std.sys.Stdio.eprintln(msg) }
         let .Ok((s, plan)) = result else { assert false; return }
         assert s.arch == .InklingMoe && s.n_layers == 24 && s.leading_dense_layers == 0
+        assert s.loop_start == 6 && s.loop_end == 18 && s.loop_count == 3 && s.n_kv_slots == 48
+        assert s.sliding_window == 1024 && s.windowed_visits == 40
         assert s.dim == 2304 && s.n_heads == 24 && s.n_kv_heads == 8 && s.head_dim == 128
         assert s.vocab_size == 201024 && s.max_ctx == 1048576 && s.expert_ffn_dim == 1152
         assert s.n_experts == 128 && s.top_k == 8 && s.stacked_expert_tensors
         assert !s.has_shared_expert && !s.has_qk_norm && s.expert_weights_scale == 8.0f32
-        assert plan.dense_attn_bytes == 1_190_163_456 && plan.router_bytes == 28_323_840
+        assert plan.dense_attn_bytes == 698_056_704 && plan.router_bytes == 28_323_840
         assert plan.shared_expert_bytes == 0 && plan.routed_expert_bytes == 11_211_395_072
-        assert plan.total_bytes == 12_429_882_368 && plan.active_bytes_per_tok == 1_919_199_488
+        assert plan.total_bytes == 12_429_882_368 && plan.unique_active_bytes == 1_427_095_184
+        assert plan.active_bytes_per_tok == plan.unique_active_bytes + 2 * 571_993_344
         assert plan.n_gpu_ssbos == 12 && !plan.fits_npu_va && plan.recommended_regime == "ADRENO_GPU_UMA"
-        assert std.f64.abs(plan.est_tok_s_at_140gbs - 72.94708073619495) < 1.0e-10
+        assert std.f64.abs(plan.est_tok_s_at_140gbs - 54.45178604565261) < 1.0e-10
+        assert format_moe_plan(s, plan).contains("2967443600 B/token (2.97 GB/token)  ~47.18 tok/s at 140 GB/s")
         assert bounded_chunks(plan)
         std.sys.Stdio.write_out("Inkling header + plan ${us} us\n${format_moe_plan(s, plan)}\n")?
     }
@@ -77,26 +81,38 @@ priv fn moe_tensor(mut b: std.bytes.Bytes, name: str, dims: [u64], mut offset: u
 
 // Real wire-format GGUF v3 prefixes. No dummy multi-GiB allocations needed.
 priv fn moe_fixture(arch: str, split: bool, shared: bool, k: u32, extra: u64) -> Vec<u8> {
+    moe_fixture_keys(arch, split, shared, k, extra, [], [])
+}
+
+priv fn moe_fixture_keys(arch: str, split: bool, shared: bool, k: u32, extra: u64, keys: [(str, u32)], mask: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     let l = if shared { 1u32 } else { 0u32 }
     let n: u64 = if split { 12 } else { 3 }
     b.push_str("GGUF")
     b.push_u32_le(3)
     b.push_u64_le(n + 3 + 6 * l.to_u64() + (if extra > 0 { 1u64 } else { 0u64 }))
-    b.push_u64_le(11)
+    b.push_u64_le(11 + keys.len() + (if mask.is_empty() { 0u64 } else { 1u64 }))
     moe_string(mut b, "general.architecture")
     b.push_u32_le(8)
     moe_string(mut b, arch)
     moe_kv(mut b, "$arch.block_count", l + 1)
     moe_kv(mut b, "$arch.leading_dense_block_count", l)
     moe_kv(mut b, "$arch.embedding_length", 64)
-    moe_kv(mut b, "$arch.context_length", 4096)
+    moe_kv(mut b, "$arch.context_length", 16384)
     moe_kv(mut b, "$arch.feed_forward_length", 128)
     moe_kv(mut b, "$arch.expert_feed_forward_length", 32)
     moe_kv(mut b, "$arch.attention.head_count", 4)
     moe_kv(mut b, "$arch.attention.head_count_kv", 2)
     moe_kv(mut b, "$arch.expert_count", 4)
     moe_kv(mut b, "$arch.expert_used_count", k)
+    for key in keys { moe_kv(mut b, "$arch.${key.0}", key.1) }
+    if !mask.is_empty() {
+        moe_string(mut b, "$arch.attention.sliding_window_pattern")
+        b.push_u32_le(9) // array
+        b.push_u32_le(7) // bool
+        b.push_u64_le(mask.len())
+        b.push_bytes(mask)
+    }
     let off: u64 = 0
     moe_tensor(mut b, "token_embd.weight", [64, 100], mut off)
     moe_tensor(mut b, "blk.0.attn_q_norm.weight", [16], mut off)
@@ -136,8 +152,10 @@ test "MoE GGUF stacked Qwen3 and split Mixtral have identical byte costs" {
     let .Ok((s, a)) = moe_synthetic(moe_fixture("qwen3moe", false, false, 2, 0)) else { assert false; return }
     assert s.arch == .Qwen3Moe && s.has_qk_norm && s.norm_weights_softmax && s.stacked_expert_tensors
     assert s.head_dim == 16 && s.expert_ffn_dim == 32 && s.ffn_dim == 128
-    assert a.dense_attn_bytes == 25664 && a.routed_expert_bytes == 98304 && a.router_bytes == 1024
-    assert a.total_bytes == 124992 && a.active_bytes_per_tok == 75840
+    assert s.loop_count == 1 && s.n_kv_slots == s.n_layers
+    assert a.dense_attn_bytes == 64 && a.routed_expert_bytes == 98304 && a.router_bytes == 1024
+    assert a.total_bytes == 124992 && a.active_bytes_per_tok == 50496
+    assert a.unique_active_bytes == a.active_bytes_per_tok
     assert a.fits_npu_va && a.recommended_regime == "NPU_HEX3_REGIME1" && bounded_chunks(a)
     let .Ok((m, b)) = moe_synthetic(moe_fixture("mixtral", true, false, 2, 0)) else { assert false; return }
     assert m.arch == .Mixtral && !m.stacked_expert_tensors && m.norm_weights_softmax
@@ -148,9 +166,36 @@ test "MoE GGUF Inkling leading dense block and shared expert are always active" 
     let .Ok((s, p)) = moe_synthetic(moe_fixture("inkling2_loop", false, true, 1, 0)) else { assert false; return }
     assert s.arch == .InklingMoe && s.leading_dense_layers == 1 && s.n_layers == 2
     assert s.has_shared_expert && s.n_shared_experts == 1 && s.shared_ffn_dim == 96
-    assert p.shared_expert_bytes == 73728 && p.dense_attn_bytes == 123968
-    assert p.active_bytes_per_tok == 223296 && p.total_bytes == 297024
+    assert p.shared_expert_bytes == 73728 && p.dense_attn_bytes == 98368
+    assert p.active_bytes_per_tok == 197952 && p.total_bytes == 297024
     assert format_moe_plan(s, p).contains("top-1/4")
+}
+
+test "MoE repeats only core tensors and looks up one embedding row per token" {
+    let keys: Vec<(str, u32)> = [
+        ("loop_count", 7), ("loop.count", 3), ("loop.start", 1), ("loop.end", 2),
+        ("attention.sliding_window", 1024), ("attention.key_length", 32),
+    ]
+    for split in [false, true] {
+        let data = moe_fixture_keys("inkling2_loop", split, true, 1, 0, keys, [0, 1])
+        let .Ok((s, p)) = moe_synthetic(data) else { assert false; return }
+        assert s.n_kv_slots == 4 && s.loop_count == 3 && s.windowed_visits == 3
+        let core: u64 = 73728 + 1024 + 98304 / 4
+        assert p.unique_active_bytes == 256 + 98368 + core
+        assert p.active_bytes_per_tok == p.unique_active_bytes + 2 * core
+        assert p.total_bytes == 297024 && bounded_chunks(p)
+        let report = format_moe_plan(s, p)
+        assert report.contains("2 layers (4 visits, 3x core 1..2)")
+        let kv: u64 = (16384 + 3 * 1024) * 2 * 2 * 36
+        assert report.contains("${p.active_bytes_per_tok + kv} B/token")
+    }
+    assert moe_synthetic(moe_fixture_keys("inkling2_loop", false, true, 1, 0, keys, [1])).is_err()
+    let fallback = moe_fixture_keys("mixtral", false, true, 1, 0, [("loop_count", 2)], [])
+    let .Ok((s, p)) = moe_synthetic(fallback) else { assert false; return }
+    assert s.loop_start == 0 && s.loop_end == 2 && s.n_kv_slots == 4
+    assert p.active_bytes_per_tok == 2 * p.unique_active_bytes - 256
+    assert moe_synthetic(moe_fixture_keys("mixtral", false, true, 1, 0, [("loop.count", 0)], [])).is_err()
+    assert moe_synthetic(moe_fixture_keys("mixtral", false, true, 1, 0, [("loop.end", 3)], [])).is_err()
 }
 
 test "MoE GGUF architecture prefixes and malformed metadata" {
@@ -158,7 +203,7 @@ test "MoE GGUF architecture prefixes and malformed metadata" {
     let kinds: Vec<MoeArch> = [.Mixtral, .Qwen2Moe, .DeepSeek2, .GenericMoe]
     for i in 0..arches.len() {
         let .Ok((s, p)) = moe_synthetic(moe_fixture(arches[i], false, false, 4, 0)) else { assert false; return }
-        assert s.arch == kinds[i] && p.active_bytes_per_tok == p.total_bytes
+        assert s.arch == kinds[i] && p.active_bytes_per_tok == p.total_bytes - 99 * 256
     }
     assert moe_synthetic(moe_fixture("llama", true, false, 0, 0)).is_err()
     assert moe_synthetic(moe_fixture("llama", true, false, 5, 0)).is_err()

@@ -162,23 +162,27 @@ test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 
         let m_up = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_K, row_stride: 144u64, q: q_up, s: [], m: [] }
         let m_down = CostreamMatrix { wtype: hexnpu_ir.GGML_T_Q4_1, row_stride: 0u64, q: q_dn, s: s_dn, m: m_dn }
         let layers: Vec<Q4LayerWeights> = [Q4LayerWeights { gate: m_gate, up: m_up, down: m_down }]
-        let cs = costream_build_from_layers(move layers, 1u64, dim, 512u64, cpu_r)
+        let schedule = hexnpu_ir.LoopSchedule { loop_count: 2, ..hexnpu_ir.loop_schedule_identity(1) }
+        let visits = hexnpu_ir.build_visit_schedule(schedule).ok() ?? []
+        assert visits.len() == 2
+        let cs = costream_build_from_layers(move layers, visits, dim, 512u64, cpu_r)
         let (saved_bytes, saved_chk) = try { costream_save_bin(cs.shared, path)? } catch { std.sys.IoError { .. } => { assert false; (0u64, 0u64) } }
         assert saved_bytes > 1000u64 && saved_chk != 0u64
 
-        let .Some(cs2) = costream_load_bin(path, 1u64, dim, 512u64, cpu_r, saved_chk) else {
+        let .Some(cs2) = costream_load_bin(path, 1u64, visits, dim, 512u64, cpu_r, saved_chk) else {
             let closed_err = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
             let _ = closed_err
             assert false
             return
         }
-        assert cs2.shared.layers.len() == 1u64
+        assert cs2.shared.layers.len() == 1 && cs2.shared.n_layers == 2
+        assert cs2.shared.syncs.len() == 2 && cs2.shared.syncs[1].physical_layer == 0
         assert cs2.shared.layers[0].gate.wtype == hexnpu_ir.GGML_T_Q4_0 && cs2.shared.layers[0].gate.q[3] == -3i8
         assert cs2.shared.layers[0].up.wtype == hexnpu_ir.GGML_T_Q4_K && cs2.shared.layers[0].up.row_stride == 144u64
         assert cs2.shared.layers[0].down.m.len() == dim
 
         // P0-3: Wrong expected checksum rejected!
-        assert costream_load_bin(path, 1u64, dim, 512u64, cpu_r, saved_chk ^ 1u64) is .None
+        assert costream_load_bin(path, 1u64, visits, dim, 512u64, cpu_r, saved_chk ^ 1u64) is .None
 
         // P0-3: Single bit flip inside payload rejected by checksum!
         let bad_bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
@@ -187,7 +191,7 @@ test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 
             let bad_path = "${td.path()}/costream_corrupt.bin"
             let wr_bad = try { std.sys.Fs.write(bad_path, bad_bytes)?; true } catch { std.sys.IoError { .. } => false }
             assert wr_bad
-            assert costream_load_bin(bad_path, 1u64, dim, 512u64, cpu_r, 0u64) is .None
+            assert costream_load_bin(bad_path, 1u64, visits, dim, 512u64, cpu_r, 0u64) is .None
         }
 
         // P0-3: Huge u64 overflow in s_len/m_len rejected cleanly WITHOUT trapping!
@@ -201,7 +205,7 @@ test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 
         let ovf_path = "${td.path()}/costream_ovf.bin"
         let wr_ovf = try { std.sys.Fs.write(ovf_path, ovf.into_vec())?; true } catch { std.sys.IoError { .. } => false }
         assert wr_ovf
-        assert costream_load_bin(ovf_path, 1u64, dim, 512u64, cpu_r, 0u64) is .None
+        assert costream_load_bin(ovf_path, 1u64, visits, dim, 512u64, cpu_r, 0u64) is .None
 
         let closed_ok = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
         assert closed_ok
