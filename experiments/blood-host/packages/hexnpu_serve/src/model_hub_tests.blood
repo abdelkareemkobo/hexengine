@@ -20,7 +20,7 @@ test "hub routes Qwen3-8B NPU/48K-GPU, 12.4 GB MoE and 30B safetensors in priori
     assert qwen8b_npu.backend == .Npu && qwen8b_npu.recommended_kv_q4
     let qwen8b_48k = choose_optimal_backend(.Auto, 5_027_783_488, 49152, dense)
     assert qwen8b_48k.backend == .Gpu && qwen8b_48k.recommended_kv_q4
-    assert qwen8b_48k.reason == "Long context (>8K) auto-routed to Adreno X2-90 GPU (supports up to 48K KV)"
+    assert qwen8b_48k.reason == "Long context (>8K) auto-routed to Adreno X2-90 GPU"
     let moe = choose_optimal_backend(.Auto, 12_400_000_000, 49152, dense)
     assert moe.backend == .Gpu && !moe.recommended_kv_q4
     assert moe.reason == "Model exceeds Hexagon 3.75 GiB VA ceiling; auto-routing to Adreno X2-90 34.9 GiB UMA"

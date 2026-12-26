@@ -38,6 +38,7 @@ pub enum GpuPlanError {
 @derive(std.Eq, std.Show)
 pub struct GpuExtCfg {
     pub sliding_window: Vec<u32>, // 0 = full causal, >0 = ring-buffered SWA window
+    pub kv_types: Vec<u8> = [],   // Missing entries use the session's scalar KV type.
     pub post_norm_eps: f32,       // 0.0 = use hdr.rms_eps
     pub attn_gated: Vec<u8>,      // 1 = multiply attention out by sigmoid(gate)
     pub no_rope: Vec<u8>,         // 1 = full NoPE layer (e.g., Muse-Glimmer-1.5-30B)
@@ -48,11 +49,26 @@ pub fn gpu_ext_cfg_default(n_layers: u32) -> GpuExtCfg {
     let n = n_layers.to_u64()
     GpuExtCfg {
         sliding_window: Vec.filled<u32>(n, 0u32),
+        kv_types: [],
         post_norm_eps: 0.0f32,
         attn_gated: Vec.filled<u8>(n, 0u8),
         no_rope: Vec.filled<u8>(n, 0u8),
         max_chunk_mib: 0u32,
     }
+}
+
+pub fn gpu_ext_cfg_apply_hybrid_kv(mut ext: GpuExtCfg, swa_kv_type: u32, full_kv_type: u32) -> bool {
+    let full = ext.sliding_window.count { sw => sw == 0 }
+    if full == 0 || full == ext.sliding_window.len() {
+        ext.kv_types.clear()
+        return false
+    }
+    ext.kv_types = ext.sliding_window.map { sw =>
+        let kt = if sw > 0 { swa_kv_type } else { full_kv_type }
+        // Keep invalid IDs invalid when narrowing to a byte.
+        std.num.min(kt, std.u8.MAX.to_u32()).to_u8()
+    }
+    true
 }
 
 // Effective SSBO chunk limit clamped to hardware maxStorageBufferRange (1 MiB aligned)
@@ -248,6 +264,8 @@ pub fn plan_weight_chunks(
 @derive(Copy, std.Eq, std.Show)
 pub struct KvLayerLayout {
     pub layer: u32,
+    pub kv_type: u32,
+    pub kv_stride_u32: u32,
     pub chunk_idx: u32,
     pub base_off_u32: u32,
     pub rows: u32,
@@ -277,6 +295,13 @@ pub fn gpu_kv_head_u32(head_dim: u32, kv_type: u32) -> u32 {
     }
 }
 
+priv fn kv_geometry(n_kv_heads: u32, head_dim: u32, kv_type: u32) -> Result<(u32, u32), GpuPlanError> {
+    if kv_type > GPU_KV_FP16 { return .Err(.InvalidModelDims) }
+    let head = gpu_kv_head_u32(head_dim, kv_type)
+    let .Ok(stride) = try n_kv_heads.checked_mul(head) else { return .Err(.InvalidModelDims) }
+    .Ok((head, stride))
+}
+
 pub fn plan_kv_chunks(
     n_layers: u32,
     n_kv_heads: u32,
@@ -296,8 +321,7 @@ pub fn plan_kv_chunks(
         return .Err(GpuPlanError.UnsupportedHeadDim { head_dim: head_dim })
     }
 
-    let kv_head_u32 = gpu_kv_head_u32(head_dim, kv_type)
-    let kv_stride_u32 = n_kv_heads * kv_head_u32
+    let (kv_head_u32, kv_stride_u32) = kv_geometry(n_kv_heads, head_dim, kv_type)?
     let chunk_limit = effective_chunk_limit(ext.max_chunk_mib, hw_max_ssbo)
 
     let chunk_bytes: Vec<u64> = Vec.new()
@@ -306,10 +330,12 @@ pub fn plan_kv_chunks(
     let cur_off: u64 = 0u64
     let total_kv: u64 = 0u64
 
-    let l: u32 = 0u32
-    while l < n_layers {
-        let sw = if l.to_u64() < ext.sliding_window.len() { ext.sliding_window[l.to_u64()] } else { 0u32 }
-        let no_rope = if l.to_u64() < ext.no_rope.len() { ext.no_rope[l.to_u64()] != 0u8 } else { false }
+    for l in 0..n_layers {
+        let i = l.to_u64()
+        let layer_kv_type = if i < ext.kv_types.len() { ext.kv_types[i].to_u32() } else { kv_type }
+        let (_, layer_kv_stride_u32) = kv_geometry(n_kv_heads, head_dim, layer_kv_type)?
+        let sw = ext.sliding_window.get_cloned(i) ?? 0
+        let no_rope = (ext.no_rope.get_cloned(i) ?? 0) != 0
         let rows = if sw > 0u32 {
             let ring_rows64 = sw.to_u64() + ADRENO_MAX_TOKENS.to_u64() - 1u64
             if ring_rows64 > 0xFFFFFFFFu64 {
@@ -320,7 +346,7 @@ pub fn plan_kv_chunks(
             max_seq
         }
         let use_ring = sw > 0u32 && rows < max_seq
-        let raw_bytes = 2u64 * rows.to_u64() * kv_stride_u32.to_u64() * 4u64
+        let raw_bytes = hexnpu_ir.sat_mul_u64(2 * rows.to_u64(), layer_kv_stride_u32.to_u64() * 4)
         let .Some(layer_bytes) = gpu.align_up_u64(raw_bytes, 256u64) else {
             return .Err(GpuPlanError.KvLayerExceedsChunk { layer: l, bytes: raw_bytes, chunk_limit: chunk_limit })
         }
@@ -337,6 +363,8 @@ pub fn plan_kv_chunks(
         }
         layers.push(KvLayerLayout {
             layer: l,
+            kv_type: layer_kv_type,
+            kv_stride_u32: layer_kv_stride_u32,
             chunk_idx: cur_chunk,
             base_off_u32: (cur_off >> 2u64).to_u32(),
             rows: rows,
@@ -347,7 +375,6 @@ pub fn plan_kv_chunks(
         })
         cur_off += layer_bytes
         total_kv += layer_bytes
-        l += 1u32
     }
     chunk_bytes.push(if cur_off > 0u64 { cur_off } else { 256u64 })
 

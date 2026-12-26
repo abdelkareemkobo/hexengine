@@ -29,6 +29,8 @@ shareable extern service AdrenoVkShim {
         post_norm_eps: f32,
         @ptr attn_gated: [u8],
         n_gated: u32,
+        @ptr layer_kv_types: [u8],
+        n_kv_types: u32,
         max_chunk_mib: u32,
     ) -> u64 = "avk_create"
     fn upload_weight_chunk(handle: u64, chunk_idx: u32, dst_off: u64, @ptr src: [u8], len: u64) -> i32 = "avk_upload_weight_chunk"
@@ -146,12 +148,11 @@ pub fn adreno_session_open(
     }
     let sw_n = ext.sliding_window.len().to_u32()
 
-    let gated_slice: Vec<u8> = if ext.attn_gated.len() > 0u64 {
-        std.slice.to_vec(ext.attn_gated.view_of())
-    } else {
-        Vec.filled<u8>(1u64, 0u8)
-    }
+    let dummy: Vec<u8> = [0]
+    let gated_slice: view Vec<u8> = if ext.attn_gated.is_empty() { dummy } else { ext.attn_gated }
     let gated_n = ext.attn_gated.len().to_u32()
+    let kv_types_slice: view Vec<u8> = if ext.kv_types.is_empty() { dummy } else { ext.kv_types }
+    let kv_types_n = std.num.min(ext.kv_types.len(), hdr.n_layers.to_u64()).to_u32()
 
     let sram_buf: Vec<u8> = if sram.len() > 0u64 {
         std.slice.to_vec(sram)
@@ -176,6 +177,8 @@ pub fn adreno_session_open(
         ext.post_norm_eps,
         gated_slice.view_of(),
         gated_n,
+        kv_types_slice.view_of(),
+        kv_types_n,
         ext.max_chunk_mib,
     )
     if handle == 0u64 { fail AdrenoError.CreateFailed }

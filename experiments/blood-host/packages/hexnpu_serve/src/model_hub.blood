@@ -52,7 +52,7 @@ pub fn choose_optimal_backend(
         return decision(.Gpu, "Model exceeds Hexagon 3.75 GiB VA ceiling; auto-routing to Adreno X2-90 34.9 GiB UMA", false)
     }
     if ctx_len > 8192u32 {
-        return decision(.Gpu, "Long context (>8K) auto-routed to Adreno X2-90 GPU (supports up to 48K KV)", true)
+        return decision(.Gpu, "Long context (>8K) auto-routed to Adreno X2-90 GPU", true)
     }
     decision(.Npu, "Fits Hexagon v81 NPU VA ceiling; auto-routing to Hexagon NPU",
         ctx_len > 4096u32 || model_bytes > 2_500_000_000u64)

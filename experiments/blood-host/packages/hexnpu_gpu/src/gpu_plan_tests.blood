@@ -29,6 +29,7 @@ priv fn gpu_ext_cfg_hybrid_swa(
     }
     GpuExtCfg {
         sliding_window: sw,
+        kv_types: [],
         post_norm_eps: post_norm_eps,
         attn_gated: gated,
         no_rope: nope,
@@ -503,6 +504,78 @@ test "gpu_plan: plans 48K Qwen3-8B KV (Q8_0 vs Q4_0) and hybrid SWA-2048 + full 
     assert kv_muse.layers[3u64].no_rope == true
     // Hybrid SWA cuts 48K KV memory by > 3x compared to all-full!
     assert kv_muse.total_kv_bytes * 3u64 < kv_all_full.total_kv_bytes
+}
+
+test "uniform KV preserves aligned bytes and offsets for Q8_0, Q4_0 and FP16" {
+    let ext = gpu_ext_cfg_default(2)
+    assert ext.kv_types.is_empty()
+    // Two 128-wide heads, 257 rows, K and V padded together to 256 bytes.
+    let cases: Vec<(u32, u32, u64)> = [
+        (GPU_KV_Q8_0, 72, 148_224), (GPU_KV_Q4_0, 40, 82_432), (GPU_KV_FP16, 128, 263_168),
+    ]
+    for (kt, stride, bytes) in cases {
+        let .Ok(plan) = plan_kv_chunks(2, 2, 128, 257, kt, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+        assert plan.kv_type == kt && plan.kv_head_u32 == stride / 2 && plan.kv_stride_u32 == stride
+        assert plan.chunk_bytes == [2 * bytes] && plan.total_kv_bytes == 2 * bytes
+        for layer in plan.layers {
+            assert layer.kv_type == kt && layer.kv_stride_u32 == stride
+            assert layer.rows == 257 && layer.bytes == bytes && layer.chunk_idx == 0
+            assert layer.base_off_u32 == layer.layer.to_u64() * bytes / 4
+        }
+    }
+}
+
+test "Muse-Glimmer 30B keeps 39 Q8_0 rings and 13 Q4_0 full layers at 128K and 512K" {
+    let ext = gpu_ext_cfg_hybrid_swa(52, 2048, 4, 0.00001, true)
+    let .Ok(q8) = plan_kv_chunks(52, 2, 128, 524_288, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    assert gpu_ext_cfg_apply_hybrid_kv(mut ext, GPU_KV_Q8_0, GPU_KV_Q4_0)
+    let gib = 1u64 << 30
+    let weights = 17 * gib + gib / 2
+    for ctx in [131_072u32, 524_288u32] {
+        let .Ok(plan) = plan_kv_chunks(52, 2, 128, ctx, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+        assert plan.layers.len() == 52 && plan.kv_type == GPU_KV_Q8_0 && plan.kv_stride_u32 == 72
+        for layer in plan.layers {
+            let full = layer.layer % 4 == 3
+            assert layer.no_rope == full && layer.use_ring == !full
+            if full {
+                assert layer.kv_type == GPU_KV_Q4_0 && layer.kv_stride_u32 == 40
+                assert layer.rows == ctx && layer.bytes == ctx.to_u64() * 320
+            } else {
+                assert layer.kv_type == GPU_KV_Q8_0 && layer.kv_stride_u32 == 72
+                assert layer.rows == 2111 && layer.bytes == 1_216_000
+            }
+            assert layer.base_off_u32.to_u64() * 4 + layer.bytes <= plan.chunk_bytes[layer.chunk_idx.to_u64()]
+        }
+        assert plan.total_kv_bytes == 39 * 1_216_000 + 13 * ctx.to_u64() * 320
+        assert weights + plan.total_kv_bytes + 15 * gib < ADRENO_UMA_HEAP_BYTES
+        if ctx == 524_288 {
+            assert plan.chunk_bytes.len() == 3 && q8.total_kv_bytes == 3_973_292_544
+            assert q8.total_kv_bytes * 4 > plan.total_kv_bytes * 7
+        }
+    }
+}
+
+test "hybrid KV requires both window kinds and short overrides use the scalar fallback" {
+    let ext = gpu_ext_cfg_default(2)
+    assert !gpu_ext_cfg_apply_hybrid_kv(mut ext, GPU_KV_Q8_0, GPU_KV_Q4_0)
+    assert ext.kv_types.is_empty()
+    ext.sliding_window = [256, 512]
+    ext.kv_types = [GPU_KV_FP16.to_u8()]
+    let .Ok(plan) = plan_kv_chunks(2, 2, 128, 1024, GPU_KV_Q4_0, ext, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+    assert plan.layers[0].kv_type == GPU_KV_FP16 && plan.layers[0].kv_stride_u32 == 128
+    assert plan.layers[1].kv_type == GPU_KV_Q4_0 && plan.layers[1].kv_stride_u32 == 40
+    assert !gpu_ext_cfg_apply_hybrid_kv(mut ext, GPU_KV_Q8_0, GPU_KV_Q4_0)
+    assert ext.kv_types.is_empty()
+}
+
+test "KV planning rejects invalid formats and overflowing strides or byte counts" {
+    let ext = gpu_ext_cfg_default(2)
+    assert plan_kv_chunks(2, 2, 128, 256, 3, ext, ADRENO_MAX_SSBO_RANGE) is .Err(.InvalidModelDims)
+    ext.kv_types = [0, 3]
+    assert plan_kv_chunks(2, 2, 128, 256, GPU_KV_Q8_0, ext, ADRENO_MAX_SSBO_RANGE) is .Err(.InvalidModelDims)
+    ext.kv_types = [GPU_KV_FP16.to_u8()]
+    assert plan_kv_chunks(1, 100_000_000, 128, 1, GPU_KV_Q4_0, ext, ADRENO_MAX_SSBO_RANGE) is .Err(.InvalidModelDims)
+    assert plan_kv_chunks(1, 50_000_000, 128, std.u32.MAX, GPU_KV_Q4_0, ext, ADRENO_MAX_SSBO_RANGE) is .Err(.KvLayerExceedsChunk { .. })
 }
 
 test "gpu_plan: hazard-tracked step schedule reuses QuantQ8 across Q/K/V and gate/up and selects BM=1/8/32" {

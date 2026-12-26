@@ -259,6 +259,52 @@ test "automatic backend KV recommendation applies only to auto without explicit 
     }
 }
 
+test "GPU contexts reach 512K and explicit KV flags override hybrid precision" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        for ctx in [131_072u32, 524_288u32] {
+            assert parse_run(["--backend=gpu", "--ctx", "$ctx"]) is .Ok(o) && o.explicit_ctx && o.ctx == ctx
+        }
+        for ctx in ["0", "255", "524289"] {
+            assert parse_run(["--backend=gpu", "--ctx", ctx.clone()]) is .Ok(o) && !o.explicit_ctx && o.ctx == 1024
+        }
+        let ext = hexnpu_gpu.gpu_ext_cfg_default(2)
+        ext.sliding_window[0] = 2048
+        let .Ok(o) = parse_run(["muse-30b"]) else { assert false; return }
+        let .Ok(c) = compile_options(o) else { assert false; return }
+        let (_, name) = configure_gpu_kv(mut ext, c)
+        assert name == "mixed(SWA:Q8_0, Full:Q4_0)" && ext.kv_types == [0, 1]
+        for (flag, expected) in [("q8", hexnpu_gpu.GPU_KV_Q8_0), ("q4", hexnpu_gpu.GPU_KV_Q4_0)] {
+            let .Ok(opts) = parse_run(["muse-30b", "--kv", flag.clone()]) else { assert false; return }
+            let .Ok(compile) = compile_options(opts) else { assert false; return }
+            let (kt, label) = configure_gpu_kv(mut ext, compile)
+            assert kt == expected && ext.kv_types.is_empty() && label == hexnpu_ir.kv_fmt_name(compile.kv_fmt)
+        }
+    }
+}
+
+test "GGUF attention windows follow a full-layer period or an explicit SWA mask" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(2)
+    hub_gguf_string(mut b, "llama.attention.sliding_window")
+    b.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    b.push_u32_le(2048)
+    hub_gguf_string(mut b, "llama.attention.sliding_window_pattern")
+    let at = b.len()
+    b.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    b.push_u32_le(4)
+    assert gpu_gguf_ext(b, "llama", 4)?.sliding_window == [2048, 2048, 2048, 0]
+    b.truncate(at)
+    b.push_u32_le(gguf.ValueType.Array.to_u32())
+    b.push_u32_le(gguf.ValueType.Bool.to_u32())
+    b.push_u64_le(4)
+    b.push_bytes([1, 0, 0, 1])
+    assert gpu_gguf_ext(b, "llama", 4)?.sliding_window == [2048, 0, 0, 2048]
+    assert (try gpu_gguf_ext(b, "llama", 3)).is_err()
+}
+
 test "GGUF header selects the tuned preset even under a misleading filename" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("recipe_")?

@@ -378,7 +378,7 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
     let kv = kv_arg(args, a.kv)?
     let (model, explicit_model) = model_args(mut a)
     let backend = backend_arg(args, a.backend, !a.safetensors.is_empty() || !a.hex2_cache.is_empty())?
-    let ctx = bounded_arg(a.ctx, 1024, 256, 49152)
+    let ctx = bounded_arg(a.ctx, 1024, 256, 524_288)
     let tokens = bounded_arg(a.n, 64, 1, 4096)
     let cpu_r = if a.costream is .Some(v) { parse_u64_default(v, 0).to_u32() } else { 0u32 }
     .Ok(RunOptions {
