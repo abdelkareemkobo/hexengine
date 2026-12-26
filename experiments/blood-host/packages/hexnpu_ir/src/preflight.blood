@@ -2,7 +2,7 @@ namespace hexnpu_ir
 
 // ============================================================================
 // Pure `needs {}` Pre-Flight Model Safety Estimator!
-//   - Zero IO, zero FFI, 100% pure — runs BEFORE touching FastRPC, CDSP, or DMA!
+//   - Zero IO, zero FFI, 100% pure - runs BEFORE touching FastRPC, CDSP, or DMA!
 //   - Checks 8 MiB VTCM peak, 24 x 256 MiB arena limit, 3.8 GiB CDSP VA budget,
 //     KV cache budget, and host RAM budget from `Hex2Header` or `gguf.Info`!
 // ============================================================================

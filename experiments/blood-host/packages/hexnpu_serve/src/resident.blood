@@ -36,7 +36,7 @@ pub linear struct ServerRuntime {
     pub next_flight_id: u64,
 }
 
-pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
+pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.Runtime } {
     let ServerRuntime {
         cohere: _, has_llm: _, gguf_path: _, asr_gguf_path: _, asr_policy: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _,
         max_cc: _, slot_cap: _, scheduler: _, slot_kv_tokens: _, batched_steps: _, batched_rows: _,
@@ -112,7 +112,7 @@ priv fn server_resolve_asr_model(req_model: str, default_path: str, paths: Coher
     }
 }
 
-priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     if !rt.has_llm { fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -90i32 } }
     if rt.active_eng.len() > 0u64 { return }
@@ -136,7 +136,7 @@ priv fn server_ensure_asr_active(
     mut rt: ServerRuntime,
     req_model: str,
     now_ms: u64,
-) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     let target_path = server_resolve_asr_model(req_model, rt.asr_gguf_path, rt.cohere)
     if rt.active_asr.len() > 0u64 {
@@ -164,7 +164,7 @@ priv fn server_ensure_asr_active(
     }
 }
 
-priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.CdspHw } {
+priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.Runtime } {
     std.sync.Shared.release_mutex_with(move s) { move rt => server_runtime_close(move rt) }
 }
 
@@ -193,10 +193,10 @@ pub fn validate_loadable_chat_model_name(name: str) -> Result<str, str> {
     }
     if low.contains("cohere-transcribe") || low.contains("transcribe") ||
         low.contains("parakeet") || low.contains("whisper") || low.contains("asr") {
-        return .Err("Model '${name}' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        return .Err("Model '${name}' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
     }
     if low.contains("embedding") || low.contains("colbert") {
-        return .Err("Model '${name}' is an embedding model — use POST /v1/embeddings")
+        return .Err("Model '${name}' is an embedding model. Use POST /v1/embeddings")
     }
     if low.contains("silero-vad") || low.contains("vad") {
         return .Err("Model '${name}' is a voice activity detector, not a standalone chat model")
@@ -231,7 +231,7 @@ priv fn server_switch_model(
     mut rt: ServerRuntime,
     file_name: str,
     now_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } {
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } {
     let candidate = validate_loadable_chat_model_name(file_name)?
     let .Some(full_path) = resolve_selectable_model_in_dirs(rt.model_dirs, candidate) else {
         return .Err("Model file not found on disk")
@@ -317,7 +317,7 @@ pub fn should_release_idle_cdsp(
 priv fn drop_ticker_state(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move wake_h: http.ServerHandle,
-) needs { hexnpu_cdsp.CdspHw } {
+) needs { hexnpu_cdsp.Runtime } {
     wake_h.release()
     drop_server_runtime_shared(move rt_s)
 }
@@ -326,7 +326,7 @@ priv fn drop_ticker_state(
 pub layer IdleReleaseTicker(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move wake_h: http.ServerHandle,
-): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
     defer drop_ticker_state(move rt_s, move wake_h)
     fn on_tick(now_ms: u64) -> http.TickAction {
         let (woke_batch, released) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
@@ -396,7 +396,7 @@ priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
 priv fn prepare_runtime(
     gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16,
-) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
     let sched = match try { BatchScheduler.new(eff_cc)? } {
         .Ok(s) => s

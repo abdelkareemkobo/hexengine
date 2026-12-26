@@ -24,6 +24,6 @@ Package {
         Dep { name: "verify", source: .Blood },
         Dep { name: "flac", source: .Blood },
     ],
-    // Empty `symbols: []` admits zero C symbols / zero `@export` — solely authorizes root `main()` to wire `std.os.Libc` for `hexnpu_cdsp` zero-copy `mmap_ro`.
+    // Empty `symbols: []` admits zero C symbols / zero `@export` - solely authorizes root `main()` to wire `std.os.Libc` for `hexnpu_cdsp` zero-copy `mmap_ro`.
     ffi: Ffi {},
 }

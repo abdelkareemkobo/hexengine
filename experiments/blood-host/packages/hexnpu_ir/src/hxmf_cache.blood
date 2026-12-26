@@ -2,7 +2,7 @@ namespace hexnpu_ir
 
 // ============================================================================
 // Blood-Native `HxmfV2` Automatic Compiled Shader-Cache Manifest (`caps: []`)!
-//   - Canonical binary codec via `@derive(bind.Pack)` — ZERO hand-written C parser!
+//   - Canonical binary codec via `@derive(bind.Pack)` - ZERO hand-written C parser!
 //   - Pure `needs {}` key derivation, arena/header bounds validation, and full
 //     per-file payload checksum verification!
 // ============================================================================

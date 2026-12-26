@@ -62,3 +62,55 @@ jobs:
           clang -O3 -Wall -Werror -march=armv8.6-a+dotprod+i8mm+lse+rcpc+bf16 -Iinclude \
             host/test_sampler.c host/hex2_sampler.c host/hex2_sme_lmhead.c -lpthread -lm -o /tmp/test_sampler
           /tmp/test_sampler
+
+  blood-host:
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:26.04
+    defaults:
+      run:
+        shell: bash
+        working-directory: experiments/blood-host
+    steps:
+      - name: Install Clang, jq and ARM emulation
+        working-directory: .
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends clang jq lld libc6-dev git ca-certificates curl qemu-user
+
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.19
+        run: |
+          archive="$RUNNER_TEMP/blood-0.0.19-linux-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-arm64.tar.gz
+          echo "248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Check and lint the Blood workspace
+        run: |
+          blood pkg fetch
+          blood check
+          blood --json lint packages/ | jq -e '.count == 0'
+
+      - name: Test with 512-bit Arm SME
+        run: |
+          # Hosted CPUs lack SME. Only run linked test executables under QEMU.
+          export BLOOD_CC="$RUNNER_TEMP/test-cc"
+          cat > "$BLOOD_CC" <<'EOF'
+          #!/bin/bash
+          set -eu
+          clang "$@"
+          if [[ ${1:-} == @* && ${2:-} == -o ]]; then
+              elf=$(mktemp "$RUNNER_TEMP/test.XXXXXXXX")
+              mv "$3" "$elf"
+              printf '#!/bin/sh\nexec qemu-aarch64 -cpu max,sme-default-vector-length=64 "%s" "$@"\n' "$elf" > "$3"
+              chmod +x "$3"
+          fi
+          EOF
+          chmod +x "$BLOOD_CC"
+          blood test
+
+      - name: Build hexnpu
+        run: blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu

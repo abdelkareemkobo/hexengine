@@ -51,6 +51,13 @@ priv struct RunArgs {
 }
 
 @derive(cli.Command)
+priv struct DoctorArgs {
+    @cli.Command(positional: true) model: Option<str>,
+    json: bool,
+    @cli.Command(default: "1024") ctx: u32,
+}
+
+@derive(cli.Command)
 priv struct PullArgs {
     @cli.Command(positional: true) repo: str,
     @cli.Command(positional: true) filename: str,
@@ -151,10 +158,27 @@ priv const DEFAULT_JSON_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"co
 priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
     let spec = cli.describe<RunArgs>("hexnpu")
     let out: Vec<str> = []
-    let i: u64 = 0
+    let transcribe = !args.is_empty() && args[0] == "transcribe"
+    let i: u64 = if transcribe { 1 } else { 0 }
+    if !args.is_empty() && args[0] == "run" {
+        if args.len() < 2 || args[1].starts_with("-") || args[1].is_empty() {
+            return .Err("Usage: hexnpu run <model> [prompt] [flags]")
+        }
+        out.push(args[1].clone())
+        i = 2
+        // A later explicit --prompt wins through the derive's last_wins rule.
+        if i < args.len() && !args[i].starts_with("-") {
+            out.push("--prompt=${args[i]}")
+            i += 1
+        }
+    }
     while i < args.len() {
         let word = args[i]
         i += 1
+        if transcribe && !word.starts_with("-") {
+            out.push(word.clone())
+            continue
+        }
         let key = match word {
             "emit-abi" | "bench-dyn" | "test-moe" | "bench-cc" | "bench-slru-moe" |
             "serve" | "exact-lm" | "verify-sketch" | "muse-30b" => "--$word"
@@ -273,7 +297,7 @@ priv fn kv_arg(argv: [str], values: [str]) -> Result<hexnpu_ir.KvFmt, str> {
     .Ok(kv)
 }
 
-priv fn spec_options(a: RunArgs) -> hexnpu_cdsp.SpecRunConfig needs { std.sys.Env } {
+priv fn spec_options(a: RunArgs, print_text: bool) -> hexnpu_cdsp.SpecRunConfig needs { std.sys.Env } {
     let mode = hexnpu_ir.SpecMode.None
     for value in a.spec {
         match value {
@@ -284,7 +308,7 @@ priv fn spec_options(a: RunArgs) -> hexnpu_cdsp.SpecRunConfig needs { std.sys.En
         }
     }
     hexnpu_cdsp.SpecRunConfig {
-        mode, spec_k: parse_u64_default(a.spec_k, 0),
+        mode, print_text, spec_k: parse_u64_default(a.spec_k, 0),
         eagle3_path: a.eagle3.clone() ?? local_model("Llama-3.2-1B-Instruct-EAGLE3-Q4_0.gguf"),
         json_schema: if a.json_prompt && a.json_schema.is_empty() { DEFAULT_JSON_SCHEMA } else { a.json_schema.clone() },
     }
@@ -321,6 +345,16 @@ priv fn model_args(mut a: RunArgs) -> (str, bool) needs { std.sys.Fs, std.sys.En
 priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, std.sys.Env } {
     let words = normalize_run(args)?
     let a = cli.parse<RunArgs>(words) catch { e => return .Err(e.message) }
+    if !args.is_empty() && args[0] == "transcribe" {
+        let usage = "Usage: hexnpu transcribe [model] <wav> [--asr-model model] [--lang code]"
+        let paths = std.mem.take(mut a.models)
+        if paths.is_empty() { return .Err(usage) }
+        let model_first = paths[0].ends_with(".gguf") || paths[0] is "cohere-v2" | "cohere-nano" | "cohere-asr"
+        if paths.len() != (if model_first { 2 } else { 1 }) { return .Err(usage) }
+        if model_first { a.asr_model = paths[0].clone() }
+        a.wav = paths[paths.len() - 1].clone()
+        if a.wav.is_empty() { return .Err(usage) }
+    }
     let recipe_mode: hexnpu_ir.RecipeMode = match a.recipe {
         "auto" => .Auto
         "standard" => .Standard
@@ -346,7 +380,7 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
     let tokens = bounded_arg(a.n, 64, 1, 4096)
     let cpu_r = if a.costream is .Some(v) { parse_u64_default(v, 0).to_u32() } else { 0u32 }
     .Ok(RunOptions {
-        mode, recipe_mode, backend, model, explicit_model, spec: spec_options(a), kv,
+        mode, recipe_mode, backend, model, explicit_model, spec: spec_options(a, !args.is_empty() && args[0] == "run"), kv,
         ctx: (ctx ?? 1024).to_u32(), explicit_ctx: ctx.is_some(),
         tokens: (tokens ?? 64).to_u32(), explicit_tokens: tokens.is_some(),
         port: (bounded_arg(a.port, 8089, 1, 65535) ?? 8089).to_u16(),
@@ -356,6 +390,8 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
 }
 
 priv enum Command {
+    Help,
+    Doctor(DoctorArgs),
     List(Vec<str>),
     Pull(PullArgs),
     Embed(EmbedArgs),
@@ -381,6 +417,12 @@ priv fn parse_plan(args: Vec<str>) -> Result<Command, str> {
 priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, std.sys.Env } {
     if args.is_empty() { return .Ok(.Run(parse_run([])?)) }
     match args[0] {
+        "help" | "--help" | "-h" => .Ok(.Help)
+        "doctor" => {
+            let doctor = cli.parse<DoctorArgs>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
+            if doctor.ctx == 0 { return .Err("--ctx requires a positive token count") }
+            .Ok(.Doctor(doctor))
+        }
         "plan-safetensors" | "plan-batch" => parse_plan(args)
         "plan-moe" => {
             if args.len() < 2 { return .Err("Usage: hexnpu_blood plan-moe <model.gguf|alias>") }
@@ -418,3 +460,21 @@ priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs
         _ => .Ok(.Run(parse_run(args)?))
     }
 }
+
+priv const HELP: str = """
+    Usage: hexnpu <command> [options]
+
+      doctor [model.gguf] [--json] [--ctx N]
+      run <model> [prompt] [--n N] [--backend auto|npu|gpu]
+      serve [model] [--port 8080] [--cc 4]
+      transcribe <wav> [--asr-model model] [--lang code]
+      transcribe <model> <wav> [--lang code]
+      list [model directories...]
+      pull <owner/repo> <filename.gguf> [--dir path]
+      embed <model> <text> [text...] [--pooling mean|last]
+      diagnose <model> [--ops] [--weight-audit]
+      plan-moe <model>
+      plan-safetensors <file|index|directory>
+      plan-batch <trace.json> [--cc N]
+      help
+    """

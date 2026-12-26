@@ -768,37 +768,20 @@ pub fn run_live_gpu_gguf(
         hexnpu_cdsp.exact_lm_scratch_new(128u64, 32u64)
     }
 
-    let prompt_buf: Vec<u32> = if prompt_override.len() > 0u64 {
-        let v: Vec<u32> = Vec.with_capacity(prompt_override.len())
-        let pi: u64 = 0u64
-        while pi < prompt_override.len() { v.push(prompt_override[pi]); pi += 1u64 }
-        v
-    } else if prompt_text_override.len() > 0u64 {
-        match try { hexnpu_cdsp.tokenizer_load_gguf(gguf_path)? } {
-            .Ok(tok) => hexnpu_tok.tokenizer_encode(tok, prompt_text_override, tok.add_bos)
-            .Err(_) => if vocab_size > 140000u64 { [785u32, 6722u32, 315u32, 9625u32, 374u32] } else { [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32] }
-        }
-    } else if vocab_size > 140000u64 {
-        [785u32, 6722u32, 315u32, 9625u32, 374u32]
-    } else {
-        [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
-    }
+    let (prompt_buf, tokenizer) = hexnpu_cdsp.prepare_gguf_prompt(
+        gguf_path, prompt_override, prompt_text_override, vocab_size, spec_cfg,
+    )
 
     let stop_ids: Vec<u32> = Vec.new()
     let opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
-    let opt_tok_for_print: Vec<hexnpu_tok.BpeTokenizer> = Vec.new()
-    if spec_cfg.json_schema.len() > 0u64 {
-        let tok = match try { hexnpu_cdsp.tokenizer_load_gguf(gguf_path)? } {
-            .Ok(t) => t
-            .Err(_) => {
-                gpu_release_grammar_vec(move opt_grammar)
-                hexnpu_cdsp.compiled_vocab_close(move vocab)
-                hexnpu_gpu.adreno_session_close(move sess)
-                fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
-            }
-        }
-        let si: u64 = 0u64
-        while si < tok.stop_ids.len() { stop_ids.push(tok.stop_ids[si]); si += 1u64 }
+    if (spec_cfg.print_text || !spec_cfg.json_schema.is_empty()) && tokenizer.is_none() {
+        gpu_release_grammar_vec(move opt_grammar)
+        hexnpu_cdsp.compiled_vocab_close(move vocab)
+        hexnpu_gpu.adreno_session_close(move sess)
+        fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
+    }
+    if tokenizer is .Some(tok) && !spec_cfg.json_schema.is_empty() {
+        stop_ids.append_copy(tok.stop_ids)
         let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
         let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, spec_cfg.json_schema)? } {
             .Ok(g) => g
@@ -812,7 +795,6 @@ pub fn run_live_gpu_gguf(
         }
         hexnpu_tok.grammar_vocab_close(move gv)
         opt_grammar.push_linear(std.sync.Shared.new_mutex(move gs))
-        opt_tok_for_print.push(tok)
     }
 
     let assets_s = std.sync.Shared.new_mutex(hexnpu_cdsp.lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
@@ -933,8 +915,8 @@ pub fn run_live_gpu_gguf(
         if use_sketch && verify_sketch {
             gpu_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${gen_toks.len()} tokens\n")
         }
-        if opt_tok_for_print.len() > 0u64 {
-            let txt = hexnpu_tok.tokenizer_decode(opt_tok_for_print[0], gen_toks, true)
+        if tokenizer is .Some(tok) && !spec_cfg.json_schema.is_empty() {
+            let txt = hexnpu_tok.tokenizer_decode(tok, gen_toks, true)
             gpu_write("  JSON Output: ${txt}\n")
         }
     } else {
@@ -961,6 +943,9 @@ pub fn run_live_gpu_gguf(
     }
     if gen_toks.len() >= 16u64 {
         gpu_write("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
+    }
+    if tokenizer is .Some(tok) && spec_cfg.print_text && spec_cfg.json_schema.is_empty() {
+        gpu_write("\n${hexnpu_tok.tokenizer_decode(tok, gen_toks, true)}\n")
     }
 }
 

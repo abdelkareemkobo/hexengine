@@ -298,7 +298,7 @@ test "verify: M4a P0-8 grammar_propose_forced_tokens never falsely forces ASCII 
     }
     assert grammar_session_accept(mut gs, 0u32) // {
     assert grammar_session_accept(mut gs, 1u32) // "
-    // Both `"a"` and `"é"` are valid — MUST NOT falsely force `"a"`!
+    // Both `"a"` and `"é"` are valid - MUST NOT falsely force `"a"`!
     let forced = grammar_propose_forced_tokens(gs, 8u64)
     assert forced.len() == 0u64
     assert grammar_session_probe_token(gs, 3u32) // "é" remains reachable!

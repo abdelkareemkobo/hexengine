@@ -33,7 +33,7 @@ priv fn lcg_next(st: u64) -> u64 {
     st * 6364136223846793005u64 + 1442695040888963407u64
 }
 
-test "verify: differential proof — Zero-Copy 2-bit FWHT sketch matches Exact Two-Row INT8 argmax" {
+test "verify: differential proof - Zero-Copy 2-bit FWHT sketch matches Exact Two-Row INT8 argmax" {
     provide { std.tasks.PoolTasks } {
         let dim: u64 = 128u64
         let vocab: u64 = 256u64

@@ -214,7 +214,7 @@ pub const MBOX_OFF_DSP_EVT: u64 = 136u64
 pub const STEP_OFF_T_TOTAL: u64 = 80u64
 pub const STEP_OFF_ENC_LEN: u64 = 92u64
 
-// 1. Hex2Header (exact 168-byte binary header shared with dsp/ — borrowed by view, not Copy!)
+// 1. Hex2Header (exact 168-byte binary header shared with dsp/ - borrowed by view, not Copy!)
 @repr(C)
 @derive(std.Eq, abi.C)
 pub struct Hex2Header {

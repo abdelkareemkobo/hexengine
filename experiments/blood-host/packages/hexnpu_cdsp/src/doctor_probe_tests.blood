@@ -1,0 +1,10 @@
+namespace hexnpu_cdsp
+
+test "doctor cannot open a second CDSP handle or release another caller's guard" {
+    provide { CdspHw } {
+        let guard = process_cdsp_acquire()?
+        defer process_cdsp_release(move guard)
+        assert probe_open() == -16
+        assert probe_open() == -16
+    }
+}

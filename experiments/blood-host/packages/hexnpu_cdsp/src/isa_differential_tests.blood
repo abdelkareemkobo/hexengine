@@ -52,7 +52,7 @@ priv fn oryon_rmsnorm_f32_rpres(
     true
 }
 
-// --- Pure Blood Reference Implementations (needs {} — zero FFI, 100% deterministic!) ---
+// --- Pure Blood Reference Implementations (needs {} - zero FFI, 100% deterministic!) ---
 
 // Reference 1: SME `svmopa_za32_s8_m` (16x16 INT8->INT32 outer product, 4-element k-blocks)
 @overflow(wrap)

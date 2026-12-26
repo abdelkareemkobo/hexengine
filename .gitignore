@@ -17,3 +17,4 @@ __pycache__/
 *.wav
 .env
 .DS_Store
+/dist/

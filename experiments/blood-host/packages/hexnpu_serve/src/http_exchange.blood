@@ -35,7 +35,7 @@ priv fn busy_reply(message: str) -> http.Outcome {
 
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
     defer drop_server_runtime_shared(move rt_s)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", 1u32)?

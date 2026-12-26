@@ -1,0 +1,111 @@
+namespace hexnpu_serve
+
+@derive(std.Json)
+priv struct DoctorReport {
+    ready: bool,
+    soc_id: str,
+    chip_id: str,
+    machine: str,
+    family: str,
+    sku: hexnpu_ir.SocSku,
+    total_ram_mib: u64,
+    avail_ram_mib: u64,
+    fastrpc: hexnpu_cdsp.FastrpcEnvProbe,
+    npu_c: i32,
+    cpu_c: i32,
+    gpu_c: i32,
+    ctx: u32,
+    model_fit: Option<hexnpu_ir.ModelFitReport>,
+}
+
+priv fn soc_field(name: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/sys/devices/soc0/$name") ?? "").trim()
+}
+
+priv fn doctor_fit(
+    model: str, ctx: u32, ram: u64, ready: bool, sku: hexnpu_ir.SocSku,
+) -> hexnpu_ir.ModelFitReport needs { std.sys.Env, std.sys.Fs } {
+    let path = resolve_cli_model_path(model)
+    let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { std.sys.IoError { .. } => 0 }
+    let header = read_gguf_prefix(path, size) ?? std.bytes.Bytes.new()
+    let info = gguf.inspect(header, size)
+    let arch = if valid_gguf_prefix(info, header.len(), size) { gguf.get_str(header, "general.architecture") ?? "" } else { "" }
+    let fit = hexnpu_ir.evaluate_model_fit(hexnpu_ir.ModelFitInput {
+        file_bytes: size, ctx_len: ctx, avail_ram_bytes: ram, npu_ready: ready, sku,
+        n_layer: gguf.get_u32(header, "$arch.block_count") ?? 0,
+        n_embd: gguf.get_u32(header, "$arch.embedding_length") ?? 0,
+        n_kv_head: gguf.get_u32(header, "$arch.attention.head_count_kv") ?? 0,
+        arch,
+    })
+    if header.is_empty() {
+        fit.reason = "Cannot read model or file is empty. Check the path or run hexnpu list"
+    } else if fit.verdict == .FitsNpu && hexnpu_ir.is_supported_dense_arch(fit.arch) {
+        let auto = choose_optimal_backend(.Auto, size, ctx, BackendHints {})
+        if auto.recommended_kv_q4 { fit.reason.push(". Use --kv q4") }
+    }
+    fit
+}
+
+priv fn doctor_report(
+    args: DoctorArgs, move fastrpc: hexnpu_cdsp.FastrpcEnvProbe,
+) -> DoctorReport needs { std.sys.Fs, std.sys.Env } {
+    let soc_id = soc_field("soc_id")
+    let chip_id = soc_field("chip_id")
+    let machine = soc_field("machine")
+    let sku = hexnpu_ir.classify_soc_sku(soc_id, chip_id, machine)
+    let mem = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let avail = hexnpu_ir.parse_meminfo_kb(mem, "MemAvailable")
+    let monitor = hexnpu_cdsp.thermal_monitor_init(1)
+    let temp = hexnpu_cdsp.thermal_monitor_poll(mut monitor)
+    let ready = fastrpc.cdsp_open_ok
+    let model_fit: Option<hexnpu_ir.ModelFitReport> = if args.model is .Some(model) {
+        let fit = doctor_fit(model, args.ctx, hexnpu_ir.sat_mul_u64(avail, 1024), ready, sku)
+        ready = match fit.verdict {
+            .FitsNpu => ready
+            .FitsGpu | .FitsCpuEmbedding => true
+            _ => false
+        }
+        .Some(fit)
+    } else { .None }
+    DoctorReport {
+        ready, soc_id, chip_id, machine, family: soc_field("family"), sku, fastrpc,
+        total_ram_mib: hexnpu_ir.parse_meminfo_kb(mem, "MemTotal") / 1024, avail_ram_mib: avail / 1024,
+        npu_c: temp.npu_c, cpu_c: temp.cpu_c, gpu_c: temp.gpu_c, ctx: args.ctx, model_fit,
+    }
+}
+
+priv fn temperature(c: i32) -> str {
+    if c < 0 { "n/a" } else { "$c °C" }
+}
+
+priv fn format_doctor(report: DoctorReport) -> str {
+    let p = report.fastrpc
+    let device = if !p.cdsp_dev_exists { "missing. Check the FastRPC driver" }
+        else if !p.cdsp_dev_rw { "access denied. Check udev permissions" } else { "read/write" }
+    let library = if p.libcdsprpc_found { "found" } else { "missing. Install libcdsprpc or set HEXENGINE_CDSPRPC" }
+    let skel = hexnpu_ir.recommended_skel_name(report.sku)
+    let dir = if p.skel_dir.is_empty() { "missing. Install $skel or set HEXENGINE_SKEL_DIR" } else { table_cell(p.skel_dir) }
+    let status = if p.cdsp_open_ok { "passed" }
+        else if !p.cdsp_dev_rw || !p.libcdsprpc_found || p.skel_dir.is_empty() { "skipped" }
+        else if p.cdsp_open_rc == -16 { "busy. Close the active NPU session" }
+        else { "failed (rc=${p.cdsp_open_rc}). Check $skel and firmware" }
+    let out = "SoC                ${hexnpu_ir.soc_sku_label(report.sku)}\n"
+    out.push("RAM                ${report.total_ram_mib} MiB total, ${report.avail_ram_mib} MiB available\n")
+    out.push("/dev/fastrpc-cdsp  $device\nlibcdsprpc         $library\nDSP skeleton       $dir\n")
+    out.push("CDSP open/close    $status\n")
+    out.push("Temperatures       NPU ${temperature(report.npu_c)}  CPU ${temperature(report.cpu_c)}  GPU ${temperature(report.gpu_c)}\n")
+    if report.model_fit is .Some(fit) {
+        let verdict = std.text.show(fit.verdict).strip_prefix("ModelFitVerdict.") ?? "Unknown"
+        out.push("Model fit          $verdict  ${table_cell(fit.arch)}  ${fit.model_mib} MiB  ctx ${report.ctx}\n")
+        if fit.est_npu_va_mib > 0 { out.push("Estimated NPU VA   ${fit.est_npu_va_mib} MiB\n") }
+        out.push("                   ${fit.reason}\n")
+    }
+    out.push("Ready              ${report.ready}\n")
+    out
+}
+
+priv fn run_doctor(args: DoctorArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime } {
+    let report = doctor_report(args, hexnpu_cdsp.probe_cdsp_runtime())
+    write_line(if args.json { "${std.json.encode(report)}\n" } else { format_doctor(report) })
+    if report.ready { 0 } else { 1 }
+}

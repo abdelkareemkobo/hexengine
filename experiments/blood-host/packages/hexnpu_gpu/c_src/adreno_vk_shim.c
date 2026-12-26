@@ -1,5 +1,5 @@
 /*
- * HexEngine Blood — Adreno X2-90 Vulkan dp4acc Compute Leaf Shim (C23).
+ * HexEngine Blood - Adreno X2-90 Vulkan dp4acc Compute Leaf Shim (C23).
  *
  * Minimal hardware leaf owned by Blood's `linear struct AdrenoSession`:
  *   - Dynamically loads `libvulkan.so.1` via `dlopen` (ZERO external Vulkan SDK headers).

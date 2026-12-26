@@ -2,7 +2,7 @@ namespace hexnpu_cdsp
 
 // ============================================================================
 // Blood-Native `HxmfV2` Automatic Compiled Shader-Cache (`packages/hexnpu_cdsp`)!
-//   - User input stays standard `.gguf` — zero manual format conversion!
+//   - User input stays standard `.gguf` - zero manual format conversion!
 //   - Cache directory: `$XDG_CACHE_HOME/hexengine/hxmfv2/<key>/` (fallback `$HOME/.cache/...`)
 //   - Hardened atomic publish (P0-2): never deletes live cache before swap (`rename` aside to `.old`,
 //     `rename` `.tmp` into place, restore `.old` on failure, sweep stale `.tmp`/`.old` dirs).
@@ -287,7 +287,7 @@ priv fn hxmf_save_bundle(
         return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
     }
 
-    // P0-2: Atomic publish — move existing `cache_dir` aside to `old_dir` BEFORE renaming `tmp_dir` into place!
+    // P0-2: Atomic publish - move existing `cache_dir` aside to `old_dir` BEFORE renaming `tmp_dir` into place!
     let had_old = try { std.sys.Fs.exists(cache_dir)? } catch { std.sys.IoError { .. } => false }
     let moved_old = if had_old {
         try { std.sys.Fs.rename(cache_dir, old_dir)?; true } catch { std.sys.IoError { .. } => false }

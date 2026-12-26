@@ -1,7 +1,7 @@
 namespace hexnpu_cdsp
 
 // ============================================================================
-// Built-In `hexnpu diagnose` — OracleGateLayer Parity + Hidden Outlier Audit
+// Built-In `hexnpu diagnose` - OracleGateLayer Parity + Hidden Outlier Audit
 // + 19.2 MHz QTimer Hardware Bottleneck Attribution!
 //   - Reads all 18 hardware QTimer counters from `Hex2StepDesc` (112 B)
 //   - Checks every decode step against Exact INT8 via `OracleGateLayer`

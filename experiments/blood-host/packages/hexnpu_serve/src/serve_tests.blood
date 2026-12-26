@@ -798,11 +798,11 @@ test "verify: validate_loadable_chat_model_name gives clear errors for MoE, Draf
         .Err("Model 'Inkling-2-Mini-DSpark-Q8_0' is a speculative draft head, not a standalone chat model")
 
     assert validate_loadable_chat_model_name("cohere-transcribe-2.0-Q8_0.gguf") is
-        .Err("Model 'cohere-transcribe-2.0-Q8_0.gguf' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        .Err("Model 'cohere-transcribe-2.0-Q8_0.gguf' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
     assert validate_loadable_chat_model_name("parakeet-tdt") is
-        .Err("Model 'parakeet-tdt' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        .Err("Model 'parakeet-tdt' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
     assert validate_loadable_chat_model_name("cohere-asr") is
-        .Err("Model 'cohere-asr' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        .Err("Model 'cohere-asr' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
 }
 
 test "verify: ChatOutput.log_fields keeps exact byte offsets across invalid UTF-8 (U+FFFD) and split emoji tokens" {
@@ -987,7 +987,7 @@ priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConfli
 }
 
 test "pkg/http routes, busy responses and closing one of two real exchange flights" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.CdspHw } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
         let .Ok(options) = parse_run(["serve", "--cc", "2"]) else { assert false; return }
         let .Ok(compile) = compile_options(options) else { assert false; return }
         let conn = http.ConnId { slot: 8, gen: 5 }
