@@ -15,6 +15,7 @@ pub struct ParsedChatReq {
     pub logprobs: bool,
     pub top_logprobs: u32,
     pub include_usage: bool,
+    pub enable_thinking: bool = true,
     pub stream: bool,
     pub json_schema: Option<str>,
     pub has_tools: bool,
@@ -295,6 +296,10 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
     }
 
     let stream = root.bool_or("stream", false) ?? false
+    let enable_thinking = match root.get_field("chat_template_kwargs") ?? .None {
+        .Some(kwargs) => kwargs.bool_or("enable_thinking", true) ?? true
+        .None => root.bool_or("enable_thinking", true) ?? true
+    }
     let sampling = request_sampling(root)
     let logprobs = root.bool_or("logprobs", false) ?? false
     let top_logprobs = std.num.min(20u64, root.u64_or("top_logprobs", 0) ?? 0).to_u32()
@@ -394,7 +399,7 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
     .Ok(ParsedChatReq {
         req_model: req_model, msgs: msgs, max_tokens: max_tokens, temp: sampling.temperature.to_f32(),
         sampling: sampling, logprobs: logprobs, top_logprobs: top_logprobs, include_usage: include_usage,
-        stream: stream, json_schema: json_schema, has_tools: has_tools,
+        stream, enable_thinking, json_schema, has_tools,
     })
 }
 

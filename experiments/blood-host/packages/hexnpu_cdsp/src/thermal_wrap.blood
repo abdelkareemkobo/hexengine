@@ -114,6 +114,28 @@ pub fn thermal_monitor_step(mut mon: ThermalMonitor, force_poll: bool) -> hexnpu
     dec
 }
 
+// A co-stream chunk can keep the same CPU cores busy for hundreds of
+// milliseconds. Leave headroom for the next chunk on the hottest core.
+priv fn prefill_monitor() -> ThermalMonitor needs { std.sys.Fs } {
+    let mon = thermal_monitor_init(1)
+    mon.thresholds.cpu_surf_c = 70
+    mon.thresholds.cpu_guard_c = 73
+    mon.thresholds.cpu_resume_c = 69
+    mon
+}
+
+// Check only between completed CDSP requests, with all helpers parked.
+// Budget time instead of polls because guard sleeps vary with hysteresis.
+// A device that stays hot for 15 seconds must release the HTTP slot.
+priv fn prefill_check_temperature(mut mon: ThermalMonitor) needs { std.sys.Fs, std.sys.Clock } fails { NpuError } {
+    let start_ms = mon.total_backoff_ms
+    while mon.total_backoff_ms - start_ms < 15000 {
+        let decision = thermal_monitor_step(mut mon, true)
+        if decision.state != .Guard { return }
+    }
+    fail NpuError.StepFailed(-11)
+}
+
 priv fn drop_thermal_shared(move s: std.sync.Shared<std.sync.Mutex<ThermalMonitor>>) {
     std.sync.Shared.release_mutex(move s)
 }

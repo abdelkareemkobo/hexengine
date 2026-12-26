@@ -73,11 +73,19 @@ priv fn advertised_model(rt: ServerRuntime) -> Option<DiscoveredModel> {
     })
 }
 
+priv fn drop_exchange_state(
+    move rt_s: Shared<Mutex<ServerRuntime>>, move wake_h: Option<http.ServerHandle>,
+) needs { hexnpu_cdsp.Runtime } {
+    if move wake_h is .Some(h) { h.release() }
+    drop_server_runtime_shared(move rt_s)
+}
+
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move api_key: str,
+    move wake_h: Option<http.ServerHandle>,
 ): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
-    defer drop_server_runtime_shared(move rt_s)
+    defer drop_exchange_state(move rt_s, move wake_h)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", 1u32)?
         b.add(http.Method.Get, "/v1/models", 2u32)?
@@ -331,7 +339,7 @@ pub layer HexEngineHttpExchange(
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let now_ms = std.sys.Clock.now() / 1000000u64
         let fid = flight.raw()
-        let (chunk_str, is_done, is_wait) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+        let (chunk_str, is_done, resume) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
             if rt.max_cc > 1u16 {
                 // Extract target flight from `active_flight`; emit 1 ready token and yield via
                 // `PullStep.Wait` so all concurrent connections multiplex into ONE HMX batch wave!
@@ -347,17 +355,14 @@ pub layer HexEngineHttpExchange(
                 others.drain_with { move o => rt.active_flight.push_linear(move o) }
                 let out_s = ""
                 let out_fin = true
-                let out_wait = false
                 target.drain_with { move fl =>
-                    let (piece, fin, ready) = server_emit_ready_token_cc(rt.tok, mut fl)
+                    let (piece, fin, ready) = server_emit_ready_token(rt.tok, mut fl)
                     if !ready && !fin {
                         out_fin = false
-                        out_wait = true
                         rt.active_flight.push_linear(move fl)
                     } else {
                         out_s = flight_chunk(mut fl, piece, fin)
                         out_fin = fin
-                        out_wait = !fin
                         if fin {
                             let bslot = fl.batch_slot
                             sse_flight_close(move fl)
@@ -367,7 +372,7 @@ pub layer HexEngineHttpExchange(
                         }
                     }
                 }
-                return (out_s, out_fin, out_wait)
+                return (out_s, out_fin, false)
             }
             let fl = match try { rt.active_flight.pop_linear()? } {
                 .Ok(f) => f
@@ -386,15 +391,14 @@ pub layer HexEngineHttpExchange(
             } else {
                 rt.active_flight.push_linear(move fl)
             }
-            (s, fin, false)
+            (s, fin, !fin)
         }
-        if is_wait {
-            if !chunk_str.is_empty() { out.push_str(chunk_str) }
-            return http.PullStep.Wait
-        }
-        // PullStep.More needs bytes, even when waiting for UTF-8 or a closing tag.
-        if !is_done && chunk_str.is_empty() { out.push_str(":\n\n") } else { out.push_str(chunk_str) }
-        if is_done { http.PullStep.Done } else { http.PullStep.More }
+        out.push_str(chunk_str)
+        if is_done { return .Done }
+        // Wait flushes the current frame, including the initial HTTP head.
+        // Only the single-flight path can continue without a batch tick.
+        if resume && wake_h is .Some(h) { h.wake() }
+        .Wait
     }
 
     // P0-1: Only tear down the flight owned by the closing connection/request (preserving sibling `--cc N` streams!).
