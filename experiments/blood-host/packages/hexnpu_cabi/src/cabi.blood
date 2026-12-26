@@ -1,0 +1,238 @@
+namespace hexnpu_cabi
+
+priv bundle Host = { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime }
+
+// Success is zero, a positive handle, or a UTF-8 byte count (no trailing NUL).
+@export("HEX_ERR_INVALID_ARG")
+pub const HEX_ERR_INVALID_ARG: i32 = -1     // Missing, malformed or out of range.
+@export("HEX_ERR_BAD_HANDLE")
+pub const HEX_ERR_BAD_HANDLE: i32 = -2      // Unknown, stale or already closed.
+@export("HEX_ERR_BUSY")
+pub const HEX_ERR_BUSY: i32 = -3            // CDSP or handle already in use.
+@export("HEX_ERR_BUF_TOO_SMALL")
+pub const HEX_ERR_BUF_TOO_SMALL: i32 = -4   // No partial writes.
+@export("HEX_ERR_OPEN_FAILED")
+pub const HEX_ERR_OPEN_FAILED: i32 = -5     // Tokenizer, model or device unavailable.
+@export("HEX_ERR_RUN_FAILED")
+pub const HEX_ERR_RUN_FAILED: i32 = -6      // Prefill, decode or transcription failed.
+
+@export("hexengine_abi_version")
+pub fn hexengine_abi_version() -> u32 {
+    provide { Host } { 1 }
+}
+
+priv fn write_output(mut out: [u8], text: str) -> i32 {
+    if out.is_empty() || text.len() > out.len() || text.len() > std.i32.MAX.to_u64() {
+        return HEX_ERR_BUF_TOO_SMALL
+    }
+    std.slice.copy_bytes(mut out, text).to_i32()
+}
+
+priv fn path_text(bytes: [u8]) -> Option<str> {
+    if bytes.is_empty() || bytes.find_byte_opt(0).is_some() { return .None }
+    try { std.text.from_utf8_slice(bytes)? }
+}
+
+@derive(std.Json)
+priv struct Doctor {
+    ready: bool,
+    soc_id: str,
+    chip_id: str,
+    machine: str,
+    sku: hexnpu_ir.SocSku,
+    total_ram_mib: u64,
+    avail_ram_mib: u64,
+    fastrpc: hexnpu_cdsp.FastrpcEnvProbe,
+    npu_c: i32,
+    cpu_c: i32,
+    gpu_c: i32,
+}
+
+priv fn soc_field(name: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/sys/devices/soc0/$name") ?? "").trim()
+}
+
+@export("hexengine_doctor_json")
+pub fn hexengine_doctor_json(mut out_buf: [u8]) -> i32 {
+    provide { Host } {
+        let soc_id = soc_field("soc_id")
+        let chip_id = soc_field("chip_id")
+        let machine = soc_field("machine")
+        let sku = hexnpu_ir.classify_soc_sku(soc_id, chip_id, machine)
+        let mem = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+        let fastrpc = hexnpu_cdsp.probe_cdsp_runtime()
+        let monitor = hexnpu_cdsp.thermal_monitor_init(1)
+        let temp = hexnpu_cdsp.thermal_monitor_poll(mut monitor)
+        let report = Doctor {
+            ready: fastrpc.cdsp_open_ok, soc_id, chip_id, machine, sku, fastrpc,
+            total_ram_mib: hexnpu_ir.parse_meminfo_kb(mem, "MemTotal") / 1024,
+            avail_ram_mib: hexnpu_ir.parse_meminfo_kb(mem, "MemAvailable") / 1024,
+            npu_c: temp.npu_c, cpu_c: temp.cpu_c, gpu_c: temp.gpu_c,
+        }
+        write_output(mut out_buf, std.json.encode(report))
+    }
+}
+
+priv linear struct Session {
+    slot: hexnpu_cdsp.CdspSlot,
+    engine: hexnpu_cdsp.ActiveServerEngine,
+    tok: hexnpu_tok.BpeTokenizer,
+    prefix: Vec<u32>,
+}
+
+priv fn release(move session: Session) needs { hexnpu_cdsp.Runtime } {
+    let Session { slot, engine, tok: _, prefix: _ } = session
+    hexnpu_cdsp.active_engine_close(slot, move engine)
+}
+
+priv fn open_error(e: hexnpu_cdsp.NpuError) -> i32 {
+    if e is .OpenFailed(-16) { HEX_ERR_BUSY } else { HEX_ERR_OPEN_FAILED }
+}
+
+// Blood 0.0.19 uses the high bit for the library image tag. Reserve it for
+// negative errors and try both tags on lookup. Slot and generation stay intact.
+priv const SIGN_BIT: u64 = 1 << 63
+
+@derive(Copy)
+priv struct HandleError { code: i32 }
+
+priv fn claim(handle: i64) -> std.hot.BoxTicket<Session> fails { HandleError } {
+    if handle <= 0 { fail HandleError { code: HEX_ERR_BAD_HANDLE } }
+    let key = std.hot.box_key<Session>()
+    let id = handle.to_u64()
+    let candidates: [u64; 2] = [id, id | SIGN_BIT]
+    for raw in candidates {
+        match std.hot.try_box_ticket(raw, key) {
+            .Claimed(ticket) => return move ticket
+            .Busy => fail HandleError { code: HEX_ERR_BUSY }
+            .Invalid => continue
+        }
+    }
+    fail HandleError { code: HEX_ERR_BAD_HANDLE }
+}
+
+@export("hexengine_open")
+pub fn hexengine_open(model_path: [u8], ctx_len: u32, kv_q4: u32) -> i64 {
+    provide { Host } {
+        let .Some(path) = path_text(model_path) else { return HEX_ERR_INVALID_ARG.to_i64() }
+        let ctx = if ctx_len == 0 { 2048 } else { ctx_len }
+        // Match the VM's max_seq checks before loading a model or mapping any arenas.
+        if ctx < 128 || ctx > 49_152 || ctx % 32 != 0 { return HEX_ERR_INVALID_ARG.to_i64() }
+        let .Ok(tok) = try hexnpu_cdsp.load_gguf_tokenizer(path) else { return HEX_ERR_OPEN_FAILED.to_i64() }
+        let opts = hexnpu_cdsp.CompileOptions {
+            ctx_len: ctx, kv_explicit: true, kv_fmt: if kv_q4 != 0 { .Q4_0 } else { .Q8_0 },
+            req_cpu_r: 0, cpu_r_explicit: false, need_exact_vocab: false, use_cache: true,
+            policy: .Standard, has_custom_policy: false, quant_policy: hexnpu_ir.quant_policy_from_preset(.Standard),
+        }
+        let slot = hexnpu_cdsp.cdsp_slot_new()
+        let root = hexnpu_cdsp.resolve_hxmf_cache_root()
+        let engine = hexnpu_cdsp.active_engine_open(slot, path, root, opts.for_arch(tok.arch)) catch {
+            e => return open_error(e).to_i64()
+        }
+        let session = Session { slot, engine, tok, prefix: [] }
+        match std.hot.try_box_new_shared(move session) {
+            .Ok(raw) => (raw & ~SIGN_BIT).to_i64()
+            .Err(s) => {
+                release(move s)
+                HEX_ERR_OPEN_FAILED.to_i64()
+            }
+        }
+    }
+}
+
+// Re-evaluate the last prompt token even on an exact hit to recover its logits.
+priv fn reusable_prefix(cached: [u32], prompt: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < cached.len() && n + 1 < prompt.len() && cached[n] == prompt[n] { n += 1 }
+    n
+}
+
+priv fn generate(
+    mut session: Session, prompt: [u8], max_tokens: u32, temperature: f32, mut out: [u8],
+) -> i32 needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    if prompt.is_empty() || !temperature.is_finite() || temperature < 0.0 { return HEX_ERR_INVALID_ARG }
+    let content = std.text.from_utf8_slice(prompt) catch { std.Malformed { .. } => return HEX_ERR_INVALID_ARG }
+    if out.is_empty() { return HEX_ERR_BUF_TOO_SMALL }
+    let messages = [hexnpu_tok.ChatMessage { role: "user", content }]
+    let ids = hexnpu_tok.tokenizer_encode_chat(session.tok, messages, true)
+    let ctx = hexnpu_cdsp.active_engine_max_seq(session.engine).to_u64()
+    if ids.is_empty() || ids.len() >= ctx { return HEX_ERR_INVALID_ARG }
+    let limit = if max_tokens == 0 { 64 } else { std.num.min(max_tokens.to_u64(), 4096) }
+    let end = ids.len() + std.num.min(limit, ctx - ids.len())
+    let dim = hexnpu_cdsp.active_engine_dim(session.engine)
+    let input = Vec.filled<f32>(dim, 0.0)
+    let hidden = Vec.filled<f32>(dim, 0.0)
+    let reuse = reusable_prefix(session.prefix, ids)
+    // A failed prefill can overwrite part of the preceding prompt.
+    session.prefix.clear()
+    hexnpu_cdsp.active_engine_prefill_slot(mut session.engine, ids, reuse, 0, mut input, mut hidden)?
+    let cfg = hexnpu_tok.SamplerConfig { temperature: temperature.to_f64() }
+    let sampler = hexnpu_cdsp.RequestSampler.new(cfg, false, ids)
+    let grammars: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
+    defer grammars.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+    let start = ids.len()
+    while ids.len() < end {
+        let .Some((id, _)) = sampler.pick(mut session.engine, hidden, mut grammars) else { return HEX_ERR_RUN_FAILED }
+        if hexnpu_tok.tokenizer_is_stop(session.tok, id) { break }
+        let pos = ids.len().to_u32()
+        ids.push(id)
+        if ids.len() == end { break }
+        hexnpu_cdsp.active_engine_read_emb(session.engine, id, mut input)?
+        hexnpu_cdsp.active_engine_step_m1(mut session.engine, input, pos, mut hidden)?
+    }
+    let text = hexnpu_tok.tokenizer_decode(session.tok, ids[start..], true)
+    ids.truncate(start)
+    session.prefix = ids
+    write_output(mut out, text)
+}
+
+@export("hexengine_generate")
+pub fn hexengine_generate(handle: i64, prompt: [u8], max_tokens: u32, temperature: f32, mut out_buf: [u8]) -> i32 {
+    provide { Host } {
+        let ticket = claim(handle) catch { e => return e.code }
+        let (lease, session) = std.hot.box_open(move ticket)
+        let rc = generate(mut session, prompt, max_tokens, temperature, mut out_buf) ?? HEX_ERR_RUN_FAILED
+        std.hot.box_restore(move lease, move session)
+        rc
+    }
+}
+
+@export("hexengine_reset_kv")
+pub fn hexengine_reset_kv(handle: i64) -> i32 {
+    provide { Host } {
+        let ticket = claim(handle) catch { e => return e.code }
+        let (lease, session) = std.hot.box_open(move ticket)
+        session.prefix.clear()
+        std.hot.box_restore(move lease, move session)
+        0
+    }
+}
+
+@export("hexengine_close")
+pub fn hexengine_close(handle: i64) -> i32 {
+    provide { Host } {
+        let ticket = claim(handle) catch { e => return e.code }
+        let (lease, session) = std.hot.box_open(move ticket)
+        release(move session)
+        std.hot.box_retire(move lease)
+        0
+    }
+}
+
+@export("hexengine_transcribe")
+pub fn hexengine_transcribe(model_path: [u8], wav_path: [u8], lang: [u8], mut out_buf: [u8]) -> i32 {
+    provide { Host } {
+        let .Some(model) = path_text(model_path) else { return HEX_ERR_INVALID_ARG }
+        let .Some(wav) = path_text(wav_path) else { return HEX_ERR_INVALID_ARG }
+        let language = std.text.from_utf8_slice(lang) catch { std.Malformed { .. } => return HEX_ERR_INVALID_ARG }
+        if out_buf.is_empty() { return HEX_ERR_BUF_TOO_SMALL }
+        let audio = std.sys.Fs.read(wav) catch { std.sys.IoError { .. } => return HEX_ERR_OPEN_FAILED }
+        let slot = hexnpu_cdsp.cdsp_slot_new()
+        let policy = hexnpu_ir.quant_policy_for_asr(true)
+        let engine = hexnpu_cdsp.active_asr_open_policy(slot, model, .Q8_0, policy) catch { e => return open_error(e) }
+        defer hexnpu_cdsp.active_asr_close(slot, move engine)
+        let .Ok(result) = try hexnpu_cdsp.active_asr_transcribe_bytes(mut engine, audio, language, "verbatim", 0)
+            else { return HEX_ERR_RUN_FAILED }
+        write_output(mut out_buf, result.text)
+    }
+}

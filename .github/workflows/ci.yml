@@ -114,3 +114,15 @@ jobs:
 
       - name: Build hexnpu
         run: blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu
+
+      - name: Build and smoke-test the C ABI
+        run: |
+          blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
+            --emit cdylib --rt-prefix hexengine --emit-header .blood/hexengine.h -o .blood/libhexengine.so
+          clang -std=c11 -Wall -Wextra -Werror -I.blood -x c - -L.blood -Wl,-rpath,'$ORIGIN' -lhexengine -o .blood/cabi-smoke <<'EOF'
+          #include "hexengine.h"
+          int main(void) {
+              return hexengine_abi_version() != 1 || hexengine_close(0) != HEX_ERR_BAD_HANDLE;
+          }
+          EOF
+          .blood/cabi-smoke

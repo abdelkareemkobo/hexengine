@@ -1,0 +1,14 @@
+Package {
+    name: "hexnpu_cabi",
+    deps: [
+        Dep { name: "hexnpu_ir", source: .Path { path: "../hexnpu_ir" } },
+        Dep { name: "hexnpu_tok", source: .Path { path: "../hexnpu_tok" } },
+        Dep {
+            name: "hexnpu_cdsp",
+            source: .Path { path: "../hexnpu_cdsp" },
+            allow_ffi: true,
+            caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio],
+        },
+    ],
+    ffi: Ffi { symbols: ["hexengine_*"] },
+}

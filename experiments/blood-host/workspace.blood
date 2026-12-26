@@ -5,6 +5,7 @@ Workspace {
         "packages/hexnpu_cdsp",
         "packages/hexnpu_gpu",
         "packages/hexnpu_serve",
+        "packages/hexnpu_cabi",
     ],
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] },

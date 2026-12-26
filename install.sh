@@ -49,11 +49,20 @@ if [ ! -f "$src/bin/hexnpu" ] || [ ! -f "$skels/libhex2_skel.so" ]; then
     echo "Expected an extracted HexEngine release in $src" >&2
     exit 1
 fi
+install_file() (
+    tmp=$(mktemp "$PREFIX/$1.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    install -m "$2" "$src/$1" "$tmp"
+    mv -f "$tmp" "$PREFIX/$1"
+)
+
 mkdir -p "$PREFIX/bin" "$dest"
-tmp_bin="$PREFIX/bin/.hexnpu.new.$$"
-cp "$src/bin/hexnpu" "$tmp_bin"
-chmod 755 "$tmp_bin"
-mv -f "$tmp_bin" "$PREFIX/bin/hexnpu"
+install_file bin/hexnpu 755
+if [ -f "$src/lib/libhexengine.so" ] && [ -f "$src/include/hexengine.h" ]; then
+    mkdir -p "$PREFIX/lib" "$PREFIX/include"
+    install_file lib/libhexengine.so 755
+    install_file include/hexengine.h 644
+fi
 chip=$(cat /sys/devices/soc0/chip_id 2>/dev/null || true)
 base=$skels/libhex2_skel.so
 if [ -f "$skels/libhex2_skel_v79.so" ]; then

@@ -55,12 +55,25 @@ hexnpu serve Qwen3-8B --port 8080 --cc 4
 hexnpu transcribe cohere-nano audio.wav --lang en
 ```
 
+For C or JNI, include `hexengine.h` and link `libhexengine.so` with `-lhexengine`.
+Pass the GGUF path and prompt as UTF-8 bytes with their lengths. Use `NULL` only with length zero.
+With a `uint8_t out[4096]` buffer, `n` is the byte count without a trailing NUL or a negative error code.
+
+```c
+#include "hexengine.h"
+int64_t h = hexengine_open(model, model_len, 1024, 0);
+int32_t n = h > 0 ? hexengine_generate(h, prompt, prompt_len, 16, 0.0f, out, sizeof out) : (int32_t)h;
+if (h > 0) hexengine_close(h);
+```
+
 Build from source with Blood 0.0.19 and Clang 20 or newer.
 
 ```sh
 cd experiments/blood-host
 blood pkg fetch && blood check && blood lint packages/ && blood test
 blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu
+blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
+  --emit cdylib --rt-prefix hexengine --emit-header .blood/hexengine.h -o .blood/libhexengine.so
 ./.blood/hexnpu doctor
 ```
 
