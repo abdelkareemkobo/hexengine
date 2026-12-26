@@ -248,6 +248,17 @@ priv fn diagnostic_steps(opts: RunOptions) -> u32 {
     if opts.tokens > 32 { 16 } else { opts.tokens }
 }
 
+priv fn read_api_key(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Ok("") }
+    let key = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("cannot read --api-key-file")
+        std.Malformed { .. } => return .Err("--api-key-file must contain UTF-8 text")
+    }
+    let trimmed = key.trim()
+    if trimmed.is_empty() { return .Err("--api-key-file is empty") }
+    .Ok(trimmed)
+}
+
 priv fn run_npu(
     opts: RunOptions, compile: hexnpu_cdsp.CompileOptions,
 ) -> u8 needs { std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
@@ -276,10 +287,15 @@ priv fn run_npu(
         .BenchSlruMoe => hexnpu_cdsp.run_live_slru_moe_proof(slot, if opts.explicit_model { opts.model.clone() } else { "" })?
         .BenchCc => hexnpu_cdsp.run_live_multi_seq_bench(slot, opts.model, compile, opts.cc, opts.tokens)?
         .Serve => {
+            let api_key = match read_api_key(a.api_key_file) {
+                .Ok(value) => value
+                .Err(msg) => return cli_error(msg)
+            }
             let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
             run_http_server(
                 primary, a.asr_model, asr_policy(opts, compile), opts.port, compile, opts.idle_ms,
                 opts.spec.mode, opts.spec.spec_k, opts.cc, a.prefix_cache,
+                HttpOptions { host: opts.host, api_key, alias: a.alias.clone(), no_model_switch: a.no_model_switch },
             )?
         }
         .Generate => {

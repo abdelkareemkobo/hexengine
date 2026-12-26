@@ -1,0 +1,19 @@
+# Run this in the staged ARM64 build context.
+# podman build --timestamp=0 --layers=false -t localhost/hexengine-omarchy .
+# Install this file under runtimes/ and its matching review under reviews/.
+image = "localhost/hexengine-omarchy@sha256:9cd4df2868a03a52d0bc4b2c877baaf32e5d81b29a679cbd7920bec534f04eed"
+tier = "third-party"
+review = "reviews/hexengine-9cd4df2868a0.toml"
+arch = "aarch64"
+port = 8080
+command = ["hexnpu", "serve", "--host", "0.0.0.0", "--port", "8080", "--no-model-switch", "--recipe", "tuned"]
+health = { probe = ["curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8080/health"] }
+run = { devices = ["fastrpc"], tmpfs = "/tmp" }
+gpus = ["qualcomm-x2-elite"]
+reserved = ["--host", "--port", "--api-key-file", "--no-model-switch", "--backend", "--asr-model", "--safetensors", "--hex2-cache", "--hex2-out", "--eagle3", "--muse-30b", "--wav", "--asr", "--emit-abi", "--diagnose", "--ops", "--weight-audit", "--bench-cc", "--bench-dyn", "--bench-slru-moe", "--test-moe"]
+
+[inputs]
+model = { arg = "--model" }
+ctx = { arg = "--ctx" }
+alias = { arg = "--alias" }
+key = { file_arg = "--api-key-file" }

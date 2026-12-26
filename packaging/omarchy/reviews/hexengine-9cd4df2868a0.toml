@@ -1,0 +1,11 @@
+image = "localhost/hexengine-omarchy@sha256:9cd4df2868a03a52d0bc4b2c877baaf32e5d81b29a679cbd7920bec534f04eed"
+publisher = "Local build from the HexEngine checkout"
+reviewer = "Neon security audit + live X2 Elite Podman verification"
+date = "2026-12-26"
+license_url = "https://raw.githubusercontent.com/abdelkareemkobo/hexengine/2fd89b9091e02fded67376a0b6533453cfc2f954/LICENSE"
+license_sha256 = "5614cca2274cbb6d50888c4e379b761307475e6397bc5e83d0c4931712c65e05"
+checked = [
+  "ARM64 scratch image (31.8 MB) with ENV PATH, CMD hexnpu, both DSP skeletons, FastRPC, curl, CA certs, and LICENSE.",
+  "Rootless Podman on X2 Elite with --read-only, --tmpfs /tmp, --cap-drop ALL, and --security-opt no-new-privileges.",
+  "Pre-body check_head 401 with WWW-Authenticate: Bearer, authenticated /v1/models and Qwen3-8B chat (M=1 28.5 tok/s, --cc 4 83.4 tok/s), locked model switch 403, and SIGTERM exit 0 releasing CDSP.",
+]

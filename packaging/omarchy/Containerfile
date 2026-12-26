@@ -1,0 +1,28 @@
+FROM docker.io/library/ubuntu:26.04 AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl libbsd0 libyaml-0-2
+
+COPY hexnpu /rootfs/usr/local/bin/hexnpu
+COPY libhex2_skel.so libhex2_skel_v79.so libcdsprpc.so.1 /rootfs/usr/local/share/hexengine/
+COPY LICENSE THIRD_PARTY_NOTICES.md /rootfs/usr/share/licenses/hexengine/
+
+# Omarchy mounts the selected DSP directory. For a whole firmware tree, set
+# DSP_DIR to the board's DSP subdirectory under /vendor/dsp.
+ARG DSP_DIR=/vendor/dsp
+RUN set -eu; \
+    mkdir -p /rootfs/usr/lib /rootfs/tmp; \
+    chmod 1777 /rootfs/tmp; \
+    ln -s "$DSP_DIR" /rootfs/usr/lib/dsp; \
+    cp -L --parents /usr/bin/curl /etc/ssl/certs/ca-certificates.crt /rootfs; \
+    ldd /usr/bin/curl /rootfs/usr/local/bin/hexnpu /rootfs/usr/local/share/hexengine/libcdsprpc.so.1 \
+        | awk '$3 ~ /^\// {print $3} $1 ~ /^\/.*ld-linux/ {print $1}' | sort -u \
+        | xargs cp -L --parents -t /rootfs; \
+    chroot /rootfs /usr/local/bin/hexnpu help >/dev/null
+
+FROM scratch
+COPY --from=runtime /rootfs/ /
+ENV PATH=/usr/local/bin:/usr/bin:/bin \
+    HEXENGINE_SKEL_DIR=/usr/local/share/hexengine \
+    HEXENGINE_CDSPRPC=/usr/local/share/hexengine/libcdsprpc.so.1 \
+    XDG_CACHE_HOME=/tmp/hexengine-cache HOME=/tmp
+CMD ["hexnpu", "serve", "--host", "0.0.0.0", "--port", "8080"]

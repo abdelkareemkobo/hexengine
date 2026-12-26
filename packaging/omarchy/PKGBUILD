@@ -1,0 +1,24 @@
+pkgname=hexengine-bin
+pkgver=0.3.1
+pkgrel=1
+pkgdesc="Local inference on Qualcomm Hexagon NPUs"
+arch=(aarch64)
+url="https://github.com/abdelkareemkobo/hexengine"
+license=(MIT)
+depends=(glibc gcc-libs fastrpc)
+provides=("hexengine=$pkgver")
+conflicts=(hexengine)
+options=(!strip)
+source=("hexengine-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/hexengine-linux-aarch64.tar.gz"
+        hexnpu.service)
+sha256sums=('2e67f21340a4514d2bd16224ade361c1206ee48c51790d36c4f1b13c8f24c0ca'
+            'fa48c996a2c05228512b49c6fc3514ab3cac36f5db8a0fb89f374e5b18ed4940')
+
+package() {
+    install -Dm755 bin/hexnpu "$pkgdir/usr/bin/hexnpu"
+    install -Dm755 lib/libhexengine.so "$pkgdir/usr/lib/libhexengine.so"
+    install -Dm644 include/hexengine.h "$pkgdir/usr/include/hexengine.h"
+    install -Dm644 share/hexengine/libhex2_skel*.so -t "$pkgdir/usr/share/hexengine"
+    install -Dm644 hexnpu.service "$pkgdir/usr/lib/systemd/user/hexnpu.service"
+    install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t "$pkgdir/usr/share/licenses/$pkgname"
+}

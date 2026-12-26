@@ -635,6 +635,7 @@ test "verify: embeddings rejects >256 inputs, unknown/non-GGUF models, and match
     assert resolve_embedding_model_target("Muse-30B", true, "/m/active.gguf", "active", models) is .Err((400u16, _, _))
     assert resolve_embedding_model_target("Embed-Small", true, "/m/active.gguf", "active", models) is .Ok(.GgufFile("/m/Embed-Small.GGUF"))
     assert resolve_embedding_model_target("ACTIVE.GGUF", true, "/m/active.gguf", "active", models) is .Ok(.ActiveModel)
+    assert resolve_embedding_model_target("org/recipe", true, "/m/active.gguf", "org/recipe", models) is .Ok(.ActiveModel)
     assert resolve_embedding_model_target("", false, "", "", models) is .Err((400u16, _, _))
 }
 
@@ -955,11 +956,11 @@ test "chat session header is optional and only its name is case insensitive" {
     }
 }
 
-priv fn test_runtime(cc: u16, prefix_cache: bool = true) -> ServerRuntime
+priv fn test_runtime(cc: u16, prefix_cache: bool = true, alias: str = "", locked: bool = false) -> ServerRuntime
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let .Ok(opts) = parse_run(["serve", "--cc", "$cc"]) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
     let .Ok(compile) = compile_options(opts) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
-    prepare_runtime("", "", asr_policy(opts, compile), compile, 6000, .None, 0, cc, prefix_cache)?
+    prepare_runtime("", "", asr_policy(opts, compile), compile, 6000, .None, 0, cc, prefix_cache, alias, locked)?
 }
 
 test "prefix affinity picks the longest free match within the request namespace" {
@@ -1147,6 +1148,62 @@ priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConfli
     assert bad_audio.status == 400 && bad_audio.body_text()?.contains("WAV or native FLAC")
 }
 
+test "managed HTTP authenticates every API route before parsing or switching" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
+        std.sys.Env.Test.set("HEXENGINE_MODELS_DIR", "/models")
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/other.gguf", hub_gguf("llama", 16, 1))?
+        let rt = test_runtime(1, true, "llama-3.2-1b-npu", true)?
+        assert rt.model_dirs.is_empty()
+        rt.has_llm = true
+        rt.gguf_path = "/models/model.gguf"
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "secret") } {
+            let api = http.TestServer.new()?
+            let health = api.get("/health")
+            assert health.status == 200 && std.json.decode_bytes<HealthReply>(health.body)?.model == "llama-3.2-1b-npu"
+            let missing = api.get("/v1/models")
+            assert missing.status == 401 && missing.content_type() is .Some("application/json")
+            assert missing.body_text()? == r#"{"error":{"message":"Unauthorized","type":"authentication_error","code":"invalid_api_key"}}"#
+            for path in ["/v1/chat/completions", "/v1/messages", "/v1/models/load", "/v1/audio/transcriptions", "/v1/embeddings"] {
+                assert api.call(http.TestReq.post(path).bearer("secreT")).status == 401
+            }
+            for value in ["bearer secret", "Bearer  secret", "Bearer secre", "Bearer secret!", "Basic secret"] {
+                assert api.call(http.TestReq.get("/v1/models").header("Authorization", value)).status == 401
+            }
+            assert api.call(http.TestReq.get("/v1/models").header("x-api-key", "Secret")).status == 401
+            let models = api.call(http.TestReq.get("/v1/models").header("aUtHoRization", "Bearer secret"))
+            assert models.status == 200
+            assert models.body_text()? == r#"{"object":"list","data":[{"id":"llama-3.2-1b-npu","object":"model","created":0,"owned_by":"hexengine","active":true,"selectable":true,"size_bytes":0,"kind":"llm","backend_hint":"npu"}]}"#
+            let alt = api.call(http.TestReq.get("/v1/models").bearer("wrong").header("X-API-Key", "secret"))
+            assert alt.status == 200 && alt.body == models.body
+            let load = api.call(http.TestReq.post("/v1/models/load").bearer("secret").body_json(r#"{"model":"other"}"#))
+            assert load.status == 403 && load.body_text()?.contains("model_switch_disabled")
+            assert api.call(http.TestReq.post("/v1/audio/transcriptions").header("x-api-key", "secret")).status == 403
+            let embed = http.TestReq.post("/v1/embeddings").bearer("secret").body_json(r#"{"model":"other","input":"hello"}"#)
+            assert api.call(embed).status == 404
+        }
+    }
+}
+
+test "an alias without a lock preserves discovery and replaces the file ID" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
+        std.sys.Env.Test.set("HEXENGINE_MODELS_DIR", "/models")
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/model.gguf", hub_gguf("llama", 16, 1))?
+        std.sys.Fs.write("/models/other.gguf", hub_gguf("llama", 16, 1))?
+        let rt = test_runtime(1, true, "org/recipe")?
+        rt.has_llm = true
+        rt.gguf_path = "/models/model.gguf"
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "") } {
+            let response = http.TestServer.new()?.get("/v1/models")
+            let list = std.json.decode_bytes<HubModelList>(response.body)?
+            assert list.data.len() == 2
+            assert list.data[0].id == "other" && !list.data[0].active
+            assert list.data[1].id == "org/recipe" && list.data[1].active
+        }
+    }
+}
+
 test "pkg/http routes, busy responses and closing one of two real exchange flights" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
         let conn = http.ConnId { slot: 8, gen: 5 }
@@ -1172,7 +1229,7 @@ test "pkg/http routes, busy responses and closing one of two real exchange fligh
         }
         rt.active_flight.push_linear(ready_flight(req, first, conn, .OpenAi))
         rt.active_flight.push_linear(ready_flight(req, second, other, .Anthropic))
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt)) } {
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "") } {
             check_exchange_routes()?
             let api = http.TestServer.new()?
             http.Exchange.on_close(http.RequestMeta { request_id: 11, conn_id: other }, .PeerClosed)
