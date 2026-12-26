@@ -37,6 +37,49 @@ test "continuous batch admits decode rows while another slot is prefilling" {
     assert s.step_batch().rows.is_empty()
 }
 
+test "preferred admission falls back to the first free slot and checks every active ID" {
+    let s = BatchScheduler.new(3)?
+    assert s.is_slot_free(2) && !s.is_slot_free(3)
+    let h = s.admit_preferred(10, .Some(2))?
+    assert h.index == 2 && !s.is_slot_free(2)
+    assert (try s.admit_preferred(10, .Some(0))) is .Err(.DuplicateRequest)
+    s.prefilled(h, 1, 7)?
+    assert s.admit_preferred(11, .Some(2))?.index == 0
+    assert s.admit_preferred(12, .Some(std.u64.MAX))?.index == 1
+    assert (try s.admit_preferred(13, .Some(0))) is .Err(.Full)
+    s.complete(h)?
+    assert s.is_slot_free(2)
+}
+
+test "prefix namespace includes every model, KV and session input" {
+    let ns = prefix_namespace_hash("a", 1, 2, 4096, 256, "user")
+    assert ns == prefix_namespace_hash("a", 1, 2, 4096, 256, "user")
+    assert ns != prefix_namespace_hash("b", 1, 2, 4096, 256, "user")
+    assert ns != prefix_namespace_hash("a", 0, 2, 4096, 256, "user")
+    assert ns != prefix_namespace_hash("a", 1, 0x80000002, 4096, 256, "user")
+    assert ns != prefix_namespace_hash("a", 1, 2, 8192, 256, "user")
+    assert ns != prefix_namespace_hash("a", 1, 2, 4096, 0, "user")
+    assert ns != prefix_namespace_hash("a", 1, 2, 4096, 256, "")
+}
+
+test "changing prefix namespace invalidates every block and stale handles stay invalid" {
+    let c = PrefixCache.new(2, 1)?
+    let root = c.checkpoint(.None, [1u32])?
+    let tail = c.checkpoint(.Some(root), [2u32])?
+    c.set_namespace(0)
+    assert c.fork([1u32, 2]) == .Some(tail)
+    c.set_namespace(7)
+    assert c.fork([1u32, 2]).is_none()
+    let new_root = c.checkpoint(.None, [1u32])?
+    assert new_root.block == root.block && new_root != root
+    assert (try c.checkpoint(.Some(root), [2u32])) is .Err(.StaleCheckpoint)
+    assert (try c.rollback(tail, 1)) is .Err(.StaleCheckpoint)
+    c.set_namespace(7)
+    assert c.fork([1u32, 2]) == .Some(new_root)
+    c.set_namespace(0)
+    assert c.fork([1u32]).is_none()
+}
+
 test "continuous batch drops stale results when a canceled slot and request ID are reused" {
     let s = BatchScheduler.new(1)?
     let old = s.admit(1)?

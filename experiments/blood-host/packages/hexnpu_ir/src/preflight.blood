@@ -2,7 +2,7 @@ namespace hexnpu_ir
 
 // ============================================================================
 // Pure `needs {}` Pre-Flight Model Safety Estimator!
-//   - Zero IO, zero FFI, 100% pure — runs BEFORE touching FastRPC, CDSP, or DMA!
+//   - Zero IO, zero FFI, 100% pure - runs BEFORE touching FastRPC, CDSP, or DMA!
 //   - Checks 8 MiB VTCM peak, 24 x 256 MiB arena limit, 3.8 GiB CDSP VA budget,
 //     KV cache budget, and host RAM budget from `Hex2Header` or `gguf.Info`!
 // ============================================================================
@@ -185,6 +185,8 @@ pub fn chip_profile_hash(profile: ChipProfile) -> u64 {
 @derive(Copy, std.Eq, std.Show)
 pub struct ModelSpec {
     pub n_layers: u32,
+    // Physical layers own tiles. Zero selects one KV slot per layer.
+    pub kv_slots: u32 = 0,
     pub dim: u32,
     pub ffn_dim: u32,
     pub n_kv_heads: u32,
@@ -237,7 +239,9 @@ pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: 
     }
 
     let kv_dim = spec.n_kv_heads * spec.head_dim
-    let kv_bytes = estimate_kv_bytes(spec.n_layers, ctx_len, kv_dim, kv_bits)
+    let slots = if spec.kv_slots == 0 { spec.n_layers } else { spec.kv_slots }
+    if spec.kv_slots != 0 && (slots < spec.n_layers || slots > HEX2_MAX_LAYERS) { return .Unsafe(.InvalidModelDims) }
+    let kv_bytes = estimate_kv_bytes(slots, ctx_len, kv_dim, kv_bits)
     let work_bytes = HEX2_WORK_KV_OFF
     let host_need = spec.tiles_bytes + spec.vocab_bytes + kv_bytes + work_bytes + 134217728u64 // +128 MiB runtime headroom
     if host_need > caps.host_ram_bytes {

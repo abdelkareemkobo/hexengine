@@ -53,7 +53,7 @@ uint64_t oryon_qtimer_now(void) {
 #ifdef __ANDROID__
 #define ORYON_WAIT_ISA
 #else
-#define ORYON_WAIT_ISA __attribute__((target("+rcpc3")))
+#define ORYON_WAIT_ISA __attribute__((target("+rcpc3,+wfxt")))
 #endif
 
 typedef enum { WAIT_GE_SEQ, WAIT_EQ, WAIT_NE } oryon_wait_kind;
@@ -81,7 +81,7 @@ static inline __attribute__((always_inline)) uint32_t oryon_wait_u32(
         return cur;
     }
     const uint64_t deadline = oryon_qtimer_now() + ticks;
-    __asm__ volatile(".arch_extension wfxt\n\twfet %0" : : "r"(deadline) : "memory");
+    __asm__ volatile("wfet %0" : : "r"(deadline) : "memory");
 #endif
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
@@ -463,7 +463,7 @@ int32_t oryon_serve_stop(uint64_t serve_ctx, uint64_t mbox_addr, uint64_t stop_o
 #ifndef __ANDROID__
 /* ============================================================================
  * 14. Oryon Gen-3 512-bit ARM SME (`SVL = 64 B`, 4x `16x16` ZA tiles) + `rpres`
- *     Pure stateless tile kernels — safe to call concurrently from 1T, 12T, or
+ *     Pure stateless tile kernels - safe to call concurrently from 1T, 12T, or
  *     ALL 18C (`cpu0-17`, e.g. Blood's `SoCWorkerPool`) with zero heap allocs!
  *     - Hardware ZA horizontal-load -> vertical-store (`svld1_hor_za32` +
  *       `svst1_ver_za32`) packs arbitrary row-major `A` & `B_t` on the fly.
@@ -661,7 +661,7 @@ static inline void sme_sgemm_tile_32x32(
     }
 }
 
-/* 1x4 (`16x64`) FP32 outer-product tile (`ZA0..ZA3`) — keeps all 4 ZA tiles saturated when `mr <= 16`. */
+/* 1x4 (`16x64`) FP32 outer-product tile (`ZA0..ZA3`) - keeps all 4 ZA tiles saturated when `mr <= 16`. */
 __attribute__((target("+sme")))
 static inline void sme_sgemm_tile_16x64(
     const float *restrict a0,

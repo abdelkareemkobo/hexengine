@@ -1,4 +1,4 @@
-# HexEngine v0.4 — Pure-Blood Heterogeneous Architecture (Snapdragon X2 Elite)
+# HexEngine v0.4 - Pure-Blood Heterogeneous Architecture (Snapdragon X2 Elite)
 
 > **Status:** Authoritative blueprint for `experiments/blood-host` (`HexEngine v0.4`). Verified baselines and milestone gates live in [MILESTONES.md](MILESTONES.md); coding idioms live in [AGENTS.md](AGENTS.md).
 
@@ -37,7 +37,7 @@ mono or stereo FLAC. Both paths downmix to mono, resample 8–192 kHz input to
 Every C file is audited with `hwkb audit --strict` (`0` issues):
 - **`fastrpc_shim.c` (`~191` LOC):** Stateless FastRPC/rpcmem/cache-maintenance shim (`#include`s generated `hex2_blood_abi.h`), process-wide atomic CDSP guard, and persistent `serve()` worker thread.
 - **`oryon_isa.c` (`~231` LOC):** Narrow ARM64 micro-leaves (`madv_dontneed`, `SME` `smopa`/`fmopa` with `__arm_locally_streaming`, `i8mm` `SMMLA`/`USMMLA`, `bf16` `BFDOT`, `fcma` RoPE, `rpres` `rsqrt`/`recpe`), each paired with a pure-Blood `Reference` and `pkg/verify.compare` differential proof.
-- **FastRPC SDK headers & `libcdsprpc.so`:** Staged locally from `$HOME/hexagon/fastrpc/` into gitignored `c_src/fastrpc/` and `c_src/lib/` — never duplicated in git.
+- **FastRPC SDK headers & `libcdsprpc.so`:** Staged locally from `$HOME/hexagon/fastrpc/` into gitignored `c_src/fastrpc/` and `c_src/lib/` - never duplicated in git.
 
 ---
 
@@ -94,7 +94,7 @@ Exploits HMX's flat `M=4..64` compute wall with exact KV position commit/rollbac
 - **Lossless Verification:** Greedy exact match + full-distribution Leviathan rejection sampling (`max(0, p-q)`).
 
 ### F. HTTP/SSE Server (`--serve`), Diagnostics & Verification
-- **`--serve` (`packages/hexnpu_serve/src/server.blood`):** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` SSE over `Channel<TokenEvent>` + `CancelToken`, `pkg/trie` `RadixMap` multi-turn KV prefix reuse, strict per-flight `(request_id, conn_id)` ownership + `429` busy guard, and `6s` idle CDSP release/resume — verified deterministically in `<1 ms` virtual time via `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock`.
+- **`--serve` (`packages/hexnpu_serve/src/server.blood`):** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` SSE over `Channel<TokenEvent>` + `CancelToken`, `pkg/trie` `RadixMap` multi-turn KV prefix reuse, strict per-flight `(request_id, conn_id)` ownership + `429` busy guard, and `6s` idle CDSP release/resume - verified deterministically in `<1 ms` virtual time via `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock`.
 - **`hexnpu diagnose`:** Combines `OracleGateLayer` parity, NaN/outlier checks, `19.2 MHz` QTimer breakdown, and live NPU thermals into a plain-English bottleneck verdict.
 - **Verification Discipline:** Every commit must clear `hwkb audit --strict` (`0` issues), `blood check --all-errors`, `blood lint packages/` (`0` findings), `blood lint --dead --entry hexnpu_serve.main packages/` (`0` dead definitions), `BLOOD_TEST_VM=1 blood test` across all 4 packages, and paired live Hexagon v81 sanity checks (`< 75 °C`, `power-saver` restored).
 
@@ -102,16 +102,16 @@ Exploits HMX's flat `M=4..64` compute wall with exact KV position commit/rollbac
 
 ## 5. Forward Roadmap (M4b -> M6)
 
-1. **M4b — Adreno X2-90 GPU Offload (`pkg/gpu` + `abi.Wgsl` + `dp4acc` + `21 MiB` GMEM `1,281 GB/s`) + Sparse MoE + `ThermalWrap`:**
+1. **M4b - Adreno X2-90 GPU Offload (`pkg/gpu` + `abi.Wgsl` + `dp4acc` + `21 MiB` GMEM `1,281 GB/s`) + Sparse MoE + `ThermalWrap`:**
    - Test `HybridGpu` deterministically on `pkg/gpu`'s CPU simulator first, then run `Muse-Glimmer-1.5-30B` (`34.9 GiB` UMA) and `48K` context live alongside Hexagon DSP Sparse MoE opcodes (`OP_ROUTER_TOPK`, `OP_EXPERT_FFN`) and thermal throttling without CDSP restart.
-2. **M4d — Multi-Request Continuous Batching (`--serve` `StepBatch(M)`) + Qwen3-8B `EAGLE-3`:**
+2. **M4d - Multi-Request Continuous Batching (`--serve` `StepBatch(M)`) + Qwen3-8B `EAGLE-3`:**
    - Batch `4–8` concurrent SSE clients on HMX's flat `M=4..64` wall (`>= 3.2×` aggregate `tok/s`) and wire a Qwen3-8B neural drafter for `>= 1.8×` natural-prose speedup.
-3. **M5a — Blood-on-DSP (`vm_core.blood` -> `hexagon-clang -mv81`/`-mv79`) + Native HMX Formats (`weight.n:2x` / `weight.f8` / `weight.c`) + `PF03`:**
+3. **M5a - Blood-on-DSP (`vm_core.blood` -> `hexagon-clang -mv81`/`-mv79`) + Native HMX Formats (`weight.n:2x` / `weight.f8` / `weight.c`) + `PF03`:**
    - Blood already verified compiling cleanly to `elf32-hexagon` VLIW hardware loops (`--target wasm32-unknown-unknown --emit ir` -> `hexagon-clang -mv81 -mhvx -O3`). Sharing `vm_core.blood` across Host+DSP deletes `host/hex2_ref_vm.c`, enforces linear `VtcmLease`/`DmaInFlight` (`DMA64_BYPASS_CACHES=1`), and unlocks native HMX `weight.n:2x` (`row-sc + FWHT + <0.1%` outliers) + `weight.f8` + `weight.c` to break the `~35 tok/s` HVX ceiling (`>= 42–50 tok/s` `M=1` on 8B).
    - Guided by Unsloth Dynamic 2.0/3.0's KLD sensitivity findings (see Section 7), **invert** `--hxmf-mixed` in M5a: pack robust `ffn_gate`/`ffn_up` (2/3 of FFN bytes) into `weight.n:2x`/`weight.c`, protect sensitive `o_proj`/`ffn_down`/`attn_v` in `weight.f8`, map Unsloth `UD-*` GGUF tensor tiers directly, and upgrade `SafeOracle` to KLD + top-1 flip evaluation on chat/code calibration.
-4. **M5b — Zero-C `/dev/fastrpc-cdsp` (`pkg/fastrpc-blood`), Native Multimodal & SoC Studio:**
+4. **M5b - Zero-C `/dev/fastrpc-cdsp` (`pkg/fastrpc-blood`), Native Multimodal & SoC Studio:**
    - Replace `fastrpc_shim.c` + `libcdsprpc.so` with direct Linux `/dev/fastrpc-cdsp` `ioctl`s. Add `pkg/image` VLMs and evolve the standalone `hexengine-studio` client into a live `19.2 MHz` QTimer Tri-Unit SoC Studio.
-5. **M6 — Graduate Pure-Blood Runtime as `HexEngine v0.4`:**
+5. **M6 - Graduate Pure-Blood Runtime as `HexEngine v0.4`:**
    - Tag `v0.3-c` in git history and promote the pure-Blood workspace to repo root.
 
 ---
@@ -138,11 +138,11 @@ HexEngine v0.4 builds on and explicitly credits published engineering research f
 - **Unsloth Dynamic 2.0 / 3.0 (`unsloth.ai`):** Credited for empirically mapping per-tensor KLD Pareto sensitivity (showing `o_proj`, `ffn_down`, and `attn_v` are highly sensitive while `ffn_gate` and `ffn_up` tolerate aggressive compression), demonstrating KLD + top-1 flip evaluation on 300K–1.5M-token chat/code/tool calibration over WikiText PPL, and documenting dense-layer KLD regressions under uniform `MXFP4`. These findings directly motivate inverting `--hxmf-mixed` in M5a (`ffn_gate`/`ffn_up` -> `weight.n:2x`/`weight.c`, `o_proj`/`ffn_down`/`attn_v` -> `weight.f8`) and natively mapping Unsloth `UD-*` GGUF tensor tiers.
 - **llama.cpp / GGML (`ggml-org/llama.cpp`):** Credited for the standard `.gguf` model container format, K-quant block layouts (`Q4_0`/`Q4_1`/`Q4_K`/`Q6_K`/`Q8_0`), and perplexity verification conventions.
 - **Basalt (`jesdga95/basalt`):** Credited as an inspiring parallel single-architecture inference engine targeting NVIDIA Blackwell (`sm_120` NVFP4 + VRAM↔RAM MoE streaming).
-- **BitNet b1.58 / TriLM (`microsoft/BitNet`), QTIP / EXL3 (`RelaxML/qtip`, `turboderp-org/exllamav3`), Any-Precision / T-MAC (`microsoft/T-MAC`), & ExecuTorch (`pytorch/executorch`):** Credited for Base-3 ternary (`log2(3)=1.585 bpw`), Hadamard incoherence + trellis/lattice coding + Hessian fractional bitrates, progressive bit-plane LUT-GEMM, and embedded zero-copy graph IR — inspiring our future `HXMF-IR` experiment below.
+- **BitNet b1.58 / TriLM (`microsoft/BitNet`), QTIP / EXL3 (`RelaxML/qtip`, `turboderp-org/exllamav3`), Any-Precision / T-MAC (`microsoft/T-MAC`), & ExecuTorch (`pytorch/executorch`):** Credited for Base-3 ternary (`log2(3)=1.585 bpw`), Hadamard incoherence + trellis/lattice coding + Hessian fractional bitrates, progressive bit-plane LUT-GEMM, and embedded zero-copy graph IR - inspiring our future `HXMF-IR` experiment below.
 
 ---
 
-## 8. Future Experiment — `HXMF-IR`: Beyond-GGUF Executable Progressive, Base-3 Ternary & In-VTCM Sub-Entropy Format
+## 8. Future Experiment - `HXMF-IR`: Beyond-GGUF Executable Progressive, Base-3 Ternary & In-VTCM Sub-Entropy Format
 
 *Parked as a dedicated future R&D track (does not block current M4d / M5a / M5b engine delivery).*
 

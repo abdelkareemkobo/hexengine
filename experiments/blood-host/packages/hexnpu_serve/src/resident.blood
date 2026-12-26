@@ -14,12 +14,16 @@ pub linear struct ServerRuntime {
     pub slot_cap: u32,
     pub scheduler: BatchScheduler,
     pub slot_kv_tokens: Vec<Vec<u32>>,
+    pub slot_namespaces: Vec<u64>,
     pub batched_steps: u64,
     pub batched_rows: u64,
     pub compile_opts: hexnpu_cdsp.CompileOptions,
     pub idle_timeout_ms: u64,
     pub spec_mode: hexnpu_ir.SpecMode,
     pub spec_k: u64,
+    pub spec_drafted: u64 = 0,
+    pub spec_accepted: u64 = 0,
+    pub spec_verify_calls: u64 = 0,
     pub tok: hexnpu_tok.BpeTokenizer,
     pub gv_list: Vec<hexnpu_tok.GrammarVocab>,
     pub slot: hexnpu_cdsp.CdspSlot,
@@ -30,21 +34,18 @@ pub linear struct ServerRuntime {
     pub idle_releases: u64,
     pub idle_resumes: u64,
     pub prefix_trie: trie.RadixMap<u32>,
+    pub prefix_cache_enabled: bool,
+    pub active_namespace: u64 = 0,
     pub active_kv_tokens: Vec<u32>,
+    pub prefix_lookups: u64 = 0,
     pub prefix_hits: u64,
     pub reused_tokens: u64,
     pub next_flight_id: u64,
 }
 
-pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.CdspHw } {
-    let ServerRuntime {
-        cohere: _, has_llm: _, gguf_path: _, asr_gguf_path: _, asr_policy: _, cache_root: _, model_dirs: _, model_name: _, max_ctx_len: _,
-        max_cc: _, slot_cap: _, scheduler: _, slot_kv_tokens: _, batched_steps: _, batched_rows: _,
-        compile_opts: _, idle_timeout_ms: _, spec_mode: _, spec_k: _,
-        tok: _, gv_list, slot, active_eng, active_asr, active_flight,
-        last_activity_ms: _, idle_releases: _, idle_resumes: _,
-        prefix_trie: _, active_kv_tokens: _, prefix_hits: _, reused_tokens: _, next_flight_id: _,
-    } = rt
+pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.Runtime } {
+    clear_all_kv_state(mut rt)
+    let ServerRuntime { gv_list, slot, active_eng, active_asr, active_flight, .. } = rt
     active_flight.drain_with { move fl => sse_flight_close(move fl) }
     active_eng.drain_with { move eng => hexnpu_cdsp.active_engine_close(slot, move eng) }
     active_asr.drain_with { move aeng => hexnpu_cdsp.active_asr_close(slot, move aeng) }
@@ -59,6 +60,80 @@ pub fn compute_slot_cap(max_seq: u32, cc: u16) -> u32 {
 }
 
 // --- Prefix KV Helpers (`pkg/trie` RadixMap) ---
+
+priv fn clear_active_kv(mut rt: ServerRuntime) {
+    rt.active_kv_tokens.clear()
+    rt.active_namespace = 0
+    rt.prefix_trie = trie.RadixMap.new()
+}
+
+priv fn clear_slot_kv(mut rt: ServerRuntime, i: u64) {
+    rt.slot_kv_tokens[i].clear()
+    rt.slot_namespaces[i] = 0
+}
+
+priv fn clear_all_kv_state(mut rt: ServerRuntime) {
+    clear_active_kv(mut rt)
+    for i in 0..rt.slot_kv_tokens.len() { clear_slot_kv(mut rt, i) }
+}
+
+// Synchronous decode uses the active history even on a multi-slot server.
+priv fn swap_slot_history(mut rt: ServerRuntime, i: u64) {
+    if rt.max_cc <= 1 { return }
+    std.mem.swap(mut rt.active_kv_tokens, mut rt.slot_kv_tokens[i])
+    std.mem.swap(mut rt.active_namespace, mut rt.slot_namespaces[i])
+}
+
+priv fn request_namespace(rt: ServerRuntime, cpu_r: u32, tenant: str) -> PrefixNamespace {
+    let opts = rt.compile_opts.for_arch(rt.tok.arch)
+    let policy = hexnpu_cdsp.compile_opts_effective_policy(opts)
+    PrefixNamespace { digest: prefix_namespace_hash(
+        rt.gguf_path, hexnpu_ir.kv_fmt_flag(opts.kv_fmt), hexnpu_ir.quant_policy_hash_u32(policy),
+        opts.ctx_len, cpu_r, tenant,
+    ) }
+}
+
+priv fn admit_prompt(
+    mut rt: ServerRuntime, request_id: u64, ns: PrefixNamespace, prompt: [u32],
+) -> (RequestSlot, u64) fails { BatchError } {
+    if !rt.prefix_cache_enabled { return (rt.scheduler.admit(request_id)?, 0) }
+    let preferred: Option<u64> = .None
+    let reuse: u64 = 0
+    if rt.max_cc > 1 {
+        for i in 0..rt.scheduler.capacity() {
+            if !rt.scheduler.is_slot_free(i) || rt.slot_namespaces[i] != ns.digest { continue }
+            let n = resident_prefix(rt.slot_kv_tokens[i], prompt, prompt.len())
+            if n > reuse {
+                preferred = .Some(i)
+                reuse = n
+            }
+        }
+    }
+    let slot = rt.scheduler.admit_preferred(request_id, preferred)?
+    if rt.max_cc <= 1 && rt.active_namespace == ns.digest {
+        reuse = compute_reusable_prefix(rt.prefix_trie, rt.active_kv_tokens, prompt)
+    } else if preferred != .Some(slot.index) {
+        reuse = 0
+    }
+    rt.prefix_lookups += 1
+    if reuse > 0 {
+        rt.prefix_hits += 1
+        rt.reused_tokens += reuse
+    }
+    (slot, reuse)
+}
+
+priv fn remember_prompt(mut rt: ServerRuntime, i: u64, ns: PrefixNamespace, move prompt: Vec<u32>) {
+    if rt.max_cc <= 1 {
+        if rt.active_namespace != ns.digest { rt.prefix_trie = trie.RadixMap.new() }
+        if rt.prefix_cache_enabled { remember_prefix(mut rt.prefix_trie, prompt) }
+        rt.active_namespace = ns.digest
+        rt.active_kv_tokens = prompt
+    } else {
+        rt.slot_namespaces[i] = ns.digest
+        rt.slot_kv_tokens[i] = prompt
+    }
+}
 
 pub fn encode_token_prefix_key(ids: [u32]) -> Vec<u8> {
     let key = std.bytes.Bytes.with_capacity(ids.len() * 4)
@@ -112,7 +187,7 @@ priv fn server_resolve_asr_model(req_model: str, default_path: str, paths: Coher
     }
 }
 
-priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     if !rt.has_llm { fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -90i32 } }
     if rt.active_eng.len() > 0u64 { return }
@@ -123,9 +198,9 @@ priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys
         server_log("[hexnpu-server] Released resident ASR engine before opening LLM CDSP session\n")
     }
 
+    clear_all_kv_state(mut rt)
     let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts.for_arch(rt.tok.arch))?
     rt.active_eng.push_linear(move eng)
-    rt.active_kv_tokens.clear()
     if rt.idle_releases > 0u64 {
         rt.idle_resumes += 1u64
         server_log("[hexnpu-server] Resumed CDSP session from idle (resume #${rt.idle_resumes})\n")
@@ -136,7 +211,7 @@ priv fn server_ensure_asr_active(
     mut rt: ServerRuntime,
     req_model: str,
     now_ms: u64,
-) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     let target_path = server_resolve_asr_model(req_model, rt.asr_gguf_path, rt.cohere)
     if rt.active_asr.len() > 0u64 {
@@ -150,11 +225,10 @@ priv fn server_ensure_asr_active(
     // Strict 1-CDSP-session mutual exclusion: tear down resident LLM engine BEFORE opening ASR!
     if try { rt.active_eng.pop_linear()? } is .Ok(old_eng) {
         hexnpu_cdsp.active_engine_close(rt.slot, move old_eng)
-        rt.active_kv_tokens.clear()
-        rt.prefix_trie = trie.RadixMap.new()
         server_log("[hexnpu-server] Released resident LLM engine before opening ASR CDSP session\n")
     }
 
+    clear_all_kv_state(mut rt)
     let asr_eng = hexnpu_cdsp.active_asr_open_policy(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_policy)?
     rt.asr_gguf_path = target_path
     rt.active_asr.push_linear(move asr_eng)
@@ -164,7 +238,7 @@ priv fn server_ensure_asr_active(
     }
 }
 
-priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.CdspHw } {
+priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.Runtime } {
     std.sync.Shared.release_mutex_with(move s) { move rt => server_runtime_close(move rt) }
 }
 
@@ -193,10 +267,10 @@ pub fn validate_loadable_chat_model_name(name: str) -> Result<str, str> {
     }
     if low.contains("cohere-transcribe") || low.contains("transcribe") ||
         low.contains("parakeet") || low.contains("whisper") || low.contains("asr") {
-        return .Err("Model '${name}' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        return .Err("Model '${name}' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
     }
     if low.contains("embedding") || low.contains("colbert") {
-        return .Err("Model '${name}' is an embedding model — use POST /v1/embeddings")
+        return .Err("Model '${name}' is an embedding model. Use POST /v1/embeddings")
     }
     if low.contains("silero-vad") || low.contains("vad") {
         return .Err("Model '${name}' is a voice activity detector, not a standalone chat model")
@@ -231,7 +305,7 @@ priv fn server_switch_model(
     mut rt: ServerRuntime,
     file_name: str,
     now_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.CdspHw } {
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } {
     let candidate = validate_loadable_chat_model_name(file_name)?
     let .Some(full_path) = resolve_selectable_model_in_dirs(rt.model_dirs, candidate) else {
         return .Err("Model file not found on disk")
@@ -249,8 +323,7 @@ priv fn server_switch_model(
     if try { rt.active_eng.pop_linear()? } is .Ok(old_eng) {
         hexnpu_cdsp.active_engine_close(rt.slot, move old_eng)
     }
-    rt.active_kv_tokens.clear()
-    rt.prefix_trie = trie.RadixMap.new()
+    clear_all_kv_state(mut rt)
 
     // Auto-step ctx_len down from configured max_ctx_len (e.g. 32K -> 16K -> 8K -> 4K) if a larger
     // model like Qwen3-8B needs tighter KV to fit Hexagon v81's 3.75 GiB unsigned PD VA ceiling!
@@ -317,7 +390,7 @@ pub fn should_release_idle_cdsp(
 priv fn drop_ticker_state(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move wake_h: http.ServerHandle,
-) needs { hexnpu_cdsp.CdspHw } {
+) needs { hexnpu_cdsp.Runtime } {
     wake_h.release()
     drop_server_runtime_shared(move rt_s)
 }
@@ -326,7 +399,7 @@ priv fn drop_ticker_state(
 pub layer IdleReleaseTicker(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move wake_h: http.ServerHandle,
-): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.CdspHw } {
+): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
     defer drop_ticker_state(move rt_s, move wake_h)
     fn on_tick(now_ms: u64) -> http.TickAction {
         let (woke_batch, released) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
@@ -346,10 +419,6 @@ pub layer IdleReleaseTicker(
                 let did_rel = false
                 if try { rt.active_eng.pop_linear()? } is .Ok(eng) {
                     hexnpu_cdsp.active_engine_close(rt.slot, move eng)
-                    rt.active_kv_tokens.clear()
-                    let si: u64 = 0u64
-                    while si < rt.slot_kv_tokens.len() { rt.slot_kv_tokens[si].clear(); si += 1u64 }
-                    rt.prefix_trie = trie.RadixMap.new()
                     did_rel = true
                 }
                 if try { rt.active_asr.pop_linear()? } is .Ok(aeng) {
@@ -357,6 +426,7 @@ pub layer IdleReleaseTicker(
                     did_rel = true
                 }
                 if did_rel {
+                    clear_all_kv_state(mut rt)
                     rt.idle_releases += 1u64
                     return (false, true)
                 }
@@ -395,16 +465,13 @@ priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
 // Construct resident state separately from opening a session or binding a socket.
 priv fn prepare_runtime(
     gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, compile_opts: hexnpu_cdsp.CompileOptions,
-    idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16,
-) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.CdspHw } fails { hexnpu_cdsp.NpuError } {
+    idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16, prefix_cache: bool,
+) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
     let sched = match try { BatchScheduler.new(eff_cc)? } {
         .Ok(s) => s
         .Err(_) => fail hexnpu_cdsp.NpuError.InitFailed { code: -22i32 }
     }
-    let slot_kv: Vec<Vec<u32>> = Vec.with_capacity(eff_cc.to_u64())
-    let ski: u64 = 0u64
-    while ski < eff_cc.to_u64() { slot_kv.push(Vec.new()); ski += 1u64 }
     let start_as_asr = gguf_path.len() == 0u64 || hexnpu_cdsp.gguf_is_asr_arch(gguf_path)
     let eff_asr_path = if asr_gguf_path.len() > 0u64 {
         asr_gguf_path.clone()
@@ -443,7 +510,8 @@ priv fn prepare_runtime(
         max_cc: eff_cc,
         slot_cap: compute_slot_cap(compile_opts.ctx_len, eff_cc),
         scheduler: sched,
-        slot_kv_tokens: slot_kv,
+        slot_kv_tokens: Vec.filled(eff_cc.to_u64(), []),
+        slot_namespaces: Vec.filled(eff_cc.to_u64(), 0u64),
         batched_steps: 0u64,
         batched_rows: 0u64,
         compile_opts: compile_opts,
@@ -460,6 +528,7 @@ priv fn prepare_runtime(
         idle_releases: 0u64,
         idle_resumes: 0u64,
         prefix_trie: trie.RadixMap.new(),
+        prefix_cache_enabled: prefix_cache,
         active_kv_tokens: Vec.new(),
         prefix_hits: 0u64,
         reused_tokens: 0u64,

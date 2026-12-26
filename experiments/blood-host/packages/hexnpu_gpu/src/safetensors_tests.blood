@@ -410,6 +410,22 @@ test "safetensors: NormedEmbedding unit-RMS accuracy + SME INT8 LM head pre-fold
     assert unchanged[0u64] == -50.0f32 && unchanged[1u64] == 42.0f32
 }
 
+test "safetensors keeps distinct EOS and EOT IDs across model and generation config" {
+    let raw = r#"{"text_config":{"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"num_attention_heads":2,"vocab_size":202048,"eos_token_id":200001}}"#
+    let cfg = parse_hf_config_json(raw)?
+    assert cfg.eos_id == 200001 && cfg.eot_id == -1
+    let pair = parse_hf_config_json(raw.replace("200001", "[200001,200008]"))?
+    assert pair.eos_id == 200001 && pair.eot_id == 200008
+    apply_generation_config_json(mut cfg, r#"{"eos_token_id":[200001,200008]}"#)
+    assert cfg.eos_id == 200001 && cfg.eot_id == 200008
+    apply_generation_config_json(mut cfg, r#"{"eos_token_id":99}"#)
+    assert cfg.eos_id == 200001 && cfg.eot_id == 200008
+    cfg.eos_id = -1
+    cfg.eot_id = -1
+    apply_generation_config_json(mut cfg, r#"{"eos_token_id":[3,3,7]}"#)
+    assert cfg.eos_id == 3 && cfg.eot_id == 7
+}
+
 test "safetensors: live read-only metadata parse on Muse-Glimmer-1.5-30B config.json + index.json" {
     provide { std.sys.Host } {
         let model_dir = test_model_path("Muse-Glimmer-1.5-30B")
@@ -582,6 +598,12 @@ test "safetensors: end-to-end streaming compile_safetensors_dir_to_hex2 + cache 
         }
         assert rep2.cache_hit
         assert rep2.total_bytes == rep1.total_bytes
+
+        std.sys.write_text(std.path.join(dir, "generation_config.json"), r#"{"eos_token_id":[61,62]}"#)?
+        assert !compile_safetensors_dir_to_hex2(dir, out_hex2)?.cache_hit
+        let bytes = std.sys.Fs.read(out_hex2)?
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header(bytes) else { assert false; return }
+        assert hdr.eos_id == 61 && hdr.eot_id == 62
 
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         }

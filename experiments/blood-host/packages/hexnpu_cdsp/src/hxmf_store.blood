@@ -2,7 +2,7 @@ namespace hexnpu_cdsp
 
 // ============================================================================
 // Blood-Native `HxmfV2` Automatic Compiled Shader-Cache (`packages/hexnpu_cdsp`)!
-//   - User input stays standard `.gguf` — zero manual format conversion!
+//   - User input stays standard `.gguf` - zero manual format conversion!
 //   - Cache directory: `$XDG_CACHE_HOME/hexengine/hxmfv2/<key>/` (fallback `$HOME/.cache/...`)
 //   - Hardened atomic publish (P0-2): never deletes live cache before swap (`rename` aside to `.old`,
 //     `rename` `.tmp` into place, restore `.old` on failure, sweep stale `.tmp`/`.old` dirs).
@@ -48,12 +48,19 @@ pub fn resolve_hxmf_cache_root() -> str needs { std.sys.Env } {
     ""
 }
 
+priv fn hxmf_skel_build_id(dir: str) -> u64 needs { std.sys.Fs } {
+    if dir.is_empty() { return 0 }
+    let st = std.sys.Fs.stat(std.path.join(dir, "libhex2_skel.so")) catch { std.sys.IoError { .. } => return 0 }
+    if st.kind != .File { return 0 }
+    hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
+}
+
 priv fn hxmf_stat_expected_key(
     gguf_path: str,
     profile: hexnpu_ir.ChipProfile,
     opts: CompileOptions,
     k_global: u64,
-) -> Option<(str, hexnpu_ir.HxmfExpectedKey)> needs { std.sys.Fs } {
+) -> Option<(str, hexnpu_ir.HxmfExpectedKey)> needs { std.sys.Fs, CdspHw } {
     let resolved = try { std.sys.Fs.resolve(gguf_path)? } catch { std.sys.IoError { .. } => gguf_path.clone() }
     let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .None }
     if st.kind != std.sys.FileKind.File { return .None }
@@ -63,6 +70,7 @@ priv fn hxmf_stat_expected_key(
         src_mtime_ns: st.modified.ns,
         src_ctime_ns: st.changed.ns,
         chip_hash: hexnpu_ir.chip_profile_hash(profile),
+        skel_build_id: hxmf_skel_build_id(fastrpc_ensure_dsp_library_path()),
         ctx_len: opts.ctx_len,
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,
@@ -245,6 +253,7 @@ priv fn hxmf_save_bundle(
         src_mtime_ns: exp.src_mtime_ns,
         src_ctime_ns: exp.src_ctime_ns,
         chip_hash: exp.chip_hash,
+        skel_build_id: exp.skel_build_id,
         ctx_len: exp.ctx_len,
         req_cpu_r: exp.req_cpu_r,
         cpu_r_explicit: if exp.cpu_r_explicit { 1u32 } else { 0u32 },
@@ -287,7 +296,7 @@ priv fn hxmf_save_bundle(
         return (false, sk_codec, sk_disk_bytes, sk_raw_bytes)
     }
 
-    // P0-2: Atomic publish — move existing `cache_dir` aside to `old_dir` BEFORE renaming `tmp_dir` into place!
+    // P0-2: Atomic publish - move existing `cache_dir` aside to `old_dir` BEFORE renaming `tmp_dir` into place!
     let had_old = try { std.sys.Fs.exists(cache_dir)? } catch { std.sys.IoError { .. } => false }
     let moved_old = if had_old {
         try { std.sys.Fs.rename(cache_dir, old_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -360,6 +369,17 @@ priv fn hxmf_try_load_cached(
     let vsrc = match try { open_gguf_vocab_source(gguf_path, dim, vocab_size)? } {
         .Ok(s) => s
         .Err(_) => return .None
+    }
+
+    // Reject stale single-pass images before opening the device. CPU slices
+    // are stored by physical layer, including when the DSP visits them again.
+    let (physical, visits) = match (try dense_gguf_layout(vsrc.map.view_of())) {
+        .Ok((_, layers, schedule)) if schedule.len() == hdr.n_layers => (layers, schedule)
+        _ => {
+            let GgufVocabSource { map, .. } = vsrc
+            close_readmap_quiet(move map)
+            return .None
+        }
     }
 
     fastrpc_rpcmem_init()
@@ -526,7 +546,7 @@ priv fn hxmf_try_load_cached(
     let t_cs0 = std.perf.now_ns()
     let cs = if man.cpu_r > 0u32 {
         let .Some(loaded_cs) = costream_load_bin(
-            "${cache_dir}/costream.bin", hdr.n_layers.to_u64(), dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(), man.costream_checksum,
+            "${cache_dir}/costream.bin", physical.to_u64(), visits, dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(), man.costream_checksum,
         ) else {
             let _ = cdsp_session_close(move sess)
             let GgufVocabSource { map, .. } = vsrc

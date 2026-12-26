@@ -195,7 +195,10 @@ pub fn soc_worker_loop(
     let part_v = sh.part_a.view_of()
     let syncs_v = sh.syncs.view_of()
     let sems = ctrl.worker_sems.view_of()
-    if worker_idx >= sems.len() || layers_v.len() < n_layers || syncs_v.len() < n_layers {
+    let invalid_layer = for i in 0..syncs_v.len() {
+        if syncs_v[i].physical_layer >= layers_v.len() { break true }
+    } else { false }
+    if worker_idx >= sems.len() || syncs_v.len() < n_layers || invalid_layer {
         let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
         return
     }
@@ -253,9 +256,10 @@ pub fn soc_worker_loop(
             if pool_exit { break }
             if st == 99u32 { wave_abort = true; break }
 
+            let weights: view Q4LayerWeights = layers_v[syncs_v[l].physical_layer]
             if syncs_v[l].claim_gu.value.load(std.sync.Ordering.Relaxed) < cpu_r.to_u32() {
-                let gk = wtype_act_kind(layers_v[l].gate.wtype)
-                let uk = wtype_act_kind(layers_v[l].up.wtype)
+                let gk = wtype_act_kind(weights.gate.wtype)
+                let uk = wtype_act_kind(weights.up.wtype)
                 if m_u == 1u64 {
                     load_worker_act(gk, dim, xq_v, xs_v, xsum_v, xbsum_v, mut ws.xq, mut ws.xs, mut ws.xsum, mut ws.xbsum)
                     if uk != gk {
@@ -267,11 +271,11 @@ pub fn soc_worker_loop(
                         let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
                         let r = r0
                         while r < r1 {
-                            let g = costream_dot_row(layers_v[l].gate, r, dim, ws.xq, ws.xs, ws.xsum, ws.xbsum)
+                            let g = costream_dot_row(weights.gate, r, dim, ws.xq, ws.xs, ws.xsum, ws.xbsum)
                             let u = if uk == gk {
-                                costream_dot_row(layers_v[l].up, r, dim, ws.xq, ws.xs, ws.xsum, ws.xbsum)
+                                costream_dot_row(weights.up, r, dim, ws.xq, ws.xs, ws.xsum, ws.xbsum)
                             } else {
-                                costream_dot_row(layers_v[l].up, r, dim, ws.uxq, ws.uxs, ws.uxsum, ws.uxbsum)
+                                costream_dot_row(weights.up, r, dim, ws.uxq, ws.uxs, ws.uxsum, ws.uxbsum)
                             }
                             h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
                             r += 1u64
@@ -289,11 +293,11 @@ pub fn soc_worker_loop(
                         let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
                         let r = r0
                         while r < r1 {
-                            costream_dot_row_batch(layers_v[l].gate, r, dim, m_u, ws.xq, ws.xs, ws.xsum, ws.xbsum, mut g_m)
+                            costream_dot_row_batch(weights.gate, r, dim, m_u, ws.xq, ws.xs, ws.xsum, ws.xbsum, mut g_m)
                             if uk == gk {
-                                costream_dot_row_batch(layers_v[l].up, r, dim, m_u, ws.xq, ws.xs, ws.xsum, ws.xbsum, mut u_m)
+                                costream_dot_row_batch(weights.up, r, dim, m_u, ws.xq, ws.xs, ws.xsum, ws.xbsum, mut u_m)
                             } else {
-                                costream_dot_row_batch(layers_v[l].up, r, dim, m_u, ws.uxq, ws.uxs, ws.uxsum, ws.uxbsum, mut u_m)
+                                costream_dot_row_batch(weights.up, r, dim, m_u, ws.uxq, ws.uxs, ws.uxsum, ws.uxbsum, mut u_m)
                             }
                             let t: u64 = 0u64
                             while t < m_u {
@@ -316,7 +320,7 @@ pub fn soc_worker_loop(
             if st2 == 99u32 { wave_abort = true; break }
 
             if syncs_v[l].claim_dn.value.load(std.sync.Ordering.Relaxed) < dim.to_u32() {
-                let dk = wtype_act_kind(layers_v[l].down.wtype)
+                let dk = wtype_act_kind(weights.down.wtype)
                 if m_u == 1u64 {
                     load_worker_act(dk, cpu_r, hq_v, hs_v, hsum_v, hbsum_v, mut ws.hq, mut ws.hs, mut ws.hsum, mut ws.hbsum)
                     while true {
@@ -325,7 +329,7 @@ pub fn soc_worker_loop(
                         let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
                         let d = d0
                         while d < d1 {
-                            let pv = costream_dot_row(layers_v[l].down, d, cpu_r, ws.hq, ws.hs, ws.hsum, ws.hbsum)
+                            let pv = costream_dot_row(weights.down, d, cpu_r, ws.hq, ws.hs, ws.hsum, ws.hbsum)
                             part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
                             d += 1u64
                         }
@@ -339,7 +343,7 @@ pub fn soc_worker_loop(
                         let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
                         let d = d0
                         while d < d1 {
-                            costream_dot_row_batch(layers_v[l].down, d, cpu_r, m_u, ws.hq, ws.hs, ws.hsum, ws.hbsum, mut p_m)
+                            costream_dot_row_batch(weights.down, d, cpu_r, m_u, ws.hq, ws.hs, ws.hsum, ws.hbsum, mut p_m)
                             let t: u64 = 0u64
                             while t < m_u {
                                 part_v[t * dim + d].store(std.f32.to_bits(p_m[t]), std.sync.Ordering.Relaxed)

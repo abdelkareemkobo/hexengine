@@ -4,8 +4,8 @@ namespace hexnpu_cdsp
 priv fn cdsp_chip_profile() -> hexnpu_ir.ChipProfile needs { std.sys.Fs } {
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
     let chip = std.sys.Fs.read_text("/sys/devices/soc0/chip_id") ?? ""
-    if chip.trim() == "SM8750P" {
-        profile.name = "Snapdragon 8 Elite (SM8750P, Hexagon v79 + Oryon Gen-2)"
+    if hexnpu_ir.classify_soc_sku("", chip, "") == .Snapdragon8EliteV79 {
+        profile.name = "Snapdragon 8 Elite (${chip.trim()}, Hexagon v79 + Oryon Gen-2)"
         profile.caps.host_ram_bytes = 11u64 << 30 // Usable RAM on the 12 GiB Pad 3.
         profile.supports_weight_f8 = false
     }
@@ -23,7 +23,8 @@ priv fn cdsp_write(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
 }
 
-pub bundle CdspHw = { std.os.Libc, FastrpcDl, ArmOryonIsa }
+priv bundle CdspHw = { std.os.Libc, FastrpcShim }
+pub bundle Runtime = { CdspHw }
 
 // --- 1. Encapsulated File Helpers (mmap_ro + MADV_DONTNEED) ---
 
@@ -268,6 +269,7 @@ pub struct SpecRunConfig {
     pub spec_k: u64,
     pub eagle3_path: str,
     pub json_schema: str,
+    pub print_text: bool = false,
 }
 
 pub fn active_engine_max_verify_m(eng: ActiveServerEngine) -> u32 {
@@ -358,6 +360,32 @@ pub fn active_engine_prefill_suffix(
     }
 }
 
+// The tokenizer's unscored fallback picks the first legal ID. On a sketch
+// miss, keep EOS priority for complete JSON and score all other legal IDs.
+priv fn grammar_candidates(
+    gs: hexnpu_tok.GrammarSession, shortlist: [hexnpu_ir.LogitPair], project: () -> Vec<f32>,
+) -> (Vec<hexnpu_ir.LogitPair>, Vec<f32>) {
+    let allowed: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(shortlist.len())
+    for pair in shortlist {
+        if hexnpu_tok.grammar_session_probe_token(gs, pair.id) { allowed.push(pair) }
+    }
+    if !allowed.is_empty() { return (allowed, []) }
+    for id in gs.stop_ids {
+        if hexnpu_tok.grammar_session_probe_token(gs, id) {
+            return ([hexnpu_ir.LogitPair { id, logit: 0.0 }], [])
+        }
+    }
+    if gs.terminated { return (allowed, []) }
+    let logits = project()
+    for i in 0..logits.len() {
+        let id = i.to_u32()
+        if hexnpu_tok.grammar_session_probe_token(gs, id) {
+            allowed.push(hexnpu_ir.LogitPair { id, logit: logits[i] })
+        }
+    }
+    (allowed, logits)
+}
+
 pub fn active_engine_pick_token(
     mut eng: ActiveServerEngine,
     hidden: [f32],
@@ -383,7 +411,7 @@ pub fn active_engine_pick_token(
     let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
         match try { gs_list.pop_linear()? } {
             .Ok(gs) => {
-                let filtered = hexnpu_tok.grammar_mask_candidates(gs, raw_cands)
+                let (filtered, _) = grammar_candidates(gs, raw_cands) { vocabulary_logits(eng, hidden) }
                 let res_id: Option<u32> = if filtered.len() == 0u64 {
                     .None
                 } else {
@@ -545,9 +573,9 @@ pub fn RequestSampler.pick(
         return .Some((id, []))
     }
 
-    // Keep the grammar's unique-token shortcut and its fallback outside
-    // the sketch shortlist. Mask before sampling, score raw model logits.
+    // Mask before sampling, but keep raw model scores for logprobs.
     let allowed: Vec<hexnpu_ir.LogitPair> = []
+    let logits: Vec<f32> = []
     if grammars.len() > 0 {
         let gs = grammars.view_linear()
         let forced = hexnpu_tok.grammar_propose_forced_tokens(gs[0], 1)
@@ -555,11 +583,13 @@ pub fn RequestSampler.pick(
             allowed.push(hexnpu_ir.LogitPair { id: forced[0], logit: 0.0 })
         } else {
             let n = compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
-            allowed = hexnpu_tok.grammar_mask_candidates(gs[0], eng.sk.top_pairs.view_of()[0..n])
+            let (candidates, scores) = grammar_candidates(gs[0], eng.sk.top_pairs[..n]) { vocabulary_logits(eng, hidden) }
+            allowed = candidates
+            logits = scores
         }
         if allowed.is_empty() { return .None }
     }
-    let logits = if allowed.len() == 1 && !sampler.logprobs { [] } else { vocabulary_logits(eng, hidden) }
+    if logits.is_empty() && (allowed.len() != 1 || sampler.logprobs) { logits = vocabulary_logits(eng, hidden) }
     let .Some(id) = sampler.choose(logits, allowed) else { return .None }
     if grammars.len() > 0 {
         let .Ok(gs) = try { grammars.pop_linear()? } else { return .None }
@@ -667,6 +697,27 @@ priv fn release_grammar_vec(move gs_vec: Vec<std.sync.Shared<std.sync.Mutex<hexn
     }
 }
 
+// Keep the tokenizer used for the prompt only when the CLI also needs it
+// to constrain or decode the generated tokens.
+pub fn prepare_gguf_prompt(
+    path: str, ids: [u32], text: str, vocab_size: u64, cfg: SpecRunConfig,
+) -> (Vec<u32>, Option<hexnpu_tok.BpeTokenizer>) needs { std.os.Libc, ArmOryonIsa } {
+    let keep = cfg.print_text || !cfg.json_schema.is_empty()
+    let tokenizer: Option<hexnpu_tok.BpeTokenizer> = if keep || (ids.is_empty() && !text.is_empty()) {
+        try { tokenizer_load_gguf(path)? }
+    } else { .None }
+    let prompt: Vec<u32> = if !ids.is_empty() {
+        [id for id in ids]
+    } else if tokenizer is .Some(tok) && !text.is_empty() {
+        hexnpu_tok.tokenizer_encode(tok, text, tok.add_bos)
+    } else if vocab_size > 140000 {
+        [785, 6722, 315, 9625, 374]
+    } else {
+        [128000, 791, 6864, 315, 9822, 374]
+    }
+    (prompt, if keep { tokenizer } else { .None })
+}
+
 priv fn execute_live_session_hw(
     slot: CdspSlot,
     move proc_guard: ProcessCdspGuard,
@@ -677,6 +728,7 @@ priv fn execute_live_session_hw(
     hdr: hexnpu_ir.Hex2Header,
     rope_neox: bool,
     gguf_path: str,
+    tokenizer: Option<hexnpu_tok.BpeTokenizer>,
     prompt: [u32],
     use_sketch: bool,
     verify_sketch: bool,
@@ -704,21 +756,16 @@ priv fn execute_live_session_hw(
 
     let stop_ids: Vec<u32> = Vec.new()
     let opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
-    let opt_tok_for_print: Vec<hexnpu_tok.BpeTokenizer> = Vec.new()
-    if spec_cfg.json_schema.len() > 0u64 {
-        let tok = match try { tokenizer_load_gguf(gguf_path)? } {
-            .Ok(t) => t
-            .Err(_) => {
-                release_grammar_vec(move opt_grammar)
-                let _ = cdsp_session_close(move sess)
-                drop_lm_assets_shared(move assets_s)
-                cdsp_slot_release(slot, move slot_permit)
-                process_cdsp_release(move proc_guard)
-                fail NpuError.GgufFailed { code: -50i32 }
-            }
-        }
-        let si: u64 = 0u64
-        while si < tok.stop_ids.len() { stop_ids.push(tok.stop_ids[si]); si += 1u64 }
+    if (spec_cfg.print_text || !spec_cfg.json_schema.is_empty()) && tokenizer.is_none() {
+        release_grammar_vec(move opt_grammar)
+        let _ = cdsp_session_close(move sess)
+        drop_lm_assets_shared(move assets_s)
+        cdsp_slot_release(slot, move slot_permit)
+        process_cdsp_release(move proc_guard)
+        fail NpuError.GgufFailed { code: -50i32 }
+    }
+    if tokenizer is .Some(tok) && !spec_cfg.json_schema.is_empty() {
+        stop_ids.append_copy(tok.stop_ids)
         let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
         let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, spec_cfg.json_schema)? } {
             .Ok(g) => g
@@ -734,7 +781,6 @@ priv fn execute_live_session_hw(
         }
         hexnpu_tok.grammar_vocab_close(move gv)
         opt_grammar.push_linear(std.sync.Shared.new_mutex(move gs))
-        opt_tok_for_print.push(tok)
     }
 
     let cs = if cpu_r > 0u32 && preloaded_cs.shared.n_layers == 0u64 {
@@ -876,8 +922,8 @@ priv fn execute_live_session_hw(
         if use_sketch && verify_sketch {
             cdsp_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${gen_toks.len()} tokens\n")
         }
-        if opt_tok_for_print.len() > 0u64 {
-            let txt = hexnpu_tok.tokenizer_decode(opt_tok_for_print[0], gen_toks, true)
+        if tokenizer is .Some(tok) && !spec_cfg.json_schema.is_empty() {
+            let txt = hexnpu_tok.tokenizer_decode(tok, gen_toks, true)
             cdsp_write("  JSON Output: ${txt}\n")
         }
     } else {
@@ -907,6 +953,9 @@ priv fn execute_live_session_hw(
     }
     if gen_toks.len() >= 16u64 {
         cdsp_write("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
+    }
+    if tokenizer is .Some(tok) && spec_cfg.print_text && spec_cfg.json_schema.is_empty() {
+        cdsp_write("\n${hexnpu_tok.tokenizer_decode(tok, gen_toks, true)}\n")
     }
 }
 
@@ -996,25 +1045,13 @@ pub fn run_live_npu_gguf(
         exact_lm_scratch_new(128u64, 32u64)
     }
 
-    let prompt_buf: Vec<u32> = if prompt_override.len() > 0u64 {
-        let v: Vec<u32> = Vec.with_capacity(prompt_override.len())
-        let i: u64 = 0u64
-        while i < prompt_override.len() { v.push(prompt_override[i]); i += 1u64 }
-        v
-    } else if prompt_text_override.len() > 0u64 {
-        match try { tokenizer_load_gguf(gguf_path)? } {
-            .Ok(tok) => hexnpu_tok.tokenizer_encode(tok, prompt_text_override, tok.add_bos)
-            .Err(_) => if vocab_size > 140000u64 { [785u32, 6722u32, 315u32, 9625u32, 374u32] } else { [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32] }
-        }
-    } else if vocab_size > 140000u64 {
-        [785u32, 6722u32, 315u32, 9625u32, 374u32]
-    } else {
-        [128000u32, 791u32, 6864u32, 315u32, 9822u32, 374u32]
-    }
+    let (prompt_buf, tokenizer) = prepare_gguf_prompt(
+        gguf_path, prompt_override, prompt_text_override, vocab_size, spec_cfg,
+    )
 
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
     execute_live_session_hw(
         slot, move proc_guard, move slot_permit, move sess, move assets_s, move cs, hdr, rope_neox, gguf_path,
-        prompt_buf, use_sketch, verify_sketch, spec_cfg, cpu_r, pf_full, n_gen,
+        tokenizer, prompt_buf, use_sketch, verify_sketch, spec_cfg, cpu_r, pf_full, n_gen,
     )?
 }

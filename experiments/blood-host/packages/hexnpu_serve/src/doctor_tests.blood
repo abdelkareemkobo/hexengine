@@ -1,0 +1,60 @@
+namespace hexnpu_serve
+
+priv fn offline_probe() -> hexnpu_cdsp.FastrpcEnvProbe {
+    hexnpu_cdsp.FastrpcEnvProbe {
+        cdsp_dev_exists: false, cdsp_dev_rw: false, libcdsprpc_found: false, skel_dir: "", skel_v79_found: false,
+    }
+}
+
+test "doctor reports missing hardware without opening a device" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let args = cli.parse<DoctorArgs>(["--json"])?
+        let report = doctor_report(args, offline_probe())
+        let text = format_doctor(report)
+        assert !report.ready && report.sku == .UnknownArm64 && report.model_fit.is_none()
+        assert text.contains("skipped") && text.contains("HEXENGINE_SKEL_DIR") && text.contains("NPU n/a")
+        assert text.lines().len() == 8
+        let json = std.json.encode(report)
+        assert !std.json.Cursor.new(json).field("ready")?.as_bool()?
+    }
+}
+
+test "doctor uses the GGUF prefix and available RAM while allowing non-NPU backends" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/devices/soc0")?
+        std.sys.write_text("/sys/devices/soc0/chip_id", "SM8750P\n")?
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n")?
+        let args = cli.parse<DoctorArgs>(["/m.gguf", "--ctx", "4096"])?
+        std.sys.Fs.write("/m.gguf", hub_gguf("qwen3", 16, 65536))?
+        let report = doctor_report(args, offline_probe())
+        assert report.ready && report.sku == .Snapdragon8EliteV79
+        assert report.total_ram_mib == 8192 && report.avail_ram_mib == 4096
+        assert report.model_fit is .Some(fit) && fit.verdict == .FitsGpu && fit.est_npu_va_mib == 80
+        assert format_doctor(report).contains("--backend gpu")
+        std.sys.Fs.write("/m.gguf", hub_gguf("bert", 12, 1))?
+        assert doctor_report(args, offline_probe()).ready
+        std.sys.Fs.write("/m.gguf", hub_gguf("cohere_v2", 12, 1))?
+        assert !doctor_report(args, offline_probe()).ready
+    }
+}
+
+test "doctor rejects missing, malformed and truncated models on a healthy NPU" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let probe = hexnpu_cdsp.FastrpcEnvProbe {
+            cdsp_dev_exists: true, cdsp_dev_rw: true, libcdsprpc_found: true, skel_dir: "/dsp",
+            skel_v79_found: true, cdsp_open_ok: true, cdsp_open_rc: 0,
+        }
+        let args = cli.parse<DoctorArgs>(["/m.gguf"])?
+        assert !doctor_report(args, probe.clone()).ready
+        std.sys.write_text("/m.gguf", "bad magic")?
+        assert !doctor_report(args, probe.clone()).ready
+        let model = hub_gguf("llama", 16, 1)
+        std.sys.Fs.write("/m.gguf", model)?
+        assert doctor_report(args, probe.clone()).ready
+        model.truncate(model.len() - 1)
+        std.sys.Fs.write("/m.gguf", model)?
+        let report = doctor_report(args, probe)
+        assert !report.ready && report.model_fit is .Some(fit) && fit.verdict == .InvalidModel
+    }
+}

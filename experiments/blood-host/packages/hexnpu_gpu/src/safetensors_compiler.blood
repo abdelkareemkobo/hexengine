@@ -387,21 +387,25 @@ pub fn is_vision_tensor_name(name: str) -> bool {
     name.starts_with("multi_modal_")
 }
 
-priv fn parse_eos_token_id(tc: std.json.Cursor) -> i32 {
-    let opt = try { tc.opt_field("eos_token_id")? } catch { std.json.Bad { .. } => return -1i32 }
-    let .Some(ec) = opt else { return -1i32 }
-    if try { ec.as_i64()? } is .Ok(v) {
-        return v.to_i32()
+priv fn parse_eos_and_eot_ids(tc: std.json.Cursor) -> (i32, i32) {
+    let .Ok(ids) = try tc.field("eos_token_id") else { return (-1, -1) }
+    if (try ids.as_u64()) is .Ok(id) && id <= std.i32.MAX.to_u64() {
+        return (id.to_i32(), -1)
     }
-    // Array form e.g. [200001, 200008]
-    let arr = ec
-    let first = try { arr.next_elem()? } catch { std.json.Bad { .. } => return -1i32 }
-    if first is .Some(fc) {
-        if try { fc.as_i64()? } is .Ok(v) {
-            return v.to_i32()
-        }
+    let eos: i32 = -1
+    while (ids.next_elem() ?? .None) is .Some(item) {
+        let .Ok(id) = try item.as_u64() else { continue }
+        if id > std.i32.MAX.to_u64() { continue }
+        if eos < 0 { eos = id.to_i32() }
+        else if eos != id.to_i32() { return (eos, id.to_i32()) }
     }
-    -1i32
+    (eos, -1)
+}
+
+priv fn apply_generation_config_json(mut cfg: StModelConfig, raw: [u8]) {
+    let (first, second) = parse_eos_and_eot_ids(std.json.Cursor.new(raw))
+    if cfg.eos_id < 0 { cfg.eos_id = first }
+    if cfg.eot_id < 0 { cfg.eot_id = if first == cfg.eos_id { second } else { first } }
 }
 
 pub fn parse_hf_config_json(raw: [u8]) -> StModelConfig fails { SafetensorsError } {
@@ -456,8 +460,7 @@ pub fn parse_hf_config_json(raw: [u8]) -> StModelConfig fails { SafetensorsError
     }
 
     let bos_id = (try { tc.i64_or("bos_token_id", -1i64)? } catch { std.json.Bad { .. } => -1i64 }).to_i32()
-    let eos_id = parse_eos_token_id(tc)
-    let eot_id: i32 = -1i32
+    let (eos_id, eot_id) = parse_eos_and_eot_ids(tc)
 
     let rms_norm_eps = (try { tc.f64_or("rms_norm_eps", 1.0e-5f64)? } catch { std.json.Bad { .. } => 1.0e-5f64 }).to_f32()
     let post_norm_eps = (try { tc.f64_or("post_norm_eps", 1.0e-8f64)? } catch { std.json.Bad { .. } => 1.0e-8f64 }).to_f32()
@@ -1236,8 +1239,7 @@ priv fn read_norm_1d(
 priv fn check_existing_hex2_cache(
     path: str,
     expected_bytes: u64,
-    expected_max_seq: u32,
-    expected_n_layers: u32,
+    expected: hexnpu_ir.Hex2Header,
 ) -> bool needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
     if st.kind != std.sys.FileKind.File || st.len != expected_bytes { return false }
@@ -1245,20 +1247,12 @@ priv fn check_existing_hex2_cache(
     let hdr_b = std.bytes.Bytes.with_capacity(320u64)
     let ok = match try { std.sys.Fs.read_at(fd, 0u64, 320u64, mut hdr_b)? } {
         .Ok(n) => {
-            if n < 200u64 {
-                false
-            } else {
-                let v = hdr_b.view_of()
-                let m0 = st_read_u32_le(v, 0u64)
-                let ver = st_read_u32_le(v, 4u64)
-                let n_lay = st_read_u32_le(v, 8u64)
-                let mseq = st_read_u32_le(v, 36u64)
-                let ext_off = st_read_u32_le(v, 164u64)
-                let ext_magic = st_read_u32_le(v, 192u64)
-                m0 == hexnpu_ir.HEX2_MAGIC && ver == hexnpu_ir.HEX2_VERSION &&
-                n_lay == expected_n_layers && mseq == expected_max_seq &&
-                ext_off == hexnpu_ir.HEX2_EXT_OFF_STD && ext_magic == hexnpu_ir.HEX2_EXT_MAGIC
-            }
+            if n >= 200 && hexnpu_ir.parse_hex2_header(hdr_b) is .Some(h) {
+                h.magic == hexnpu_ir.HEX2_MAGIC && h.version == hexnpu_ir.HEX2_VERSION &&
+                h.n_layers == expected.n_layers && h.max_seq == expected.max_seq &&
+                h.eos_id == expected.eos_id && h.eot_id == expected.eot_id &&
+                h.ext_off == hexnpu_ir.HEX2_EXT_OFF_STD && st_read_u32_le(hdr_b, 192) == hexnpu_ir.HEX2_EXT_MAGIC
+            } else { false }
         }
         .Err(_) => false
     }
@@ -1344,6 +1338,9 @@ pub fn compile_safetensors_dir_to_hex2_opts(
         std.sys.IoError { .. } => fail SafetensorsError.IoFailed { msg: "failed to read ${cfg_path}" }
     }
     let cfg = parse_hf_config_json(cfg_raw.view_of())?
+    if (try std.sys.Fs.read(std.path.join(model_dir, "generation_config.json"))) is .Ok(raw) {
+        apply_generation_config_json(mut cfg, raw)
+    }
     let plan = plan_safetensors_hex2(cfg, max_seq, layers_limit)?
 
     let final_out = if out_hex2_path.len() > 0u64 {
@@ -1352,7 +1349,7 @@ pub fn compile_safetensors_dir_to_hex2_opts(
         default_hex2_cache_path(model_dir, max_seq, layers_limit)
     }
 
-    if use_cache && check_existing_hex2_cache(final_out, plan.total_file_bytes, plan.hdr.max_seq, plan.hdr.n_layers) {
+    if use_cache && check_existing_hex2_cache(final_out, plan.total_file_bytes, plan.hdr) {
         return StCompileReport {
             out_path: final_out,
             total_bytes: plan.total_file_bytes,

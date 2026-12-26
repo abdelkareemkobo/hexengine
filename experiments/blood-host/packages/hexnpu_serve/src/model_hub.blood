@@ -52,7 +52,7 @@ pub fn choose_optimal_backend(
         return decision(.Gpu, "Model exceeds Hexagon 3.75 GiB VA ceiling; auto-routing to Adreno X2-90 34.9 GiB UMA", false)
     }
     if ctx_len > 8192u32 {
-        return decision(.Gpu, "Long context (>8K) auto-routed to Adreno X2-90 GPU (supports up to 48K KV)", true)
+        return decision(.Gpu, "Long context (>8K) auto-routed to Adreno X2-90 GPU", true)
     }
     decision(.Npu, "Fits Hexagon v81 NPU VA ceiling; auto-routing to Hexagon NPU",
         ctx_len > 4096u32 || model_bytes > 2_500_000_000u64)
@@ -84,12 +84,14 @@ priv struct ModelRegistry {
     seen: Set<str>,
 }
 
+priv fn valid_gguf_prefix(info: gguf.Info, len: u64, size: u64) -> bool {
+    // A vocabulary can extend past the prefix. At EOF the same status means truncation.
+    info.tensor_count > 0 && (info.is_ok() || (info.status == .NeedMoreBytes && len < size))
+}
+
 priv fn has_chat_metadata(header: [u8], size: u64, arch: str) -> bool {
     let info = gguf.inspect(header, size)
-    // A vocabulary can extend past the prefix. At EOF the same status means truncation.
-    let partial = info.status == .NeedMoreBytes && header.len() < size
-    if !info.is_ok() && !partial { return false }
-    if info.tensor_count == 0 || (gguf.get_u32(header, "${arch}.block_count") ?? 0) == 0 { return false }
+    if !valid_gguf_prefix(info, header.len(), size) || (gguf.get_u32(header, "${arch}.block_count") ?? 0) == 0 { return false }
     if info.name is .Some(name) && is_non_chat_model_name(name.to_str(header) ?? "") { return false }
     let .Some(tokens) = gguf.get_array_info(header, "tokenizer.ggml.tokens") else { return false }
     // Each token needs at least its 8-byte string length, even beyond the prefix.
@@ -97,12 +99,17 @@ priv fn has_chat_metadata(header: [u8], size: u64, arch: str) -> bool {
         tokens.data_offset <= size && tokens.count <= (size - tokens.data_offset) / 8
 }
 
-priv fn gguf_model_kind(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_gguf_prefix(path: str, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
     let limit = std.num.min(size, 65_536)
     let header = std.bytes.Bytes.with_capacity(limit)
-    if std.sys.Fs.read_at(fd, 0, limit, mut header)? != limit { return "unknown" }
+    if std.sys.Fs.read_at(fd, 0, limit, mut header)? != limit { header.clear() }
+    header
+}
+
+priv fn gguf_model_kind(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = read_gguf_prefix(path, size)?
     let arch = gguf.get_str(header, "general.architecture") ?? ""
     if hexnpu_ir.classify_arch_family(arch) == .CohereAsr { return "asr" }
     match arch {
@@ -217,7 +224,7 @@ priv fn model_match_rank(key: str, name: str) -> u8 {
         "cohere-v2" => (name.contains("cohere-transcribe-2") || name.contains("cohere-transcribe-v2")) && !name.contains("nano")
         "cohere-asr" => cohere && name.contains("arabic")
         "llama-1b" => name.contains("llama") && name.contains("-1b")
-        "qwen3-8b" | "qwen2.5-1.5b" | "inkling-2-mini" => name.contains(key)
+        "llama-3.2-1b" | "qwen3-8b" | "qwen2.5-1.5b" | "inkling-2-mini" => name.contains(key)
         "muse-30b" => name.contains("muse") && name.contains("30b")
         _ => false
     }

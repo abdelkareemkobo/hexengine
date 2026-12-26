@@ -120,19 +120,19 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     assert compute_reusable_prefix(tr, turn1, [999u32, 1u32, 2u32]) == 0u64
 
     // 5. `@derive(std.Json)` OpenAI response serialization
-    let encoded = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [.Content("Paris")], chat_usage(6, 1), .None))
+    let encoded = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [.Content("Paris")], chat_usage(6, 1), .None, false))
     assert encoded.contains("\"chat.completion\"") && encoded.contains("\"Paris\"")
 
     // 6. P0-1: Wire-exact OpenAI tool-call (`"type":"function"`) & Anthropic Messages (`"type":"message"`, `"type":"text"`)!
     let tool_call = hexnpu_tok.AgentDelta.ToolCall { id: "call_0", name: "get_weather", arguments: "{\"city\":\"Cairo\"}" }
-    let tool_json = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [tool_call], chat_usage(10u32, 8u32), .None))
+    let tool_json = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [tool_call], chat_usage(10u32, 8u32), .None, true))
     assert tool_json.contains("\"type\":\"function\"")
     assert !tool_json.contains("\"kind\":")
     assert tool_json.contains("\"get_weather\"")
     let (tv, tp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(tool_json))
     assert tv && tp == tool_json.len()
 
-    let anth_json = std.json.encode(anthropic_reply("qwen3-8b-hexnpu", [.Content("Hello \"world\"")], chat_usage(12u32, 4u32)))
+    let anth_json = std.json.encode(anthropic_reply("qwen3-8b-hexnpu", [.Content("Hello \"world\"")], chat_usage(12u32, 4u32), false))
     assert anth_json.contains("\"type\":\"message\"")
     assert anth_json.contains("\"type\":\"text\"")
     assert anth_json.contains("\"content\":[{\"type\":\"text\",\"text\":")
@@ -798,11 +798,11 @@ test "verify: validate_loadable_chat_model_name gives clear errors for MoE, Draf
         .Err("Model 'Inkling-2-Mini-DSpark-Q8_0' is a speculative draft head, not a standalone chat model")
 
     assert validate_loadable_chat_model_name("cohere-transcribe-2.0-Q8_0.gguf") is
-        .Err("Model 'cohere-transcribe-2.0-Q8_0.gguf' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        .Err("Model 'cohere-transcribe-2.0-Q8_0.gguf' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
     assert validate_loadable_chat_model_name("parakeet-tdt") is
-        .Err("Model 'parakeet-tdt' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        .Err("Model 'parakeet-tdt' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
     assert validate_loadable_chat_model_name("cohere-asr") is
-        .Err("Model 'cohere-asr' is an ASR speech model — use POST /v1/audio/transcriptions or --asr-model")
+        .Err("Model 'cohere-asr' is an ASR speech model. Use POST /v1/audio/transcriptions or --asr-model")
 }
 
 test "verify: ChatOutput.log_fields keeps exact byte offsets across invalid UTF-8 (U+FFFD) and split emoji tokens" {
@@ -895,6 +895,9 @@ test "offline plan-batch --cc replays shared prefixes and refills slots between 
         assert std.json.decode<BatchReport>(wide)?.peak_batch == 3
         let .Ok(serial) = test_plan(["plan-batch", "/trace.json"]) else { assert false; return }
         assert std.json.decode<BatchReport>(serial)?.decode_steps == 6
+        std.sys.write_text("/trace.json", json.replace(r#""decode":[6,7]"#, r#""namespace":7,"decode":[6,7]"#))?
+        let .Ok(scoped) = test_plan(["plan-batch", "/trace.json"]) else { assert false; return }
+        assert std.json.decode<BatchReport>(scoped)?.reused_tokens == 4
         for bad in ["", "x", "0", "65536", "-1", "18446744073709551616"] {
             assert test_plan(["plan-batch", "/trace.json", "--cc", bad.clone()]).is_err()
         }
@@ -931,12 +934,118 @@ test "typed replies preserve nulls, omitted fields and empty content" {
     let body = response_text(reply)
     assert body == r#"{"id":"hex-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":0,"total_tokens":2}}"#
     let call = hexnpu_tok.AgentDelta.ToolCall { id: "call_0", name: "tool", arguments: "{}" }
-    let tools = std.json.encode(openai_reply("m", [call], chat_usage(2, 1), .None))
+    let tools = std.json.encode(openai_reply("m", [call], chat_usage(2, 1), .None, false))
     assert tools.contains(r#""content":null,"tool_calls":[{"id":"call_0","type":"function""#)
     assert !tools.contains("reasoning_content") && !tools.contains("logprobs")
-    let empty = std.json.encode(anthropic_reply("m", [], chat_usage(2, 0)))
+    let empty = std.json.encode(anthropic_reply("m", [], chat_usage(2, 0), false))
     assert empty.contains(r#""content":[{"type":"text","text":""}],"stop_reason":"end_turn","stop_sequence":null"#)
     assert !empty.contains("input\":") && !empty.contains("thinking")
+}
+
+test "chat session header is optional and only its name is case insensitive" {
+    for session in ["", "Demo"] {
+        let req = http.TestReq.post("/v1/chat/completions").body_json(r#"{"messages":[{"content":"hi"}]}"#)
+        if !session.is_empty() { req = req.header("X-HexEngine-Session", session) }
+        let rx = std.bytes.Bytes.from_vec(req.to_http1_bytes()?)
+        let at: u64 = 0
+        let .Whole(wire) = http.next_request(rx, mut at, 1024) else { assert false; return }
+        let http_req = http.Request.from_wire(wire, move rx)
+        let .Ok((_, tenant)) = parse_http_chat(http_req, .OpenAi) else { assert false; return }
+        assert tenant == session
+    }
+}
+
+priv fn test_runtime(cc: u16, prefix_cache: bool = true) -> ServerRuntime
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    let .Ok(opts) = parse_run(["serve", "--cc", "$cc"]) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
+    let .Ok(compile) = compile_options(opts) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
+    prepare_runtime("", "", asr_policy(opts, compile), compile, 6000, .None, 0, cc, prefix_cache)?
+}
+
+test "prefix affinity picks the longest free match within the request namespace" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let rt = test_runtime(2)?
+        defer server_runtime_close(move rt)
+        let ns = request_namespace(rt, 0, "a")
+        let other = request_namespace(rt, 0, "b")
+        remember_prompt(mut rt, 0, ns, [1, 9])
+        remember_prompt(mut rt, 1, ns, [1, 2, 3, 4])
+        let (best, n) = admit_prompt(mut rt, 1, ns, [1, 2, 3, 4])?
+        assert best.index == 1 && n == 3
+        let (next, shorter) = admit_prompt(mut rt, 2, ns, [1, 2, 3, 4])?
+        assert next.index == 0 && shorter == 1
+        rt.scheduler.complete(best)?
+        rt.scheduler.complete(next)?
+        let (cold, miss) = admit_prompt(mut rt, 3, other, [1, 2, 3, 4])?
+        assert cold.index == 0 && miss == 0
+        assert rt.prefix_lookups == 3 && rt.prefix_hits == 2 && rt.reused_tokens == 4
+    }
+}
+
+test "single slot reuse requires the resident namespace and resets the trie on change" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let rt = test_runtime(1)?
+        defer server_runtime_close(move rt)
+        let ns = request_namespace(rt, 0, "")
+        let other = request_namespace(rt, 64, "")
+        remember_prompt(mut rt, 0, ns, [1, 2])
+        let (first, hit) = admit_prompt(mut rt, 1, ns, [1, 2, 3])?
+        assert hit == 2
+        rt.scheduler.complete(first)?
+        let (_, miss) = admit_prompt(mut rt, 2, other, [1, 2, 3])?
+        assert miss == 0 && rt.prefix_lookups == 2 && rt.prefix_hits == 1
+        remember_prompt(mut rt, 0, other, [1, 2, 3])
+        assert rt.active_namespace == other.digest && rt.prefix_trie.len() == 1
+    }
+}
+
+test "disabled prefix caching skips lookups and always admits the first free slot" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        for cc in [1u16, 2] {
+            let rt = test_runtime(cc, false)?
+            defer server_runtime_close(move rt)
+            let ns = request_namespace(rt, 0, "a")
+            remember_prompt(mut rt, cc.to_u64() - 1, ns, [1, 2])
+            let (slot, n) = admit_prompt(mut rt, 1, ns, [1, 2, 3])?
+            assert slot.index == 0 && n == 0 && rt.prefix_trie.len() == 0
+            assert rt.prefix_lookups == 0 && rt.prefix_hits == 0 && rt.reused_tokens == 0
+        }
+    }
+}
+
+test "failed waves invalidate only affected slots including synchronous decode" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let rt = test_runtime(3)?
+        defer server_runtime_close(move rt)
+        let ns = request_namespace(rt, 0, "a")
+        for i in 0..3u64 { remember_prompt(mut rt, i, ns, [1, 2]) }
+        clear_slot_kv(mut rt, 0)
+        swap_slot_history(mut rt, 1)
+        assert rt.active_namespace == ns.digest && rt.active_kv_tokens == [1, 2]
+        clear_active_kv(mut rt)
+        swap_slot_history(mut rt, 1)
+        assert rt.slot_namespaces == [0, 0, ns.digest]
+        assert rt.slot_kv_tokens[0].is_empty() && rt.slot_kv_tokens[1].is_empty()
+        let (slot, n) = admit_prompt(mut rt, 1, ns, [1, 2, 3])?
+        assert slot.index == 2 && n == 2
+    }
+}
+
+test "engine reset drops the resident prefix and all slot histories" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let rt = test_runtime(3)?
+        rt.active_namespace = 7
+        for ns in mut rt.slot_namespaces { ns = 7 }
+        rt.active_kv_tokens = [1, 2]
+        remember_prefix(mut rt.prefix_trie, rt.active_kv_tokens)
+        for slot in mut rt.slot_kv_tokens { slot.push(42) }
+        clear_all_kv_state(mut rt)
+        assert rt.active_kv_tokens.is_empty() && rt.prefix_trie.len() == 0
+        assert rt.active_namespace == 0 && rt.slot_namespaces == [0, 0, 0]
+        assert rt.slot_kv_tokens.len() == 3
+        for slot in rt.slot_kv_tokens { assert slot.is_empty() }
+        server_runtime_close(move rt)
+    }
 }
 
 test "prefix rollover retains a verified match only for the resident tokens" {
@@ -964,12 +1073,64 @@ priv fn ready_flight(req: ParsedChatReq, slot: RequestSlot, conn: http.ConnId, p
     }
 }
 
+test "chat replies and SSE distinguish EOS from token and context limits" {
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "hi"], [], [0], .Raw)
+    let scheduler = BatchScheduler.new(1)?
+    let slot = scheduler.admit(1)?
+    for protocol in [ApiProtocol.OpenAi, ApiProtocol.Anthropic] {
+        let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, protocol) else { assert false; return }
+        let stop = if protocol == .OpenAi { r#""finish_reason":"stop""# } else { r#""stop_reason":"end_turn""# }
+        let limit = if protocol == .OpenAi { r#""finish_reason":"length""# } else { r#""stop_reason":"max_tokens""# }
+        for stream in [false, true] {
+            let cases: [(u32, u32, u32); 4] = [(0, 1, 512), (0, 2, 1), (1, 1, 512), (1, 2, 1)]
+            for (token, max_tokens, cap) in cases {
+                let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, protocol)
+                fl.next_tok = token
+                fl.max_tokens = max_tokens
+                fl.kv_cap = cap
+                let (piece, done, ready) = server_emit_ready_token_cc(tok, mut fl)
+                assert done && ready
+                let wire = if stream {
+                    flight_chunk(mut fl, piece, done)
+                } else {
+                    response_text(chat_reply(mut fl.output, protocol, "m", piece, chat_usage(1, fl.step_idx), []))
+                }
+                sse_flight_close(move fl)
+                assert wire.contains(if token == 0 { stop } else { limit })
+            }
+        }
+    }
+}
+
+test "completed JSON drains the verified queue and stops normally at the cap" {
+    let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, .OpenAi) else { assert false; return }
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "{", "}"], [], [0], .Raw)
+    let vocab = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    defer hexnpu_tok.grammar_vocab_close(move vocab)
+    let scheduler = BatchScheduler.new(1)?
+    let slot = scheduler.admit(1)?
+    let gs = hexnpu_tok.grammar_session_json_schema(vocab, r#"{"type":"object"}"#)?
+    assert hexnpu_tok.grammar_session_accept(mut gs, 1)
+    assert hexnpu_tok.grammar_session_accept(mut gs, 2)
+    let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
+    fl.grammar_list.push_linear(move gs)
+    fl.kv_pos = fl.kv_cap
+    fl.queued_toks = [2]
+    assert flight_next_action(mut fl) == .DrainQueued
+    fl.queued_pos = 1
+    fl.step_idx = fl.max_tokens
+    assert flight_next_action(mut fl) == .StopNow && !fl.output.truncated
+    sse_flight_close(move fl)
+}
+
 priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
     let api = http.TestServer.new()?
     let health = api.get("/health")
     assert health.status == 200 && health.content_type() is .Some("application/json")
     let h = std.json.decode_bytes<HealthReply>(health.body)?
     assert !h.cdsp_active && h.active_flights == 2 && h.max_cc == 2
+    assert h.prefix_cache_enabled && h.prefix_lookups == 2 && h.prefix_hits == 1 && h.reused_tokens == 2
+    assert h.spec_drafted == 4 && h.spec_accepted == 2 && h.spec_verify_calls == 2
     let models = api.get("/v1/models")
     assert models.status == 200 && models.body_text()? == r#"{"object":"list","data":[]}"#
     assert api.get("/unknown").status == 404
@@ -987,20 +1148,24 @@ priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConfli
 }
 
 test "pkg/http routes, busy responses and closing one of two real exchange flights" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.CdspHw } {
-        let .Ok(options) = parse_run(["serve", "--cc", "2"]) else { assert false; return }
-        let .Ok(compile) = compile_options(options) else { assert false; return }
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
         let conn = http.ConnId { slot: 8, gen: 5 }
         let other = http.ConnId { slot: 8, gen: 6 }
         let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hello"}]}"#, .OpenAi) else { assert false; return }
-        let rt = prepare_runtime("", "", asr_policy(options, compile), compile, 6000, .None, 0, 2)?
+        let stats = hexnpu_ir.spec_stats_new()
+        let _ = hexnpu_cdsp.commit_draft([1, 2], [1, 3, 0], [], 3, 8, 32, false, mut stats)?
+        let rt = test_runtime(2)?
+        record_spec_stats(mut rt, stats)
+        record_spec_stats(mut rt, stats)
         rt.tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "hello"], [], [0], .Raw)
-        let .Ok(first) = try { rt.scheduler.admit(11)? } else {
+        let ns = request_namespace(rt, 0, "")
+        remember_prompt(mut rt, 0, ns, [1, 2])
+        let .Ok((first, _)) = (try admit_prompt(mut rt, 11, ns, [1, 2, 3])) else {
             server_runtime_close(move rt)
             assert false
             return
         }
-        let .Ok(second) = try { rt.scheduler.admit(12)? } else {
+        let .Ok((second, _)) = (try admit_prompt(mut rt, 12, ns, [1, 2, 3])) else {
             server_runtime_close(move rt)
             assert false
             return
@@ -1052,6 +1217,7 @@ test "batched streams keep split UTF-8 bytes per flight and match isolated outpu
     assert other_done && other == "hi" && sibling.ends_with("data: [DONE]\n\n")
     assert last && end == "é"
     let isolated = ChatOutput.new(req)
+    isolated.truncated = true
     let deltas = isolated.decode("é", true)
     assert wire == isolated.openai_sse("m", deltas, chat_usage(1, 2), true, [])
 }

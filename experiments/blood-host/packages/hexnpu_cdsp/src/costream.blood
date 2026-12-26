@@ -28,8 +28,9 @@ pub struct Q4LayerWeights {
     pub down: CostreamMatrix,
 }
 
-// 128-byte cache-line isolated per-layer atomic sync bank!
+// Each visit has separate barriers and references one physical FFN.
 pub struct LayerSync {
+    pub physical_layer: u64 = 0,
     pub stage: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub claim_gu: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub done_gu: std.sync.CachePadded<std.sync.Atomic<u32>>,
@@ -1073,18 +1074,19 @@ priv fn is_supported_costream_wtype(t: u32) -> bool {
 // Supports Q4_0, Q4_1, Q8_0, Q4_K, and Q6_K independently per layer & tensor!
 pub fn costream_load_gguf_mmap(
     gguf_path: str,
-    n_layers: u64,
+    n_visits: u64,
     dim: u64,
     ffn_dim: u64,
     cpu_r: u64,
 ) -> BloodCostream needs { std.os.Libc, std.tasks.Tasks, ArmOryonIsa } fails { NpuError } {
     let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
+    defer close_readmap_quiet(move gmap)
     let gbytes = gmap.view_of()
     let info = gguf.inspect(gbytes, gbytes.len())
-    if !info.is_ok() {
-        let _ = close_readmap_checked(move gmap)
-        fail NpuError.GgufFailed { code: -22i32 }
-    }
+    if !info.is_ok() { fail NpuError.GgufFailed(-22) }
+    let (_, physical, visits) = dense_gguf_layout(gbytes)?
+    if visits.len() != n_visits { fail NpuError.GgufFailed(-32) }
+    let n_layers = physical.to_u64()
     let data_off = info.data_offset
 
     let gate_off: Vec<u64> = Vec.with_capacity(n_layers)
@@ -1136,40 +1138,28 @@ pub fn costream_load_gguf_mmap(
         }
         if bad_ty { break }
     }
-    if bad_ty || found != n_layers * 3u64 {
-        let _ = close_readmap_checked(move gmap)
-        fail NpuError.GgufFailed { code: -24i32 }
-    }
+    if bad_ty || found != n_layers * 3 { fail NpuError.GgufFailed(-24) }
 
     let f_dsp = ffn_dim - cpu_r
     let layers: Vec<Q4LayerWeights> = Vec.with_capacity(n_layers)
-    let l: u64 = 0u64
-    while l < n_layers {
-        let gm = try { load_costream_rows(gbytes, gate_off[l], gate_ty[l], f_dsp, cpu_r, dim)? } catch { e => {
-            let _ = close_readmap_checked(move gmap); fail e
-        }}
-        let um = try { load_costream_rows(gbytes, up_off[l], up_ty[l], f_dsp, cpu_r, dim)? } catch { e => {
-            let _ = close_readmap_checked(move gmap); fail e
-        }}
-        let dm = try { load_costream_cols(gbytes, down_off[l], down_ty[l], dim, ffn_dim, f_dsp, cpu_r)? } catch { e => {
-            let _ = close_readmap_checked(move gmap); fail e
-        }}
-        layers.push(Q4LayerWeights { gate: gm, up: um, down: dm })
-        l += 1u64
+    for l in 0..n_layers {
+        let gate = load_costream_rows(gbytes, gate_off[l], gate_ty[l], f_dsp, cpu_r, dim)?
+        let up = load_costream_rows(gbytes, up_off[l], up_ty[l], f_dsp, cpu_r, dim)?
+        let down = load_costream_cols(gbytes, down_off[l], down_ty[l], dim, ffn_dim, f_dsp, cpu_r)?
+        layers.push(Q4LayerWeights { gate, up, down })
     }
-    // Drop GGUF file pages from page cache immediately after copying CPU co-stream slices!
-    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
-    let _ = close_readmap_checked(move gmap)
-    costream_build_from_layers(move layers, n_layers, dim, ffn_dim, cpu_r)
+    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0, gbytes.len())
+    costream_build_from_layers(move layers, visits, dim, ffn_dim, cpu_r)
 }
 
-pub fn costream_build_from_layers(
+priv fn costream_build_from_layers(
     move layers: Vec<Q4LayerWeights>,
-    n_layers: u64,
+    visits: [hexnpu_ir.LayerVisit],
     dim: u64,
     ffn_dim: u64,
     cpu_r: u64,
 ) -> BloodCostream needs { std.tasks.Tasks } {
+    let n_layers = visits.len()
     let nb_dim = dim / 32u64
     let nb_r = cpu_r / 32u64
     let n_xbs = dim / 16u64
@@ -1235,16 +1225,15 @@ pub fn costream_build_from_layers(
     }
     i = 0u64
     while i < b * n_hbs { hbsum_a.push(std.sync.Atomic.new(0i32)); i += 1u64 }
-    i = 0u64
-    while i < n_layers {
+    for visit in visits {
         syncs.push(LayerSync {
+            physical_layer: visit.physical_layer.to_u64(),
             stage: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
             claim_gu: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
             done_gu: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
             claim_dn: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
             done_dn: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
         })
-        i += 1u64
     }
 
     BloodCostream {
@@ -1339,7 +1328,7 @@ pub fn costream_save_bin(sh: CostreamShared, path: str) -> (u64, u64) needs { st
     let hdr = std.bytes.Writer.with_capacity(40u64)
     hdr.push_u32_le(COSTREAM_BIN_MAGIC)
     hdr.push_u32_le(COSTREAM_BIN_VERSION)
-    hdr.push_u64_le(sh.n_layers)
+    hdr.push_u64_le(sh.layers.len())
     hdr.push_u64_le(sh.dim)
     hdr.push_u64_le(sh.ffn_dim)
     hdr.push_u64_le(sh.cpu_r)
@@ -1450,9 +1439,10 @@ priv fn cs_read_matrix_checked(raw: [u8], pos: u64, limit: u64, nrows: u64, k_co
     .Some((CostreamMatrix { wtype: wtype, row_stride: row_stride, q: q, s: s, m: m }, next_pos))
 }
 
-pub fn costream_load_bin(
+priv fn costream_load_bin(
     path: str,
     n_layers: u64,
+    visits: [hexnpu_ir.LayerVisit],
     dim: u64,
     ffn_dim: u64,
     cpu_r: u64,
@@ -1567,7 +1557,7 @@ pub fn costream_load_bin(
     let calc_checksum = hexnpu_ir.hxmf_combine_chunk_hashes(all_h.view_of())
     if calc_checksum != stored_checksum { return .None }
 
-    .Some(costream_build_from_layers(move layers, n_layers, dim, ffn_dim, cpu_r))
+    .Some(costream_build_from_layers(move layers, visits, dim, ffn_dim, cpu_r))
 }
 
 // Helper: quantize `src` into `(q, s, sum, bsum)` according to activation kind (0=Q8_0, 1=Q8_1, 2=Q8_K) and publish to atomic banks!
@@ -1706,8 +1696,9 @@ pub fn costream_decode_step_wave_addr_flags(
         // P0-6: Advance `cm.evt_next` strictly per completed layer (never pre-add `n_layers`!)
         cm.evt_next = want
 
-        let gk = wtype_act_kind(layers_v[l].gate.wtype)
-        let uk = wtype_act_kind(layers_v[l].up.wtype)
+        let weights: view Q4LayerWeights = layers_v[syncs_v[l].physical_layer]
+        let gk = wtype_act_kind(weights.gate.wtype)
+        let uk = wtype_act_kind(weights.up.wtype)
         quant_and_publish_act(
             gk, cm.exp_buf, dim,
             mut cm.w0.xq, mut cm.w0.xs, mut cm.w0.xsum, mut cm.w0.xbsum,
@@ -1728,11 +1719,11 @@ pub fn costream_decode_step_wave_addr_flags(
             let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
             let r = r0
             while r < r1 {
-                let g = costream_dot_row(layers_v[l].gate, r, dim, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum)
+                let g = costream_dot_row(weights.gate, r, dim, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum)
                 let u = if uk == gk {
-                    costream_dot_row(layers_v[l].up, r, dim, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum)
+                    costream_dot_row(weights.up, r, dim, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum)
                 } else {
-                    costream_dot_row(layers_v[l].up, r, dim, cm.w0.uxq, cm.w0.uxs, cm.w0.uxsum, cm.w0.uxbsum)
+                    costream_dot_row(weights.up, r, dim, cm.w0.uxq, cm.w0.uxs, cm.w0.uxsum, cm.w0.uxbsum)
                 }
                 h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
                 r += 1u64
@@ -1744,7 +1735,7 @@ pub fn costream_decode_step_wave_addr_flags(
         let r: u64 = 0u64
         while r < cpu_r { cm.h_buf[r] = std.f32.from_bits(h_v[r].load(std.sync.Ordering.Relaxed)); r += 1u64 }
 
-        let dk = wtype_act_kind(layers_v[l].down.wtype)
+        let dk = wtype_act_kind(weights.down.wtype)
         quant_and_publish_act(
             dk, cm.h_buf, cpu_r,
             mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hsum, mut cm.w0.hbsum,
@@ -1758,7 +1749,7 @@ pub fn costream_decode_step_wave_addr_flags(
             let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
             let d = d0
             while d < d1 {
-                let pv = costream_dot_row(layers_v[l].down, d, cpu_r, cm.w0.hq, cm.w0.hs, cm.w0.hsum, cm.w0.hbsum)
+                let pv = costream_dot_row(weights.down, d, cpu_r, cm.w0.hq, cm.w0.hs, cm.w0.hsum, cm.w0.hbsum)
                 part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
                 d += 1u64
             }
@@ -2002,8 +1993,9 @@ priv fn costream_batch_step_wave_core(
         // P0-6: Advance `cm.evt_next` strictly per completed layer!
         cm.evt_next = want
 
-        let gk = wtype_act_kind(layers_v[l].gate.wtype)
-        let uk = wtype_act_kind(layers_v[l].up.wtype)
+        let weights: view Q4LayerWeights = layers_v[syncs_v[l].physical_layer]
+        let gk = wtype_act_kind(weights.gate.wtype)
+        let uk = wtype_act_kind(weights.up.wtype)
         quant_and_publish_act_batch(
             gk, cm.exp_buf, dim, m_u,
             mut cm.w0.xq, mut cm.w0.xs, mut cm.w0.xsum, mut cm.w0.xbsum,
@@ -2024,11 +2016,11 @@ priv fn costream_batch_step_wave_core(
             let r1 = if r0 + gu_chunk.to_u64() < cpu_r { r0 + gu_chunk.to_u64() } else { cpu_r }
             let r = r0
             while r < r1 {
-                costream_dot_row_batch(layers_v[l].gate, r, dim, m_u, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum, mut g_m)
+                costream_dot_row_batch(weights.gate, r, dim, m_u, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum, mut g_m)
                 if uk == gk {
-                    costream_dot_row_batch(layers_v[l].up, r, dim, m_u, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum, mut u_m)
+                    costream_dot_row_batch(weights.up, r, dim, m_u, cm.w0.xq, cm.w0.xs, cm.w0.xsum, cm.w0.xbsum, mut u_m)
                 } else {
-                    costream_dot_row_batch(layers_v[l].up, r, dim, m_u, cm.w0.uxq, cm.w0.uxs, cm.w0.uxsum, cm.w0.uxbsum, mut u_m)
+                    costream_dot_row_batch(weights.up, r, dim, m_u, cm.w0.uxq, cm.w0.uxs, cm.w0.uxsum, cm.w0.uxbsum, mut u_m)
                 }
                 let t: u64 = 0u64
                 while t < m_u {
@@ -2045,7 +2037,7 @@ priv fn costream_batch_step_wave_core(
         let hi: u64 = 0u64
         while hi < tot_h { cm.h_buf[hi] = std.f32.from_bits(h_v[hi].load(std.sync.Ordering.Relaxed)); hi += 1u64 }
 
-        let dk = wtype_act_kind(layers_v[l].down.wtype)
+        let dk = wtype_act_kind(weights.down.wtype)
         quant_and_publish_act_batch(
             dk, cm.h_buf, cpu_r, m_u,
             mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hsum, mut cm.w0.hbsum,
@@ -2059,7 +2051,7 @@ priv fn costream_batch_step_wave_core(
             let d1 = if d0 + dn_chunk.to_u64() < dim { d0 + dn_chunk.to_u64() } else { dim }
             let d = d0
             while d < d1 {
-                costream_dot_row_batch(layers_v[l].down, d, cpu_r, m_u, cm.w0.hq, cm.w0.hs, cm.w0.hsum, cm.w0.hbsum, mut p_m)
+                costream_dot_row_batch(weights.down, d, cpu_r, m_u, cm.w0.hq, cm.w0.hs, cm.w0.hsum, cm.w0.hbsum, mut p_m)
                 let t: u64 = 0u64
                 while t < m_u {
                     part_v[t * dim + d].store(std.f32.to_bits(p_m[t]), std.sync.Ordering.Relaxed)

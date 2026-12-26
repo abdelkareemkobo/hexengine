@@ -1,0 +1,110 @@
+namespace hexnpu_ir
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SocSku { X2EliteV81, Snapdragon8EliteV79, X1EliteV73, UnknownArm64 }
+
+pub fn classify_soc_sku(soc_id: str, chip_id: str, machine: str) -> SocSku {
+    let id = soc_id.trim_view()
+    if id == "662" || machine.contains("X2E") || machine.contains("Glymur") { return .X2EliteV81 }
+    if chip_id.trim_view() is "SM8750P" | "SM8750" { return .Snapdragon8EliteV79 }
+    if id == "605" || machine.contains("X1E") { return .X1EliteV73 }
+    .UnknownArm64
+}
+
+pub fn soc_sku_label(sku: SocSku) -> str {
+    match sku {
+        .X2EliteV81 => "Snapdragon X2 Elite (Hexagon v81)"
+        .Snapdragon8EliteV79 => "Snapdragon 8 Elite (Hexagon v79)"
+        .X1EliteV73 => "Snapdragon X Elite (Hexagon v73)"
+        .UnknownArm64 => "Unknown ARM64"
+    }
+}
+
+pub fn recommended_skel_name(sku: SocSku) -> str {
+    if sku == .Snapdragon8EliteV79 { "libhex2_skel_v79.so" } else { "libhex2_skel.so" }
+}
+
+pub fn parse_meminfo_kb(meminfo: str, key: str) -> u64 {
+    let prefix = if key.ends_with(":") { key.clone() } else { "$key:" }
+    for line in meminfo.lines_views() {
+        if !line.starts_with(prefix) { continue }
+        let fields = line[prefix.len()..].split_whitespace()
+        if fields.len() != 2 || fields[1] != "kB" { return 0 }
+        return std.num.parse_u64(fields[0]) ?? 0
+    }
+    0
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ModelFitVerdict {
+    FitsNpu, FitsGpu, FitsCpuEmbedding, InsufficientRam, UnsupportedArch, InvalidModel,
+}
+
+pub struct ModelFitInput {
+    pub arch: str,
+    pub file_bytes: u64,
+    pub n_layer: u32,
+    pub n_embd: u32,
+    pub n_kv_head: u32,
+    pub ctx_len: u32,
+    pub avail_ram_bytes: u64,
+    pub npu_ready: bool,
+    pub sku: SocSku,
+}
+
+@derive(std.Json, std.Show)
+pub struct ModelFitReport {
+    pub verdict: ModelFitVerdict,
+    pub arch: str,
+    pub family: str,
+    pub recommended_backend: str,
+    pub recipe_name: str,
+    pub model_mib: u64,
+    pub est_npu_va_mib: u64,
+    pub avail_ram_mib: u64,
+    pub reason: str,
+}
+
+priv const MIB: u64 = 1_048_576
+
+pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
+    let recipe = resolve_model_recipe(input.arch, input.ctx_len, 1, .Auto)
+    let embedding = input.arch is "nomic-bert" | "bert" | "jina-bert-v2"
+    let kv: u64 = 0
+    let va: u64 = 0
+    if recipe.runnable_chat {
+        // Two 128-wide K/V vectors per head, packed to four bits above 4K.
+        let per_head: u64 = if input.ctx_len > 4096 { 128 } else { 256 }
+        kv = sat_mul_u64(input.n_layer.to_u64() * input.ctx_len.to_u64(),
+            std.num.max(input.n_kv_head, 1).to_u64() * per_head)
+        // Roughly 72% of weights after CPU embeddings and the output head.
+        let weights = input.file_bytes / 100 * 72 + input.file_bytes % 100 * 72 / 100
+        va = sat_add_u64(weights + 64 * MIB, kv)
+    }
+    let ram = sat_add_u64(input.file_bytes, sat_add_u64(kv, 512 * MIB))
+    let (verdict, reason): (ModelFitVerdict, str) = match input.arch {
+        _ if input.file_bytes == 0 || input.arch.is_empty() => (.InvalidModel, "Expected a nonempty GGUF with general.architecture")
+        "eagle3" | "dflash" => (.UnsupportedArch, "Draft model; pass with --eagle3 alongside a dense base model")
+        "inkling2_loop" | "qwen3moe" => (.UnsupportedArch, "Sparse MoE GGUF; inspect with hexnpu plan-moe (dense NPU path does not load MoE directly)")
+        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Supported dense: llama, qwen2, qwen3. Supported ASR: cohere_asr, cohere_v2")
+        _ if input.avail_ram_bytes > 0 && ram > input.avail_ram_bytes => (.InsufficientRam, "Free RAM or choose a smaller model (need about ${ram / MIB} MiB)")
+        _ if embedding => (.FitsCpuEmbedding, "Run on CPU with hexnpu embed")
+        _ if recipe.runnable_asr => (.FitsNpu, if input.npu_ready { "Run with hexnpu transcribe" } else { "ASR requires a working Hexagon CDSP" })
+        _ if !input.npu_ready => (.FitsGpu, "Hexagon CDSP not ready; run on Adreno GPU (--backend gpu) or fix /dev/fastrpc-cdsp")
+        _ if va > 3840 * MIB => (.FitsGpu, "Estimated NPU address space exceeds 3840 MiB. Use --backend gpu")
+        _ if input.ctx_len > 8192 => (.FitsGpu, "Context exceeds 8192 tokens. Use --backend gpu or reduce --ctx")
+        _ => (.FitsNpu, "Fits the estimated NPU budget on ${soc_sku_label(input.sku)}")
+    }
+    let recommended_backend = match verdict {
+        .FitsNpu => "npu"
+        .FitsGpu => "gpu"
+        .FitsCpuEmbedding => "cpu"
+        _ => "none"
+    }
+    ModelFitReport {
+        verdict, arch: input.arch.clone(),
+        family: if embedding { "Embedding" } else { std.text.show(recipe.family).strip_prefix("ArchFamily.") ?? "Unsupported" },
+        recommended_backend, recipe_name: if embedding { "cpu-embedding" } else { recipe.name },
+        model_mib: input.file_bytes / MIB, est_npu_va_mib: va / MIB, avail_ram_mib: input.avail_ram_bytes / MIB, reason,
+    }
+}

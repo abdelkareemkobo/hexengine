@@ -112,7 +112,7 @@ pub fn eagle3_decode_d2t_i64(raw_vals: [i64], target_vocab: u64) -> Result<(Vec<
         let v = raw_vals[i]
         if v < 0i64 || v.to_u64() >= target_vocab || v <= prev_direct { direct_ok = false }
         prev_direct = v
-        let d = i.to_i64() + v
+        let d = i.to_i64().checked_add(v) ?? return .Err(NpuError.GgufFailed(-62))
         if d < 0i64 || d.to_u64() >= target_vocab || d <= prev_delta { delta_ok = false }
         prev_delta = d
         i += 1u64
@@ -130,12 +130,11 @@ pub fn eagle3_decode_d2t_i64(raw_vals: [i64], target_vocab: u64) -> Result<(Vec<
     .Ok((out, use_delta))
 }
 
-@overflow(wrap)
 priv fn unpack_e3_q4_0(raw: [u8], base_off: u64, rows: u64, cols: u64) -> E3Q4Matrix fails { NpuError } {
     if cols == 0u64 || cols % 32u64 != 0u64 { fail NpuError.GgufFailed { code: -63i32 } }
     let nb = cols / 32u64
-    let tot_blocks = rows * nb
-    if base_off + tot_blocks * 18u64 > raw.len() { fail NpuError.GgufFailed { code: -64i32 } }
+    let tot_blocks = hexnpu_ir.sat_mul_u64(rows, nb)
+    if base_off > raw.len() || tot_blocks > (raw.len() - base_off) / 18 { fail NpuError.GgufFailed(-64) }
     let q: Vec<i8> = Vec.with_capacity(tot_blocks * 16u64)
     let s: Vec<f16> = Vec.with_capacity(tot_blocks)
     let ib: u64 = 0u64
@@ -156,7 +155,7 @@ priv fn e3_u32_le(raw: [u8], off: u64) -> u32 {
 }
 
 priv fn read_e3_f32_vec(raw: [u8], base_off: u64, count: u64) -> Vec<f32> fails { NpuError } {
-    if base_off + count * 4u64 > raw.len() { fail NpuError.GgufFailed { code: -65i32 } }
+    if base_off > raw.len() || count > (raw.len() - base_off) / 4 { fail NpuError.GgufFailed(-65) }
     let out: Vec<f32> = Vec.with_capacity(count)
     let i: u64 = 0u64
     while i < count {
@@ -174,18 +173,18 @@ priv fn load_e3_q4_from_ti(raw: [u8], data_off: u64, opt_ti: Option<gguf.TensorI
     if (exp_cols > 0u64 && cols != exp_cols) || (exp_rows > 0u64 && rows != exp_rows) {
         fail NpuError.GgufFailed { code: -68i32 }
     }
-    unpack_e3_q4_0(raw, data_off + ti.offset, rows, cols)?
+    unpack_e3_q4_0(raw, hexnpu_ir.sat_add_u64(data_off, ti.offset), rows, cols)?
 }
 
 priv fn load_e3_norm_from_ti(raw: [u8], data_off: u64, opt_ti: Option<gguf.TensorInfo>, dim: u64) -> Vec<f32> fails { NpuError } {
     let .Some(ti) = opt_ti else { fail NpuError.GgufFailed { code: -69i32 } }
     if ti.dims[0] != dim { fail NpuError.GgufFailed { code: -70i32 } }
+    let off = hexnpu_ir.sat_add_u64(data_off, ti.offset)
     if ti.elem_type == hexnpu_ir.GGML_T_F32 {
-        return read_e3_f32_vec(raw, data_off + ti.offset, dim)?
+        return read_e3_f32_vec(raw, off, dim)?
     }
     if ti.elem_type == hexnpu_ir.GGML_T_F16 {
-        let off = data_off + ti.offset
-        if off + dim * 2u64 > raw.len() { fail NpuError.GgufFailed { code: -71i32 } }
+        if off > raw.len() || dim > (raw.len() - off) / 2 { fail NpuError.GgufFailed(-71) }
         let out: Vec<f32> = Vec.with_capacity(dim)
         let i: u64 = 0u64
         while i < dim {
@@ -234,8 +233,8 @@ pub fn eagle3_validate_compat(
     if n_heads < n_kv_heads || n_heads % n_kv_heads != 0u64 {
         return .Err(NpuError.GgufFailed { code: -63i32 })
     }
-    let q_dim = n_heads * head_dim
-    if hidden_size % 32u64 != 0u64 || q_dim % 32u64 != 0u64 || ffn_size % 32u64 != 0u64 || (target_hidden * 3u64) % 32u64 != 0u64 {
+    let q_dim = hexnpu_ir.sat_mul_u64(n_heads, head_dim)
+    if hidden_size % 32 != 0 || q_dim % 32 != 0 || ffn_size % 32 != 0 || target_hidden % 32 != 0 {
         return .Err(NpuError.GgufFailed { code: -63i32 })
     }
     if tap_layers[0] >= tap_layers[1] || tap_layers[1] >= tap_layers[2] || tap_layers[2] >= target_n_layers {
@@ -278,7 +277,7 @@ pub fn eagle3_load_gguf(
     let tap_layers = eagle3_default_tap_layers(target_n_layers)
     if gguf.get_array_info(gbytes, "${arch}.target_layers") is .Some(arr) {
         let is_u32_or_i32 = arr.elem_type == gguf.ValueType.Uint32 || arr.elem_type == gguf.ValueType.Int32
-        if !is_u32_or_i32 || arr.count < 3u64 || arr.data_offset + 12u64 > gbytes.len() {
+        if !is_u32_or_i32 || arr.count < 3 || !check_tensor_bounds(gbytes.len(), arr.data_offset, 0, 12) {
             let _ = close_readmap_checked(move gmap)
             fail NpuError.GgufFailed { code: -64i32 }
         }
@@ -297,6 +296,11 @@ pub fn eagle3_load_gguf(
 
     let q_dim = n_heads * head_dim
     let kv_dim = n_kv_heads * head_dim
+    let cache_len = hexnpu_ir.sat_mul_u64(max_seq, kv_dim)
+    if cache_len > std.u64.MAX / 4 || rope_dim > head_dim {
+        let _ = close_readmap_checked(move gmap)
+        fail NpuError.GgufFailed(-63)
+    }
     let doff = info.data_offset
 
     let w_fc = try { load_e3_q4_from_ti(gbytes, doff, gguf.find_tensor(gbytes, info, "fc.weight"), hidden_size, target_hidden * 3u64)? } catch { e => { let _ = close_readmap_checked(move gmap); fail e } }
@@ -325,7 +329,7 @@ pub fn eagle3_load_gguf(
     let inv_freq: Vec<f32> = Vec.with_capacity(half_rope)
     let rope_factors: Vec<f32> = if gguf.find_tensor(gbytes, info, "rope_freqs.weight") is .Some(ti_rf) {
         if ti_rf.elem_type == hexnpu_ir.GGML_T_F32 && ti_rf.dims[0] == half_rope {
-            try { read_e3_f32_vec(gbytes, info.data_offset + ti_rf.offset, half_rope)? } catch { e => {
+            try { read_e3_f32_vec(gbytes, hexnpu_ir.sat_add_u64(doff, ti_rf.offset), half_rope)? } catch { e => {
                 let _ = close_readmap_checked(move gmap)
                 fail e
             }}
@@ -354,33 +358,29 @@ pub fn eagle3_load_gguf(
         let _ = close_readmap_checked(move gmap)
         fail NpuError.GgufFailed { code: -74i32 }
     }
-    let raw_d2t: Vec<i64> = Vec.with_capacity(draft_vocab)
-    let d2t_off = info.data_offset + ti_d2t.offset
-    if ti_d2t.elem_type == 27u32 {
-        if d2t_off + draft_vocab * 8u64 > gbytes.len() {
+    let stride: u64 = match ti_d2t.elem_type {
+        27 => 8
+        26 => 4
+        _ => {
             let _ = close_readmap_checked(move gmap)
-            fail NpuError.GgufFailed { code: -75i32 }
+            fail NpuError.GgufFailed(-76)
         }
-        let di: u64 = 0u64
-        while di < draft_vocab {
-            let lo = e3_u32_le(gbytes, d2t_off + di * 8u64).to_u64()
-            let hi = e3_u32_le(gbytes, d2t_off + di * 8u64 + 4u64).to_u64()
-            raw_d2t.push((lo | (hi << 32u64)).to_i64())
-            di += 1u64
-        }
-    } else if ti_d2t.elem_type == 26u32 {
-        if d2t_off + draft_vocab * 4u64 > gbytes.len() {
-            let _ = close_readmap_checked(move gmap)
-            fail NpuError.GgufFailed { code: -75i32 }
-        }
-        let di: u64 = 0u64
-        while di < draft_vocab {
-            raw_d2t.push(e3_u32_le(gbytes, d2t_off + di * 4u64).to_i32().to_i64())
-            di += 1u64
-        }
-    } else {
+    }
+    if !check_tensor_bounds(gbytes.len(), doff, ti_d2t.offset, hexnpu_ir.sat_mul_u64(draft_vocab, stride)) {
         let _ = close_readmap_checked(move gmap)
-        fail NpuError.GgufFailed { code: -76i32 }
+        fail NpuError.GgufFailed(-75)
+    }
+    let raw_d2t: Vec<i64> = Vec.with_capacity(draft_vocab)
+    let d2t_off = doff + ti_d2t.offset
+    for i in 0..draft_vocab {
+        let off = d2t_off + i * stride
+        let lo = e3_u32_le(gbytes, off)
+        if stride == 8 {
+            let hi = e3_u32_le(gbytes, off + 4)
+            raw_d2t.push((lo.to_u64() | (hi.to_u64() << 32)).to_i64())
+        } else {
+            raw_d2t.push(lo.to_i32().to_i64())
+        }
     }
     let (d2t, d2t_delta) = match eagle3_decode_d2t_i64(raw_d2t, target_vocab) {
         .Ok(p) => p
@@ -418,8 +418,8 @@ pub fn eagle3_load_gguf(
         attn_norm: attn_norm, attn_norm_2: attn_norm_2,
         ffn_norm: ffn_norm, output_norm: output_norm, fc_norm: fc_norm,
         inv_freq: inv_freq, d2t: d2t,
-        k_cache: make_zero_f32(max_seq * kv_dim),
-        v_cache: make_zero_f32(max_seq * kv_dim),
+        k_cache: make_zero_f32(cache_len),
+        v_cache: make_zero_f32(cache_len),
         staged_g: make_zero_f32(hidden_size),
         buf_fc_norm: make_zero_f32(if norm_before_fc { target_hidden * 3u64 } else { 1u64 }),
         buf_e: make_zero_f32(hidden_size),

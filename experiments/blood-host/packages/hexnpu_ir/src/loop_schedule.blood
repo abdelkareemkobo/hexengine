@@ -1,0 +1,51 @@
+namespace hexnpu_ir
+
+/// The half-open core runs loop_count times. Weights stay in physical order.
+@derive(Copy, std.Eq, std.Show)
+pub struct LoopSchedule {
+    pub physical_layers: u32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    pub loop_count: u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LayerVisit {
+    pub physical_layer: u32,
+    pub pass: u32,
+    pub kv_slot: u32,
+}
+
+pub fn loop_schedule_identity(physical_layers: u32) -> LoopSchedule {
+    LoopSchedule { physical_layers, loop_start: 0, loop_end: physical_layers, loop_count: 1 }
+}
+
+pub fn loop_schedule_visits(s: LoopSchedule) -> Result<u32, str> {
+    if s.physical_layers == 0 || s.loop_count == 0 { return .Err("Empty layer schedule") }
+    if s.loop_start > s.loop_end || s.loop_end > s.physical_layers {
+        return .Err("Loop outside physical layers")
+    }
+    let width = s.loop_end - s.loop_start
+    if width == 0 && s.loop_count > 1 { return .Err("Empty repeated core") }
+    let total = s.physical_layers.to_u64() + width.to_u64() * (s.loop_count - 1).to_u64()
+    if total > HEX2_MAX_LAYERS { return .Err("Too many KV slots ($total)") }
+    .Ok(total.to_u32())
+}
+
+priv fn append_visits(mut visits: Vec<LayerVisit>, start: u32, end: u32, pass: u32) {
+    for physical_layer in start..end {
+        let kv_slot = visits.len().to_u32()
+        visits.push(LayerVisit { physical_layer, pass, kv_slot })
+    }
+}
+
+pub fn build_visit_schedule(s: LoopSchedule) -> Result<Vec<LayerVisit>, str> {
+    let total = loop_schedule_visits(s)?
+    let visits: Vec<LayerVisit> = Vec.with_capacity(total.to_u64())
+    append_visits(mut visits, 0, s.loop_start, 0)
+    for pass in 0..s.loop_count {
+        append_visits(mut visits, s.loop_start, s.loop_end, pass)
+    }
+    append_visits(mut visits, s.loop_end, s.physical_layers, 0)
+    .Ok(visits)
+}

@@ -9,6 +9,14 @@ test "derived CLI distinguishes options from positional model paths" {
     assert args.serve && args.no_cache && args.cc == ["3"] && args.n == ["32"] && args.spec_k == "2"
 }
 
+test "serve enables prefix reuse by default independently of the compiled cache" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_run(["serve"]) is .Ok(a) && a.args.prefix_cache
+        assert parse_run(["serve", "--no-prefix-cache"]) is .Ok(b) && !b.args.prefix_cache && !b.args.no_cache
+        assert parse_run(["serve", "--prefix-cache", "--no-cache"]) is .Ok(c) && c.args.prefix_cache && c.args.no_cache
+    }
+}
+
 test "serve uses derived flags, shortcuts, and legacy values" {
     provide { std.sys.Env.Empty, std.sys.MemFs } {
         let .Ok(opts) = parse_run(["serve", "gguf-8b", "--cc", "2", "--spec", "suffix64", "n=15", "costream=2304", "prompt=json"]) else { assert false; return }
@@ -65,7 +73,7 @@ test "CLI implicit defaults differ from explicit zero co-stream and token limits
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.TestControl.set("HOME", "/user")
         let .Ok(.Run(d)) = parse_command([]) else { assert false; return }
-        assert d.mode == .Generate && d.backend == .Npu && d.kv == .Q8_0
+        assert d.mode == .Generate && !d.spec.print_text && d.backend == .Npu && d.kv == .Q8_0
         assert d.model == "/user/hexagon/models/Llama-3.2-1B-Instruct-Q4_0.gguf" && !d.explicit_model
         assert d.tokens == 64 && !d.explicit_tokens && d.ctx == 1024 && !d.explicit_ctx
         assert d.cpu_r == 0 && !d.args.costream.is_some()
@@ -251,6 +259,52 @@ test "automatic backend KV recommendation applies only to auto without explicit 
     }
 }
 
+test "GPU contexts reach 512K and explicit KV flags override hybrid precision" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        for ctx in [131_072u32, 524_288u32] {
+            assert parse_run(["--backend=gpu", "--ctx", "$ctx"]) is .Ok(o) && o.explicit_ctx && o.ctx == ctx
+        }
+        for ctx in ["0", "255", "524289"] {
+            assert parse_run(["--backend=gpu", "--ctx", ctx.clone()]) is .Ok(o) && !o.explicit_ctx && o.ctx == 1024
+        }
+        let ext = hexnpu_gpu.gpu_ext_cfg_default(2)
+        ext.sliding_window[0] = 2048
+        let .Ok(o) = parse_run(["muse-30b"]) else { assert false; return }
+        let .Ok(c) = compile_options(o) else { assert false; return }
+        let (_, name) = configure_gpu_kv(mut ext, c)
+        assert name == "mixed(SWA:Q8_0, Full:Q4_0)" && ext.kv_types == [0, 1]
+        for (flag, expected) in [("q8", hexnpu_gpu.GPU_KV_Q8_0), ("q4", hexnpu_gpu.GPU_KV_Q4_0)] {
+            let .Ok(opts) = parse_run(["muse-30b", "--kv", flag.clone()]) else { assert false; return }
+            let .Ok(compile) = compile_options(opts) else { assert false; return }
+            let (kt, label) = configure_gpu_kv(mut ext, compile)
+            assert kt == expected && ext.kv_types.is_empty() && label == hexnpu_ir.kv_fmt_name(compile.kv_fmt)
+        }
+    }
+}
+
+test "GGUF attention windows follow a full-layer period or an explicit SWA mask" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(2)
+    hub_gguf_string(mut b, "llama.attention.sliding_window")
+    b.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    b.push_u32_le(2048)
+    hub_gguf_string(mut b, "llama.attention.sliding_window_pattern")
+    let at = b.len()
+    b.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    b.push_u32_le(4)
+    assert gpu_gguf_ext(b, "llama", 4)?.sliding_window == [2048, 2048, 2048, 0]
+    b.truncate(at)
+    b.push_u32_le(gguf.ValueType.Array.to_u32())
+    b.push_u32_le(gguf.ValueType.Bool.to_u32())
+    b.push_u64_le(4)
+    b.push_bytes([1, 0, 0, 1])
+    assert gpu_gguf_ext(b, "llama", 4)?.sliding_window == [2048, 0, 0, 2048]
+    assert (try gpu_gguf_ext(b, "llama", 3)).is_err()
+}
+
 test "GGUF header selects the tuned preset even under a misleading filename" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("recipe_")?
@@ -306,5 +360,46 @@ test "CLI preserves all eight GPU and NPU exit codes" {
             assert backend_error(errors[i], true) == i + 1
             assert backend_error(errors[i], false) == i + 1
         }
+    }
+}
+
+test "help and doctor parse without hardware or model discovery" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        for arg in ["help", "--help", "-h"] {
+            assert parse_command([arg.clone()]) is .Ok(.Help)
+        }
+        assert parse_command(["doctor"]) is .Ok(.Doctor(d)) && !d.json && d.model.is_none() && d.ctx == 1024
+        let .Ok(.Doctor(d)) = parse_command(["doctor", "model.gguf", "--json", "--ctx", "4096"]) else { assert false; return }
+        assert d.json && d.ctx == 4096 && d.model is .Some("model.gguf")
+        assert parse_command(["doctor", "--ctx", "0"]).is_err()
+        assert parse_command(["doctor", "a", "b"]).is_err()
+    }
+}
+
+test "run keeps positional prompts opaque and serve accepts an optional model" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let .Ok(.Run(r)) = parse_command(["run", "Llama-3.2-1B", "Hi", "--n", "16"]) else { assert false; return }
+        assert r.mode == .Generate && r.spec.print_text && r.model == "Llama-3.2-1B" && r.args.prompt == "Hi" && r.tokens == 16
+        assert parse_command(["run", "m", "--prompt", "serve"]) is .Ok(.Run(a)) && a.mode == .Generate && a.args.prompt == "serve"
+        assert parse_command(["run", "m", "serve", "--prompt=ok"]) is .Ok(.Run(b)) && b.model == "m" && b.args.prompt == "ok"
+        let .Ok(.Run(s)) = parse_command(["serve", "Qwen3-8B", "--port", "8080", "--cc", "4"]) else { assert false; return }
+        assert s.mode == .Serve && s.model == "Qwen3-8B" && s.port == 8080 && s.cc == 4
+        assert parse_command(["serve", "--port", "8080"]) is .Ok(.Run(c)) && c.port == 8080 && !c.explicit_model
+        assert parse_command(["run"]).is_err()
+    }
+}
+
+test "transcribe accepts audio alone, an explicit model flag or a leading ASR model" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_command(["transcribe", "a.wav"]) is .Ok(.Run(t)) && t.mode == .Asr && t.args.wav == "a.wav"
+        for model in ["cohere-v2", "cohere-nano", "cohere-asr", "speech.gguf"] {
+            let .Ok(.Run(a)) = parse_command(["transcribe", model.clone(), "a.wav", "--lang", "ar"]) else { assert false; return }
+            let .Ok(.Run(b)) = parse_command(["transcribe", "a.wav", "--asr-model", model.clone()]) else { assert false; return }
+            assert a.mode == .Asr && a.args.wav == "a.wav" && a.args.lang == "ar"
+            assert a.args.asr_model == b.args.asr_model && b.args.asr_model == resolve_cli_model_path(model)
+        }
+        assert parse_command(["transcribe", "--lang", "en", "m.gguf", "a.flac"]) is .Ok(.Run(t)) && t.args.wav == "a.flac"
+        assert parse_command(["transcribe", "cohere-v2"]).is_err()
+        assert parse_command(["transcribe"]).is_err()
     }
 }

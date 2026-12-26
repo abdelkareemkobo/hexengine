@@ -1,0 +1,75 @@
+namespace hexnpu_cabi
+
+test "C ABI version and invalid handles" {
+    assert hexengine_abi_version() == 1
+    assert hexengine_reset_kv(0) == -2
+    assert hexengine_close(-1) == -2
+    assert hexengine_close(1) == -2
+    let out: [u8; 1] = [0]
+    assert hexengine_generate(std.i64.MAX, "hello", 16, 0.0, mut out) == -2
+}
+
+test "open rejects malformed arguments" {
+    assert hexengine_open("", 0, 0) == -1
+    assert hexengine_open(b"\xff", 0, 0) == -1
+    assert hexengine_open(b"file\x00name", 0, 0) == -1
+    for ctx in [1u32, 1025, 49_184, std.u32.MAX] {
+        assert hexengine_open("model.gguf", ctx, 0) == -1
+    }
+}
+
+test "doctor never truncates output" {
+    let out: [u8; 1] = [42]
+    assert hexengine_doctor_json(mut out) == -4
+    assert out[0] == 42
+}
+
+test "output counts UTF-8 bytes and leaves spare capacity alone" {
+    let out: [u8; 3] = [42, 42, 42]
+    assert write_output(mut out[..1], "é") == -4
+    assert out[0] == 42
+    assert write_output(mut out[..2], "é") == 2
+    assert std.text.from_utf8_slice(out[..2])? == "é"
+    assert out[2] == 42
+}
+
+test "transcription rejects malformed paths and missing audio" {
+    let out: [u8; 1] = [7]
+    assert hexengine_transcribe("", "audio.wav", "", mut out) == -1
+    assert hexengine_transcribe("model.gguf", b"\xff", "", mut out) == -1
+    assert hexengine_transcribe("model.gguf", "audio.wav", b"\xff", mut out) == -1
+    assert hexengine_transcribe("model.gguf", "/dev/null/missing.wav", "", mut out) == -5
+    assert out[0] == 7
+}
+
+test "KV reuse never skips the final prompt token" {
+    let ids: [u32; 3] = [1, 2, 3]
+    assert reusable_prefix(ids, ids) == 2
+    assert reusable_prefix(ids, [1, 0, 3]) == 1
+    assert reusable_prefix(ids, [0, 2, 3]) == 0
+    assert reusable_prefix(ids[..0], ids) == 0
+}
+
+test "failed opens are safe to close, live CDSP checks double close with HEXENGINE_TEST_GGUF" {
+    provide { std.sys.Host } {
+        let model = std.sys.Env.var_non_empty("HEXENGINE_TEST_GGUF")
+        let h = if model is .Some(path) { hexengine_open(path, 1024, 0) }
+            else { hexengine_open("/dev/null/missing.gguf", 0, 0) }
+        let closed = hexengine_close(h)
+        assert hexengine_close(h) == -2
+        let .Some(path) = model else {
+            assert h == -5 && closed == -2
+            return
+        }
+        assert h > 0 && closed == 0
+        let next = hexengine_open(path, 1024, 0)
+        let out: [u8; 256] = [0; 256]
+        let stale = hexengine_reset_kv(h)
+        let invalid = hexengine_generate(next, b"\xff", 1, 0.0, mut out)
+        let n = hexengine_generate(next, "Say hello in five words.", 16, 0.0, mut out)
+        let reset = hexengine_reset_kv(next)
+        let done = hexengine_close(next)
+        assert next > 0 && next != h && stale == -2 && done == 0
+        assert invalid == -1 && n > 0 && reset == 0
+    }
+}

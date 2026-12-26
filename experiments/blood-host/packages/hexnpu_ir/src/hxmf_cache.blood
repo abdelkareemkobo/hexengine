@@ -2,13 +2,13 @@ namespace hexnpu_ir
 
 // ============================================================================
 // Blood-Native `HxmfV2` Automatic Compiled Shader-Cache Manifest (`caps: []`)!
-//   - Canonical binary codec via `@derive(bind.Pack)` — ZERO hand-written C parser!
+//   - Canonical binary codec via `@derive(bind.Pack)` - ZERO hand-written C parser!
 //   - Pure `needs {}` key derivation, arena/header bounds validation, and full
 //     per-file payload checksum verification!
 // ============================================================================
 
 pub const HXMF_V2_MAGIC: u32 = 0x32564D48u32 // "HMV2"
-pub const HXMF_V2_VERSION: u32 = 4u32
+pub const HXMF_V2_VERSION: u32 = 5u32
 pub const HXMF_V2_KEY_SALT: u64 = 0x484D585F504F4C36u64 // "HMX_POL6"
 pub const HXMF_SKETCH_CODEC_RAW: u32 = 0u32
 pub const HXMF_MANIFEST_MAX_BYTES: u64 = 65536u64
@@ -34,6 +34,7 @@ pub struct HxmfExpectedKey {
     pub src_mtime_ns: i64,
     pub src_ctime_ns: i64,
     pub chip_hash: u64,
+    pub skel_build_id: u64 = 0u64,
     pub ctx_len: u32,
     pub req_cpu_r: u32,
     pub cpu_r_explicit: bool,
@@ -51,6 +52,7 @@ pub struct HxmfV2Manifest {
     pub src_mtime_ns: i64,
     pub src_ctime_ns: i64,
     pub chip_hash: u64,
+    pub skel_build_id: u64,
     pub ctx_len: u32,
     pub req_cpu_r: u32,
     pub cpu_r_explicit: u32,
@@ -89,6 +91,11 @@ pub struct HxmfV2Manifest {
 @overflow(wrap)
 priv fn hxmf_mix(h: u64, v: u64) -> u64 {
     (h ^ v) * 1099511628211u64
+}
+
+pub fn hxmf_skel_fingerprint(size: u64, mtime_ns: i64, ctime_ns: i64) -> u64 {
+    let h = hxmf_mix(std.hash.FNV_BASIS, size)
+    hxmf_mix(hxmf_mix(h, mtime_ns.to_u64()), ctime_ns.to_u64())
 }
 
 // Fast 64-bit u64-stride payload chunk hash (parallelizable across 4 MiB chunks -> ~12 ms for 3.15 GiB!)
@@ -148,6 +155,7 @@ pub fn hxmf_manifest_checksum(m: HxmfV2Manifest) -> u64 {
     h = hxmf_mix(h, m.src_mtime_ns.to_u64())
     h = hxmf_mix(h, m.src_ctime_ns.to_u64())
     h = hxmf_mix(h, m.chip_hash)
+    h = hxmf_mix(h, m.skel_build_id)
     h = hxmf_mix(h, m.ctx_len.to_u64())
     h = hxmf_mix(h, m.req_cpu_r.to_u64())
     h = hxmf_mix(h, m.cpu_r_explicit.to_u64())
@@ -254,7 +262,7 @@ pub fn hxmf_manifest_validate(m: HxmfV2Manifest, exp: HxmfExpectedKey) fails { H
     if m.chip_hash != exp.chip_hash {
         fail HxmfCacheError.ChipMismatch
     }
-    if m.ctx_len != exp.ctx_len || m.req_cpu_r != exp.req_cpu_r ||
+    if m.skel_build_id != exp.skel_build_id || m.ctx_len != exp.ctx_len || m.req_cpu_r != exp.req_cpu_r ||
        (m.cpu_r_explicit != 0u32) != exp.cpu_r_explicit ||
        m.kv_fmt_flag != exp.kv_fmt_flag || m.policy_id != exp.policy_id ||
        m.sketch_k_global != exp.sketch_k_global {
@@ -266,7 +274,7 @@ priv fn hex_nibble(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
 }
 
-// Deterministic 16-hex-char directory key per (version, canonical path, source size, chip profile, compile config, policy_id, k_global)!
+// Scope the compiled artifact to the model, chip, DSP skeleton and compile options.
 @overflow(wrap)
 pub fn hxmf_cache_key(exp: HxmfExpectedKey) -> str {
     let h: u64 = 14695981039346656037u64
@@ -279,6 +287,7 @@ pub fn hxmf_cache_key(exp: HxmfExpectedKey) -> str {
     }
     h = hxmf_mix(h, exp.src_size)
     h = hxmf_mix(h, exp.chip_hash)
+    h = hxmf_mix(h, exp.skel_build_id)
     h = hxmf_mix(h, exp.ctx_len.to_u64())
     h = hxmf_mix(h, exp.req_cpu_r.to_u64())
     h = hxmf_mix(h, if exp.cpu_r_explicit { 0x4558504Cu64 } else { 0u64 })

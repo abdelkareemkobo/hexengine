@@ -1487,7 +1487,7 @@ pub fn sketch_lm_build_from_gguf(
 }
 
 // Orthonormal FWHT-128 rotates all `dim` channels of `h` (spreading single-channel spikes by 1/sqrt(128)),
-// paired with exact FP32 top-K (`K=256`) rerank directly from `.gguf` — empirically verified `0/64` (1B)
+// paired with exact FP32 top-K (`K=256`) rerank directly from `.gguf` - empirically verified `0/64` (1B)
 // and `0/32` (8B) Oracle mismatches without needing a 594 MiB materialized `b8` table!
 @overflow(wrap)
 priv fn sketch_prepare_pure(
@@ -1654,7 +1654,7 @@ pub fn sketch_lm_topk_from_gguf(
     let top_ids_v = sk.top_ids.view_of()
     let n_rr = (g_cnt + 15u64) / 16u64
     let rr_slice = sk.rerank_chunks.items.slice_mut(0u64, n_rr)
-    // P1-2: Zero per-token heap allocations — every chunk reuses its preallocated `row_tmp`!
+    // P1-2: Zero per-token heap allocations - every chunk reuses its preallocated `row_tmp`!
     std.tasks.par_for_chunks_mut(mut rr_slice, 1u64) { cidx, mut sl =>
         let base = cidx * 16u64
         let take = if g_cnt - base < 16u64 { g_cnt - base } else { 16u64 }

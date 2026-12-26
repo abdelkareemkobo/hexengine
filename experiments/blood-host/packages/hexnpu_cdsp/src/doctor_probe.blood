@@ -1,0 +1,52 @@
+namespace hexnpu_cdsp
+
+@derive(std.Json)
+pub struct FastrpcEnvProbe {
+    pub cdsp_dev_exists: bool,
+    pub cdsp_dev_rw: bool,
+    pub libcdsprpc_found: bool,
+    pub skel_dir: str,
+    pub skel_v79_found: bool,
+    pub cdsp_open_ok: bool = false,
+    pub cdsp_open_rc: i32 = -1,
+}
+
+priv fn probe_open() -> i32 needs { CdspHw } {
+    let guard = process_cdsp_acquire() catch {
+        e => return match e { .OpenFailed(code) => code, _ => -1 }
+    }
+    defer process_cdsp_release(move guard)
+    if fastrpc_sym(c"remote_handle64_close") == 0 { return -2 }
+    fastrpc_rpcmem_init()
+    let h: [u64; 1] = [0]
+    let rc: i32 = 0
+    {
+        rc = fastrpc_cdsp_open(mut h)
+        defer {
+            let closed = fastrpc_cdsp_close(h[0])
+            if rc == 0 { rc = closed }
+        }
+        if rc == 0 && h[0] == 0 { rc = -1 }
+    }
+    rc
+}
+
+priv fn probe_fastrpc_env() -> FastrpcEnvProbe needs { CdspHw, std.sys.Fs } {
+    let skel_dir = fastrpc_ensure_dsp_library_path()
+    let probe = FastrpcEnvProbe {
+        cdsp_dev_exists: std.sys.Fs.exists("/dev/fastrpc-cdsp") ?? false,
+        cdsp_dev_rw: FastrpcDl.access_cstr(c"/dev/fastrpc-cdsp", 6) == 0,
+        libcdsprpc_found: fastrpc_ensure_lib() != 0,
+        skel_v79_found: skel_readable(skel_dir, "libhex2_skel_v79.so"),
+        skel_dir,
+    }
+    if probe.cdsp_dev_rw && probe.libcdsprpc_found && !probe.skel_dir.is_empty() {
+        probe.cdsp_open_rc = probe_open()
+        probe.cdsp_open_ok = probe.cdsp_open_rc == 0
+    }
+    probe
+}
+
+pub fn probe_cdsp_runtime() -> FastrpcEnvProbe needs { Runtime, std.sys.Fs } {
+    probe_fastrpc_env()
+}

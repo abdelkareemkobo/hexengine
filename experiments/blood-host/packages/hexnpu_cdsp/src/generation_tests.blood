@@ -518,6 +518,25 @@ test "verify: M4a Forced-Grammar Multi-Token StepBatch(k) skips deterministic JS
     }
 }
 
+test "EAGLE-3 rejects overflowing tensor ranges before reading or allocating" {
+    let raw = std.bytes.Bytes.zeroed(18)
+    assert unpack_e3_q4_0(raw, 0, 1, 32)?.q.len() == 16
+    assert (try unpack_e3_q4_0(raw, std.u64.MAX, 1, 32)) is .Err(NpuError.GgufFailed(-64))
+    assert (try unpack_e3_q4_0(raw, 0, 1u64 << 63, 64)) is .Err(NpuError.GgufFailed(-64))
+    assert (try unpack_e3_q4_0(raw, 0, 1u64 << 63, 32)) is .Err(NpuError.GgufFailed(-64))
+    assert (try read_e3_f32_vec(raw, std.u64.MAX, 1)) is .Err(NpuError.GgufFailed(-65))
+    assert (try read_e3_f32_vec(raw, 0, 1u64 << 62)) is .Err(NpuError.GgufFailed(-65))
+    let ti = gguf.TensorInfo {
+        name: gguf.Span { offset: 0, len: 0 }, n_dims: 2, elem_type: hexnpu_ir.GGML_T_Q4_0,
+        dims: [32, 1, 1, 1], offset: std.u64.MAX, byte_len: 18,
+    }
+    assert (try load_e3_q4_from_ti(raw, 1, .Some(ti.clone()), 1, 32)) is .Err(NpuError.GgufFailed(-64))
+    ti.elem_type = hexnpu_ir.GGML_T_F16
+    ti.dims[0] = 1
+    assert (try load_e3_norm_from_ti(raw, 1, .Some(ti), 1)) is .Err(NpuError.GgufFailed(-71))
+    assert eagle3_decode_d2t_i64([1, std.i64.MAX], 10) is .Err(NpuError.GgufFailed(-62))
+}
+
 test "verify: M4a EAGLE-3 tap_layers & d2t direct/delta decoding" {
     let t16 = eagle3_default_tap_layers(16u32)
     assert t16[0] == 2u32 && t16[1] == 8u32 && t16[2] == 13u32
@@ -608,6 +627,38 @@ test "spec completion emits one Finished for zero budget, EOS and normal generat
         let stopped = spec_events(false, 8, [id])
         assert stopped.len() == 2 && stopped[1] == TokenEvent.Finished(0)
     }
+}
+
+test "request sampler scores all valid tokens when the top 256 miss the grammar" {
+    let words: Vec<str> = []
+    let shortlist: Vec<hexnpu_ir.LogitPair> = []
+    for id in 0u32..256u32 {
+        words.push("bad$id")
+        shortlist.push(hexnpu_ir.LogitPair { id, logit: 10.0 })
+    }
+    words.push("{}")
+    words.push(r#"{"a":1}"#)
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(words, [], [0], .Raw)
+    let vocab = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    defer hexnpu_tok.grammar_vocab_close(move vocab)
+    let gs = hexnpu_tok.grammar_session_json_schema(vocab, r#"{"type":"object"}"#)?
+    defer hexnpu_tok.grammar_session_close(move gs)
+    assert hexnpu_tok.grammar_propose_forced_tokens(gs, 1).is_empty()
+    let (allowed, logits) = grammar_candidates(gs, shortlist) {
+        let scores = Vec.filled(258, 10.0f32)
+        scores[256] = 1.0
+        scores[257] = 2.0
+        scores
+    }
+    let sampler = RequestSampler.new(hexnpu_tok.SamplerConfig {}, true, [])
+    assert allowed.len() == 2 && logits[0] == 10.0
+    assert sampler.choose(logits, allowed) == .Some(257)
+    assert hexnpu_tok.grammar_session_accept(mut gs, 257)
+    let (stop, _) = grammar_candidates(gs, shortlist[1..]) {
+        assert false
+        []
+    }
+    assert stop.len() == 1 && stop[0].id == 0
 }
 
 test "grammar singleton updates history without consuming a random draw" {

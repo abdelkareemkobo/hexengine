@@ -1,4 +1,4 @@
-# AGENTS.md — Blood Thinking & Root Blood-Native Architecture (`experiments/blood-host/`)
+# AGENTS.md - Blood Thinking & Root Blood-Native Architecture (`experiments/blood-host/`)
 
 This experiment explores replacing HexEngine's C host runtime (`host/`) with **pure, idiomatic Blood** while keeping `host/` untouched. Do not treat Blood as "C with nicer syntax." When working in this directory, **flip the arrow**: **Blood is the source of truth** for memory ownership, shared binary ABIs, hardware lifecycle states, IR verification, concurrency, and formal correctness; C, Hexagon C, GLSL/SPIR-V, and ARM SME are reduced strictly to minimal ISA/driver leaf shims.
 
@@ -22,10 +22,10 @@ Everything in `experiments/blood-host/` moves toward these 7 root pillars (no ol
 ### Pillar 1: Direct `GGUF -> NPU` (Eliminating Python `.hex2` Offline Compilation)
 - Today, `tools/hex2_compile.py` offline-compiles GGUF into `.hex2`.
 - Long-term, Blood's built-in **`pkg/gguf`** (`std.os.mmap_ro` → `gguf.inspect` + `gguf.TensorIter`) + pure-Blood tile packers stream directly from `.gguf` into `rpcmem` CDSP arenas on load (zero Python compiler, zero duplicate multi-GB `.hex2` disk footprint).
-- Until all tile packers (`Q4_K`/`Q6_K` HVX/HMX layouts) move into Blood, `.hex2` is mapped **zero-copy** via `std.os.mmap_ro` (`linear struct std.ReadMap`) and parsed/patched 100% in Blood — never in C.
+- Until all tile packers (`Q4_K`/`Q6_K` HVX/HMX layouts) move into Blood, `.hex2` is mapped **zero-copy** via `std.os.mmap_ro` (`linear struct std.ReadMap`) and parsed/patched 100% in Blood - never in C.
 
 ### Pillar 2: Pure `needs {}` Pre-Flight Model Safety Estimator + `OracleGateLayer`
-- **Before touching FastRPC, CDSP, or DMA**, a 100% pure function (`needs {}`, zero FFI/IO — testable in VM and `pkg/verify`) inspects model metadata + `HwCaps` (RAM, 8 MiB VTCM, 24×256 MiB arena limit, 3.8 GiB CDSP VA budget, KV cache size) and returns a typed **`ModelFit`**:
+- **Before touching FastRPC, CDSP, or DMA**, a 100% pure function (`needs {}`, zero FFI/IO - testable in VM and `pkg/verify`) inspects model metadata + `HwCaps` (RAM, 8 MiB VTCM, 24×256 MiB arena limit, 3.8 GiB CDSP VA budget, KV cache size) and returns a typed **`ModelFit`**:
   - `ModelFit.PureNpu { dsp_bytes, arenas, kv_bytes, vtcm_peak }`
   - `ModelFit.CoStream { cpu_r, dsp_bytes, cpu_bytes, arenas, kv_bytes, vtcm_peak }`
   - `ModelFit.HybridGpu { gpu_layers, dsp_bytes, kv_bytes }`
@@ -98,7 +98,7 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
 1. **Subtraction-Form `requires` Bounds Proofs (`bgrep/prefilter.blood`):**
    - Always write `requires at <= d.len && d.len - at >= N` instead of `at + N <= d.len`. Addition can overflow `u64` and blocks Blood's prover from eliminating bounds checks; subtraction form lets `blood profile --prove` hit **`100%` trap-free** on `sketch_score_block32` and `fwht128_blocks`.
 2. **Hygienic Compile-Time `@deriver` + `quote { ... }` (`bawk2/defs.blood`):**
-   - Use `@deriver` over `std.meta.Schema` + `quote { ... }` to auto-generate bidirectional opcode/tag codecs (`NpuOp`, `TileFmt`, `GgmlType`) with compile-time variant caps—zero manual magic tag constants or encode/decode drift.
+   - Use `@deriver` over `std.meta.Schema` + `quote { ... }` to auto-generate bidirectional opcode/tag codecs (`NpuOp`, `TileFmt`, `GgmlType`) with compile-time variant caps - zero manual magic tag constants or encode/decode drift.
 3. **`@cold` Slow-Path + `@inline(always)` Fast-Path Splitting (`bdu/sum_fast.blood`, `bgrep/prefilter.blood`):**
    - Mark error handling, fallback paths, and startup setup `@cold` while keeping hot decode/SIMD helpers `@inline(always)` + `@overflow(wrap)` so hot loops stay compact inside ARM64's `64 KiB` L1I cache.
 4. **Compiled Fast-Path Plans With Explicit Deoptimization Points (`bjq/plan.blood`, `bawk2/ir.blood`):**

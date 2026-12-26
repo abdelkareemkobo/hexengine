@@ -20,7 +20,7 @@ test "hub routes Qwen3-8B NPU/48K-GPU, 12.4 GB MoE and 30B safetensors in priori
     assert qwen8b_npu.backend == .Npu && qwen8b_npu.recommended_kv_q4
     let qwen8b_48k = choose_optimal_backend(.Auto, 5_027_783_488, 49152, dense)
     assert qwen8b_48k.backend == .Gpu && qwen8b_48k.recommended_kv_q4
-    assert qwen8b_48k.reason == "Long context (>8K) auto-routed to Adreno X2-90 GPU (supports up to 48K KV)"
+    assert qwen8b_48k.reason == "Long context (>8K) auto-routed to Adreno X2-90 GPU"
     let moe = choose_optimal_backend(.Auto, 12_400_000_000, 49152, dense)
     assert moe.backend == .Gpu && !moe.recommended_kv_q4
     assert moe.reason == "Model exceeds Hexagon 3.75 GiB VA ceiling; auto-routing to Adreno X2-90 34.9 GiB UMA"
@@ -116,6 +116,7 @@ test "hub resolves aliases, paths, exact filenames and substrings without choosi
         assert (resolve_model_alias_or_path(path, models) ?? "") == path
         assert (resolve_model_alias_or_path(id, models) ?? "") == path
     }
+    assert resolve_model_alias_or_path("Llama-3.2-1B", models) is .Some("/models/Llama-3.2-1B-Instruct-Q4_0.gguf")
     assert resolve_model_alias_or_path("QWEN3-8B-q4_k_m.gguf", models) is .Some("/models/Qwen3-8B-Q4_K_M.gguf")
     assert resolve_model_alias_or_path("gLiMmEr", models) is .Some("/models/Muse-Glimmer-1.5-30B.gguf")
     assert resolve_model_alias_or_path(" ", models).is_none()

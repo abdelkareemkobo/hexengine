@@ -1,0 +1,87 @@
+namespace hexnpu_ir
+
+test "SoC identifiers select the installed DSP variant in priority order" {
+    for machine in ["X2E-96-100", "Glymur"] {
+        assert classify_soc_sku("", "", machine) == .X2EliteV81
+    }
+    assert classify_soc_sku("662\n", "SM8750", "") == .X2EliteV81
+    for chip in [" SM8750P\n", "SM8750"] {
+        let sku = classify_soc_sku("605", chip, "")
+        assert sku == .Snapdragon8EliteV79 && recommended_skel_name(sku) == "libhex2_skel_v79.so"
+    }
+    assert classify_soc_sku("605", "", "") == .X1EliteV73
+    assert classify_soc_sku("", "", "X1E") == .X1EliteV73
+    assert classify_soc_sku("", "", "") == .UnknownArm64
+    assert recommended_skel_name(.X2EliteV81) == "libhex2_skel.so"
+}
+
+test "meminfo parses complete keys and kB values only" {
+    let mem = "MemTotal:       48802760 kB\nMemAvailable:\t30764852 kB\n"
+    assert parse_meminfo_kb(mem, "MemTotal") == 48802760
+    assert parse_meminfo_kb(mem, "MemAvailable") == 30764852
+    assert parse_meminfo_kb(mem, "Mem") == 0
+    for bad in ["x", "-1 kB", "4 MB", "42", "1 kB extra", "18446744073709551616 kB"] {
+        assert parse_meminfo_kb("MemTotal: $bad", "MemTotal") == 0
+    }
+}
+
+priv fn fit_input(arch: str) -> ModelFitInput {
+    ModelFitInput {
+        arch: arch.clone(), file_bytes: 750 * MIB, n_layer: 16, n_embd: 2048, n_kv_head: 8,
+        ctx_len: 4096, avail_ram_bytes: 8192 * MIB, npu_ready: true, sku: .X2EliteV81,
+    }
+}
+
+test "dense 1B and 8B fit with Q8 at 4K and Q4 at 8K" {
+    let input = fit_input("llama")
+    let small = evaluate_model_fit(input)
+    assert small.verdict == .FitsNpu && small.est_npu_va_mib == 540 + 128 + 64
+    let qwen = ModelFitInput { arch: "qwen3", file_bytes: 5_027_783_488, n_layer: 36, n_embd: 4096, ..input }
+    let compact = evaluate_model_fit(qwen)
+    assert compact.verdict == .FitsNpu && compact.recipe_name == "auto"
+    qwen.ctx_len = 8192
+    assert evaluate_model_fit(qwen).est_npu_va_mib == compact.est_npu_va_mib
+}
+
+test "the 3840 MiB address space limit is inclusive and checked in bytes" {
+    let input = ModelFitInput { n_layer: 22, file_bytes: 5000 * MIB, ..fit_input("qwen3") }
+    let fit = evaluate_model_fit(input)
+    assert fit.est_npu_va_mib == 3840 && fit.verdict == .FitsNpu
+    input.file_bytes += 2
+    assert evaluate_model_fit(input).verdict == .FitsGpu
+}
+
+test "RAM includes KV and reserve before routing to GPU" {
+    let input = fit_input("qwen2")
+    input.avail_ram_bytes = (750 + 128 + 512) * MIB
+    assert evaluate_model_fit(input).verdict == .FitsNpu
+    input.avail_ram_bytes -= 1
+    assert evaluate_model_fit(input).verdict == .InsufficientRam
+    input.avail_ram_bytes = 0
+    input.ctx_len = 8193
+    assert evaluate_model_fit(input).verdict == .FitsGpu
+    input.ctx_len = 1024
+    input.npu_ready = false
+    assert evaluate_model_fit(input).reason.contains("--backend gpu")
+    input.n_layer = std.u32.MAX
+    input.n_kv_head = std.u32.MAX
+    input.avail_ram_bytes = 8192 * MIB
+    assert evaluate_model_fit(input).verdict == .InsufficientRam
+}
+
+test "ASR and embedding fit without dense KV, drafts and sparse models explain the next step" {
+    for arch in ["cohere_asr", "cohere_v2", "bert", "jina-bert-v2", "nomic-bert"] {
+        let input = fit_input(arch)
+        let fit = evaluate_model_fit(input)
+        assert fit.verdict == (if arch.starts_with("cohere") { ModelFitVerdict.FitsNpu } else { .FitsCpuEmbedding })
+        input.avail_ram_bytes = MIB
+        assert evaluate_model_fit(input).verdict == .InsufficientRam
+    }
+    for arch in ["inkling2_loop", "qwen3moe", "eagle3", "dflash", "unknown"] {
+        let fit = evaluate_model_fit(fit_input(arch))
+        assert fit.verdict == .UnsupportedArch
+        assert fit.reason.contains(match arch { "eagle3" | "dflash" => "--eagle3", "unknown" => "cohere_asr", _ => "plan-moe" })
+    }
+    assert evaluate_model_fit(fit_input("")).verdict == .InvalidModel
+    assert evaluate_model_fit(ModelFitInput { file_bytes: 0, ..fit_input("llama") }).verdict == .InvalidModel
+}

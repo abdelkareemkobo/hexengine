@@ -1,0 +1,362 @@
+namespace hexnpu_serve
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
+}
+
+priv fn emit_abi_headers() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let c_hdr = hexnpu_ir.generate_c11_abi_header()
+    let wgsl_hdr = hexnpu_ir.generate_wgsl_abi_header()
+    std.sys.Fs.make_dir_all("packages/hexnpu_cdsp/generated")?
+    std.sys.write_text("packages/hexnpu_cdsp/generated/hex2_blood_abi.h", c_hdr)?
+    std.sys.write_text("packages/hexnpu_cdsp/generated/hex2_blood_abi.wgsl", wgsl_hdr)?
+    write_line("Generated hex2_blood_abi.h (${c_hdr.len()} B) and hex2_blood_abi.wgsl (${wgsl_hdr.len()} B)\n")
+}
+
+priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn parse_f32_default(s: str, fallback: f32) -> f32 {
+    try { std.num.parse_f64(s)?.to_f32() } catch {
+        std.Malformed { .. } => fallback
+    }
+}
+
+priv fn default_pull_dest_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEXENGINE_MODELS_DIR") is .Some(root) { return root }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".local/share/hex/models")
+    }
+    "."
+}
+
+priv fn dir_safetensors_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let total: u64 = 0u64
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.name).ends_with(".safetensors") {
+            let p = std.path.join(dir, entry.name)
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { std.sys.IoError { .. } => continue }
+            if st.kind == .File { total = hexnpu_ir.sat_add_u64(total, st.len) }
+        }
+    }
+    total
+}
+
+priv fn run_plan_moe_cli(raw_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let path = resolve_cli_model_path(raw_arg)
+    let gmap = try { std.os.mmap_ro(path)? } catch {
+        std.os.Errno { code } => {
+            write_line("Error: failed to mmap '${path}' (errno=${code})\n")
+            return 1u8
+        }
+    }
+    let gbytes = gmap.view_of()
+    let out: Result<str, str> = match hexnpu_gpu.inspect_moe_gguf(gbytes, gbytes.len()) {
+        .Ok(gf) => match hexnpu_gpu.parse_moe_gguf_spec(gf) {
+            .Ok(spec) => match hexnpu_gpu.plan_moe_memory(spec, gf) {
+                .Ok(plan) => .Ok(hexnpu_gpu.format_moe_plan(spec, plan))
+                .Err(e) => .Err(e)
+            }
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
+    match out {
+        .Ok(summary) => { write_line("${summary}\n"); 0u8 }
+        .Err(msg) => { write_line("Error: ${msg}\n"); 1u8 }
+    }
+}
+
+// Keep each mapping local to the inspection. No payload reads, cache files
+// or backend selection in this command, even for a multi-shard directory.
+priv fn plan_shard(
+    mut plan: hexnpu_ir.TensorPlan, path: str, index: Option<view hexnpu_ir.SafeIndex>, shard: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .Err("Cannot map $path")
+    }
+    let result = try {
+        let manifest = hexnpu_ir.parse_safetensors(file.view_of())?
+        if index is .Some(idx) { idx.check_shard(shard, manifest)? }
+        plan.add(manifest)?
+    }
+    std.ReadMap.close(move file) catch { std.os.Errno { .. } => return .Err("Cannot unmap $path") }
+    if result is .Err(e) { return .Err("$path ($e)") }
+    .Ok(())
+}
+
+priv fn plan_safetensors(path: str) -> Result<hexnpu_ir.TensorPlan, str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .Err("Cannot stat $path")
+    }
+    let target = path.clone()
+    if st.kind == .Dir {
+        let idx = std.path.join(path, "model.safetensors.index.json")
+        target = if std.sys.Fs.exists(idx) ?? false { idx } else { std.path.join(path, "model.safetensors") }
+    }
+    let plan = hexnpu_ir.TensorPlan {}
+    if target.ends_with(".safetensors.index.json") {
+        let dir = std.path.parent(target) ?? ""
+        let raw = std.sys.Fs.read(target) catch { std.sys.IoError { .. } => return .Err("Cannot read $target") }
+        let .Ok(index) = try { hexnpu_ir.parse_safetensors_index(raw)? } else { return .Err("Invalid index $target") }
+        for i in 0..index.shards.len() {
+            plan_shard(mut plan, std.path.join(dir, index.shards[i]), .Some(index), i)?
+        }
+        if try { index.check_plan(plan)? } is .Err(_) { return .Err("Index tensor count or total_size mismatch") }
+    } else {
+        plan_shard(mut plan, target, .None, 0)?
+    }
+    .Ok(plan)
+}
+
+priv fn concurrency_arg(value: str) -> Result<u16, str> {
+    let n = parse_u64_default(value, 0)
+    if n == 0 || n > std.u16.MAX.to_u64() { return .Err("--cc requires an integer in 1..65535") }
+    .Ok(n.to_u16())
+}
+
+priv fn offline_plan(plan: Command) -> Result<str, str> needs { std.sys.Fs } {
+    if plan is .PlanSafetensors(path) {
+        let p = plan_safetensors(path)?
+        return .Ok("architecture_hint=${p.features.arch().as_str()} tensors=${p.tensors} source_bytes=${p.source_bytes} fp16_bytes=${p.fp16_bytes} shared_bytes=${p.shared_bytes} expert_bytes=${p.expert_bytes} planned_bytes=${p.total_bytes()} savings_bytes=${p.savings_bytes()}")
+    }
+    let .PlanBatch(path, cc) = plan else { return .Err("Expected a planning command") }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("Cannot read $path") }
+    let .Ok(input) = try { std.json.decode_bytes<BatchTrace>(raw)? } else {
+        return .Err("Expected block_tokens, max_blocks and requests with prompt and decode token arrays")
+    }
+    match try { plan_batch_trace(input, cc)? } {
+        .Ok(report) => .Ok(std.json.encode(report))
+        .Err(e) => .Err("Invalid batch trace ($e)")
+    }
+}
+
+priv fn vec_l2_norm_f64(v: [f32]) -> f64 {
+    let ss = 0.0f64
+    for x in v {
+        let d = x.to_f64()
+        ss += d * d
+    }
+    std.f64.sqrt(ss)
+}
+
+priv fn run_embed_cli_texts(
+    model_path: str,
+    texts: [str],
+    use_last: bool,
+) -> u8 needs { std.sys.Stdio, std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+    match embed_texts_from_gguf_file(model_path, texts, use_last) {
+        .Ok((vectors, total_tokens)) => {
+            let pool_name = if use_last { "last" } else { "mean" }
+            let dim = if vectors.len() > 0u64 { vectors[0].len() } else { 0u64 }
+            write_line("Model: ${model_path} | dim=${dim} | tokens=${total_tokens} | pooling=${pool_name}\n")
+            for idx in 0..vectors.len() {
+                let norm = vec_l2_norm_f64(vectors[idx])
+                write_line("  [${idx}] l2_norm=${std.text.fmt_f64_fixed(norm, 6)}\n")
+            }
+            if vectors.len() >= 2u64 {
+                let sim = cosine_similarity_f32(vectors[0], vectors[1])
+                write_line("  cosine_similarity(0, 1) = ${std.text.fmt_f64_fixed(sim, 6)}\n")
+            }
+            0u8
+        }
+        .Err(msg) => {
+            write_line("Error: ${msg}\n")
+            1u8
+        }
+    }
+}
+
+priv fn auto_backend(mut opts: RunOptions) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = if !opts.args.safetensors.is_empty() { opts.args.safetensors.clone() } else { opts.model.clone() }
+    let (is_dir, bytes): (bool, u64) = match try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } {
+        .Ok(st) => if st.kind == .Dir { (true, dir_safetensors_bytes(path)) } else { (false, st.len) }
+        .Err(_) => (false, 0)
+    }
+    let (kind, _) = classify_model_filename(std.path.file_name(path) ?? path, bytes)
+    let hints = BackendHints {
+        is_asr: !opts.args.wav.is_empty() || kind == "asr",
+        is_embedding: kind == "embedding",
+        is_safetensors_dir: !opts.args.safetensors.is_empty() || is_dir,
+    }
+    let dec = choose_optimal_backend(.Auto, bytes, opts.ctx, hints)
+    write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, recommended_kv_q4=${dec.recommended_kv_q4})\n")
+    if opts.recipe_mode == .Auto && dec.recommended_kv_q4 && opts.args.kv.is_empty() { opts.kv = .Q4_0 }
+    if is_dir && opts.args.safetensors.is_empty() { opts.args.safetensors = opts.model.clone() }
+    opts.backend = dec.backend
+}
+
+priv fn lm_mode(args: RunArgs) -> hexnpu_cdsp.LmMode {
+    if args.exact_lm { return .Exact }
+    if args.verify_sketch { return .SketchVerified }
+    .Sketch
+}
+
+priv fn hxmf_policy(args: RunArgs) -> hexnpu_ir.HxmfPolicyMode {
+    if args.hxmf_sc_full { return .HmxScFull }
+    if args.hxmf_sc { return .HmxScUp }
+    if args.hxmf_hmx && args.hxmf_mixed { return .HmxA1Mixed }
+    if args.hxmf_hmx { return .HmxA1 }
+    if args.hxmf_mixed { return .LegacyMixed }
+    .Standard
+}
+
+priv fn compile_options(opts: RunOptions) -> Result<hexnpu_cdsp.CompileOptions, str> {
+    let a = opts.args
+    let policy = hxmf_policy(a)
+    let quant = if a.quant_policy is .Some(spec) {
+        match hexnpu_ir.quant_policy_parse_spec(spec) {
+            .Ok(qp) => qp
+            .Err(msg) => return .Err("invalid --quant-policy '$spec': $msg")
+        }
+    } else {
+        hexnpu_ir.quant_policy_from_preset(policy)
+    }
+    .Ok(hexnpu_cdsp.CompileOptions {
+        recipe_mode: opts.recipe_mode, cc: opts.cc, kv_explicit: !a.kv.is_empty(),
+        ctx_len: opts.ctx, req_cpu_r: opts.cpu_r, cpu_r_explicit: a.costream.is_some(),
+        kv_fmt: opts.kv, need_exact_vocab: !a.serve && (a.exact_lm || a.verify_sketch),
+        use_cache: !a.no_cache, policy, has_custom_policy: a.quant_policy.is_some(), quant_policy: quant,
+    })
+}
+
+priv fn asr_policy(opts: RunOptions, compile: hexnpu_cdsp.CompileOptions) -> hexnpu_ir.QuantPolicy {
+    if compile.has_custom_policy || compile.policy != .Standard { return compile.quant_policy }
+    if opts.args.asr_engine is .Some(engine) { return hexnpu_ir.quant_policy_for_asr(engine == "hmx") }
+    hexnpu_ir.ArchFamily.CohereAsr.recipe(opts.ctx, opts.cc, opts.recipe_mode).quant_policy
+}
+
+priv fn asr_options(
+    opts: RunOptions, compile: hexnpu_cdsp.CompileOptions, move path: str,
+) -> hexnpu_cdsp.AsrRunConfig {
+    let policy = asr_policy(opts, compile)
+    hexnpu_cdsp.AsrRunConfig {
+        gguf_path: path, wav_path: opts.args.wav.clone(), lang: opts.args.lang.clone(), style: opts.args.style.clone(),
+        kv_fmt: opts.kv, use_hmx: policy.use_hmx, has_custom_policy: true, quant_policy: policy,
+        max_new_req: if opts.explicit_tokens { opts.tokens } else { 0 },
+    }
+}
+
+priv fn diagnostic_steps(opts: RunOptions) -> u32 {
+    if opts.args.weight_audit && !opts.explicit_tokens { return 4 }
+    if opts.tokens > 32 { 16 } else { opts.tokens }
+}
+
+priv fn run_npu(
+    opts: RunOptions, compile: hexnpu_cdsp.CompileOptions,
+) -> u8 needs { std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    let slot = hexnpu_cdsp.cdsp_slot_new()
+    let a = opts.args
+    match opts.mode {
+        .Diagnose | .Asr => {
+            let path = if !a.asr_model.is_empty() {
+                a.asr_model.clone()
+            } else if opts.mode == .Asr && !opts.explicit_model {
+                default_cohere_asr_gguf(cohere_paths())
+            } else {
+                opts.model.clone()
+            }
+            let arch = if a.wav.is_empty() { hexnpu_cdsp.gguf_architecture(path) } else { "" }
+            if opts.mode == .Asr {
+                hexnpu_cdsp.run_live_asr_gguf(slot, asr_options(opts, compile, move path))?
+            } else if !a.wav.is_empty() || hexnpu_ir.classify_arch_family(arch) == .CohereAsr {
+                if a.wav.is_empty() { return cli_error("ASR diagnose requires --wav <path>") }
+                hexnpu_cdsp.run_diagnose_asr_gguf(slot, asr_options(opts, compile, move path), a.ops)?
+            } else {
+                hexnpu_cdsp.run_diagnose_gguf_ops(slot, path, opts.spec, compile.for_arch(arch), diagnostic_steps(opts), a.ops)?
+            }
+        }
+        .TestMoe => hexnpu_cdsp.run_live_moe_parity_proof(slot)?
+        .BenchSlruMoe => hexnpu_cdsp.run_live_slru_moe_proof(slot, if opts.explicit_model { opts.model.clone() } else { "" })?
+        .BenchCc => hexnpu_cdsp.run_live_multi_seq_bench(slot, opts.model, compile, opts.cc, opts.tokens)?
+        .Serve => {
+            let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
+            run_http_server(
+                primary, a.asr_model, asr_policy(opts, compile), opts.port, compile, opts.idle_ms,
+                opts.spec.mode, opts.spec.spec_k, opts.cc, a.prefix_cache,
+            )?
+        }
+        .Generate => {
+            let effective = if compile.recipe_mode == .Tuned {
+                compile.for_arch(hexnpu_cdsp.gguf_architecture(opts.model))
+            } else { compile }
+            hexnpu_cdsp.run_live_npu_gguf(slot, opts.model, [], a.prompt, lm_mode(a), opts.spec, effective, opts.tokens)?
+        }
+        .EmitAbi | .BenchDyn => return 1
+    }
+    0
+}
+
+priv fn run_gpu(
+    opts: RunOptions, compile: hexnpu_cdsp.CompileOptions,
+) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, hexnpu_cdsp.ArmOryonIsa, hexnpu_gpu.AdrenoVkShim } fails { hexnpu_cdsp.NpuError } {
+    let a = opts.args
+    if !a.safetensors.is_empty() || !a.hex2_cache.is_empty() {
+        run_live_gpu_safetensors(
+            a.safetensors, a.hex2_cache, a.hex2_out, parse_u64_default(a.layers, 0).to_u32(),
+            [], a.prompt, lm_mode(a), opts.spec, compile, opts.explicit_ctx, parse_f32_default(a.temp, 0.0), opts.tokens,
+        )?
+    } else {
+        run_live_gpu_gguf(opts.model, [], a.prompt, lm_mode(a), opts.spec, compile, opts.tokens)?
+    }
+}
+
+priv fn backend_error(err: hexnpu_cdsp.NpuError, gpu: bool) -> u8 needs { std.sys.Stdio } {
+    let engine = if gpu { "GPU" } else { "cdsp" }
+    let (status, message): (u8, str) = match err {
+        .OpenFailed(code) => (1, if gpu { "GPU open failed: $code" } else { "NPU open failed: $code" })
+        .AllocFailed(bytes) => (2, if gpu { "GPU alloc failed: $bytes B" } else { "rpcmem alloc failed: $bytes B" })
+        .MapFailed(code) => (3, if gpu { "GPU map failed: $code" } else { "fastrpc mmap failed: $code" })
+        .InitFailed(code) => (4, "$engine init failed: $code")
+        .ServeFailed => (5, "$engine serve start failed")
+        .StepFailed(code) => (6, "$engine step failed: $code")
+        .InvalidHex2(code) => (7, if gpu { "invalid GPU plan/model: $code" } else { "invalid .hex2: $code" })
+        .GgufFailed(code) => (8, "gguf load failed: $code")
+    }
+    write_line("$message\n")
+    status
+}
+
+priv fn execute_run(
+    move opts: RunOptions,
+) -> u8 needs { std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+    if opts.backend == .Auto { auto_backend(mut opts) }
+    if !opts.args.serve && !opts.args.diagnose && !opts.args.ops && !opts.args.weight_audit {
+        if opts.backend == .EmbeddingCpu {
+            if opts.args.prompt.is_empty() { return cli_error("embedding model requires --prompt <text> (or use `hexnpu embed <model> <text>`)") }
+            return run_embed_cli_texts(opts.model, [opts.args.prompt.clone()], false)
+        }
+        if opts.backend == .AsrNpu && opts.args.wav.is_empty() {
+            return cli_error("ASR requires a WAV or FLAC file via --wav <path> or `hexnpu asr <path>`")
+        }
+    }
+    if opts.mode == .EmitAbi {
+        emit_abi_headers() catch { std.sys.IoError { .. } => { write_line("ABI header emit IO error\n"); return 1 } }
+        return 0
+    }
+    if opts.mode == .BenchDyn {
+        hexnpu_cdsp.bench_oryon_par_map_dynamic(40)
+        return 0
+    }
+    let compile = match compile_options(opts) {
+        .Ok(c) => c
+        .Err(msg) => return cli_error(msg)
+    }
+    if opts.backend == .Gpu {
+        run_gpu(opts, compile) catch { e => return backend_error(e, true) }
+        return 0
+    }
+    run_npu(opts, compile) catch { e => backend_error(e, false) }
+}
+
+priv fn cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    if msg.starts_with("Usage:") || msg.starts_with("Use --cc") { write_line("$msg\n") }
+    else { write_line("Error: $msg\n") }
+    1
+}

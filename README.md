@@ -42,15 +42,39 @@ Measured live on **Snapdragon X2 Elite (`X2E-96-100`)**, Linux `7.3` (zero env v
 
 ## Quick Start
 
-```bash
-# Check, lint, and test offline (no CDSP required)
-cd experiments/blood-host && blood check && blood lint packages/ && blood test
+On Snapdragon Linux (ARM64), the NPU needs FastRPC and `libcdsprpc`.
+Use a local GGUF path or a model name from `hexnpu list`.
 
-# Build release host binary (zero libcdsprpc.so link dep, zero env vars)
+```sh
+curl -fsSL https://raw.githubusercontent.com/abdelkareemkobo/hexengine/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+hexnpu doctor
+hexnpu doctor Llama-3.2-1B --ctx 4096
+hexnpu run Llama-3.2-1B "Hi" --n 16
+hexnpu serve Qwen3-8B --port 8080 --cc 4
+hexnpu transcribe cohere-nano audio.wav --lang en
+```
+
+For C or JNI, include `hexengine.h` and link `libhexengine.so` with `-lhexengine`.
+Pass the GGUF path and prompt as UTF-8 bytes with their lengths. Use `NULL` only with length zero.
+With a `uint8_t out[4096]` buffer, `n` is the byte count without a trailing NUL or a negative error code.
+
+```c
+#include "hexengine.h"
+int64_t h = hexengine_open(model, model_len, 1024, 0);
+int32_t n = h > 0 ? hexengine_generate(h, prompt, prompt_len, 16, 0.0f, out, sizeof out) : (int32_t)h;
+if (h > 0) hexengine_close(h);
+```
+
+Build from source with Blood 0.0.19 and Clang 20 or newer.
+
+```sh
+cd experiments/blood-host
+blood pkg fetch && blood check && blood lint packages/ && blood test
 blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu
-
-# Serve OpenAI + Anthropic + Audio + Embeddings API with continuous batching
-./.blood/hexnpu --serve --port 8080 --cc 4
+blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
+  --emit cdylib --rt-prefix hexengine --emit-header .blood/hexengine.h -o .blood/libhexengine.so
+./.blood/hexnpu doctor
 ```
 
 <details>

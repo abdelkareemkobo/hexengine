@@ -58,6 +58,12 @@ pub enum MoeGate { Softmax, Sigmoid }
 pub struct MoeModelSpec {
     pub arch: MoeArch,
     pub n_layers: u32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    pub loop_count: u32,
+    pub n_kv_slots: u32,
+    pub sliding_window: u32,
+    pub windowed_visits: u32,
     pub leading_dense_layers: u32,
     pub dim: u32,
     pub n_heads: u32,
@@ -209,6 +215,22 @@ pub fn parse_moe_gguf_spec(gf: GgufFile) -> Result<MoeModelSpec, str> {
         n_experts < 2 || top_k == 0 || top_k > n_experts {
         return .Err("Invalid MoE dimensions or top-k")
     }
+    let sched = hexnpu_ir.loop_schedule_identity(n_layers)
+    let count_key = if gf.kv.contains("$a.loop.count") { "$a.loop.count" } else { "$a.loop_count" }
+    sched.loop_count = moe_uint(gf, count_key, sched.loop_count)?
+    sched.loop_start = moe_uint(gf, "$a.loop.start", sched.loop_start)?
+    sched.loop_end = moe_uint(gf, "$a.loop.end", sched.loop_end)?
+    let n_kv_slots = hexnpu_ir.loop_schedule_visits(sched)?
+    let sliding_window = if sched.loop_count > 1 { moe_uint(gf, "$a.attention.sliding_window", 0)? } else { 0u32 }
+    let windowed_visits = if sliding_window > 0 { n_kv_slots } else { 0u32 }
+    if sliding_window > 0 && gf.kv.lookup("$a.attention.sliding_window_pattern") is .Some(pattern) {
+        let .Some(mask) = pattern.as_array_info(gf.bytes) else { return .Err("Invalid sliding window pattern") }
+        if mask.elem_type != .Bool || mask.count != n_layers { return .Err("Invalid sliding window mask") }
+        windowed_visits = 0
+        for visit in hexnpu_ir.build_visit_schedule(sched)? {
+            if gf.bytes[mask.data_offset + visit.physical_layer.to_u64()] != 0 { windowed_visits += 1 }
+        }
+    }
     let n_heads = moe_heads(gf, "$a.attention.head_count", n_layers, 0)?
     let n_kv_heads = moe_heads(gf, "$a.attention.head_count_kv", n_layers, n_heads)?
     if n_kv_heads == 0 || n_heads < n_kv_heads || n_heads % n_kv_heads != 0 {
@@ -270,6 +292,8 @@ pub fn parse_moe_gguf_spec(gf: GgufFile) -> Result<MoeModelSpec, str> {
     } else { false }
     let spec = MoeModelSpec {
         arch, n_layers, leading_dense_layers, dim, n_heads, n_kv_heads, head_dim, vocab_size, max_ctx,
+        loop_start: sched.loop_start, loop_end: sched.loop_end, loop_count: sched.loop_count, n_kv_slots,
+        sliding_window, windowed_visits,
         ffn_dim, expert_ffn_dim, shared_ffn_dim, n_experts, top_k, n_shared_experts, norm_weights_softmax,
         has_qk_norm,
         rope_theta: moe_positive(gf, "$a.rope.freq_base", 10000.0f32)?,
@@ -287,6 +311,7 @@ pub struct MoeMemoryPlan {
     pub router_bytes: u64,
     pub shared_expert_bytes: u64,
     pub routed_expert_bytes: u64,
+    pub unique_active_bytes: u64,
     pub active_bytes_per_tok: u64,
     pub total_bytes: u64,
     pub n_gpu_ssbos: u64,
@@ -355,21 +380,51 @@ priv fn moe_chunks(gf: GgufFile, split_rows: bool) -> Result<Vec<WeightChunk>, s
     .Ok(chunks)
 }
 
+priv fn in_moe_core(spec: MoeModelSpec, name: str) -> bool {
+    if spec.loop_count <= 1 || !name.starts_with("blk.") { return false }
+    let end = name.find_from(".", 4) ?? return false
+    let layer = std.num.parse_u64(name[4..end]) ?? return false
+    layer >= spec.loop_start && layer < spec.loop_end
+}
+
+// Apply top-k after summing split experts. The remainder and k both fit in u32.
+priv fn routed_active_bytes(bytes: u64, e: u64, k: u64) -> u64 {
+    (bytes / e) * k + ((bytes % e) * k) / e
+}
+
+priv fn moe_bandwidth_limit(bytes: u64) -> f64 {
+    140_000_000_000.0 / bytes.to_f64()
+}
+
 pub fn plan_moe_memory(spec: MoeModelSpec, gf: GgufFile) -> Result<MoeMemoryPlan, str> {
     let e = spec.n_experts.to_u64()
     let k = spec.top_k.to_u64()
     if e < 2 || k == 0 || k > e { return .Err("Invalid top-k") }
+    if spec.loop_count == 0 { return .Err("Invalid loop count") }
     let total: u64 = 0
     let dense: u64 = 0
     let router: u64 = 0
     let shared: u64 = 0
     let routed: u64 = 0
+    let core: u64 = 0
+    let core_routed: u64 = 0
+    let lookup: u64 = 0
     for name in gf.tensors.keys_view() {
         let .Some(t) = gf.tensors.get_view(name) else { return .Err("Missing $name") }
         let size = t.byte_len
         if size > std.u64.MAX - total { return .Err("GGUF payload size overflow") }
         total += size
-        match moe_weight(name) {
+        // Keep the entire table resident, but fetch one row per token.
+        if name == "token_embd.weight" {
+            if t.dims[1] == 0 { return .Err("Empty embedding table") }
+            lookup = size / t.dims[1]
+            continue
+        }
+        let role = moe_weight(name)
+        if in_moe_core(spec, name) {
+            if role is .Routed { core_routed += size } else { core += size }
+        }
+        match role {
             .Dense => { dense += size }
             .Router => { router += size }
             .Shared => { shared += size }
@@ -377,9 +432,10 @@ pub fn plan_moe_memory(spec: MoeModelSpec, gf: GgufFile) -> Result<MoeMemoryPlan
         }
     }
     if routed == 0 || router == 0 { return .Err("Missing routed weights") }
-    // The router and all dense/shared tensors run on every token. Split
-    // the ratio first so even u64-scale payloads cannot overflow routed*k.
-    let active = total - routed + (routed / e) * k + ((routed % e) * k) / e
+    let unique = lookup + dense + router + shared + routed_active_bytes(routed, e, k)
+    let per_pass = core + routed_active_bytes(core_routed, e, k)
+    let extra = per_pass.checked_mul((spec.loop_count - 1).to_u64()) ?? return .Err("Loop traffic overflow")
+    let active = unique.checked_add(extra) ?? return .Err("Active byte count overflow")
     let fits_npu_va = total <= 3_750_000_000
     let fits_gpu = total <= ADRENO_MAX_W_CHUNKS.to_u64() * ADRENO_DEFAULT_CHUNK_BYTES
     let regime = if fits_npu_va { "NPU_HEX3_REGIME1" } else if fits_gpu { "ADRENO_GPU_UMA" } else { "CPU_SME_STREAM" }
@@ -394,16 +450,34 @@ pub fn plan_moe_memory(spec: MoeModelSpec, gf: GgufFile) -> Result<MoeMemoryPlan
     let count = if fits_gpu { chunks.len() } else { 1 + (total - 1) / ADRENO_DEFAULT_CHUNK_BYTES }
     .Ok(MoeMemoryPlan {
         dense_attn_bytes: dense, router_bytes: router, shared_expert_bytes: shared,
-        routed_expert_bytes: routed, active_bytes_per_tok: active, total_bytes: total,
+        routed_expert_bytes: routed, unique_active_bytes: unique, active_bytes_per_tok: active, total_bytes: total,
         n_gpu_ssbos: count, gpu_ssbos: chunks, fits_npu_va, recommended_regime: regime,
-        est_tok_s_at_140gbs: 140_000_000_000.0 / active.to_f64(),
+        est_tok_s_at_140gbs: moe_bandwidth_limit(active),
     })
 }
 
 pub fn format_moe_plan(spec: MoeModelSpec, plan: MoeMemoryPlan) -> str {
     let rate = std.f64.round(plan.est_tok_s_at_140gbs * 100.0) / 100.0
-    let out = "${spec.arch}  ${spec.n_layers} layers  top-${spec.top_k}/${spec.n_experts}  ${plan.recommended_regime}\n"
+    let out = "${spec.arch}  ${spec.n_layers} layers"
+    if spec.loop_count > 1 {
+        out.push(" (${spec.n_kv_slots} visits, ${spec.loop_count}x core ${spec.loop_start}..${spec.loop_end})")
+    }
+    out.push("  top-${spec.top_k}/${spec.n_experts}  ${plan.recommended_regime}\n")
     out.push("Dense ${plan.dense_attn_bytes} B  router ${plan.router_bytes} B  shared ${plan.shared_expert_bytes} B  routed ${plan.routed_expert_bytes} B\n")
-    out.push("${plan.total_bytes} B total  ${plan.n_gpu_ssbos} SSBOs  ${plan.active_bytes_per_tok} B/token  ~$rate tok/s at 140 GB/s")
+    out.push("${plan.total_bytes} B total  ${plan.n_gpu_ssbos} SSBOs  ")
+    if spec.loop_count > 1 { out.push("${plan.unique_active_bytes} B unique  ") }
+    out.push("Weights ${plan.active_bytes_per_tok} B/token  ~$rate tok/s at 140 GB/s")
+    // Model one read per visible K and V row at the server's 16K fallback tier.
+    let ctx: u32 = 16_384
+    if spec.loop_count > 1 && spec.max_ctx >= ctx && spec.head_dim % 32 == 0 {
+        let full = spec.n_kv_slots - spec.windowed_visits
+        let rows = full * ctx + spec.windowed_visits * std.num.min(ctx, spec.sliding_window)
+        let .Ok((_, stride)) = kv_geometry(spec.n_kv_heads, spec.head_dim, GPU_KV_Q8_0) else { return out }
+        let kv = rows.to_u64() * 2 * stride.to_u64() * 4
+        let bytes = plan.active_bytes_per_tok.checked_add(kv) ?? return out
+        let with_kv = std.f64.round(moe_bandwidth_limit(bytes) * 100.0) / 100.0
+        let gb = std.f64.round(bytes.to_f64() / 10_000_000.0) / 100.0
+        out.push("\nWeights + Q8_0 KV reads ($ctx tokens, $full full, ${spec.windowed_visits} windowed)  $bytes B/token ($gb GB/token)  ~$with_kv tok/s at 140 GB/s")
+    }
     out
 }
