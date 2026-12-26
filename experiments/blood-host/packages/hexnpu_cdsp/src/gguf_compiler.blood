@@ -246,8 +246,8 @@ pub fn open_gguf_vocab_source(gguf_path: str, dim: u64, vocab_size: u64) -> Gguf
        ti_out.dims[0] != dim || ti_out.dims[1] != vocab_size {
         fail NpuError.GgufFailed { code: -42i32 }
     }
-    if !check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, vocab_size * emb_rb) ||
-       !check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, vocab_size * out_rb) {
+    if !check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, hexnpu_ir.sat_mul_u64(vocab_size, emb_rb)) ||
+       !check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, hexnpu_ir.sat_mul_u64(vocab_size, out_rb)) {
         fail NpuError.GgufFailed { code: -43i32 }
     }
     safe_madv_dontneed(gbytes, 0u64, gbytes.len())
@@ -1913,8 +1913,8 @@ pub fn compile_gguf_to_npu_opts(
        ti_emb.dims[0] != dim.to_u64() || ti_out.dims[0] != dim.to_u64() || ti_out.dims[1] != vocab_size.to_u64() {
         fail NpuError.GgufFailed { code: -42i32 }
     }
-    if !check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, vocab_size.to_u64() * emb_row_bytes) ||
-       !check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, vocab_size.to_u64() * out_row_bytes) {
+    if !check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, hexnpu_ir.sat_mul_u64(vocab_size.to_u64(), emb_row_bytes)) ||
+       !check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, hexnpu_ir.sat_mul_u64(vocab_size.to_u64(), out_row_bytes)) {
         fail NpuError.GgufFailed { code: -43i32 }
     }
 
@@ -1958,7 +1958,7 @@ pub fn compile_gguf_to_npu_opts(
             if ti.n_dims != 2u32 || k_e == 0u64 || r_str_e == 0u64 || k_e % sbk_orig != 0u64 || k_e % sbk != 0u64 || k_e % 64u64 != 0u64 || n_e == 0u64 || n_e % tr_eff != 0u64 {
                 fail NpuError.GgufFailed { code: -41i32 }
             }
-            if !check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, n_e * r_str_e) {
+            if !check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, hexnpu_ir.sat_mul_u64(n_e, r_str_e)) {
                 fail NpuError.GgufFailed { code: -43i32 }
             }
             pure_tiles_est += hexnpu_ir.tile_fmt_tensor_bytes(tf_eff, n_e, k_e)

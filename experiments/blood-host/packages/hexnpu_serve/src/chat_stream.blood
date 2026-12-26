@@ -66,8 +66,8 @@ pub fn ChatOutput.openai_sse(
         out.push(openai_chunk(model, delta, "null", state.include_usage, fields))
     }
     if done {
-        let reason = if state.calls > 0 { "\"tool_calls\"" } else { "\"stop\"" }
-        out.push(openai_chunk(model, "{}", reason, state.include_usage, ""))
+        let reason = finish_reason(.OpenAi, state.calls > 0, state.truncated)
+        out.push(openai_chunk(model, "{}", std.json.encode(reason), state.include_usage, ""))
         if state.include_usage {
             out.push("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":${std.json.encode(usage)}}\n\n")
         }
@@ -119,7 +119,7 @@ pub fn ChatOutput.anthropic_sse(
     }
     if done {
         state.end_block(mut out)
-        let reason = if state.calls > 0 { "tool_use" } else { "end_turn" }
+        let reason = finish_reason(.Anthropic, state.calls > 0, state.truncated)
         out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${usage.completion_tokens}}}\n\n")
         out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
     }

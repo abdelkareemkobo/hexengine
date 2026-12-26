@@ -129,10 +129,14 @@ pub layer HexEngineHttpExchange(
                         return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
                     }
                     let text = ""
+                    // Synchronous decode owns the slot exclusively and uses the single-sequence history.
+                    let index = fl.batch_slot.index
+                    if rt.max_cc > 1 { std.mem.swap(mut rt.active_kv_tokens, mut rt.slot_kv_tokens[index]) }
                     while !fl.done {
                         let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
                         text.push(piece)
                     }
+                    if rt.max_cc > 1 { std.mem.swap(mut rt.active_kv_tokens, mut rt.slot_kv_tokens[index]) }
                     let usage = chat_usage(fl.prompt_len, fl.step_idx)
                     let reply = chat_reply(mut fl.output, proto, fl.model_name, text, usage, fl.sampler.records)
                     let slot = fl.batch_slot

@@ -120,19 +120,19 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     assert compute_reusable_prefix(tr, turn1, [999u32, 1u32, 2u32]) == 0u64
 
     // 5. `@derive(std.Json)` OpenAI response serialization
-    let encoded = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [.Content("Paris")], chat_usage(6, 1), .None))
+    let encoded = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [.Content("Paris")], chat_usage(6, 1), .None, false))
     assert encoded.contains("\"chat.completion\"") && encoded.contains("\"Paris\"")
 
     // 6. P0-1: Wire-exact OpenAI tool-call (`"type":"function"`) & Anthropic Messages (`"type":"message"`, `"type":"text"`)!
     let tool_call = hexnpu_tok.AgentDelta.ToolCall { id: "call_0", name: "get_weather", arguments: "{\"city\":\"Cairo\"}" }
-    let tool_json = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [tool_call], chat_usage(10u32, 8u32), .None))
+    let tool_json = std.json.encode(openai_reply("llama-3.2-1b-hexnpu", [tool_call], chat_usage(10u32, 8u32), .None, true))
     assert tool_json.contains("\"type\":\"function\"")
     assert !tool_json.contains("\"kind\":")
     assert tool_json.contains("\"get_weather\"")
     let (tv, tp) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(tool_json))
     assert tv && tp == tool_json.len()
 
-    let anth_json = std.json.encode(anthropic_reply("qwen3-8b-hexnpu", [.Content("Hello \"world\"")], chat_usage(12u32, 4u32)))
+    let anth_json = std.json.encode(anthropic_reply("qwen3-8b-hexnpu", [.Content("Hello \"world\"")], chat_usage(12u32, 4u32), false))
     assert anth_json.contains("\"type\":\"message\"")
     assert anth_json.contains("\"type\":\"text\"")
     assert anth_json.contains("\"content\":[{\"type\":\"text\",\"text\":")
@@ -931,12 +931,28 @@ test "typed replies preserve nulls, omitted fields and empty content" {
     let body = response_text(reply)
     assert body == r#"{"id":"hex-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":0,"total_tokens":2}}"#
     let call = hexnpu_tok.AgentDelta.ToolCall { id: "call_0", name: "tool", arguments: "{}" }
-    let tools = std.json.encode(openai_reply("m", [call], chat_usage(2, 1), .None))
+    let tools = std.json.encode(openai_reply("m", [call], chat_usage(2, 1), .None, false))
     assert tools.contains(r#""content":null,"tool_calls":[{"id":"call_0","type":"function""#)
     assert !tools.contains("reasoning_content") && !tools.contains("logprobs")
-    let empty = std.json.encode(anthropic_reply("m", [], chat_usage(2, 0)))
+    let empty = std.json.encode(anthropic_reply("m", [], chat_usage(2, 0), false))
     assert empty.contains(r#""content":[{"type":"text","text":""}],"stop_reason":"end_turn","stop_sequence":null"#)
     assert !empty.contains("input\":") && !empty.contains("thinking")
+}
+
+test "engine reset drops the resident prefix and all slot histories" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let .Ok(options) = parse_run(["serve", "--cc", "3"]) else { assert false; return }
+        let .Ok(compile) = compile_options(options) else { assert false; return }
+        let rt = prepare_runtime("", "", asr_policy(options, compile), compile, 6000, .None, 0, 3)?
+        rt.active_kv_tokens = [1, 2]
+        remember_prefix(mut rt.prefix_trie, rt.active_kv_tokens)
+        for slot in mut rt.slot_kv_tokens { slot.push(42) }
+        clear_all_kv_state(mut rt)
+        assert rt.active_kv_tokens.is_empty() && rt.prefix_trie.len() == 0
+        assert rt.slot_kv_tokens.len() == 3
+        for slot in rt.slot_kv_tokens { assert slot.is_empty() }
+        server_runtime_close(move rt)
+    }
 }
 
 test "prefix rollover retains a verified match only for the resident tokens" {
@@ -962,6 +978,56 @@ priv fn ready_flight(req: ParsedChatReq, slot: RequestSlot, conn: http.ConnId, p
         sampler: FlightSampler { state: hexnpu_cdsp.RequestSampler.new(req.sampling, false, []), top_n: 0, records: [] },
         step_in: [], step_out: [],
     }
+}
+
+test "chat replies and SSE distinguish EOS from token and context limits" {
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "hi"], [], [0], .Raw)
+    let scheduler = BatchScheduler.new(1)?
+    let slot = scheduler.admit(1)?
+    for protocol in [ApiProtocol.OpenAi, ApiProtocol.Anthropic] {
+        let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, protocol) else { assert false; return }
+        let stop = if protocol == .OpenAi { r#""finish_reason":"stop""# } else { r#""stop_reason":"end_turn""# }
+        let limit = if protocol == .OpenAi { r#""finish_reason":"length""# } else { r#""stop_reason":"max_tokens""# }
+        for stream in [false, true] {
+            let cases: [(u32, u32, u32); 4] = [(0, 1, 512), (0, 2, 1), (1, 1, 512), (1, 2, 1)]
+            for (token, max_tokens, cap) in cases {
+                let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, protocol)
+                fl.next_tok = token
+                fl.max_tokens = max_tokens
+                fl.kv_cap = cap
+                let (piece, done, ready) = server_emit_ready_token_cc(tok, mut fl)
+                assert done && ready
+                let wire = if stream {
+                    flight_chunk(mut fl, piece, done)
+                } else {
+                    response_text(chat_reply(mut fl.output, protocol, "m", piece, chat_usage(1, fl.step_idx), []))
+                }
+                sse_flight_close(move fl)
+                assert wire.contains(if token == 0 { stop } else { limit })
+            }
+        }
+    }
+}
+
+test "completed JSON drains the verified queue and stops normally at the cap" {
+    let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, .OpenAi) else { assert false; return }
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "{", "}"], [], [0], .Raw)
+    let vocab = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    defer hexnpu_tok.grammar_vocab_close(move vocab)
+    let scheduler = BatchScheduler.new(1)?
+    let slot = scheduler.admit(1)?
+    let gs = hexnpu_tok.grammar_session_json_schema(vocab, r#"{"type":"object"}"#)?
+    assert hexnpu_tok.grammar_session_accept(mut gs, 1)
+    assert hexnpu_tok.grammar_session_accept(mut gs, 2)
+    let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
+    fl.grammar_list.push_linear(move gs)
+    fl.kv_pos = fl.kv_cap
+    fl.queued_toks = [2]
+    assert flight_next_action(mut fl) == .DrainQueued
+    fl.queued_pos = 1
+    fl.step_idx = fl.max_tokens
+    assert flight_next_action(mut fl) == .StopNow && !fl.output.truncated
+    sse_flight_close(move fl)
 }
 
 priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
@@ -1052,6 +1118,7 @@ test "batched streams keep split UTF-8 bytes per flight and match isolated outpu
     assert other_done && other == "hi" && sibling.ends_with("data: [DONE]\n\n")
     assert last && end == "é"
     let isolated = ChatOutput.new(req)
+    isolated.truncated = true
     let deltas = isolated.decode("é", true)
     assert wire == isolated.openai_sse("m", deltas, chat_usage(1, 2), true, [])
 }

@@ -40,6 +40,7 @@ pub struct ChatOutput {
     priv byte_offset: u64 = 0,
     priv log_utf8_pending: Vec<u8>,
     priv started: bool = false,
+    priv truncated: bool = false,
     priv calls: u64 = 0,
     priv block: str = "",
     priv index: u64 = 0,
@@ -130,8 +131,15 @@ priv struct OpenAiChatReply {
     usage: OpenAiUsage,
 }
 
+priv fn finish_reason(protocol: ApiProtocol, tools: bool, truncated: bool) -> str {
+    match protocol {
+        .OpenAi => if tools { "tool_calls" } else if truncated { "length" } else { "stop" }
+        .Anthropic => if tools { "tool_use" } else if truncated { "max_tokens" } else { "end_turn" }
+    }
+}
+
 priv fn openai_reply(
-    model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, move logprobs: Option<ContentLogprobs>,
+    model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, move logprobs: Option<ContentLogprobs>, truncated: bool,
 ) -> OpenAiChatReply {
     let text = ""
     let reasoning = ""
@@ -143,10 +151,10 @@ priv fn openai_reply(
             .ToolCall { id, name, arguments } => calls.push(openai_call(id, name, arguments, .None))
         }
     }
-    let finish_reason = if calls.is_empty() { "stop" } else { "tool_calls" }
+    let reason = finish_reason(.OpenAi, !calls.is_empty(), truncated)
     let content: Option<str> = if text.is_empty() && !calls.is_empty() { .None } else { .Some(text) }
     let message = OpenAiMessage { content, reasoning_content: reasoning, tool_calls: calls }
-    let choice = OpenAiChoice { message, finish_reason, logprobs }
+    let choice = OpenAiChoice { message, finish_reason: reason, logprobs }
     OpenAiChatReply { model: model.clone(), choices: [choice], usage }
 }
 
@@ -196,22 +204,22 @@ priv fn anthropic_tool(id: str, name: str, move input: str) -> AnthropicBlock {
     AnthropicBlock { kind: "tool_use", id: .Some(id.clone()), name: .Some(name.clone()), input }
 }
 
-priv fn anthropic_reply(model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage) -> AnthropicMessage {
+priv fn anthropic_reply(model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, truncated: bool) -> AnthropicMessage {
     let content: Vec<AnthropicBlock> = []
-    let reason = "end_turn"
+    let tools = false
     for d in deltas {
         match d {
             .Content(s) => content.push(AnthropicBlock { kind: "text", text: .Some(s.clone()) })
             .Reasoning(s) => content.push(AnthropicBlock { kind: "thinking", thinking: .Some(s.clone()) })
             .ToolCall { id, name, arguments } => {
                 content.push(anthropic_tool(id, name, anthropic_input(arguments)))
-                reason = "tool_use"
+                tools = true
             }
         }
     }
     if content.is_empty() { content.push(AnthropicBlock { kind: "text", text: .Some("") }) }
     AnthropicMessage {
-        model: model.clone(), content, stop_reason: .Some(reason),
+        model: model.clone(), content, stop_reason: .Some(finish_reason(.Anthropic, tools, truncated)),
         usage: AnthropicUsage { input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens },
     }
 }
@@ -221,11 +229,11 @@ priv fn chat_reply(
 ) -> http.Response {
     let deltas = state.decode(text, true)
     if protocol == .Anthropic {
-        return http.Response.json(200u16, anthropic_reply(model, deltas, usage))
+        return http.Response.json(200u16, anthropic_reply(model, deltas, usage, state.truncated))
     }
     let spans = state.parser.take_content_spans()
     let logs = content_logs(mut state, records, usage.completion_tokens, spans, true)
-    http.Response.json(200u16, openai_reply(model, deltas, usage, move logs))
+    http.Response.json(200u16, openai_reply(model, deltas, usage, move logs, state.truncated))
 }
 
 priv fn sampling_number(root: std.json.Cursor, key: str, fallback: f64) -> f64 {

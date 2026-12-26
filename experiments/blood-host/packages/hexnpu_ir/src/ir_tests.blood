@@ -123,6 +123,22 @@ test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catc
     assert lowered.op == inst.op && lowered.layer == inst.layer && lowered.n == inst.n && lowered.k == inst.k && lowered.w_off == inst.w_off && lowered.arena == inst.arena
 }
 
+test "CDSP rejects each GPU-only mode with its opcode and original flags" {
+    let ops: Vec<NpuOp> = [
+        .RmsNorm { layer: 0, flags: HEX2_NORM_ADD_TO_X, n: 128, gamma_off: 0, beta_off: 0 },
+        .RmsNorm { layer: 0, flags: HEX2_NORM_POST_EPS, n: 128, gamma_off: 0, beta_off: 0 },
+        .Attention { layer: 0, flags: HEX2_ATT_NEOX | HEX2_ATT_SWA, n: 128, k: 128, q_norm_off: 0, k_norm_off: 0 },
+        .SwiGlu { layer: 0, flags: HEX2_SWIGLU_SIGMOID_MUL, n: 256 },
+    ]
+    let caps = snapdragon_x2_elite_caps()
+    for node in ops {
+        let ins = lower_npu_op(node)
+        let program: Vec<NpuOp> = [.SwiGlu { layer: 0, flags: HEX2_SWIGLU_SILU, n: 256 }, node]
+        let result = verify_npu_ir(program, caps, [], 4096, 128, 256)
+        assert result.err() == .Some(IrError.UnsupportedFlag { pc: 1, op: ins.op, flags: ins.flags })
+    }
+}
+
 test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K, and u64 DMA overflow" {
     let caps = snapdragon_x2_elite_caps()
     let arenas: Vec<u64> = [4194304u64]

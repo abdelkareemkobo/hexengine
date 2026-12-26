@@ -360,6 +360,32 @@ pub fn active_engine_prefill_suffix(
     }
 }
 
+// The tokenizer's unscored fallback picks the first legal ID. On a sketch
+// miss, keep EOS priority for complete JSON and score all other legal IDs.
+priv fn grammar_candidates(
+    gs: hexnpu_tok.GrammarSession, shortlist: [hexnpu_ir.LogitPair], project: () -> Vec<f32>,
+) -> (Vec<hexnpu_ir.LogitPair>, Vec<f32>) {
+    let allowed: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(shortlist.len())
+    for pair in shortlist {
+        if hexnpu_tok.grammar_session_probe_token(gs, pair.id) { allowed.push(pair) }
+    }
+    if !allowed.is_empty() { return (allowed, []) }
+    for id in gs.stop_ids {
+        if hexnpu_tok.grammar_session_probe_token(gs, id) {
+            return ([hexnpu_ir.LogitPair { id, logit: 0.0 }], [])
+        }
+    }
+    if gs.terminated { return (allowed, []) }
+    let logits = project()
+    for i in 0..logits.len() {
+        let id = i.to_u32()
+        if hexnpu_tok.grammar_session_probe_token(gs, id) {
+            allowed.push(hexnpu_ir.LogitPair { id, logit: logits[i] })
+        }
+    }
+    (allowed, logits)
+}
+
 pub fn active_engine_pick_token(
     mut eng: ActiveServerEngine,
     hidden: [f32],
@@ -385,7 +411,7 @@ pub fn active_engine_pick_token(
     let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
         match try { gs_list.pop_linear()? } {
             .Ok(gs) => {
-                let filtered = hexnpu_tok.grammar_mask_candidates(gs, raw_cands)
+                let (filtered, _) = grammar_candidates(gs, raw_cands) { vocabulary_logits(eng, hidden) }
                 let res_id: Option<u32> = if filtered.len() == 0u64 {
                     .None
                 } else {
@@ -547,9 +573,9 @@ pub fn RequestSampler.pick(
         return .Some((id, []))
     }
 
-    // Keep the grammar's unique-token shortcut and its fallback outside
-    // the sketch shortlist. Mask before sampling, score raw model logits.
+    // Mask before sampling, but keep raw model scores for logprobs.
     let allowed: Vec<hexnpu_ir.LogitPair> = []
+    let logits: Vec<f32> = []
     if grammars.len() > 0 {
         let gs = grammars.view_linear()
         let forced = hexnpu_tok.grammar_propose_forced_tokens(gs[0], 1)
@@ -557,11 +583,13 @@ pub fn RequestSampler.pick(
             allowed.push(hexnpu_ir.LogitPair { id: forced[0], logit: 0.0 })
         } else {
             let n = compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
-            allowed = hexnpu_tok.grammar_mask_candidates(gs[0], eng.sk.top_pairs.view_of()[0..n])
+            let (candidates, scores) = grammar_candidates(gs[0], eng.sk.top_pairs[..n]) { vocabulary_logits(eng, hidden) }
+            allowed = candidates
+            logits = scores
         }
         if allowed.is_empty() { return .None }
     }
-    let logits = if allowed.len() == 1 && !sampler.logprobs { [] } else { vocabulary_logits(eng, hidden) }
+    if logits.is_empty() && (allowed.len() != 1 || sampler.logprobs) { logits = vocabulary_logits(eng, hidden) }
     let .Some(id) = sampler.choose(logits, allowed) else { return .None }
     if grammars.len() > 0 {
         let .Ok(gs) = try { grammars.pop_linear()? } else { return .None }
