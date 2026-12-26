@@ -10,6 +10,11 @@ priv struct RunArgs {
     bench_slru_moe: bool,
     test_moe: bool,
     serve: bool,
+    @cli.Command(last_wins: true, default: "") model: str,
+    @cli.Command(last_wins: true, default: "127.0.0.1") host: str,
+    @cli.Command(last_wins: true, default: "") api_key_file: str,
+    @cli.Command(last_wins: true, default: "") alias: str,
+    no_model_switch: bool,
     diagnose: bool,
     ops: bool,
     weight_audit: bool,
@@ -96,6 +101,7 @@ priv struct RunOptions {
     explicit_ctx: bool,
     tokens: u32,
     explicit_tokens: bool,
+    host: std.sys.Ipv4Addr,
     port: u16,
     idle_ms: u64,
     cc: u16,
@@ -214,6 +220,12 @@ priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
         }
         let end = key.find("=") ?? key.len()
         let name: view str = key[..end]
+        if name is "--model" | "--host" | "--api-key-file" | "--alias" {
+            let missing = if end < key.len() { end + 1 == key.len() } else {
+                i == args.len() || args[i].is_empty() || args[i].starts_with("--")
+            }
+            if missing { return .Err("$name requires a value") }
+        }
         // find_option only sees declared names, not derived negations.
         if name != "--no-prefix-cache" && spec.find_option(cli.ROOT_CMD, name).is_none() { continue }
         if name == "--eagle3" && (end < key.len() || i < args.len()) { out.push("--spec=eagle3") }
@@ -317,6 +329,8 @@ priv fn spec_options(a: RunArgs, print_text: bool) -> hexnpu_cdsp.SpecRunConfig 
 }
 
 priv fn model_args(mut a: RunArgs) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    if !a.asr_model.is_empty() { a.asr_model = resolve_cli_model_path(a.asr_model) }
+    if !a.model.is_empty() { return (resolve_cli_model_path(a.model), true) }
     let target = resolve_model_shortcut("gguf-1b")
     let explicit = false
     if a.muse_30b {
@@ -340,13 +354,20 @@ priv fn model_args(mut a: RunArgs) -> (str, bool) needs { std.sys.Fs, std.sys.En
         }
         if dir { a.safetensors = resolved } else { target = resolved; explicit = true }
     }
-    if !a.asr_model.is_empty() { a.asr_model = resolve_cli_model_path(a.asr_model) }
     (target, explicit)
+}
+
+priv fn parse_host(host: str) -> Result<std.sys.Ipv4Addr, str> {
+    if host == "localhost" { return .Ok(std.sys.Ipv4Addr.LOCALHOST) }
+    .Ok(std.sys.Ipv4Addr.parse(host) catch {
+        std.Malformed { .. } => return .Err("invalid --host (expected an IPv4 address or localhost)")
+    })
 }
 
 priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, std.sys.Env } {
     let words = normalize_run(args)?
     let a = cli.parse<RunArgs>(words) catch { e => return .Err(e.message) }
+    let host = parse_host(a.host)?
     if !args.is_empty() && args[0] == "transcribe" {
         let usage = "Usage: hexnpu transcribe [model] <wav> [--asr-model model] [--lang code]"
         let paths = std.mem.take(mut a.models)
@@ -385,7 +406,7 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
         mode, recipe_mode, backend, model, explicit_model, spec: spec_options(a, !args.is_empty() && args[0] == "run"), kv,
         ctx: (ctx ?? 1024).to_u32(), explicit_ctx: ctx.is_some(),
         tokens: (tokens ?? 64).to_u32(), explicit_tokens: tokens.is_some(),
-        port: (bounded_arg(a.port, 8089, 1, 65535) ?? 8089).to_u16(),
+        host, port: (bounded_arg(a.port, 8089, 1, 65535) ?? 8089).to_u16(),
         idle_ms: bounded_arg(a.idle_ms, 6000, 500, std.u64.MAX) ?? 6000,
         cc, cpu_r, args: a,
     })
@@ -468,7 +489,8 @@ priv const HELP: str = """
 
       doctor [model.gguf] [--json] [--ctx N]
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
-      serve [model] [--port 8080] [--cc 4] [--prefix-cache|--no-prefix-cache]
+      serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--cc N]
+            [--api-key-file path] [--alias id] [--no-model-switch] [--prefix-cache|--no-prefix-cache]
       transcribe <wav> [--asr-model model] [--lang code]
       transcribe <model> <wav> [--lang code]
       list [model directories...]

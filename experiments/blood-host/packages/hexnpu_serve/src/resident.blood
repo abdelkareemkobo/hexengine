@@ -9,6 +9,8 @@ pub linear struct ServerRuntime {
     pub cache_root: str,
     pub model_dirs: Vec<str>,
     pub model_name: str,
+    priv aliased: bool,
+    priv no_model_switch: bool,
     pub max_ctx_len: u32,
     pub max_cc: u16,
     pub slot_cap: u32,
@@ -213,7 +215,11 @@ priv fn server_ensure_asr_active(
     now_ms: u64,
 ) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
-    let target_path = server_resolve_asr_model(req_model, rt.asr_gguf_path, rt.cohere)
+    let target_path = if rt.no_model_switch {
+        rt.asr_gguf_path.clone()
+    } else {
+        server_resolve_asr_model(req_model, rt.asr_gguf_path, rt.cohere)
+    }
     if rt.active_asr.len() > 0u64 {
         let same_model = rt.active_asr.view_linear()[0].gguf_path == target_path
         if same_model { return }
@@ -250,6 +256,10 @@ priv fn model_display_name(gguf_path: str) -> str {
     let parts = gguf_path.split("/")
     let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { gguf_path.clone() }
     if ends_with_gguf_ci(base) { base[0..base.len() - 5u64].clone() } else { base }
+}
+
+priv fn matches_active_model(requested: str, active: str) -> bool {
+    requested == active || std.text.eq_ignore_ascii_case(model_display_name(requested), active)
 }
 
 pub fn validate_loadable_chat_model_name(name: str) -> Result<str, str> {
@@ -360,13 +370,12 @@ priv fn server_switch_model(
     rt.gv_list.push_linear(move new_gv)
     rt.tok = new_tok
     rt.has_llm = true
-    let disp = model_display_name(full_path)
+    if !rt.aliased { rt.model_name = model_display_name(full_path) }
     rt.gguf_path = full_path
     rt.compile_opts = chosen_opts
-    rt.model_name = disp.clone()
     rt.last_activity_ms = now_ms
-    server_log("[hexnpu-server] Switched active model -> ${disp} (ctx=${chosen_opts.ctx_len})\n")
-    .Ok(disp)
+    server_log("[hexnpu-server] Switched active model -> ${rt.model_name} (ctx=${chosen_opts.ctx_len})\n")
+    .Ok(rt.model_name.clone())
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -437,7 +446,7 @@ pub layer IdleReleaseTicker(
             wake_h.wake()
         }
         if released {
-            server_log("[hexnpu-server] Idle >=6s -> released Hexagon CDSP & ActiveCdspSlot (0 W idle)\n")
+            server_log("[hexnpu-server] Idle timeout, released Hexagon CDSP & ActiveCdspSlot (0 W idle)\n")
         }
         http.TickAction.Continue
     }
@@ -466,6 +475,7 @@ priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
 priv fn prepare_runtime(
     gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16, prefix_cache: bool,
+    alias: str = "", no_model_switch: bool = false,
 ) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
     let sched = match try { BatchScheduler.new(eff_cc)? } {
@@ -496,7 +506,6 @@ priv fn prepare_runtime(
     let now_ms = std.sys.Clock.now() / 1000000u64
 
     let cache_root = hexnpu_cdsp.resolve_hxmf_cache_root()
-    let model_dirs = default_model_roots([])
     ServerRuntime {
         cohere: cohere_paths(),
         has_llm: has_llm,
@@ -504,8 +513,10 @@ priv fn prepare_runtime(
         asr_gguf_path: eff_asr_path,
         asr_policy,
         cache_root: cache_root,
-        model_dirs: model_dirs,
-        model_name: model_name,
+        model_dirs: if no_model_switch { [] } else { default_model_roots([]) },
+        model_name: if alias.is_empty() { model_name } else { alias.clone() },
+        aliased: !alias.is_empty(),
+        no_model_switch,
         max_ctx_len: compile_opts.ctx_len,
         max_cc: eff_cc,
         slot_cap: compute_slot_cap(compile_opts.ctx_len, eff_cc),

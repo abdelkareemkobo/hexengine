@@ -113,8 +113,7 @@ priv fn server_begin_flight(
     tenant: str,
     now_ms: u64,
 ) -> SseGenFlight needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
-    // Auto-switch model on disk if the client (e.g. OpenCode) requested a specific local `.gguf`!
-    if req.req_model.len() > 0u64 && !std.text.eq_ignore_ascii_case(model_display_name(req.req_model), rt.model_name) {
+    if !rt.no_model_switch && !req.req_model.is_empty() && !matches_active_model(req.req_model, rt.model_name) {
         if resolve_selectable_model_in_dirs(rt.model_dirs, req.req_model) is .Some(_) {
             let _ = server_switch_model(mut rt, req.req_model, now_ms)
         }
@@ -536,6 +535,13 @@ priv fn server_advance_flight(
     (piece, false)
 }
 
+pub struct HttpOptions {
+    pub host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
+    pub api_key: str = "",
+    pub alias: str = "",
+    pub no_model_switch: bool = false,
+}
+
 pub fn run_http_server(
     gguf_path: str,
     asr_gguf_path: str,
@@ -547,11 +553,19 @@ pub fn run_http_server(
     spec_k: u64,
     max_cc_req: u16,
     prefix_cache: bool = true,
+    move options: HttpOptions = HttpOptions {},
 ) needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.Runtime,
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, hexnpu_cdsp.Runtime,
 } fails { hexnpu_cdsp.NpuError } {
+    // Block shutdown signals before the pool and FastRPC start their threads.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => fail hexnpu_cdsp.NpuError.ServeFailed
+    }
+    defer { let _ = try signals.close() }
+    let HttpOptions { host, api_key, alias, no_model_switch } = options
     let rt = prepare_runtime(
         gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache,
+        alias, no_model_switch,
     )?
     let now_ms = rt.last_activity_ms
     let eff_cc = rt.max_cc
@@ -574,8 +588,8 @@ pub fn run_http_server(
     let rt_s = std.sync.Shared.new_mutex(move rt)
     let tick_interval: u64 = if eff_cc > 1u16 { 4u64 } else { 1000u64 }
     let cfg = http.ServerConfig {
-        addr: http.LOOPBACK,
-        port: port,
+        addr: host.bits(),
+        port,
         config: http.Config { max_body: 32u64 * 1024u64 * 1024u64 },
         tick_ms: .Some(tick_interval),
     }
@@ -584,15 +598,16 @@ pub fn run_http_server(
         .Ok((server, handle)) => {
             let bound_port = server.port()
             let wake_h = handle.share()
-            server_log("=== HexEngine-Blood HTTP/SSE Server listening on http://127.0.0.1:${bound_port} (cc=${eff_cc}, idle release=${idle_ms} ms) ===\n")
+            let auth = if api_key.is_empty() { "off" } else { "on" }
+            server_log("[hexnpu-server] Listening on http://${host.text()}:$bound_port (auth=$auth, locked=$no_model_switch, cc=$eff_cc, idle=$idle_ms ms)\n")
             let _ = provide {
-                HexEngineHttpExchange(std.sync.Shared.share(rt_s)),
+                HexEngineHttpExchange(std.sync.Shared.share(rt_s), move api_key),
                 IdleReleaseTicker(std.sync.Shared.share(rt_s), move wake_h),
                 http.SseHub.None,
                 http.WorkerLane.None,
                 http.PipeLane.None,
             } {
-                try { server.run()? } catch {
+                try { server.run_on_signals(signals)? } catch {
                     std.sys.IoError { .. } => server_log("[hexnpu-server] reactor stopped on IoError\n")
                     http.RouteConflict.Duplicate { .. } => server_log("[hexnpu-server] duplicate route\n")
                     http.RouteConflict.AmbiguousParam { .. } => server_log("[hexnpu-server] ambiguous param\n")

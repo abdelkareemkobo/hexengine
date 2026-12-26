@@ -9,6 +9,45 @@ test "derived CLI distinguishes options from positional model paths" {
     assert args.serve && args.no_cache && args.cc == ["3"] && args.n == ["32"] && args.spec_k == "2"
 }
 
+test "serve accepts strict IPv4 addresses and localhost" {
+    for host in ["127.0.0.1", "localhost"] {
+        assert parse_host(host) is .Ok(local) && local.bits() == http.LOOPBACK
+    }
+    assert parse_host("0.0.0.0") is .Ok(any) && any.bits() == http.ANY_ADDR
+    assert parse_host("10.2.3.255") is .Ok(ip) && ip.bits() == 0x0a02_03ff
+    for host in ["not-an-ip", "999.0.0.1", "::1", "127.1", "1..2.3", "1.2.3.4:80", "01.2.3.4", " 1.2.3.4"] {
+        assert parse_host(host) is .Err(msg) && msg.contains("--host")
+    }
+}
+
+test "managed serve flags resolve the last explicit model and keep the secret out of argv" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_run(["serve"]) is .Ok(defaults) && defaults.host.bits() == http.LOOPBACK
+        assert parse_run(["serve", "--host=not-an-ip"]) is .Err(msg) && msg.contains("--host")
+        let .Ok(opts) = parse_run([
+            "serve", "old.gguf", "--model=first.gguf", "--model", "gguf-1b", "--alias", "llama-3.2-1b-npu",
+            "--host", "0.0.0.0", "--port", "8080", "--api-key-file", "/key", "--no-model-switch",
+        ]) else { assert false; return }
+        assert opts.mode == .Serve && opts.explicit_model && opts.model == resolve_model_shortcut("gguf-1b")
+        assert opts.host.bits() == http.ANY_ADDR && opts.port == 8080
+        assert opts.args.alias == "llama-3.2-1b-npu" && opts.args.no_model_switch && opts.args.api_key_file == "/key"
+        assert parse_run(["serve", "--api-key-file"]) is .Err(_)
+        assert parse_run(["serve", "--api-key-file="]) is .Err(_)
+        assert parse_run(["serve", "--host", "--no-model-switch"]) is .Err(_)
+    }
+}
+
+test "key files trim whitespace and fail closed on missing or empty input" {
+    provide { std.sys.MemFs } {
+        assert read_api_key("") is .Ok("")
+        assert read_api_key("/key") is .Err(_)
+        std.sys.write_text("/key", "  \t\r\n")?
+        assert read_api_key("/key") is .Err(_)
+        std.sys.write_text("/key", "  secret \t\r\n")?
+        assert read_api_key("/key") is .Ok("secret")
+    }
+}
+
 test "serve enables prefix reuse by default independently of the compiled cache" {
     provide { std.sys.Env.Empty, std.sys.MemFs } {
         assert parse_run(["serve"]) is .Ok(a) && a.args.prefix_cache

@@ -21,7 +21,7 @@ pub fn resolve_embedding_model_target(
     cur_model_name: str,
     models: [DiscoveredModel],
 ) -> Result<EmbeddingModelTarget, (u16, str, str)> {
-    if req_model.is_empty() || (cur_has_llm && std.text.eq_ignore_ascii_case(model_display_name(req_model), cur_model_name)) {
+    if req_model.is_empty() || (cur_has_llm && matches_active_model(req_model, cur_model_name)) {
         if !cur_has_llm {
             return .Err((400u16, "invalid_request_error", "No LLM/embedding model loaded; pass a local model name in 'model'"))
         }

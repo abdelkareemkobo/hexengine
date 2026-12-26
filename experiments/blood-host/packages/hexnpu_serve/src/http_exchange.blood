@@ -43,8 +43,39 @@ priv fn parse_http_chat(req: http.Request, protocol: ApiProtocol) -> Result<(Par
     .Ok((chat, req.header("x-hexengine-session") ?? ""))
 }
 
+// Keep the request first. ct_eq folds the length and every supplied byte into the difference.
+priv fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn unauthorized_reply() -> http.Response {
+    let body = r#"{"error":{"message":"Unauthorized","type":"authentication_error","code":"invalid_api_key"}}"#
+    http.Response.text(401, body)
+        .with_content_type("application/json")
+        .with_header("WWW-Authenticate", "Bearer")
+}
+
+priv fn authorized(req: http.Request, key: str) -> bool {
+    if key.is_empty() { return true }
+    if req.header("authorization") is .Some(auth) && auth.starts_with("Bearer ") &&
+        constant_time_eq(auth[7..], key) { return true }
+    req.header("x-api-key") is .Some(token) && constant_time_eq(token, key)
+}
+
+priv fn advertised_model(rt: ServerRuntime) -> Option<DiscoveredModel> {
+    if !rt.no_model_switch && !rt.aliased { return .None }
+    .Some(DiscoveredModel {
+        id: rt.model_name.clone(),
+        path: if rt.has_llm { rt.gguf_path.clone() } else { rt.asr_gguf_path.clone() },
+        size_bytes: 0,
+        kind: if rt.has_llm { "llm" } else { "asr" },
+        backend_hint: if rt.has_llm { "npu" } else { "asr-npu" },
+    })
+}
+
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
+    move api_key: str,
 ): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
     defer drop_server_runtime_shared(move rt_s)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -55,6 +86,13 @@ pub layer HexEngineHttpExchange(
         b.add(http.Method.Post, "/v1/models/load", 5u32)?
         b.add(http.Method.Post, "/v1/audio/transcriptions", 6u32)?
         b.add(http.Method.Post, "/v1/embeddings", 7u32)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id != 1u32 && !authorized(req, api_key) {
+            return .Reply(unauthorized_reply())
+        }
+        .Proceed
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -86,13 +124,29 @@ pub layer HexEngineHttpExchange(
             return http.Outcome.Reply(http.Response.json(200u16, h))
         }
 
+        if !authorized(req, api_key) {
+            return .Reply(unauthorized_reply())
+        }
+
         if rid == 2u32 {
-            let (active_name, model_dirs) = std.sync.Shared.with_mutex(rt_s) { rt =>
-                (rt.model_name.clone(), rt.model_dirs.clone())
+            let (active_name, model_dirs, advertised) = std.sync.Shared.with_mutex(rt_s) { rt =>
+                (rt.model_name.clone(), rt.model_dirs.clone(), advertised_model(rt))
             }
-            let models = discover_models_in_dirs(model_dirs)
+            let models: Vec<DiscoveredModel> = if model_dirs.is_empty() { [] } else { discover_models_in_dirs(model_dirs) }
+            if advertised is .Some(active) {
+                models.retain { m => m.path != active.path && m.id != active.id }
+                if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(active.path))) is .Ok(st) {
+                    active.size_bytes = st.len
+                }
+                models.push(move active)
+            }
             let reply = format_openai_models_json(models, active_name)
             return http.Outcome.Reply(http.Response.text(200u16, reply).with_content_type("application/json"))
+        }
+
+        if rid == 5 || rid == 6 {
+            let blocked = std.sync.Shared.with_mutex(rt_s) { rt => rt.no_model_switch && (rid == 5 || rt.has_llm) }
+            if blocked { return .Reply(http.Response.error_json(403, "model_switch_disabled", "Model switching is disabled")) }
         }
 
         if rid == 5u32 {
@@ -222,7 +276,7 @@ pub layer HexEngineHttpExchange(
             let (cur_has_llm, cur_gguf_path, cur_model_name, model_dirs) = std.sync.Shared.with_mutex(rt_s) { rt =>
                 (rt.has_llm, rt.gguf_path.clone(), rt.model_name.clone(), rt.model_dirs.clone())
             }
-            let models: Vec<DiscoveredModel> = if parsed.model.is_empty() || (cur_has_llm && std.text.eq_ignore_ascii_case(model_display_name(parsed.model), cur_model_name)) {
+            let models: Vec<DiscoveredModel> = if model_dirs.is_empty() || parsed.model.is_empty() || (cur_has_llm && matches_active_model(parsed.model, cur_model_name)) {
                 []
             } else {
                 discover_models_in_dirs(model_dirs)
