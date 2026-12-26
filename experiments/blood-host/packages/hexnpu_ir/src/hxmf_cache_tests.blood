@@ -62,6 +62,7 @@ priv fn make_sample_hxmf_manifest(exp: HxmfExpectedKey) -> HxmfV2Manifest {
         src_mtime_ns: exp.src_mtime_ns,
         src_ctime_ns: exp.src_ctime_ns,
         chip_hash: exp.chip_hash,
+        skel_build_id: exp.skel_build_id,
         ctx_len: exp.ctx_len,
         req_cpu_r: exp.req_cpu_r,
         cpu_r_explicit: if exp.cpu_r_explicit { 1u32 } else { 0u32 },
@@ -100,9 +101,9 @@ priv fn make_sample_hxmf_manifest(exp: HxmfExpectedKey) -> HxmfV2Manifest {
     m
 }
 
-test "verify: M4c HxmfV2Manifest bind.Pack round-trip, decode faults, and validation hardening" {
+priv fn sample_hxmf_key() -> HxmfExpectedKey {
     let prof = snapdragon_x2_elite_profile()
-    let exp = HxmfExpectedKey {
+    HxmfExpectedKey {
         src_path: "/models/qwen3-8b.gguf",
         src_size: 5027784800u64,
         src_mtime_ns: 1734900000123456789i64,
@@ -115,7 +116,26 @@ test "verify: M4c HxmfV2Manifest bind.Pack round-trip, decode faults, and valida
         policy_id: hxmf_policy_id(HxmfPolicyMode.Standard),
         sketch_k_global: 256u64,
     }
+}
 
+test "HXMF invalidates compiled artifacts when the DSP skeleton changes" {
+    let exp = sample_hxmf_key()
+    assert exp.skel_build_id == 0
+    exp.skel_build_id = hxmf_skel_fingerprint(512, 8, 9)
+    let m = hxmf_manifest_decode(hxmf_manifest_encode(make_sample_hxmf_manifest(exp)))?
+    hxmf_manifest_validate(m, exp)?
+    let key = hxmf_cache_key(exp)
+    for id in [hxmf_skel_fingerprint(513, 8, 9), hxmf_skel_fingerprint(512, 9, 9), hxmf_skel_fingerprint(512, 8, 10)] {
+        exp.skel_build_id = id
+        assert hxmf_cache_key(exp) != key
+        assert (try hxmf_manifest_validate(m, exp)) is .Err(.ConfigMismatch)
+    }
+    m.skel_build_id = exp.skel_build_id
+    assert (try hxmf_manifest_validate(m, exp)) is .Err(.CorruptChecksum { .. })
+}
+
+test "verify: M4c HxmfV2Manifest bind.Pack round-trip, decode faults, and validation hardening" {
+    let exp = sample_hxmf_key()
     let m = make_sample_hxmf_manifest(exp)
     let raw = hxmf_manifest_encode(m)
     assert raw.len() > 200u64

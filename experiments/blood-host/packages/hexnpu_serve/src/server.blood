@@ -109,8 +109,8 @@ priv fn server_begin_flight(
     mut rt: ServerRuntime,
     req: ParsedChatReq,
     protocol: ApiProtocol,
-    request_id: u64,
-    conn_id: http.ConnId,
+    meta: http.RequestMeta,
+    tenant: str,
     now_ms: u64,
 ) -> SseGenFlight needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
     // Auto-switch model on disk if the client (e.g. OpenCode) requested a specific local `.gguf`!
@@ -122,41 +122,30 @@ priv fn server_begin_flight(
     server_ensure_active(mut rt, now_ms)?
     let prompt_ids = hexnpu_tok.tokenizer_encode_chat(rt.tok, req.msgs, true)
     if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
+    let prompt_len = prompt_ids.len().to_u32()
 
     let eng = match try { rt.active_eng.pop_linear()? } {
         .Ok(e) => e
-        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0u32, total: prompt_ids.len().to_u32() }
+        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len }
     }
     let eff_max_seq = hexnpu_cdsp.active_engine_max_seq(eng)
     rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)
 
-    let batch_slot = match try { rt.scheduler.admit(request_id)? } {
+    let kv_cap = rt.slot_cap
+    if prompt_ids.len() >= kv_cap {
+        rt.active_eng.push_linear(move eng)
+        fail hexnpu_ir.PrefillError.EmbedOutOfRange { tok_id: prompt_len, vocab_size: kv_cap }
+    }
+    let ns = request_namespace(rt, eng.cpu_r, tenant)
+    let (batch_slot, reuse_n) = match (try admit_prompt(mut rt, meta.request_id, ns, prompt_ids)) {
         .Ok(h) => h
         .Err(_) => {
             rt.active_eng.push_linear(move eng)
-            fail hexnpu_ir.PrefillError.PartialFailure { completed: 0u32, total: prompt_ids.len().to_u32() }
+            fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len }
         }
     }
     let kv_slot = batch_slot.index.to_u32()
-    let kv_base = kv_slot * rt.slot_cap
-    let kv_cap = rt.slot_cap
-    if prompt_ids.len() >= kv_cap.to_u64() {
-        scheduler_release_slot(mut rt.scheduler, batch_slot)
-        rt.active_eng.push_linear(move eng)
-        fail hexnpu_ir.PrefillError.EmbedOutOfRange { tok_id: prompt_ids.len().to_u32(), vocab_size: kv_cap }
-    }
-
-    let reuse_n = if rt.max_cc <= 1u16 {
-        compute_reusable_prefix(rt.prefix_trie, rt.active_kv_tokens, prompt_ids)
-    } else if batch_slot.index < rt.slot_kv_tokens.len() {
-        resident_prefix(rt.slot_kv_tokens[batch_slot.index], prompt_ids, prompt_ids.len())
-    } else {
-        0u64
-    }
-    if reuse_n > 0u64 {
-        rt.prefix_hits += 1u64
-        rt.reused_tokens += reuse_n
-    }
+    let kv_base = kv_slot * kv_cap
 
     let dim = hexnpu_cdsp.active_engine_dim(eng)
     let step_in = Vec.filled<f32>(dim, 0.0)
@@ -164,24 +153,17 @@ priv fn server_begin_flight(
 
     let pf_res = try { hexnpu_cdsp.active_engine_prefill_slot(mut eng, prompt_ids, reuse_n, kv_base, mut step_in, mut step_out)? }
     if pf_res is .Err(e) {
-        if rt.max_cc <= 1u16 {
-            rt.active_kv_tokens.clear()
-        } else if batch_slot.index < rt.slot_kv_tokens.len() {
-            rt.slot_kv_tokens[batch_slot.index].clear()
-        }
+        if rt.max_cc <= 1 { clear_active_kv(mut rt) } else { clear_slot_kv(mut rt, batch_slot.index) }
         scheduler_release_slot(mut rt.scheduler, batch_slot)
         rt.active_eng.push_linear(move eng)
         fail e
     }
 
-    if rt.max_cc <= 1u16 {
-        remember_prefix(mut rt.prefix_trie, prompt_ids)
-        rt.active_kv_tokens.clear()
-        rt.active_kv_tokens.append_copy(prompt_ids)
-    } else if batch_slot.index < rt.slot_kv_tokens.len() {
-        rt.slot_kv_tokens[batch_slot.index].clear()
-        rt.slot_kv_tokens[batch_slot.index].append_copy(prompt_ids)
+    let samp = FlightSampler {
+        state: hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs && protocol == .OpenAi, prompt_ids),
+        top_n: req.top_logprobs, records: [],
     }
+    remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
 
     let gs_list: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
     if req.json_schema is .Some(schema_str) {
@@ -203,17 +185,13 @@ priv fn server_begin_flight(
         }
     }
 
-    let samp = FlightSampler {
-        state: hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs && protocol == .OpenAi, prompt_ids),
-        top_n: req.top_logprobs, records: [],
-    }
     let (first_tok, has_first) = match server_pick_token(mut eng, step_out, mut samp, mut gs_list, rt.tok) {
         .Some(tid) => (tid, true)
         .None => (0u32, false)
     }
 
     if has_first {
-        scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_ids.len().to_u32(), first_tok)
+        scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_len, first_tok)
     } else {
         scheduler_release_slot(mut rt.scheduler, batch_slot)
     }
@@ -223,16 +201,16 @@ priv fn server_begin_flight(
 
     SseGenFlight {
         flight_id: rt.next_flight_id,
-        request_id: request_id,
-        conn_id: conn_id,
+        request_id: meta.request_id,
+        conn_id: meta.conn_id,
         protocol: protocol,
         model_name: rt.model_name.clone(),
         kv_slot: kv_slot,
         kv_base: kv_base,
         kv_cap: kv_cap,
-        kv_pos: prompt_ids.len().to_u32(),
+        kv_pos: prompt_len,
         batch_slot: batch_slot,
-        prompt_len: prompt_ids.len().to_u32(),
+        prompt_len,
         max_tokens: req.max_tokens,
         step_idx: 0u32,
         next_tok: first_tok,
@@ -328,9 +306,7 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
     ordered.drain_with { move fl =>
         let slot_idx = fl.kv_slot.to_u64()
         if step_ok {
-            if slot_idx < rt.slot_kv_tokens.len() {
-                rt.slot_kv_tokens[slot_idx].push(fl.last_emitted_tok)
-            }
+            rt.slot_kv_tokens[slot_idx].push(fl.last_emitted_tok)
             fl.kv_pos += 1u32
             let row_slice = batch_out[idx * dim..(idx + 1u64) * dim]
             match server_pick_token(mut eng, row_slice, mut fl.sampler, mut fl.grammar_list, rt.tok) {
@@ -344,7 +320,7 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
                 }
             }
         } else {
-            if slot_idx < rt.slot_kv_tokens.len() { rt.slot_kv_tokens[slot_idx].clear() }
+            clear_slot_kv(mut rt, slot_idx)
             fl.has_next_tok = false
             fl.done = true
         }
@@ -388,6 +364,29 @@ priv fn server_emit_ready_token_cc(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenF
         return (flight_end(mut fl, piece), true, true)
     }
     (piece, false, true)
+}
+
+// Synchronous requests can inherit a nonzero slot. Decode and verification
+// must use its physical base while keeping positions relative to the prompt.
+priv fn step_slot(
+    mut eng: hexnpu_cdsp.ActiveServerEngine, base: u32, pos: u32, rows: u64, input: [f32], mut output: [f32],
+) needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    if base == 0 {
+        hexnpu_cdsp.active_engine_step_batch(mut eng, input, rows.to_u32(), pos, mut output)?
+        return
+    }
+    // active_engine_max_verify_m caps a single request at eight rows.
+    let bases = [base; 8]
+    let positions = [pos; 8]
+    if rows > bases.len() { fail hexnpu_cdsp.NpuError.StepFailed(-1) }
+    for i in 0..rows { positions[i] = pos + i.to_u32() }
+    hexnpu_cdsp.active_engine_step_multi_seq(mut eng, input, bases[..rows], positions[..rows], mut output)?
+}
+
+priv fn record_spec_stats(mut rt: ServerRuntime, stats: hexnpu_ir.SpecStats) {
+    rt.spec_drafted += stats.drafted_tokens
+    rt.spec_accepted += stats.accepted_tokens
+    rt.spec_verify_calls += stats.verify_calls
 }
 
 priv fn server_advance_flight(
@@ -454,7 +453,7 @@ priv fn server_advance_flight(
             for j in 0..k {
                 hexnpu_cdsp.active_engine_read_emb(eng, draft[j], mut batch_in[(j + 1) * dim..(j + 2) * dim])?
             }
-            hexnpu_cdsp.active_engine_step_batch(mut eng, batch_in, m.to_u32(), pos, mut batch_out)?
+            step_slot(mut eng, fl.kv_base, pos, m, batch_in, mut batch_out)?
         }
         if step.is_ok() {
             let target_toks: Vec<u32> = Vec.with_capacity(m)
@@ -479,6 +478,7 @@ priv fn server_advance_flight(
                         draft, target_toks, rt.tok.stop_ids.view_of(), pos, rem_toks.to_u32(), fl.kv_cap, forced, mut st_tmp,
                     )?
                 }
+                record_spec_stats(mut rt, st_tmp)
                 match move vres_opt {
                     .Ok(vr) => {
                         rt.active_kv_tokens.push(cur_tok)
@@ -498,7 +498,7 @@ priv fn server_advance_flight(
                         }
                     }
                     .Err(_) => {
-                        rt.active_kv_tokens.clear()
+                        clear_active_kv(mut rt)
                         fl.done = true
                     }
                 }
@@ -508,7 +508,7 @@ priv fn server_advance_flight(
                 fl.done = true
             }
         } else {
-            rt.active_kv_tokens.clear()
+            clear_active_kv(mut rt)
             fl.done = true
         }
         rt.active_eng.push_linear(move eng)
@@ -518,7 +518,7 @@ priv fn server_advance_flight(
 
     let step = try {
         hexnpu_cdsp.active_engine_read_emb(eng, cur_tok, mut fl.step_in)?
-        hexnpu_cdsp.active_engine_step_m1(mut eng, fl.step_in, pos, mut fl.step_out)?
+        step_slot(mut eng, fl.kv_base, pos, 1, fl.step_in, mut fl.step_out)?
     }
     if step.is_ok() {
         rt.active_kv_tokens.push(cur_tok)
@@ -528,7 +528,7 @@ priv fn server_advance_flight(
             .None => { fl.has_next_tok = false; fl.done = true }
         }
     } else {
-        rt.active_kv_tokens.clear()
+        clear_active_kv(mut rt)
         fl.done = true
     }
     rt.active_eng.push_linear(move eng)
@@ -546,11 +546,12 @@ pub fn run_http_server(
     spec_mode: hexnpu_ir.SpecMode,
     spec_k: u64,
     max_cc_req: u16,
+    prefix_cache: bool = true,
 ) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.Runtime,
 } fails { hexnpu_cdsp.NpuError } {
     let rt = prepare_runtime(
-        gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req,
+        gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache,
     )?
     let now_ms = rt.last_activity_ms
     let eff_cc = rt.max_cc

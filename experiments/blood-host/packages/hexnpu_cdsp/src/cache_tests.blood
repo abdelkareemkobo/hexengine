@@ -1,5 +1,16 @@
 namespace hexnpu_cdsp
 
+test "HXMF fingerprints the selected DSP skeleton or uses zero when absent" {
+    provide { std.sys.MemFs } {
+        assert hxmf_skel_build_id("") == 0 && hxmf_skel_build_id("/dsp") == 0
+        std.sys.Fs.make_dir_all("/dsp")?
+        let path = "/dsp/libhex2_skel.so"
+        std.sys.write_text(path, "build")?
+        let st = std.sys.Fs.stat(path)?
+        assert hxmf_skel_build_id("/dsp") == hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
+    }
+}
+
 test "verify: @derive(bind.Pack) SketchCacheMeta canonical wire round-trip (100 trials)" {
     verify.property(verify.TrialOptions { seed: 4242u64, trials: 100u64, name: "bind_pack_meta" }) { mut t =>
         let m = hexnpu_ir.SketchCacheMeta {

@@ -16,6 +16,7 @@ priv struct RunArgs {
     exact_lm: bool,
     verify_sketch: bool,
     no_cache: bool,
+    @cli.Command(negatable: true) prefix_cache: bool = true,
     hxmf_mixed: bool,
     hxmf_hmx: bool,
     hxmf_sc: bool,
@@ -213,7 +214,8 @@ priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
         }
         let end = key.find("=") ?? key.len()
         let name: view str = key[..end]
-        if spec.find_option(cli.ROOT_CMD, name).is_none() { continue }
+        // find_option only sees declared names, not derived negations.
+        if name != "--no-prefix-cache" && spec.find_option(cli.ROOT_CMD, name).is_none() { continue }
         if name == "--eagle3" && (end < key.len() || i < args.len()) { out.push("--spec=eagle3") }
         if cli.next_value_words_bytes(spec, key) == 0 {
             out.push(key)
@@ -466,7 +468,7 @@ priv const HELP: str = """
 
       doctor [model.gguf] [--json] [--ctx N]
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
-      serve [model] [--port 8080] [--cc 4]
+      serve [model] [--port 8080] [--cc 4] [--prefix-cache|--no-prefix-cache]
       transcribe <wav> [--asr-model model] [--lang code]
       transcribe <model> <wav> [--lang code]
       list [model directories...]

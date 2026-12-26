@@ -66,16 +66,26 @@ pub fn BatchScheduler.new(max_concurrency: u16) -> BatchScheduler fails { BatchE
 
 pub fn BatchScheduler.capacity(s: BatchScheduler) -> u64 { s.slots.len() }
 
+pub fn BatchScheduler.is_slot_free(s: BatchScheduler, idx: u64) -> bool {
+    idx < s.capacity() && s.slots[idx].phase == .Completed
+}
+
 pub fn BatchScheduler.phase(s: BatchScheduler, h: RequestSlot) -> Option<RequestPhase> {
     if h.index >= s.capacity() || s.slots[h.index].handle != h { return .None }
     .Some(s.slots[h.index].phase)
 }
 
 pub fn BatchScheduler.admit(mut s: BatchScheduler, request_id: u64) -> RequestSlot fails { BatchError } {
+    s.admit_preferred(request_id, .None)?
+}
+
+pub fn BatchScheduler.admit_preferred(
+    mut s: BatchScheduler, request_id: u64, preferred: Option<u64>,
+) -> RequestSlot fails { BatchError } {
     let free = s.capacity()
     for i in 0..s.capacity() {
-        if s.slots[i].phase == .Completed {
-            if free == s.capacity() { free = i }
+        if s.is_slot_free(i) {
+            if free == s.capacity() || preferred == .Some(i) { free = i }
         } else if s.slots[i].handle.request_id == request_id { fail .DuplicateRequest }
     }
     if free == s.capacity() { fail .Full }
@@ -128,6 +138,24 @@ pub fn BatchScheduler.finish_step(mut s: BatchScheduler, next: [Option<u32>]) fa
 }
 
 @derive(Copy, std.Eq, std.Show)
+pub struct PrefixNamespace {
+    pub digest: u64,
+}
+
+pub fn prefix_namespace_hash(
+    model_path: str, kv_fmt_flag: u32, policy_id: u32, ctx_len: u32, cpu_r: u32, tenant: str,
+) -> u64 {
+    let h = std.hash.Fnv64.new()
+    h.update(model_path)
+    h.update(b"\xff") // Outside UTF-8, so the model path has an unambiguous end.
+    for n in [kv_fmt_flag, policy_id, ctx_len, cpu_r] {
+        h.update([n.to_u8(), (n >> 8).to_u8(), (n >> 16).to_u8(), (n >> 24).to_u8()])
+    }
+    h.update(tenant)
+    h.finish()
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub struct KvCheckpoint {
     pub block: u64,
     pub position: u32,
@@ -148,6 +176,7 @@ priv struct PrefixBlock {
 /// surviving checkpoint always has a complete chain back to the root.
 /// Scope the cache to one model and KV layout. Restore under the owner's lock.
 pub struct PrefixCache {
+    priv r#namespace: u64 = 0,
     priv width: u64,
     priv tokens: Vec<u32>,
     priv blocks: Vec<PrefixBlock>,
@@ -159,6 +188,13 @@ pub fn PrefixCache.new(max_blocks: u32, block_tokens: u32) -> PrefixCache fails 
     let width = block_tokens.to_u64()
     if n == 0 || width == 0 || n * width > std.u32.MAX.to_u64() { fail .InvalidCapacity }
     PrefixCache { width, tokens: Vec.filled(n * width, 0u32), blocks: Vec.filled(n, PrefixBlock {}) }
+}
+
+pub fn PrefixCache.set_namespace(mut c: PrefixCache, ns: u64) {
+    if c.r#namespace == ns { return }
+    c.r#namespace = ns
+    // Keep the clock monotonic so a recycled block cannot revive an old handle.
+    for block in mut c.blocks { block = PrefixBlock {} }
 }
 
 priv fn PrefixCache.valid(c: PrefixCache, h: KvCheckpoint) -> bool {
@@ -241,6 +277,7 @@ pub fn PrefixCache.rollback(mut c: PrefixCache, from: KvCheckpoint, position: u3
 
 @derive(std.Json)
 priv struct RequestTrace {
+    r#namespace: u64 = 0,
     prompt: Vec<u32>,
     decode: Vec<u32>,
 }
@@ -304,6 +341,7 @@ priv fn plan_batch_trace(trace: BatchTrace, cc: u16) -> BatchReport fails { Batc
         while active < scheduler.capacity() && next < trace.requests.len() {
             let req: view RequestTrace = trace.requests[next]
             let h = scheduler.admit(next)?
+            cache.set_namespace(req.r#namespace)
             let reused = plan_prompt(mut cache, req.prompt)?
             report.reused_tokens += reused
             report.prefill_tokens += req.prompt.len() - reused

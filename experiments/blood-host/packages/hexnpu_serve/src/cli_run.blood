@@ -279,7 +279,7 @@ priv fn run_npu(
             let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
             run_http_server(
                 primary, a.asr_model, asr_policy(opts, compile), opts.port, compile, opts.idle_ms,
-                opts.spec.mode, opts.spec.spec_k, opts.cc,
+                opts.spec.mode, opts.spec.spec_k, opts.cc, a.prefix_cache,
             )?
         }
         .Generate => {

@@ -8,8 +8,13 @@ priv struct HealthReply {
     idle_releases: u64,
     idle_resumes: u64,
     prefix_entries: u64,
+    prefix_cache_enabled: bool,
+    prefix_lookups: u64,
     prefix_hits: u64,
     reused_tokens: u64,
+    spec_drafted: u64,
+    spec_accepted: u64,
+    spec_verify_calls: u64,
     max_cc: u16,
     active_flights: u64,
     batched_steps: u64,
@@ -31,6 +36,11 @@ priv fn busy_reply(message: str) -> http.Outcome {
     http.Outcome.Reply(http.Response.error_json(
         hexnpu_ir.session_error_http_status(busy), hexnpu_ir.session_error_code(busy), message,
     ))
+}
+
+priv fn parse_http_chat(req: http.Request, protocol: ApiProtocol) -> Result<(ParsedChatReq, str), hexnpu_ir.SchemaError> {
+    let chat = parse_chat_request(req.body_bytes(), protocol)?
+    .Ok((chat, req.header("x-hexengine-session") ?? ""))
 }
 
 pub layer HexEngineHttpExchange(
@@ -60,8 +70,13 @@ pub layer HexEngineHttpExchange(
                     idle_releases: rt.idle_releases,
                     idle_resumes: rt.idle_resumes,
                     prefix_entries: rt.prefix_trie.len(),
+                    prefix_cache_enabled: rt.prefix_cache_enabled,
+                    prefix_lookups: rt.prefix_lookups,
                     prefix_hits: rt.prefix_hits,
                     reused_tokens: rt.reused_tokens,
+                    spec_drafted: rt.spec_drafted,
+                    spec_accepted: rt.spec_accepted,
+                    spec_verify_calls: rt.spec_verify_calls,
                     max_cc: rt.max_cc,
                     active_flights: rt.active_flight.len(),
                     batched_steps: rt.batched_steps,
@@ -103,7 +118,7 @@ pub layer HexEngineHttpExchange(
 
         if rid == 3u32 || rid == 4u32 {
             let proto = if rid == 3u32 { ApiProtocol.OpenAi } else { ApiProtocol.Anthropic }
-            let parsed = match parse_chat_request(req.body_bytes(), proto) {
+            let (parsed, tenant) = match parse_http_chat(req, proto) {
                 .Ok(p) => p
                 .Err(serr) => {
                     let st_c = hexnpu_ir.schema_error_http_status(serr)
@@ -122,21 +137,20 @@ pub layer HexEngineHttpExchange(
                     return busy_reply(message)
                 }
                 try {
-                    let fl = server_begin_flight(mut rt, parsed, proto, meta.request_id, meta.conn_id, now_ms)?
+                    let fl = server_begin_flight(mut rt, parsed, proto, meta, tenant, now_ms)?
                     if parsed.stream {
                         let id = fl.flight_id
                         rt.active_flight.push_linear(move fl)
                         return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
                     }
                     let text = ""
-                    // Synchronous decode owns the slot exclusively and uses the single-sequence history.
                     let index = fl.batch_slot.index
-                    if rt.max_cc > 1 { std.mem.swap(mut rt.active_kv_tokens, mut rt.slot_kv_tokens[index]) }
+                    swap_slot_history(mut rt, index)
                     while !fl.done {
                         let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
                         text.push(piece)
                     }
-                    if rt.max_cc > 1 { std.mem.swap(mut rt.active_kv_tokens, mut rt.slot_kv_tokens[index]) }
+                    swap_slot_history(mut rt, index)
                     let usage = chat_usage(fl.prompt_len, fl.step_idx)
                     let reply = chat_reply(mut fl.output, proto, fl.model_name, text, usage, fl.sampler.records)
                     let slot = fl.batch_slot

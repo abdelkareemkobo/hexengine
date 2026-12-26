@@ -9,6 +9,14 @@ test "derived CLI distinguishes options from positional model paths" {
     assert args.serve && args.no_cache && args.cc == ["3"] && args.n == ["32"] && args.spec_k == "2"
 }
 
+test "serve enables prefix reuse by default independently of the compiled cache" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_run(["serve"]) is .Ok(a) && a.args.prefix_cache
+        assert parse_run(["serve", "--no-prefix-cache"]) is .Ok(b) && !b.args.prefix_cache && !b.args.no_cache
+        assert parse_run(["serve", "--prefix-cache", "--no-cache"]) is .Ok(c) && c.args.prefix_cache && c.args.no_cache
+    }
+}
+
 test "serve uses derived flags, shortcuts, and legacy values" {
     provide { std.sys.Env.Empty, std.sys.MemFs } {
         let .Ok(opts) = parse_run(["serve", "gguf-8b", "--cc", "2", "--spec", "suffix64", "n=15", "costream=2304", "prompt=json"]) else { assert false; return }
