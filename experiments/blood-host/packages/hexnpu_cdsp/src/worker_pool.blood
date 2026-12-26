@@ -12,10 +12,13 @@ namespace hexnpu_cdsp
 
 pub struct SoCWaveControl {
     pub worker_sems: Vec<std.sync.Semaphore>,
+    priv rows_done: std.sync.Semaphore,
+    priv wave_done: std.sync.Semaphore,
     pub epoch: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub batch_m: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub active_helpers: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub workers_done: std.sync.CachePadded<std.sync.Atomic<u32>>,
+    priv worker_exited: Vec<std.sync.Atomic<u32>>,
     pub exited_workers: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub shutdown: std.sync.WaitFlag,
     pub n_helpers: u64,
@@ -23,17 +26,22 @@ pub struct SoCWaveControl {
 
 pub fn soc_wave_control_new(n_helpers: u64) -> SoCWaveControl {
     let sems: Vec<std.sync.Semaphore> = Vec.with_capacity(n_helpers)
+    let exited: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(n_helpers)
     let i: u64 = 0u64
     while i < n_helpers {
         sems.push(std.sync.Semaphore.new(0u64))
+        exited.push(std.sync.Atomic.new(0u32))
         i += 1u64
     }
     SoCWaveControl {
         worker_sems: sems,
+        rows_done: std.sync.Semaphore.new(0),
+        wave_done: std.sync.Semaphore.new(0),
         epoch: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
         batch_m: std.sync.CachePadded { value: std.sync.Atomic.new(1u32) },
         active_helpers: std.sync.CachePadded { value: std.sync.Atomic.new(n_helpers.to_u32()) },
         workers_done: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
+        worker_exited: exited,
         exited_workers: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
         shutdown: std.sync.WaitFlag.new(),
         n_helpers: n_helpers,
@@ -41,25 +49,51 @@ pub fn soc_wave_control_new(n_helpers: u64) -> SoCWaveControl {
 }
 
 pub fn soc_wave_close(move ctrl: SoCWaveControl) {
-    let SoCWaveControl { worker_sems: _, epoch: _, batch_m: _, active_helpers: _, workers_done: _, exited_workers: _, shutdown, n_helpers: _ } = ctrl
+    let SoCWaveControl {
+        worker_sems: _, rows_done: _, wave_done: _, epoch: _, batch_m: _,
+        active_helpers: _, workers_done: _, worker_exited: _, exited_workers: _, shutdown, n_helpers: _,
+    } = ctrl
     std.sync.WaitFlag.close(move shutdown)
 }
 
-// Adaptive Oryon 12P+6E wave wake:
-//   - At M == 1 decode, wake at most 11 helpers (12 Prime cores total, zero Perf stragglers -> 34+ tok/s on 8B!)
-//   - At M >= 2 (StepBatch verify & batched prefill), wake all `n_helpers` (17 cores total -> 59.4+ tok/s on 8B!)
+priv fn wake_helpers(ctrl: SoCWaveControl, n: u64) {
+    for i in 0..n { ctrl.worker_sems[i].release(1) }
+}
+
+// Each helper consumes one permit per published stage, even when it arrives
+// after the main thread has claimed all rows. An abort replaces the next gate.
+priv fn publish_stage(ctrl: SoCWaveControl, layer: LayerSync, stage: u32) {
+    layer.stage.value.store(stage, .Release)
+    wake_helpers(ctrl, ctrl.active_helpers.value.load(.Acquire).to_u64())
+}
+
+priv fn await_stage(sem: std.sync.Semaphore, ctrl: SoCWaveControl, cancel: std.tasks.CancelSource) -> bool {
+    // A cancellation can arrive without another stage publication.
+    while !sem.acquire_timeout(1, std.time.millis(5)) {
+        if ctrl.shutdown.is_set() || cancel.is_cancelled() { return false }
+    }
+    !ctrl.shutdown.is_set() && !cancel.is_cancelled()
+}
+
+// The last row producer signals exactly once. The main thread can also be
+// that producer, in which case acquiring the permit never parks.
+@inline
+priv fn finish_rows(ctrl: SoCWaveControl, count: std.sync.Atomic<u32>, n: u64, total: u64) {
+    let prev = count.fetch_add(n.to_u32(), .AcqRel)
+    if prev.to_u64() + n == total { ctrl.rows_done.release(1) }
+}
+
+priv fn wave_helpers(available: u64, m: u32) -> u64 {
+    if m <= 1 { std.num.min(available, 11) } else { available }
+}
+
 pub fn soc_wave_wake_batch(ctrl: SoCWaveControl, m: u32) -> u32 {
-    let wake_n = if m <= 1u32 && ctrl.n_helpers > 11u64 { 11u64 } else { ctrl.n_helpers }
+    let wake_n = wave_helpers(ctrl.n_helpers, m)
     ctrl.batch_m.value.store(m, std.sync.Ordering.Release)
     ctrl.active_helpers.value.store(wake_n.to_u32(), std.sync.Ordering.Release)
     ctrl.workers_done.value.store(0u32, std.sync.Ordering.Release)
     let next_ep = ctrl.epoch.value.fetch_add(1u32, std.sync.Ordering.AcqRel) + 1u32
-    let sems = ctrl.worker_sems.view_of()
-    let i: u64 = 0u64
-    while i < wake_n && i < sems.len() {
-        sems[i].release(1u64)
-        i += 1u64
-    }
+    wake_helpers(ctrl, wake_n)
     next_ep
 }
 
@@ -68,23 +102,25 @@ pub fn soc_wave_wake_step(ctrl: SoCWaveControl) -> u32 {
 }
 
 pub fn soc_wave_wait_done(ctrl: SoCWaveControl) {
-    let need = ctrl.active_helpers.value.load(std.sync.Ordering.Acquire)
-    while true {
-        let done = ctrl.workers_done.value.load(std.sync.Ordering.Acquire)
-        let exited = ctrl.exited_workers.value.load(std.sync.Ordering.Acquire)
-        if done + exited >= need || ctrl.shutdown.is_set() { break }
+    let active = ctrl.active_helpers.value.load(.Acquire).to_u64()
+    while !ctrl.shutdown.is_set() {
+        let pending = active
+        // Decode wakes only the first helpers. Exits outside this prefix do not count.
+        if ctrl.exited_workers.value.load(.Acquire) != 0 {
+            let exited = ctrl.worker_exited.view_of()
+            for i in 0..active {
+                if exited[i].load(.Acquire) != 0 { pending -= 1 }
+            }
+        }
+        if pending == 0 || ctrl.wave_done.acquire_timeout(pending, std.time.millis(5)) { return }
     }
 }
 
 @cold
 pub fn soc_wave_shutdown(ctrl: SoCWaveControl) {
+    if ctrl.shutdown.is_set() { return }
     ctrl.shutdown.notify_all()
-    let sems = ctrl.worker_sems.view_of()
-    let i: u64 = 0u64
-    while i < ctrl.n_helpers && i < sems.len() {
-        sems[i].release(2u64)
-        i += 1u64
-    }
+    wake_helpers(ctrl, ctrl.n_helpers)
 }
 
 @inline @overflow(wrap)
@@ -175,6 +211,12 @@ pub fn soc_worker_loop(
     ctrl: SoCWaveControl,
     cancel_src: std.tasks.CancelSource,
 ) {
+    if worker_idx >= ctrl.worker_sems.len() { return }
+    defer {
+        let exited = ctrl.worker_exited.view_of()
+        let _ = ctrl.exited_workers.value.fetch_add(1, .AcqRel)
+        exited[worker_idx].store(1, .Release)
+    }
     let n_layers = sh.n_layers
     let dim = sh.dim
     let cpu_r = sh.cpu_r
@@ -198,20 +240,16 @@ pub fn soc_worker_loop(
     let invalid_layer = for i in 0..syncs_v.len() {
         if syncs_v[i].physical_layer >= layers_v.len() { break true }
     } else { false }
-    if worker_idx >= sems.len() || syncs_v.len() < n_layers || invalid_layer {
-        let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
+    if syncs_v.len() < n_layers || invalid_layer {
         return
     }
     if xq_v.len() < dim || xs_v.len() < dim / 32u64 || xsum_v.len() < dim / 32u64 || xbsum_v.len() < dim / 16u64 {
-        let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
         return
     }
     if uxq_v.len() < dim || uxs_v.len() < dim / 32u64 || uxsum_v.len() < dim / 32u64 || uxbsum_v.len() < dim / 16u64 {
-        let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
         return
     }
     if h_v.len() < cpu_r || hq_v.len() < cpu_r || hs_v.len() < cpu_r / 32u64 || hsum_v.len() < cpu_r / 32u64 || hbsum_v.len() < cpu_r / 16u64 || part_v.len() < dim {
-        let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
         return
     }
 
@@ -229,7 +267,6 @@ pub fn soc_worker_loop(
         // Park in kernel on this helper's dedicated Semaphore (zero permit stealing!)
         sems[worker_idx].acquire(1u64)
         if ctrl.shutdown.is_set() || cancel_src.is_cancelled() {
-            let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
             return
         }
         let cur_ep = ctrl.epoch.value.load(std.sync.Ordering.Acquire)
@@ -239,22 +276,15 @@ pub fn soc_worker_loop(
         let m_u = if m_raw == 0u64 { 1u64 } else if m_raw > CS_MAX_BATCH { CS_MAX_BATCH } else { m_raw }
         if m_u > 1u64 {
             if xq_v.len() < m_u * dim || xs_v.len() < m_u * (dim / 32u64) || xsum_v.len() < m_u * (dim / 32u64) || xbsum_v.len() < m_u * (dim / 16u64) || uxq_v.len() < m_u * dim || uxs_v.len() < m_u * (dim / 32u64) || uxsum_v.len() < m_u * (dim / 32u64) || uxbsum_v.len() < m_u * (dim / 16u64) || h_v.len() < m_u * cpu_r || hq_v.len() < m_u * cpu_r || hs_v.len() < m_u * (cpu_r / 32u64) || hsum_v.len() < m_u * (cpu_r / 32u64) || hbsum_v.len() < m_u * (cpu_r / 16u64) || part_v.len() < m_u * dim {
-                let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
                 return
             }
         }
 
         let pool_exit = false
-        let wave_abort = false
         let l: u64 = 0u64
         while l < n_layers {
-            let st = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
-            while st == 0u32 {
-                if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { pool_exit = true; break }
-                st = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
-            }
-            if pool_exit { break }
-            if st == 99u32 { wave_abort = true; break }
+            if !await_stage(sems[worker_idx], ctrl, cancel_src) { pool_exit = true; break }
+            if syncs_v[l].stage.value.load(.Acquire) == 99 { break }
 
             let weights: view Q4LayerWeights = layers_v[syncs_v[l].physical_layer]
             if syncs_v[l].claim_gu.value.load(std.sync.Ordering.Relaxed) < cpu_r.to_u32() {
@@ -280,7 +310,7 @@ pub fn soc_worker_loop(
                             h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
                             r += 1u64
                         }
-                        let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
+                        finish_rows(ctrl, syncs_v[l].done_gu.value, r1 - r0, cpu_r)
                     }
                 } else {
                     load_worker_act_batch(gk, dim, m_u, xq_v, xs_v, xsum_v, xbsum_v, mut ws.xq, mut ws.xs, mut ws.xsum, mut ws.xbsum)
@@ -306,18 +336,12 @@ pub fn soc_worker_loop(
                             }
                             r += 1u64
                         }
-                        let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
+                        finish_rows(ctrl, syncs_v[l].done_gu.value, r1 - r0, cpu_r)
                     }
                 }
             }
 
-            let st2 = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
-            while st2 < 2u32 {
-                if ctrl.shutdown.is_set() || cancel_src.is_cancelled() { pool_exit = true; break }
-                st2 = syncs_v[l].stage.value.load(std.sync.Ordering.Acquire)
-            }
-            if pool_exit { break }
-            if st2 == 99u32 { wave_abort = true; break }
+            if !await_stage(sems[worker_idx], ctrl, cancel_src) { pool_exit = true; break }
 
             if syncs_v[l].claim_dn.value.load(std.sync.Ordering.Relaxed) < dim.to_u32() {
                 let dk = wtype_act_kind(weights.down.wtype)
@@ -333,7 +357,7 @@ pub fn soc_worker_loop(
                             part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
                             d += 1u64
                         }
-                        let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
+                        finish_rows(ctrl, syncs_v[l].done_dn.value, d1 - d0, dim)
                     }
                 } else {
                     load_worker_act_batch(dk, cpu_r, m_u, hq_v, hs_v, hsum_v, hbsum_v, mut ws.hq, mut ws.hs, mut ws.hsum, mut ws.hbsum)
@@ -351,7 +375,7 @@ pub fn soc_worker_loop(
                             }
                             d += 1u64
                         }
-                        let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
+                        finish_rows(ctrl, syncs_v[l].done_dn.value, d1 - d0, dim)
                     }
                 }
             }
@@ -360,12 +384,9 @@ pub fn soc_worker_loop(
 
         // P0-6: Only permanently exit (`exited_workers`) on `shutdown` / `cancel`!
         // A transient `stage == 99u32` wave abort increments `workers_done` and parks cleanly for the next wave!
-        if pool_exit {
-            let _ = ctrl.exited_workers.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
-            return
-        }
-        let _ = wave_abort
+        if pool_exit { return }
         let _ = ctrl.workers_done.value.fetch_add(1u32, std.sync.Ordering.AcqRel)
+        ctrl.wave_done.release(1)
     }
 }
 

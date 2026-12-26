@@ -1089,7 +1089,7 @@ test "chat replies and SSE distinguish EOS from token and context limits" {
                 fl.next_tok = token
                 fl.max_tokens = max_tokens
                 fl.kv_cap = cap
-                let (piece, done, ready) = server_emit_ready_token_cc(tok, mut fl)
+                let (piece, done, ready) = server_emit_ready_token(tok, mut fl)
                 assert done && ready
                 let wire = if stream {
                     flight_chunk(mut fl, piece, done)
@@ -1148,6 +1148,25 @@ priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConfli
     assert bad_audio.status == 400 && bad_audio.body_text()?.contains("WAV or native FLAC")
 }
 
+test "chat template thinking defaults on and nested options take precedence" {
+    let cases: Vec<(str, bool)> = [
+        ("", true),
+        (r#","chat_template_kwargs":{"enable_thinking":false}"#, false),
+        (r#","chat_template_kwargs":{"enable_thinking":true}"#, true),
+        (r#","enable_thinking":false"#, false),
+        (r#","enable_thinking":true"#, true),
+        (r#","enable_thinking":true,"chat_template_kwargs":{"enable_thinking":false}"#, false),
+        (r#","enable_thinking":false,"chat_template_kwargs":{}"#, true),
+        (r#","enable_thinking":false,"chat_template_kwargs":null"#, true),
+        (r#","chat_template_kwargs":{"enable_thinking":"false"}"#, true),
+    ]
+    for (fields, expected) in cases {
+        let body = "{\"messages\":[{\"content\":\"hi\"}]$fields}"
+        let .Ok(req) = parse_chat_request(body, .OpenAi) else { assert false; return }
+        assert req.enable_thinking == expected
+    }
+}
+
 test "managed HTTP authenticates every API route before parsing or switching" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
         std.sys.Env.Test.set("HEXENGINE_MODELS_DIR", "/models")
@@ -1157,7 +1176,7 @@ test "managed HTTP authenticates every API route before parsing or switching" {
         assert rt.model_dirs.is_empty()
         rt.has_llm = true
         rt.gguf_path = "/models/model.gguf"
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "secret") } {
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "secret", .None) } {
             let api = http.TestServer.new()?
             let health = api.get("/health")
             assert health.status == 200 && std.json.decode_bytes<HealthReply>(health.body)?.model == "llama-3.2-1b-npu"
@@ -1194,7 +1213,7 @@ test "an alias without a lock preserves discovery and replaces the file ID" {
         let rt = test_runtime(1, true, "org/recipe")?
         rt.has_llm = true
         rt.gguf_path = "/models/model.gguf"
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "") } {
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
             let response = http.TestServer.new()?.get("/v1/models")
             let list = std.json.decode_bytes<HubModelList>(response.body)?
             assert list.data.len() == 2
@@ -1229,7 +1248,7 @@ test "pkg/http routes, busy responses and closing one of two real exchange fligh
         }
         rt.active_flight.push_linear(ready_flight(req, first, conn, .OpenAi))
         rt.active_flight.push_linear(ready_flight(req, second, other, .Anthropic))
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "") } {
+        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
             check_exchange_routes()?
             let api = http.TestServer.new()?
             http.Exchange.on_close(http.RequestMeta { request_id: 11, conn_id: other }, .PeerClosed)
@@ -1259,14 +1278,14 @@ test "batched streams keep split UTF-8 bytes per flight and match isolated outpu
     let b = ready_flight(req, second, http.ConnId { slot: 2, gen: 1 }, .OpenAi)
     a.max_tokens = 2
     b.next_tok = 3
-    let (lead, done, ready) = server_emit_ready_token_cc(tok, mut a)
+    let (lead, done, ready) = server_emit_ready_token(tok, mut a)
     let wire = flight_chunk(mut a, lead, done)
-    let (_, finished, emitted) = server_emit_ready_token_cc(tok, mut a)
-    let (other, other_done, _) = server_emit_ready_token_cc(tok, mut b)
+    let (_, finished, emitted) = server_emit_ready_token(tok, mut a)
+    let (other, other_done, _) = server_emit_ready_token(tok, mut b)
     let sibling = flight_chunk(mut b, other, other_done)
     a.next_tok = 2
     a.has_next_tok = true
-    let (end, last, _) = server_emit_ready_token_cc(tok, mut a)
+    let (end, last, _) = server_emit_ready_token(tok, mut a)
     wire.push(flight_chunk(mut a, end, last))
     sse_flight_close(move a)
     sse_flight_close(move b)
@@ -1277,4 +1296,82 @@ test "batched streams keep split UTF-8 bytes per flight and match isolated outpu
     isolated.truncated = true
     let deltas = isolated.decode("é", true)
     assert wire == isolated.openai_sse("m", deltas, chat_usage(1, 2), true, [])
+}
+
+priv fn release_ack(move ack: Shared<std.sync.Semaphore>) { ack.release() }
+
+// Replace only admission. Every pull goes through the real exchange and
+// requires an acknowledgement that the preceding token arrived over TCP.
+priv layer QueuedStream(move ack: Shared<std.sync.Semaphore>): http.Exchange needs { http.Exchange } {
+    defer release_ack(move ack)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/stream", 1)?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(1) }
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if !(ack.with { s => s.acquire_timeout(1, std.time.millis(1500)) }) {
+            return .Abort
+        }
+        http.Exchange.pull(meta, flight, mut out)
+    }
+}
+
+priv fn read_stream(port: u16, ack: Shared<std.sync.Semaphore>) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2000000000
+    for word in ["first", "second", "[DONE]"] {
+        while !bytes.to_str()?.contains(word) {
+            if std.sys.Clock.now() >= deadline { return false }
+            if std.sys.Net.readable(fd)? == 0 {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+            if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { return false }
+        }
+        if !bytes.to_str()?.starts_with("HTTP/1.1 200") { return false }
+        ack.with { s => s.release(1) }
+    }
+    bytes.to_str()?.contains("third")
+}
+
+test "single flight flushes each SSE token over TCP without a ticker" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.tasks.PoolTasks, hexnpu_cdsp.Runtime } {
+        let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}],"stream":true}"#, .OpenAi) else { assert false; return }
+        let rt = test_runtime(1)?
+        rt.tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "first", "second", "third"], [], [0], .Raw)
+        let slot = rt.scheduler.admit(1) catch { e => { server_runtime_close(move rt); fail e } }
+        let fl = ready_flight(req, slot, http.ConnId { slot: 0, gen: 1 }, .OpenAi)
+        fl.max_tokens = 3
+        fl.queued_toks = [2, 3]
+        rt.active_flight.push_linear(move fl)
+        let rt_s = Shared.new_mutex(move rt)
+        defer drop_server_runtime_shared(move rt_s)
+        let (srv, h) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200 })?
+        defer h.release()
+        let port = srv.port()
+        let ack = Shared.new(std.sync.Semaphore.new(1))
+        defer ack.release()
+        scope {
+            let client = fork {
+                let ok = read_stream(port, ack) ?? false
+                h.shutdown()
+                ok
+            }
+            let ran = provide { HexEngineHttpExchange(rt_s.share(), "", .Some(h.share())) } {
+                provide { QueuedStream(ack.share()), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+                    let result: Option<()> = try srv.run()
+                    result.is_some()
+                }
+            }
+            let received = std.tasks.Task.join_ok(move client)
+            assert ran && received
+        }
+    }
 }

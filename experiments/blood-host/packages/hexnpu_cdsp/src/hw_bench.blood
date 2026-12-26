@@ -12,7 +12,7 @@ pub fn run_live_multi_seq_bench(
     opts: CompileOptions,
     req_cc: u16,
     steps: u32,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let tok = match try { load_gguf_tokenizer(gguf_path)? } {
         .Ok(t) => t
         .Err(_) => fail NpuError.GgufFailed { code: -50i32 }

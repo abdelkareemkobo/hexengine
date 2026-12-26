@@ -408,7 +408,7 @@ priv fn drop_ticker_state(
 pub layer IdleReleaseTicker(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move wake_h: http.ServerHandle,
-): http.Ticker needs { std.sys.Stdio, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
+): http.Ticker needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
     defer drop_ticker_state(move rt_s, move wake_h)
     fn on_tick(now_ms: u64) -> http.TickAction {
         let (woke_batch, released) = std.sync.Shared.with_mutex(rt_s) { mut rt =>

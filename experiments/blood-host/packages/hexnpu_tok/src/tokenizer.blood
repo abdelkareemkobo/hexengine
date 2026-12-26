@@ -639,9 +639,23 @@ pub fn escape_muse_content(s: str) -> str {
     bytes_to_str_lossy(out)
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct ChatEncodeOptions {
+    pub add_gen_prompt: bool = true,
+    pub enable_thinking: bool = true,
+}
+
 // Injection-safe chat template encoder: emits template delimiters as explicit special token IDs
 // while encoding untrusted `role` and `content` strictly with `allow_special = false`!
 pub fn tokenizer_encode_chat(tok: BpeTokenizer, msgs: [ChatMessage], add_gen_prompt: bool) -> Vec<u32> {
+    tokenizer_encode_chat_opts(tok, msgs, ChatEncodeOptions { add_gen_prompt, enable_thinking: true })
+}
+
+pub fn tokenizer_encode_chat_opts(
+    tok: BpeTokenizer, msgs: [ChatMessage], opts: ChatEncodeOptions,
+) -> Vec<u32> {
+    let add_gen_prompt = opts.add_gen_prompt
+    let enable_thinking = opts.enable_thinking
     let out: Vec<u32> = Vec.new()
     match tok.template {
         ChatTemplate.Llama3 => {
@@ -677,6 +691,12 @@ pub fn tokenizer_encode_chat(tok: BpeTokenizer, msgs: [ChatMessage], add_gen_pro
             if add_gen_prompt {
                 push_special_or_plain(tok, "<|im_start|>", mut out)
                 bpe_encode_plain(tok, std.bytes.of_str("assistant\n"), mut out)
+                if !enable_thinking {
+                    push_special_or_plain(tok, "<think>", mut out)
+                    bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
+                    push_special_or_plain(tok, "</think>", mut out)
+                    bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
+                }
             }
         }
         ChatTemplate.MuseGlimmer => {

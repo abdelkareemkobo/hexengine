@@ -124,6 +124,22 @@ test "verify: BPE tokenizer round-trip + Llama-3 & Qwen3 ChatML templates + stop
     assert q3_ids[0] == 2u32
 }
 
+test "Qwen3 thinking defaults on and only an assistant generation prompt can close it" {
+    let vocab = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "Ċ", "ĊĊ", "a", "s", "i", "t", "n", "u", "e", "r", "x"]
+    let tok = tokenizer_from_vocab_and_merges(vocab, ["Ċ Ċ"], [1], .Qwen3ChatMl)
+    let msgs = [ChatMessage { role: "user", content: "x" }]
+    let base = tokenizer_encode_chat(tok, msgs, true)
+    assert tokenizer_encode_chat_opts(tok, msgs, ChatEncodeOptions { add_gen_prompt: true, enable_thinking: true }) == base
+    assert tokenizer_decode(tok, base, false) == "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n"
+    let off = tokenizer_encode_chat_opts(tok, msgs, ChatEncodeOptions { add_gen_prompt: true, enable_thinking: false })
+    for id in [2u32, 5, 3, 5] { base.push(id) }
+    assert off == base
+    assert tokenizer_decode(tok, off, false).ends_with("assistant\n<think>\n\n</think>\n\n")
+    assert tokenizer_encode_chat_opts(tok, msgs, ChatEncodeOptions { add_gen_prompt: false, enable_thinking: false }) == tokenizer_encode_chat(tok, msgs, false)
+    let raw = tokenizer_from_vocab_and_merges(vocab, [], [], .Raw)
+    assert tokenizer_encode_chat_opts(raw, msgs, ChatEncodeOptions { add_gen_prompt: true, enable_thinking: false }) == tokenizer_encode_chat(raw, msgs, true)
+}
+
 test "verify: M3 P0-3 split multi-byte UTF-8 streaming (Arabic + emoji) and char-boundary truncation" {
     let target = "مرحبا 🚀"
     let raw = std.bytes.of_str(target)

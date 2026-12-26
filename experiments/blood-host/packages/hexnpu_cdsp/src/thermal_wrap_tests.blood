@@ -65,3 +65,25 @@ test "verify: ThermalWrap throttles via MemFs + SimClock with zero backend resta
         assert surf == 1u64 && guard == 2u64 && backoff == 525u64 && peak_npu == 74i32
     }
 }
+
+test "prefill pauses hot CPU chunks, bounds sustained overheating and resumes after cooldown" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let zone = "/sys/class/thermal/thermal_zone0"
+        std.sys.Fs.make_dir_all(zone)?
+        std.sys.write_text("$zone/type", "cpu-2-1-0-thermal")?
+        std.sys.write_text("$zone/temp", "55000")?
+        let mon = prefill_monitor()
+        let start = std.sys.Clock.now()
+        prefill_check_temperature(mut mon)?
+        assert std.sys.Clock.now() == start
+        std.sys.write_text("$zone/temp", "71000")?
+        prefill_check_temperature(mut mon)?
+        assert mon.surf_events == 1 && mon.total_backoff_ms == 100
+        std.sys.write_text("$zone/temp", "74000")?
+        assert (try prefill_check_temperature(mut mon)) is .Err(NpuError.StepFailed(-11))
+        assert mon.guard_events == 60 && mon.total_backoff_ms == 15100
+        std.sys.write_text("$zone/temp", "68000")?
+        prefill_check_temperature(mut mon)?
+        assert mon.state == .Cool && mon.total_backoff_ms == 15100
+    }
+}

@@ -1,5 +1,5 @@
 pkgname=hexengine-bin
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="Local inference on Qualcomm Hexagon NPUs"
 arch=(aarch64)
@@ -11,7 +11,7 @@ conflicts=(hexengine)
 options=(!strip)
 source=("hexengine-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/hexengine-linux-aarch64.tar.gz"
         hexnpu.service)
-sha256sums=('2e67f21340a4514d2bd16224ade361c1206ee48c51790d36c4f1b13c8f24c0ca'
+sha256sums=('8e57eb32eadb89a5c5bb78b84a07b2d9ad3cea8c46b384927abfa8b7f7b0aa1f'
             'fa48c996a2c05228512b49c6fc3514ab3cac36f5db8a0fb89f374e5b18ed4940')
 
 package() {

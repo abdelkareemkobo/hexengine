@@ -58,7 +58,8 @@ test "verify: P0-1 SoCWorkerPool multi-wave end-of-wave barrier and cancel exit 
                 syncs_v[0].claim_gu.value.store(32u32, std.sync.Ordering.Relaxed)
                 syncs_v[0].claim_dn.value.store(32u32, std.sync.Ordering.Relaxed)
                 let _ = soc_wave_wake_step(ctrl)
-                syncs_v[0].stage.value.store(2u32, std.sync.Ordering.Release)
+                publish_stage(ctrl, syncs_v[0], 1)
+                publish_stage(ctrl, syncs_v[0], 2)
                 soc_wave_wait_done(ctrl)
                 assert ctrl.workers_done.value.load(std.sync.Ordering.Acquire) == 4u32
                 wave += 1u64
@@ -134,7 +135,7 @@ test "verify: M4a P0-6 transient stage=99 wave abort keeps all SoCWorkerPool hel
             // Wave 1: simulate a transient CDSP timeout / step error (`stage = 99u32`)!
             costream_reset_barriers(sh)
             let _ = soc_wave_wake_step(ctrl)
-            syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
+            publish_stage(ctrl, syncs_v[0], 99)
             soc_wave_wait_done(ctrl)
             // ALL 4 helpers MUST finish the aborted wave AND remain ALIVE (`exited_workers == 0`)!
             assert ctrl.workers_done.value.load(std.sync.Ordering.Acquire) == 4u32
@@ -145,7 +146,8 @@ test "verify: M4a P0-6 transient stage=99 wave abort keeps all SoCWorkerPool hel
             syncs_v[0].claim_gu.value.store(32u32, std.sync.Ordering.Relaxed)
             syncs_v[0].claim_dn.value.store(32u32, std.sync.Ordering.Relaxed)
             let _ = soc_wave_wake_step(ctrl)
-            syncs_v[0].stage.value.store(2u32, std.sync.Ordering.Release)
+            publish_stage(ctrl, syncs_v[0], 1)
+            publish_stage(ctrl, syncs_v[0], 2)
             soc_wave_wait_done(ctrl)
             assert ctrl.workers_done.value.load(std.sync.Ordering.Acquire) == 4u32
             assert ctrl.exited_workers.value.load(std.sync.Ordering.Acquire) == 0u32
@@ -154,6 +156,89 @@ test "verify: M4a P0-6 transient stage=99 wave abort keeps all SoCWorkerPool hel
             workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
         }
         std.tasks.CancelSource.close(move cancel_src)
+        soc_pool_shutdown_and_close(move pool, move ctrl)
+    }
+}
+
+test "decode barrier ignores an exited helper outside the active wave" {
+    provide { std.tasks.PoolTasks } {
+        let ctrl = soc_wave_control_new(12)
+        let cs = costream_empty()
+        let cancel = std.tasks.CancelSource.new()
+        cancel.cancel()
+        ctrl.worker_sems[11].release(1)
+        scope {
+            let worker = fork { soc_worker_loop(11, cs.shared, ctrl, cancel) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert ctrl.exited_workers.value.load(.Acquire) == 1
+
+        let _ = soc_wave_wake_step(ctrl)
+        assert ctrl.active_helpers.value.load(.Acquire) == 11
+        // Simulate all live completions. An early return leaves a stale permit.
+        ctrl.wave_done.release(11)
+        soc_wave_wait_done(ctrl)
+        assert ctrl.wave_done.available_permits() == 0
+        std.tasks.CancelSource.close(move cancel)
+        soc_wave_close(move ctrl)
+    }
+}
+
+test "prefill bounds helper count and chunk size in both slot layouts" {
+    for slot in [false, true] {
+        let plan = prefill_plan(64, 17, true, false, slot, 4096)
+        assert plan.cap == 8 && plan.helpers == 5
+        assert prefill_plan(64, 3, true, false, slot, 4096).helpers == 2
+        assert prefill_plan(64, 1, true, false, slot, 4096).helpers == 0
+        assert prefill_plan(0, 17, true, false, slot, 3).cap == 1
+        let full = prefill_plan(64, 17, true, true, slot, 128)
+        assert full.cap == 64 && full.helpers == 0
+        assert prefill_plan(64, 17, true, true, slot, 129).helpers == 5
+        assert prefill_plan(64, 17, false, false, slot, 129).helpers == 0
+    }
+    assert prefill_plan(128, 17, false, false, true, 4096).cap == hexnpu_ir.HEX2_MAX_SEQ_BATCH
+}
+
+priv fn zero_matrix() -> CostreamMatrix {
+    CostreamMatrix {
+        wtype: hexnpu_ir.GGML_T_Q4_0, row_stride: 0, q: Vec.filled<i8>(32 * 16, 0),
+        s: Vec.filled<f16>(32, 0.0f32.to_f16()), m: [],
+    }
+}
+
+test "one pool computes both FFN stages across prefill chunks and a one-token tail" {
+    provide { std.tasks.PoolTasks } {
+        let layer = Q4LayerWeights { gate: zero_matrix(), up: zero_matrix(), down: zero_matrix() }
+        let visits = hexnpu_ir.build_visit_schedule(hexnpu_ir.loop_schedule_identity(1)).ok() ?? []
+        let cs = costream_build_from_layers([layer], visits, 32, 64, 32)
+        let sh = cs.shared
+        let (pool, ctrl) = soc_pool_create(2)
+        let cancel = std.tasks.CancelSource.new()
+        scope {
+            let a = fork { soc_worker_loop(0, sh, ctrl, cancel) }
+            let b = fork { soc_worker_loop(1, sh, ctrl, cancel) }
+            let layers = sh.syncs.view_of()
+            for m in [8u32, 8, 3, 1, 8] {
+                costream_reset_barriers(sh)
+                let _ = soc_wave_wake_batch(ctrl, m)
+                publish_stage(ctrl, layers[0], 1)
+                assert ctrl.rows_done.acquire_timeout(1, std.time.millis(2000))
+                assert layers[0].done_gu.value.load(.Acquire) == 32
+                assert layers[0].done_dn.value.load(.Acquire) == 0
+                publish_stage(ctrl, layers[0], 2)
+                assert ctrl.rows_done.acquire_timeout(1, std.time.millis(2000))
+                soc_wave_wait_done(ctrl)
+                assert layers[0].done_dn.value.load(.Acquire) == 32
+                assert ctrl.workers_done.value.load(.Acquire) == 2
+                assert ctrl.exited_workers.value.load(.Acquire) == 0
+                for i in 0..ctrl.n_helpers { assert ctrl.worker_sems[i].available_permits() == 0 }
+            }
+            assert ctrl.epoch.value.load(.Acquire) == 5
+            soc_wave_shutdown(ctrl)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        std.tasks.CancelSource.close(move cancel)
         soc_pool_shutdown_and_close(move pool, move ctrl)
     }
 }

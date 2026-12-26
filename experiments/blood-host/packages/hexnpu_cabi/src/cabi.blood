@@ -149,7 +149,7 @@ priv fn reusable_prefix(cached: [u32], prompt: [u32]) -> u64 {
 
 priv fn generate(
     mut session: Session, prompt: [u8], max_tokens: u32, temperature: f32, mut out: [u8],
-) -> i32 needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+) -> i32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     if prompt.is_empty() || !temperature.is_finite() || temperature < 0.0 { return HEX_ERR_INVALID_ARG }
     let content = std.text.from_utf8_slice(prompt) catch { std.Malformed { .. } => return HEX_ERR_INVALID_ARG }
     if out.is_empty() { return HEX_ERR_BUF_TOO_SMALL }

@@ -1636,6 +1636,7 @@ pub fn costream_decode_step_wave_addr_flags(
     let n_layers = sh.n_layers
     let dim = sh.dim
     let cpu_r = sh.cpu_r
+    if cpu_r == 0 || dim == 0 { fail NpuError.StepFailed(-5) }
     let gu_chunk: u32 = 8u32
     let dn_chunk: u32 = 16u32
 
@@ -1662,7 +1663,7 @@ pub fn costream_decode_step_wave_addr_flags(
     let _ = soc_wave_wake_step(ctrl)
     if try { cdsp_step_post(mut sess, in_h, 1u32, pos, extra_flags)? } is .Err(e) {
         if n_layers > 0u64 {
-            syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
+            publish_stage(ctrl, syncs_v[0], 99)
         }
         soc_wave_wait_done(ctrl)
         fail e
@@ -1690,7 +1691,7 @@ pub fn costream_decode_step_wave_addr_flags(
         let tw1 = std.perf.now_ns()
         cm.sum_wait_ns += (tw1 - tw0)
         if !wait_ok {
-            syncs_v[l].stage.value.store(99u32, std.sync.Ordering.Release)
+            publish_stage(ctrl, syncs_v[l], 99)
             break
         }
         // P0-6: Advance `cm.evt_next` strictly per completed layer (never pre-add `n_layers`!)
@@ -1711,7 +1712,7 @@ pub fn costream_decode_step_wave_addr_flags(
                 uxq_v, uxs_v, uxsum_v, uxbsum_v,
             )
         }
-        syncs_v[l].stage.value.store(1u32, std.sync.Ordering.Release)
+        publish_stage(ctrl, syncs_v[l], 1)
 
         while true {
             let r0 = syncs_v[l].claim_gu.value.fetch_add(gu_chunk, std.sync.Ordering.Relaxed).to_u64()
@@ -1728,9 +1729,9 @@ pub fn costream_decode_step_wave_addr_flags(
                 h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
                 r += 1u64
             }
-            let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
+            finish_rows(ctrl, syncs_v[l].done_gu.value, r1 - r0, cpu_r)
         }
-        while syncs_v[l].done_gu.value.load(std.sync.Ordering.Acquire) < cpu_r.to_u32() {}
+        ctrl.rows_done.acquire(1)
 
         let r: u64 = 0u64
         while r < cpu_r { cm.h_buf[r] = std.f32.from_bits(h_v[r].load(std.sync.Ordering.Relaxed)); r += 1u64 }
@@ -1741,7 +1742,7 @@ pub fn costream_decode_step_wave_addr_flags(
             mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hsum, mut cm.w0.hbsum,
             hq_v, hs_v, hsum_v, hbsum_v,
         )
-        syncs_v[l].stage.value.store(2u32, std.sync.Ordering.Release)
+        publish_stage(ctrl, syncs_v[l], 2)
 
         while true {
             let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
@@ -1753,9 +1754,9 @@ pub fn costream_decode_step_wave_addr_flags(
                 part_v[d].store(std.f32.to_bits(pv), std.sync.Ordering.Relaxed)
                 d += 1u64
             }
-            let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
+            finish_rows(ctrl, syncs_v[l].done_dn.value, d1 - d0, dim)
         }
-        while syncs_v[l].done_dn.value.load(std.sync.Ordering.Acquire) < dim.to_u32() {}
+        ctrl.rows_done.acquire(1)
         let d: u64 = 0u64
         while d < dim { cm.part_buf[d] = std.f32.from_bits(part_v[d].load(std.sync.Ordering.Relaxed)); d += 1u64 }
 
@@ -1773,7 +1774,7 @@ pub fn costream_decode_step_wave_addr_flags(
             NpuError.GgufFailed { code } => { err_code = code; false }
         }
         if !pub_ok {
-            if l + 1u64 < n_layers { syncs_v[l + 1u64].stage.value.store(99u32, std.sync.Ordering.Release) }
+            if l + 1u64 < n_layers { publish_stage(ctrl, syncs_v[l + 1u64], 99) }
             break
         }
         cm.sum_work_ns += (std.perf.now_ns() - tw1)
@@ -1886,6 +1887,7 @@ pub fn costream_batch_step_wave_addr(
     tap_layers: [u32; 3],
     n_taps: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    if sh.cpu_r == 0 || sh.dim == 0 { fail NpuError.StepFailed(-5) }
     if m == 1u32 && flags == 0u32 && n_taps == 0u32 {
         return costream_decode_step_wave_addr(mut sess, sh, mut cm, ctrl, in_h, pos0)?
     }
@@ -1903,6 +1905,7 @@ pub fn costream_multi_seq_step_wave_addr(
     seq_pos: [u32],
     flags: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    if sh.cpu_r == 0 || sh.dim == 0 { fail NpuError.StepFailed(-5) }
     costream_batch_step_wave_core(mut sess, sh, mut cm, ctrl, in_h, seq_base.len().to_u32(), 0u32, flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ, [0u32, 0u32, 0u32], 0u32, seq_base, seq_pos)?
 }
 
@@ -1955,7 +1958,7 @@ priv fn costream_batch_step_wave_core(
     }
     if post_res is .Err(e) {
         if n_layers > 0u64 {
-            syncs_v[0].stage.value.store(99u32, std.sync.Ordering.Release)
+            publish_stage(ctrl, syncs_v[0], 99)
         }
         soc_wave_wait_done(ctrl)
         fail e
@@ -1987,7 +1990,7 @@ priv fn costream_batch_step_wave_core(
         let tw1 = std.perf.now_ns()
         cm.sum_wait_ns += (tw1 - tw0)
         if !wait_ok {
-            syncs_v[l].stage.value.store(99u32, std.sync.Ordering.Release)
+            publish_stage(ctrl, syncs_v[l], 99)
             break
         }
         // P0-6: Advance `cm.evt_next` strictly per completed layer!
@@ -2008,7 +2011,7 @@ priv fn costream_batch_step_wave_core(
                 uxq_v, uxs_v, uxsum_v, uxbsum_v,
             )
         }
-        syncs_v[l].stage.value.store(1u32, std.sync.Ordering.Release)
+        publish_stage(ctrl, syncs_v[l], 1)
 
         while true {
             let r0 = syncs_v[l].claim_gu.value.fetch_add(gu_chunk, std.sync.Ordering.Relaxed).to_u64()
@@ -2029,9 +2032,9 @@ priv fn costream_batch_step_wave_core(
                 }
                 r += 1u64
             }
-            let _ = syncs_v[l].done_gu.value.fetch_add((r1 - r0).to_u32(), std.sync.Ordering.AcqRel)
+            finish_rows(ctrl, syncs_v[l].done_gu.value, r1 - r0, cpu_r)
         }
-        while syncs_v[l].done_gu.value.load(std.sync.Ordering.Acquire) < cpu_r.to_u32() {}
+        ctrl.rows_done.acquire(1)
 
         let tot_h = m_u * cpu_r
         let hi: u64 = 0u64
@@ -2043,7 +2046,7 @@ priv fn costream_batch_step_wave_core(
             mut cm.w0.hq, mut cm.w0.hs, mut cm.w0.hsum, mut cm.w0.hbsum,
             hq_v, hs_v, hsum_v, hbsum_v,
         )
-        syncs_v[l].stage.value.store(2u32, std.sync.Ordering.Release)
+        publish_stage(ctrl, syncs_v[l], 2)
 
         while true {
             let d0 = syncs_v[l].claim_dn.value.fetch_add(dn_chunk, std.sync.Ordering.Relaxed).to_u64()
@@ -2059,9 +2062,9 @@ priv fn costream_batch_step_wave_core(
                 }
                 d += 1u64
             }
-            let _ = syncs_v[l].done_dn.value.fetch_add((d1 - d0).to_u32(), std.sync.Ordering.AcqRel)
+            finish_rows(ctrl, syncs_v[l].done_dn.value, d1 - d0, dim)
         }
-        while syncs_v[l].done_dn.value.load(std.sync.Ordering.Acquire) < dim.to_u32() {}
+        ctrl.rows_done.acquire(1)
 
         let tot_p = m_u * dim
         let pi: u64 = 0u64
@@ -2081,7 +2084,7 @@ priv fn costream_batch_step_wave_core(
             NpuError.GgufFailed { code } => { err_code = code; false }
         }
         if !pub_ok {
-            if l + 1u64 < n_layers { syncs_v[l + 1u64].stage.value.store(99u32, std.sync.Ordering.Release) }
+            if l + 1u64 < n_layers { publish_stage(ctrl, syncs_v[l + 1u64], 99) }
             break
         }
         cm.sum_work_ns += (std.perf.now_ns() - tw1)
