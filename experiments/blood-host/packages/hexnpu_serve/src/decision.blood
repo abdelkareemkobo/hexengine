@@ -370,6 +370,7 @@ priv struct DecisionWork {
     cap: u64,
     ring: bool,
     hybrid: bool = false,
+    conv_slots: u32 = 0,
     checkpoint: hexnpu_ir.DecisionCheckpoint = hexnpu_ir.DecisionCheckpoint {},
     command: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     active: Vec<u32>,
@@ -459,6 +460,7 @@ priv fn sequence_scores(
         options.push(i)
     }
     let stack: Vec<Continuation> = [Continuation { prefix: [], options }]
+    let scratch_prefix: Vec<u32> = []
     let mass: Option<f64> = .None
     let outside: Option<u32> = .None
     while (try stack.pop()) is .Ok(branch) {
@@ -478,19 +480,48 @@ priv fn sequence_scores(
             let id = plan.groups[i][depth]
             if !ids.contains(id) { ids.push(id) }
         }
+        let used_scratch = false
         if work.hybrid {
-            // Each depth is its own active slot. Restoring into the child keeps
-            // the parent snapshot intact even for a one-token fork.
-            let slot = 2 + depth.to_u32()
-            if slot >= hexnpu_ir.HEX2_CONV_SLOTS { fail .Invalid("Decision branch exceeds convolution slots") }
-            if depth == 0 { work.command.active_slot = slot }
-            else {
-                work.command = hexnpu_ir.RingState {
-                    active_slot: slot, action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: slot - 1,
+            let slots = if work.conv_slots > 0 { work.conv_slots } else { hexnpu_ir.HEX2_CONV_SLOTS }
+            if slots <= 2 { fail .Invalid("Decision branch exceeds convolution slots") }
+            // Keep slots [2 .. scratch - 1] as persistent ancestor snapshots and reserve the final
+            // slot `scratch` for deeper branches, extending in place on DFS descent or replaying
+            // from the deepest preserved ancestor on sibling backtrack.
+            let scratch = slots - 1
+            if depth == 0 {
+                work.command.active_slot = 2
+                scratch_prefix.clear()
+            } else if slots < 4 {
+                fail .Invalid("Decision branch exceeds convolution slots")
+            } else {
+                let slot = 2 + depth.to_u32()
+                if slot < scratch {
+                    work.command = hexnpu_ir.RingState {
+                        active_slot: slot, action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: slot - 1,
+                    }
+                    scratch_prefix.clear()
+                } else {
+                    let cached_depth = (scratch - 3).to_u64()
+                    let can_extend = scratch_prefix.len() > cached_depth &&
+                        scratch_prefix.len() < branch.prefix.len() &&
+                        hexnpu_ir.common_token_prefix_len(scratch_prefix, branch.prefix) == scratch_prefix.len()
+                    if can_extend {
+                        start = root + scratch_prefix.len()
+                        work.command = hexnpu_ir.RingState {
+                            active_slot: scratch, action: hexnpu_ir.HEX2_CONV_ACT_RW,
+                        }
+                    } else {
+                        start = root + cached_depth
+                        work.command = hexnpu_ir.RingState {
+                            active_slot: scratch, action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: 2 + cached_depth.to_u32(),
+                        }
+                    }
+                    used_scratch = true
                 }
             }
         }
         let rows = decision_step(mut engines, mut work, start, ids, step_policy, true)?
+        if used_scratch { scratch_prefix = branch.prefix.clone() }
         if depth == 0 { mass = rows.mass; outside = rows.outside }
         for j in 0..ids.len() {
             let children: Vec<u64> = []
@@ -645,9 +676,9 @@ priv fn execute_decisions(
         e => fail .Backend(if e.backend == .Gpu { "gpu_error" } else { "npu_error" }, chat_open_message(e))
     }
     let contract = decision_contract(rt)
-    let (max_seq, dim, cpu_r, ring, hybrid) = match dev.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.has_conv)
-        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, false)
+    let (max_seq, dim, cpu_r, ring, hybrid, conv_slots) = match dev.active_eng.view_linear()[0] {
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.has_conv, eng.sess.conv_slots)
+        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, false, 0u32)
     }
     rt.slot_cap = compute_slot_cap(max_seq, rt.max_cc)
     let slot = rt.scheduler.admit(request_id) catch { _ => fail .Busy }
@@ -669,7 +700,7 @@ priv fn execute_decisions(
         rt.eagle3 = .Some(move e3)
     }
     let work = DecisionWork {
-        base: slot.index.to_u32() * rt.slot_cap, cap: rt.slot_cap.to_u64(), ring, hybrid, active,
+        base: slot.index.to_u32() * rt.slot_cap, cap: rt.slot_cap.to_u64(), ring, hybrid, conv_slots, active,
         input: Vec.filled(dim, 0.0f32), hidden: Vec.filled(dim, 0.0f32),
     }
     let batch = prepare_decisions(rt.tok, req, contract, work.cap)?

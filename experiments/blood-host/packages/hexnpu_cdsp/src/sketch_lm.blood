@@ -956,8 +956,9 @@ priv fn sketch_lut(mut hrot: [f32], dim: u64, g_nib: u64, mut tab_u8: [u8], a1: 
     ex_ratio
 }
 
-// Each i16 lane sums at most 128 * 255. The full sum fits in i32
-// (g_nib <= 2^20), so the wrapping adds need no per-lane overflow branches.
+// Each i16 lane sums at most 128 * 255 across each independent accumulator pair
+// (two pairs allow 256-step outer chunks with 4x unrolled 64B cache-line loads).
+// The full sum fits in i32 (g_nib <= 2^20), so wrapping adds need no overflow branches.
 @inline(always)
 priv fn sketch_code_sums(w_blk: [u8], tab_u8: [u8], g_nib: u64) -> [i32; 32]
     requires g_nib <= 1048576u64 && w_blk.len >= g_nib * 16u64 && tab_u8.len >= g_nib * 16u64
@@ -968,26 +969,57 @@ priv fn sketch_code_sums(w_blk: [u8], tab_u8: [u8], g_nib: u64) -> [i32; 32]
 
     let g0: u64 = 0u64
     while g0 < g_nib {
-        let g1 = if g0 + 128u64 < g_nib { g0 + 128u64 } else { g_nib }
-        let s_lo = std.simd.i16x16.splat(0i16)
-        let s_hi = std.simd.i16x16.splat(0i16)
+        let g1 = if g0 + 256u64 < g_nib { g0 + 256u64 } else { g_nib }
+        let s_lo0 = std.simd.i16x16.splat(0i16)
+        let s_hi0 = std.simd.i16x16.splat(0i16)
+        let s_lo1 = std.simd.i16x16.splat(0i16)
+        let s_hi1 = std.simd.i16x16.splat(0i16)
         let g = g0
+        while g <= g1 && g1 - g >= 4u64 {
+            let off0 = g * 16u64
+            let x0 = std.simd.u8x16.load_slice(w_blk, off0)
+            let t0 = std.simd.u8x16.load_slice(tab_u8, off0)
+            let x1 = std.simd.u8x16.load_slice(w_blk, off0 + 16u64)
+            let t1 = std.simd.u8x16.load_slice(tab_u8, off0 + 16u64)
+            s_lo0 = std.simd.i16x16.wrapping_add(s_lo0, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t0, x0 & m0f)))
+            s_lo1 = std.simd.i16x16.wrapping_add(s_lo1, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t1, x1 & m0f)))
+            s_hi0 = std.simd.i16x16.wrapping_add(s_hi0, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t0, x0 >> s4)))
+            s_hi1 = std.simd.i16x16.wrapping_add(s_hi1, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t1, x1 >> s4)))
+
+            let x2 = std.simd.u8x16.load_slice(w_blk, off0 + 32u64)
+            let t2 = std.simd.u8x16.load_slice(tab_u8, off0 + 32u64)
+            let x3 = std.simd.u8x16.load_slice(w_blk, off0 + 48u64)
+            let t3 = std.simd.u8x16.load_slice(tab_u8, off0 + 48u64)
+            s_lo0 = std.simd.i16x16.wrapping_add(s_lo0, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t2, x2 & m0f)))
+            s_lo1 = std.simd.i16x16.wrapping_add(s_lo1, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t3, x3 & m0f)))
+            s_hi0 = std.simd.i16x16.wrapping_add(s_hi0, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t2, x2 >> s4)))
+            s_hi1 = std.simd.i16x16.wrapping_add(s_hi1, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t3, x3 >> s4)))
+            g += 4u64
+        }
         while g < g1 {
             let off = g * 16u64
             let x = std.simd.u8x16.load_slice(w_blk, off)
             let t = std.simd.u8x16.load_slice(tab_u8, off)
-            let lo = std.simd.u8x16.swizzle(t, x & m0f)
-            let hi = std.simd.u8x16.swizzle(t, x >> s4)
-            s_lo = std.simd.i16x16.wrapping_add(s_lo, std.simd.i16x16.widen_u8(lo))
-            s_hi = std.simd.i16x16.wrapping_add(s_hi, std.simd.i16x16.widen_u8(hi))
+            let lo = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t, x & m0f))
+            let hi = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t, x >> s4))
+            // Alternate tail groups across both pairs so each i16 lane sums at most 128 * 255 <= 32640.
+            if (g & 1u64) == 0u64 {
+                s_lo0 = std.simd.i16x16.wrapping_add(s_lo0, lo)
+                s_hi0 = std.simd.i16x16.wrapping_add(s_hi0, hi)
+            } else {
+                s_lo1 = std.simd.i16x16.wrapping_add(s_lo1, lo)
+                s_hi1 = std.simd.i16x16.wrapping_add(s_hi1, hi)
+            }
             g += 1u64
         }
-        let a_lo = std.simd.i16x16.to_array(s_lo)
-        let a_hi = std.simd.i16x16.to_array(s_hi)
+        let a_lo0 = std.simd.i16x16.to_array(s_lo0)
+        let a_lo1 = std.simd.i16x16.to_array(s_lo1)
+        let a_hi0 = std.simd.i16x16.to_array(s_hi0)
+        let a_hi1 = std.simd.i16x16.to_array(s_hi1)
         let r: u64 = 0u64
         while r < 16u64 {
-            c_acc[r] = c_acc[r].wrapping_add(a_lo[r].to_i32())
-            c_acc[16u64 + r] = c_acc[16u64 + r].wrapping_add(a_hi[r].to_i32())
+            c_acc[r] = c_acc[r].wrapping_add(a_lo0[r].to_i32().wrapping_add(a_lo1[r].to_i32()))
+            c_acc[16u64 + r] = c_acc[16u64 + r].wrapping_add(a_hi0[r].to_i32().wrapping_add(a_hi1[r].to_i32()))
             r += 1u64
         }
         g0 = g1
@@ -1517,6 +1549,176 @@ pub fn sketch_score_block32_pure(
     std.simd.f32x4.reduce_max(vmax)
 }
 
+// Fused SIMD exact FP32 Q6_K row dot directly from mmap'd GGUF (zero `row_tmp` roundtrip,
+// hoisted per-16 scales and per-256 super-block scale `d`).
+@inline @overflow(wrap)
+priv fn exact_dot_q6_k_f32(gbytes: [u8], src_off: u64, h: [f32], dim: u64) -> f32
+    requires dim % 256u64 == 0u64 && h.len >= dim && src_off <= gbytes.len && gbytes.len - src_off >= (dim / 256u64) * 210u64
+{
+    let nb = dim / 256u64
+    let total: f32 = 0.0f32
+    let v32 = std.simd.i32x4.splat(32i32)
+    let ib: u64 = 0u64
+    while ib < nb {
+        let bo = src_off + ib * 210u64
+        let d = read_f16_le(gbytes, bo + 208u64)
+        let sb_acc = std.simd.f32x4.splat(0.0f32)
+        let half: u64 = 0u64
+        while half < 2u64 {
+            let qlo = bo + half * 64u64
+            let qho = bo + 128u64 + half * 32u64
+            let sco = bo + 192u64 + half * 8u64
+            let ko = ib * 256u64 + half * 128u64
+            let isg: u64 = 0u64
+            while isg < 2u64 {
+                let s0 = std.simd.f32x4.splat(gbytes[sco + isg].to_i8().to_f32())
+                let s2 = std.simd.f32x4.splat(gbytes[sco + isg + 2u64].to_i8().to_f32())
+                let s4 = std.simd.f32x4.splat(gbytes[sco + isg + 4u64].to_i8().to_f32())
+                let s6 = std.simd.f32x4.splat(gbytes[sco + isg + 6u64].to_i8().to_f32())
+                let a0 = std.simd.f32x4.splat(0.0f32)
+                let a1 = std.simd.f32x4.splat(0.0f32)
+                let a2 = std.simd.f32x4.splat(0.0f32)
+                let a3 = std.simd.f32x4.splat(0.0f32)
+                let l0 = isg * 16u64
+                let ll: u64 = 0u64
+                while ll < 16u64 {
+                    let l = l0 + ll
+                    let ql0_0 = gbytes[qlo + l]
+                    let ql0_1 = gbytes[qlo + l + 1u64]
+                    let ql0_2 = gbytes[qlo + l + 2u64]
+                    let ql0_3 = gbytes[qlo + l + 3u64]
+                    let ql1_0 = gbytes[qlo + 32u64 + l]
+                    let ql1_1 = gbytes[qlo + 32u64 + l + 1u64]
+                    let ql1_2 = gbytes[qlo + 32u64 + l + 2u64]
+                    let ql1_3 = gbytes[qlo + 32u64 + l + 3u64]
+                    let qh_0 = gbytes[qho + l]
+                    let qh_1 = gbytes[qho + l + 1u64]
+                    let qh_2 = gbytes[qho + l + 2u64]
+                    let qh_3 = gbytes[qho + l + 3u64]
+
+                    let vq1 = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                        ((ql0_0 & 0x0Fu8) | ((qh_0 & 3u8) << 4u8)).to_i32(),
+                        ((ql0_1 & 0x0Fu8) | ((qh_1 & 3u8) << 4u8)).to_i32(),
+                        ((ql0_2 & 0x0Fu8) | ((qh_2 & 3u8) << 4u8)).to_i32(),
+                        ((ql0_3 & 0x0Fu8) | ((qh_3 & 3u8) << 4u8)).to_i32(),
+                    ]) - v32)
+                    let vq2 = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                        ((ql1_0 & 0x0Fu8) | (((qh_0 >> 2u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql1_1 & 0x0Fu8) | (((qh_1 >> 2u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql1_2 & 0x0Fu8) | (((qh_2 >> 2u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql1_3 & 0x0Fu8) | (((qh_3 >> 2u8) & 3u8) << 4u8)).to_i32(),
+                    ]) - v32)
+                    let vq3 = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                        ((ql0_0 >> 4u8) | (((qh_0 >> 4u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql0_1 >> 4u8) | (((qh_1 >> 4u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql0_2 >> 4u8) | (((qh_2 >> 4u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql0_3 >> 4u8) | (((qh_3 >> 4u8) & 3u8) << 4u8)).to_i32(),
+                    ]) - v32)
+                    let vq4 = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                        ((ql1_0 >> 4u8) | (((qh_0 >> 6u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql1_1 >> 4u8) | (((qh_1 >> 6u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql1_2 >> 4u8) | (((qh_2 >> 6u8) & 3u8) << 4u8)).to_i32(),
+                        ((ql1_3 >> 4u8) | (((qh_3 >> 6u8) & 3u8) << 4u8)).to_i32(),
+                    ]) - v32)
+
+                    a0 = std.simd.f32x4.fma(vq1, std.simd.f32x4.load_slice(h, ko + l), a0)
+                    a1 = std.simd.f32x4.fma(vq2, std.simd.f32x4.load_slice(h, ko + 32u64 + l), a1)
+                    a2 = std.simd.f32x4.fma(vq3, std.simd.f32x4.load_slice(h, ko + 64u64 + l), a2)
+                    a3 = std.simd.f32x4.fma(vq4, std.simd.f32x4.load_slice(h, ko + 96u64 + l), a3)
+                    ll += 4u64
+                }
+                sb_acc = std.simd.f32x4.fma(a0, s0, sb_acc)
+                sb_acc = std.simd.f32x4.fma(a1, s2, sb_acc)
+                sb_acc = std.simd.f32x4.fma(a2, s4, sb_acc)
+                sb_acc = std.simd.f32x4.fma(a3, s6, sb_acc)
+                isg += 1u64
+            }
+            half += 1u64
+        }
+        let arr = std.simd.f32x4.to_array(sb_acc)
+        total += d * (arr[0] + arr[1] + arr[2] + arr[3])
+        ib += 1u64
+    }
+    total
+}
+
+// Fused SIMD exact FP32 Q4_0 row dot directly from mmap'd GGUF (zero `row_tmp` roundtrip).
+@inline @overflow(wrap)
+priv fn exact_dot_q4_0_f32(gbytes: [u8], src_off: u64, h: [f32], dim: u64) -> f32
+    requires dim % 32u64 == 0u64 && h.len >= dim && src_off <= gbytes.len && gbytes.len - src_off >= (dim / 32u64) * 18u64
+{
+    let nb = dim / 32u64
+    let v8 = std.simd.i32x4.splat(8i32)
+    let total: f32 = 0.0f32
+    let ib: u64 = 0u64
+    while ib < nb {
+        let bo = src_off + ib * 18u64
+        let d = read_f16_le(gbytes, bo)
+        let a0 = std.simd.f32x4.splat(0.0f32)
+        let a1 = std.simd.f32x4.splat(0.0f32)
+        let ko = ib * 32u64
+        let j: u64 = 0u64
+        while j < 16u64 {
+            let b0 = gbytes[bo + 2u64 + j]
+            let b1 = gbytes[bo + 3u64 + j]
+            let b2 = gbytes[bo + 4u64 + j]
+            let b3 = gbytes[bo + 5u64 + j]
+            let ql = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                (b0 & 0x0Fu8).to_i32(), (b1 & 0x0Fu8).to_i32(), (b2 & 0x0Fu8).to_i32(), (b3 & 0x0Fu8).to_i32(),
+            ]) - v8)
+            let qh = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                (b0 >> 4u8).to_i32(), (b1 >> 4u8).to_i32(), (b2 >> 4u8).to_i32(), (b3 >> 4u8).to_i32(),
+            ]) - v8)
+            a0 = std.simd.f32x4.fma(ql, std.simd.f32x4.load_slice(h, ko + j), a0)
+            a1 = std.simd.f32x4.fma(qh, std.simd.f32x4.load_slice(h, ko + 16u64 + j), a1)
+            j += 4u64
+        }
+        let s = std.simd.f32x4.to_array(std.simd.f32x4.add(a0, a1))
+        total += d * (s[0] + s[1] + s[2] + s[3])
+        ib += 1u64
+    }
+    total
+}
+
+// Fused SIMD exact FP32 Q8_0 row dot directly from mmap'd GGUF (zero `row_tmp` roundtrip).
+@inline @overflow(wrap)
+priv fn exact_dot_q8_0_f32(gbytes: [u8], src_off: u64, h: [f32], dim: u64) -> f32
+    requires dim % 32u64 == 0u64 && h.len >= dim && src_off <= gbytes.len && gbytes.len - src_off >= (dim / 32u64) * 34u64
+{
+    let nb = dim / 32u64
+    let total: f32 = 0.0f32
+    let ib: u64 = 0u64
+    while ib < nb {
+        let bo = src_off + ib * 34u64
+        let d = read_f16_le(gbytes, bo)
+        let a0 = std.simd.f32x4.splat(0.0f32)
+        let a1 = std.simd.f32x4.splat(0.0f32)
+        let ko = ib * 32u64
+        let j: u64 = 0u64
+        while j < 32u64 {
+            let q0 = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                gbytes[bo + 2u64 + j].to_i8().to_i32(),
+                gbytes[bo + 3u64 + j].to_i8().to_i32(),
+                gbytes[bo + 4u64 + j].to_i8().to_i32(),
+                gbytes[bo + 5u64 + j].to_i8().to_i32(),
+            ]))
+            let q1 = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+                gbytes[bo + 6u64 + j].to_i8().to_i32(),
+                gbytes[bo + 7u64 + j].to_i8().to_i32(),
+                gbytes[bo + 8u64 + j].to_i8().to_i32(),
+                gbytes[bo + 9u64 + j].to_i8().to_i32(),
+            ]))
+            a0 = std.simd.f32x4.fma(q0, std.simd.f32x4.load_slice(h, ko + j), a0)
+            a1 = std.simd.f32x4.fma(q1, std.simd.f32x4.load_slice(h, ko + j + 4u64), a1)
+            j += 8u64
+        }
+        let s = std.simd.f32x4.to_array(std.simd.f32x4.add(a0, a1))
+        total += d * (s[0] + s[1] + s[2] + s[3])
+        ib += 1u64
+    }
+    total
+}
+
 @inline @overflow(wrap)
 pub fn exact_row_logit_gguf_f32(
     gbytes: [u8],
@@ -1532,6 +1734,15 @@ pub fn exact_row_logit_gguf_f32(
 {
     let src_off = out_off + v * out_row_bytes
     if src_off > gbytes.len() || gbytes.len() - src_off < out_row_bytes { return -1.0e30f32 }
+    if out_wtype == hexnpu_ir.GGML_T_Q6_K && dim % 256u64 == 0u64 && gbytes.len() - src_off >= (dim / 256u64) * 210u64 {
+        return exact_dot_q6_k_f32(gbytes, src_off, h, dim)
+    }
+    if out_wtype == hexnpu_ir.GGML_T_Q4_0 && dim % 32u64 == 0u64 && gbytes.len() - src_off >= (dim / 32u64) * 18u64 {
+        return exact_dot_q4_0_f32(gbytes, src_off, h, dim)
+    }
+    if out_wtype == hexnpu_ir.GGML_T_Q8_0 && dim % 32u64 == 0u64 && gbytes.len() - src_off >= (dim / 32u64) * 34u64 {
+        return exact_dot_q8_0_f32(gbytes, src_off, h, dim)
+    }
     dequant_ggml_row_f32(gbytes, src_off, out_wtype, dim, mut row_tmp)
     let acc0 = std.simd.f32x4.splat(0.0f32)
     let acc1 = std.simd.f32x4.splat(0.0f32)

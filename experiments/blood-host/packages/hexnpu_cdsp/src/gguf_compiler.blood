@@ -1817,6 +1817,7 @@ pub struct GgufLayerSram {
     pub post_attn: u32,
     pub post_ffn: u32,
     pub conv_w_off: u32,
+    pub dn_params_off: u32,
     pub l_cache: u32,
 }
 
@@ -1854,11 +1855,11 @@ priv fn sram_add_tensor_f32(
     hexnpu_ir.sram_push_f32_slice(mut sram, tmp)
 }
 
-priv fn sram_add_conv(
+priv fn sram_add_conv_tensor(
     bytes: [u8], archive: Option<view GgufArchive>, tensors: Map<str, GgufTensorLoc>,
-    layer: u64, dim: u64, taps: u64, mut sram: Vec<u8>,
+    name: str, dim: u64, taps: u64, mut sram: Vec<u8>,
 ) -> u32 fails { NpuError } {
-    let .Some(t) = tensors.lookup("blk.$layer.shortconv.conv.weight") else { fail NpuError.GgufFailed(-30) }
+    let .Some(t) = tensors.lookup(name) else { fail NpuError.GgufFailed(-30) }
     if t.n_dims != 2 || t.elem_type != 0 || t.dims[0] != taps || t.dims[1] != dim {
         fail NpuError.GgufFailed(-41)
     }
@@ -1868,6 +1869,37 @@ priv fn sram_add_conv(
         for c in 0..dim { transposed.push(raw[c * taps + j]) }
     }
     hexnpu_ir.sram_push_f32_slice(mut sram, transposed)
+}
+
+priv fn sram_add_conv(
+    bytes: [u8], archive: Option<view GgufArchive>, tensors: Map<str, GgufTensorLoc>,
+    layer: u64, dim: u64, taps: u64, mut sram: Vec<u8>,
+) -> u32 fails { NpuError } {
+    sram_add_conv_tensor(bytes, archive, tensors, "blk.$layer.shortconv.conv.weight", dim, taps, mut sram)?
+}
+
+priv fn sram_add_deltanet_params(
+    bytes: [u8], archive: Option<view GgufArchive>, tensors: Map<str, GgufTensorLoc>,
+    layer: u64, hv: u32, dh: u32, mut sram: Vec<u8>,
+) -> u32 fails { NpuError } {
+    let .Some(ta) = tensors.lookup("blk.$layer.ssm_a") else { fail NpuError.GgufFailed(-30) }
+    let .Some(td) = tensors.lookup("blk.$layer.ssm_dt.bias") else { fail NpuError.GgufFailed(-30) }
+    let .Some(tn) = tensors.lookup("blk.$layer.ssm_norm.weight") else { fail NpuError.GgufFailed(-30) }
+    if ta.n_dims != 1 || ta.dims[0] != hv.to_u64() || td.n_dims != 1 || td.dims[0] != hv.to_u64() ||
+       tn.n_dims != 1 || tn.dims[0] != dh.to_u64() {
+        fail NpuError.GgufFailed(-41)
+    }
+    let va = load_gguf_vector(bytes, archive, ta, hv.to_u64())?
+    let vd = load_gguf_vector(bytes, archive, td, hv.to_u64())?
+    let vn = load_gguf_vector(bytes, archive, tn, dh.to_u64())?
+    let ba_stride = hexnpu_ir.deltanet_ba_stride(hv).to_u64()
+    let packed = Vec.filled<f32>(ba_stride + dh.to_u64(), 0.0f32)
+    for i in 0..hv.to_u64() {
+        packed[i] = va[i]
+        packed[hv.to_u64() + i] = vd[i]
+    }
+    for i in 0..dh.to_u64() { packed[ba_stride + i] = vn[i] }
+    hexnpu_ir.sram_push_f32_slice(mut sram, packed)
 }
 
 priv fn gguf_attention_flags(arch: str, n_layers: u64, has_norm: bool) -> u16 {
@@ -1886,16 +1918,19 @@ pub fn build_gguf_sram_archive(
     n_layers: u64, capacity: u64, rope_dim: u32, theta: f32,
 ) -> GgufSram fails { NpuError } {
     let has_bias = tensors.contains("blk.0.attn_q.bias")
-    let hybrid = arch is "lfm2" | "lfm3"
+    let is_qwen35 = arch == "qwen35"
+    let hybrid = arch is "lfm2" | "lfm3" | "qwen35"
     let gemma = arch is "gemma2" | "gemma3"
-    let gate_heads = if arch == "lfm3" { gguf.get_u32(bytes, "lfm3.attention.head_count") ?? 0 } else { 0u32 }
-    let has_norm = hybrid || arch == "gemma3" || tensors.contains("blk.0.attn_q_norm.weight")
-    let layout = if hybrid { gguf_layer_layout(bytes, arch, n_layers.to_u32())? } else { LayerLayout {} }
     let dim = (gguf.get_u32(bytes, "$arch.embedding_length") ?? 0).to_u64()
     let hd = (gguf.get_u32(bytes, "$arch.attention.key_length") ?? rope_dim).to_u64()
+    let heads = gguf.get_u32(bytes, "$arch.attention.head_count") ?? 0
+    let gate_heads = if arch == "lfm3" { heads } else if is_qwen35 { heads * hd.to_u32() } else { 0u32 }
+    let has_norm = hybrid || arch == "gemma3" || tensors.contains("blk.0.attn_q_norm.weight")
+    let layout = if hybrid { gguf_layer_layout(bytes, arch, n_layers.to_u32())? } else { LayerLayout {} }
     let ext = hexnpu_ir.hex2_ext_hdr_empty()
     ext.shortconv_l_cache = layout.shortconv_l_cache
     ext.n_conv_layers = layout.n_conv_layers
+    ext.pad = layout.deltanet_spec
     if gemma || arch == "lfm3" {
         ext.sliding_window = gguf_sliding_window(bytes, arch)
         ext.post_norm_eps = gguf.get_f32(bytes, "$arch.post_norm_eps") ?? 0.0f32
@@ -1921,13 +1956,21 @@ pub fn build_gguf_sram_archive(
         let q_norm: u32 = 0
         let k_norm: u32 = 0
         let conv_w_off: u32 = 0
+        let dn_params_off: u32 = 0
         if conv {
-            conv_w_off = sram_add_conv(bytes, archive, tensors, i, dim, layout.shortconv_l_cache.to_u64(), mut sram)?
+            if is_qwen35 {
+                conv_w_off = sram_add_conv_tensor(bytes, archive, tensors, "blk.$i.ssm_conv1d.weight",
+                    layout.conv_dim.to_u64(), layout.shortconv_l_cache.to_u64(), mut sram)?
+                dn_params_off = sram_add_deltanet_params(bytes, archive, tensors, i, layout.ssm_hv, layout.ssm_dh, mut sram)?
+            } else {
+                conv_w_off = sram_add_conv(bytes, archive, tensors, i, dim, layout.shortconv_l_cache.to_u64(), mut sram)?
+            }
         } else if has_norm {
             q_norm = sram_add_tensor_f32(bytes, archive, tensors, "blk.$i.attn_q_norm.weight", mut sram, hd)?
             k_norm = sram_add_tensor_f32(bytes, archive, tensors, "blk.$i.attn_k_norm.weight", mut sram, hd)?
         }
-        let ffn_norm = sram_add_tensor_f32(bytes, archive, tensors, "blk.$i.ffn_norm.weight", mut sram, dim)?
+        let ffn_norm_name = if is_qwen35 { "blk.$i.post_attention_norm.weight" } else { "blk.$i.ffn_norm.weight" }
+        let ffn_norm = sram_add_tensor_f32(bytes, archive, tensors, ffn_norm_name, mut sram, dim)?
         // Gemma 2/3 GGUF conversion already added 1 to every RMSNorm weight.
         let post_attn = 0u32
         let post_ffn = 0u32
@@ -1937,7 +1980,7 @@ pub fn build_gguf_sram_archive(
             post_ffn = sram_add_tensor_f32(bytes, archive, tensors, "blk.$i.post_ffw_norm.weight", mut sram, dim)?
         }
         layers.push(GgufLayerSram { attn_norm, bias, q_norm, k_norm, ffn_norm, post_attn, post_ffn,
-            conv_w_off, l_cache: layout.shortconv_l_cache })
+            conv_w_off, dn_params_off, l_cache: layout.shortconv_l_cache })
     }
     let final_name = if tensors.contains("output_norm.weight") { "output_norm.weight" } else { "token_embd_norm.weight" }
     let output_norm = sram_add_tensor_f32(bytes, archive, tensors, final_name, mut sram, dim)?
@@ -2034,6 +2077,11 @@ pub struct GgufPackJob {
     pub tile_bytes: u64,
     pub arena: u32,
     pub dst_off: u64,
+    pub interleave_block: u64 = 0,
+    pub interleave_half: u64 = 0,
+    pub cat_shard: u32 = 0,
+    pub cat_file_off: u64 = 0,
+    pub cat_split_row: u64 = 0,
 }
 
 @derive(Copy)
@@ -2077,7 +2125,10 @@ priv fn dense_gguf_layout(bytes: [u8], for_npu: bool) -> (str, hexnpu_ir.BlockCo
     if !contract.supports_backend(for_npu) || gguf.get_bool(bytes, "$arch.attention.causal") is .Some(false) {
         fail NpuError.GgufFailed(-37)
     }
-    let n_layers = gguf.get_u32(bytes, "$arch.block_count") ?? 0
+    let total_layers = gguf.get_u32(bytes, "$arch.block_count") ?? 0
+    let nextn = if arch == "qwen35" { gguf.get_u32(bytes, "qwen35.nextn_predict_layers") ?? 0 } else { 0u32 }
+    if nextn >= total_layers { fail NpuError.GgufFailed(-32) }
+    let n_layers = total_layers - nextn
     let s = hexnpu_ir.loop_schedule_identity(n_layers)
     s.loop_count = dense_loop_value(bytes, "$arch.loop.count", s.loop_count)?
     s.loop_start = dense_loop_value(bytes, "$arch.loop.start", s.loop_start)?
@@ -2092,6 +2143,12 @@ pub struct LayerLayout {
     pub shortconv_l_cache: u32 = 0,
     pub n_conv_layers: u32 = 0,
     pub n_attn_layers: u32 = 0,
+    pub deltanet_spec: u32 = 0,
+    pub conv_dim: u32 = 0,
+    pub val_dim: u32 = 0,
+    pub ssm_hv: u32 = 0,
+    pub ssm_hk: u32 = 0,
+    pub ssm_dh: u32 = 0,
 }
 
 pub fn gguf_layer_layout(bytes: [u8], arch: str, layers: u32) -> LayerLayout fails { NpuError } {
@@ -2100,6 +2157,42 @@ pub fn gguf_layer_layout(bytes: [u8], arch: str, layers: u32) -> LayerLayout fai
     let key = "$arch.attention.head_count_kv"
     let heads = gguf.get_u32(bytes, "$arch.attention.head_count") ?? 0
     let layout = LayerLayout {}
+    if arch == "qwen35" {
+        let count = dense_loop_value(bytes, key, heads)?
+        if count == 0 || count > 65536 || (heads != 0 && heads % count != 0) { fail NpuError.GgufFailed(-32) }
+        let interval = (gguf.get_u32(bytes, "qwen35.full_attention_interval") ?? 4u32).to_u64()
+        if interval == 0 { fail NpuError.GgufFailed(-32) }
+        let l_cache = gguf.get_u32(bytes, "qwen35.ssm.conv_kernel") ?? 0
+        let dh = gguf.get_u32(bytes, "qwen35.ssm.state_size") ?? 0
+        let hk = gguf.get_u32(bytes, "qwen35.ssm.group_count") ?? 0
+        let hv = gguf.get_u32(bytes, "qwen35.ssm.time_step_rank") ?? 0
+        let inner = gguf.get_u32(bytes, "qwen35.ssm.inner_size") ?? (hv * dh)
+        if l_cache < 2 || l_cache > 8 || hv == 0 || hk == 0 || hv > 255 || hk > 255 || hv % hk != 0 ||
+           dh < 32 || dh > 256 || dh % 32 != 0 || hv * dh != inner {
+            fail NpuError.GgufFailed(-32)
+        }
+        let conv_dim = hexnpu_ir.deltanet_conv_dim(hv, hk, dh)
+        if conv_dim > 65536 { fail NpuError.GgufFailed(-32) }
+        for i in 0..n {
+            if (i + 1) % interval != 0 {
+                layout.layer_kv_heads.push(0)
+                layout.n_conv_layers += 1
+            } else {
+                layout.layer_kv_heads.push(count)
+                layout.n_attn_layers += 1
+            }
+        }
+        if layout.n_conv_layers == 0 || layout.n_attn_layers == 0 { fail NpuError.GgufFailed(-32) }
+        layout.n_kv_heads = count
+        layout.shortconv_l_cache = l_cache
+        layout.deltanet_spec = hexnpu_ir.deltanet_pack_spec(hv, hk, dh)
+        layout.conv_dim = conv_dim
+        layout.val_dim = hv * dh
+        layout.ssm_hv = hv
+        layout.ssm_hk = hk
+        layout.ssm_dh = dh
+        return layout
+    }
     if gguf.get_array_info(bytes, key) is .Some(a) {
         if !(a.elem_type is .Uint32 | .Int32) || a.count != n || a.data_offset > bytes.len() || n * 4 > bytes.len() - a.data_offset {
             fail NpuError.GgufFailed(-32)
@@ -2245,10 +2338,46 @@ pub fn DenseGgufHeaderMeta.weight(
     let q = (m.n_heads * m.head_dim).to_u64()
     if layer >= m.layout.layer_kv_heads.len() { fail NpuError.GgufFailed(-32) }
     let kv = (m.layout.layer_kv_heads[layer] * m.head_dim).to_u64()
+    let cdim = m.layout.conv_dim.to_u64()
+    let vdim = m.layout.val_dim.to_u64()
+    let hv = m.layout.ssm_hv.to_u64()
+    if kind is "attn_q_qwen35" | "attn_qgate_qwen35" {
+        let .Some(t) = tensors.lookup("blk.$layer.attn_q.weight") else { fail NpuError.GgufFailed(-33) }
+        if t.n_dims != 2 || t.dims[0] != dim || t.dims[1] != 2 * q || t.row_stride == 0 ||
+           dim % 64 != 0 || q % 32 != 0 || 2 * q > t.file_bytes / t.row_stride { fail NpuError.GgufFailed(-41) }
+        return GgufTensorLoc { dims: [dim, q, 1, 1], ..t.clone() }
+    }
+    if kind is "dn_qkv" | "dn_z" {
+        if tensors.lookup("blk.$layer.attn_qkv_gate.weight") is .Some(t) {
+            return slice_dense_rows(t, dim, cdim + vdim, if kind == "dn_qkv" { 0 } else { cdim },
+                if kind == "dn_qkv" { cdim } else { vdim })?
+        }
+        let name = if kind == "dn_qkv" { "blk.$layer.attn_qkv.weight" } else { "blk.$layer.attn_gate.weight" }
+        let .Some(t) = tensors.lookup(name) else { fail NpuError.GgufFailed(-33) }
+        let rows = if kind == "dn_qkv" { cdim } else { vdim }
+        if t.n_dims != 2 || t.dims[0] != dim || t.dims[1] != rows || t.row_stride == 0 ||
+           dim % 64 != 0 || rows % 32 != 0 || rows > t.file_bytes / t.row_stride { fail NpuError.GgufFailed(-41) }
+        return t
+    }
+    if kind == "dn_ba" {
+        if tensors.lookup("blk.$layer.ssm_beta_alpha.weight") is .Some(t) {
+            if t.n_dims != 2 || t.dims[0] != dim || t.dims[1] != 2 * hv || t.row_stride == 0 ||
+               dim % 64 != 0 || 2 * hv > t.file_bytes / t.row_stride { fail NpuError.GgufFailed(-41) }
+            return t
+        }
+        let .Some(tb) = tensors.lookup("blk.$layer.ssm_beta.weight") else { fail NpuError.GgufFailed(-33) }
+        let .Some(ta) = tensors.lookup("blk.$layer.ssm_alpha.weight") else { fail NpuError.GgufFailed(-33) }
+        if tb.n_dims != 2 || tb.dims[0] != dim || tb.dims[1] != hv || tb.row_stride == 0 ||
+           ta.n_dims != 2 || ta.dims[0] != dim || ta.dims[1] != hv || ta.row_stride == 0 ||
+           tb.elem_type != ta.elem_type || tb.row_stride != ta.row_stride || dim % 64 != 0 ||
+           hv > tb.file_bytes / tb.row_stride || hv > ta.file_bytes / ta.row_stride { fail NpuError.GgufFailed(-41) }
+        return GgufTensorLoc { dims: [dim, 2 * hv, 1, 1], ..tb.clone() }
+    }
     let t = resolve_dense_layer_weight(tensors, m.contract, layer, kind, dim, q, kv, ffn)?
     let (k, n) = match kind {
         "shortconv.in_proj" => (dim, 3 * dim)
         "shortconv.out_proj" => (dim, dim)
+        "ssm_out" => (vdim, dim)
         "attn_q" => (dim, q)
         "attn_k" | "attn_v" => (dim, kv)
         "attn_output" => (q, dim)
@@ -2263,7 +2392,7 @@ pub fn DenseGgufHeaderMeta.weight(
 }
 
 priv fn dense_tile_fmt(kind: str, elem: u32) -> Option<hexnpu_ir.TileFmt> {
-    if kind == "attn_gate" && (elem is hexnpu_ir.GGML_T_F16 | hexnpu_ir.GGML_T_BF16 | hexnpu_ir.GGML_T_F32) {
+    if (kind is "attn_gate" | "dn_ba") && (elem is hexnpu_ir.GGML_T_F16 | hexnpu_ir.GGML_T_BF16 | hexnpu_ir.GGML_T_F32) {
         return .Some(.Q8_0)
     }
     tile_fmt_from_ggml(elem)
@@ -2273,6 +2402,8 @@ priv fn plan_dense_matrix(
     mut jobs: Vec<GgufPackJob>, mut packer: hexnpu_ir.ArenaPacker, mut stats: DenseTileStats,
     ti: GgufTensorLoc, kind: str, layer: u64, n_layers: u64,
     qp: hexnpu_ir.QuantPolicy, f_dsp: u64, pf_full: bool,
+    interleave_block: u64 = 0, interleave_half: u64 = 0,
+    cat_shard: u32 = 0, cat_file_off: u64 = 0, cat_split_row: u64 = 0,
 ) fails { NpuError } {
     let .Some(orig) = dense_tile_fmt(kind, ti.elem_type) else { fail NpuError.GgufFailed(-36) }
     let gu = kind == "ffn_gate" || kind == "ffn_up"
@@ -2300,9 +2431,11 @@ priv fn plan_dense_matrix(
     let (arena, dst_off) = packer.reserve_split(packed, alignment, decode) catch { _ => fail NpuError.InvalidHex2(-10) }
     let job = GgufPackJob {
         fmt, src_wtype: ti.elem_type, flags, downpack_q6k,
-        shard: ti.shard, file_off: ti.file_off, file_bytes: ti.file_bytes, row_stride: ti.row_stride,
+        shard: ti.shard, file_off: ti.file_off,
+        file_bytes: if interleave_block > 0 && interleave_half == 0 { 0 } else { ti.file_bytes },
+        row_stride: ti.row_stride,
         nrows: packed_n, pad_rows: full_n - ti.dims[1], col_off: 0, k_cols: k, tile_bytes: hexnpu_ir.tile_fmt_tile_bytes(fmt, k),
-        arena, dst_off,
+        arena, dst_off, interleave_block, interleave_half, cat_shard, cat_file_off, cat_split_row,
     }
     if down && pf_full {
         let suffix = full_k - k
@@ -2350,10 +2483,12 @@ pub fn dense_program(
     let conv_idx = 0u16
     let attn_count = if sram.gate_heads > 0 { 8u64 } else { 7u64 }
     let base = 0u64
-    for layer in sram.layers { base += if layer.conv_w_off == 0 { attn_count } else { 5u64 } }
+    for layer in sram.layers {
+        base += if layer.dn_params_off != 0 { 7u64 } else if layer.conv_w_off != 0 { 5u64 } else { attn_count }
+    }
     for layer in sram.layers {
         starts.push(offset)
-        offset += if layer.conv_w_off == 0 { attn_count } else { 5u64 }
+        offset += if layer.dn_params_off != 0 { 7u64 } else if layer.conv_w_off != 0 { 5u64 } else { attn_count }
         if jobs.len() > base { offset += 1 }
     }
     let ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(visits.len() * 13 + 2)
@@ -2361,6 +2496,8 @@ pub fn dense_program(
     let scratch = hexnpu_ir.HEX2_SLOT_Q << 4
     let post = scratch | hexnpu_ir.HEX2_NORM_ADD_TO_X |
         (if sram.ext.post_norm_eps > 0.0 { hexnpu_ir.HEX2_NORM_POST_EPS } else { 0u16 })
+    let dn_hv = hexnpu_ir.deltanet_hv(sram.ext.pad).to_u8()
+    let dn_hk = hexnpu_ir.deltanet_hk(sram.ext.pad).to_u8()
     for visit in visits {
         let layer = visit.kv_slot.to_u16()
         let physical = visit.physical_layer.to_u64()
@@ -2368,7 +2505,18 @@ pub fn dense_program(
         let dst_flags = if norm.post_attn != 0 { scratch } else { hexnpu_ir.HEX2_MM_ADD_TO_DST }
         let w = jobs[starts[physical]..]
         ops.push(.RmsNorm { layer, flags: 0, n: 0, gamma_off: norm.attn_norm, beta_off: 0 })
-        if norm.conv_w_off != 0 {
+        if norm.dn_params_off != 0 {
+            ops.push(w[0].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4), w[0].nrows.to_u32(), 0, 0))
+            ops.push(w[1].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_K << 4), w[1].nrows.to_u32(), 0, 0))
+            ops.push(w[2].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_V << 4), w[2].nrows.to_u32(), 0, 0))
+            ops.push(.DeltaNet {
+                layer: conv_idx, hv: dn_hv, hk: dn_hk, flags: 0,
+                val_dim: w[1].nrows.to_u32(), l_cache: norm.l_cache,
+                conv_w_off: norm.conv_w_off, params_off: norm.dn_params_off,
+            })
+            conv_idx += 1
+            ops.push(w[3].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | dst_flags, dim, 0, 0))
+        } else if norm.conv_w_off != 0 {
             ops.push(w[0].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4), 3 * dim, 0, 0))
             ops.push(.ShortConv { layer: conv_idx, flags: 0, dim, l_cache: norm.l_cache, conv_w_off: norm.conv_w_off })
             conv_idx += 1
@@ -2387,15 +2535,16 @@ pub fn dense_program(
             })
             if sram.gate_heads > 0 {
                 ops.push(w[4].matmul(layer, hexnpu_ir.HEX2_SLOT_XNORM | scratch, w[4].nrows.to_u32(), 0, 0))
+                let gate_k = if sram.gate_heads == q_dim { 0u32 } else { q_dim / sram.gate_heads }
                 ops.push(.SwiGlu { layer, flags: hexnpu_ir.HEX2_SWIGLU_SIGMOID_MUL,
-                    n: sram.gate_heads, k: q_dim / sram.gate_heads })
+                    n: sram.gate_heads, k: gate_k })
             }
             ops.push(w[3].matmul(layer, hexnpu_ir.HEX2_SLOT_OUT | dst_flags, dim, 0, 0))
         }
         if norm.post_attn != 0 {
             ops.push(.RmsNorm { layer, flags: post, n: 0, gamma_off: norm.post_attn, beta_off: 0 })
         }
-        let f = w[if norm.conv_w_off != 0 { 2u64 } else { attn_count - 3 }..]
+        let f = w[if norm.dn_params_off != 0 { 4u64 } else if norm.conv_w_off != 0 { 2u64 } else { attn_count - 3 }..]
         ops.push(.RmsNorm { layer, flags: 0, n: 0, gamma_off: norm.ffn_norm, beta_off: 0 })
         if split { ops.push(.CpuExport { layer, flags: hexnpu_ir.HEX2_SLOT_XNORM, n: dim }) }
         for i in 0..2u64 {
@@ -2419,17 +2568,43 @@ pub fn dense_program(
 }
 
 priv fn pack_dense_job(job: GgufPackJob, bytes: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
+    pack_dense_job_ex(job, bytes, bytes, mut dst)
+}
+
+priv fn pack_dense_job_ex(job: GgufPackJob, bytes: [u8], cat_bytes: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
     let rows = hexnpu_ir.tile_fmt_rows(job.fmt)
     std.tasks.par_for_chunks_mut(mut dst, job.tile_bytes) { i, mut tile =>
-        let base = job.file_off + i * rows * job.row_stride
-        if job.pad_rows > 0 && (i + 1) * rows == job.nrows {
-            // Materialize only the last tile. Zero scales make padded quantized rows exact zeros.
+        if job.cat_split_row > 0 {
             let raw = std.bytes.Bytes.zeroed(rows * job.row_stride)
-            raw.copy_from_slice(0, bytes, base, (rows - job.pad_rows) * job.row_stride)
-            pack_one_tile_ex(job.fmt, job.src_wtype, job.flags, raw, 0, job.row_stride, 0, job.k_cols, false, mut tile)
+            let r0 = i * rows
+            let total = 2 * job.cat_split_row
+            for r in 0..rows {
+                let lr = r0 + r
+                if lr < job.cat_split_row {
+                    raw.copy_from_slice(r * job.row_stride, bytes, job.file_off + lr * job.row_stride, job.row_stride)
+                } else if lr < total {
+                    raw.copy_from_slice(r * job.row_stride, cat_bytes, job.cat_file_off + (lr - job.cat_split_row) * job.row_stride, job.row_stride)
+                }
+            }
+            pack_one_tile_ex(job.fmt, job.src_wtype, job.flags, raw, 0, job.row_stride, job.col_off, job.k_cols, job.downpack_q6k, mut tile)
+        } else if job.interleave_block > 0 {
+            let r0 = i * rows
+            let head = r0 / job.interleave_block
+            let in_head = r0 % job.interleave_block
+            let src_row = head * 2 * job.interleave_block + job.interleave_half * job.interleave_block + in_head
+            let base = job.file_off + src_row * job.row_stride
+            pack_one_tile_ex(job.fmt, job.src_wtype, job.flags, bytes, base, job.row_stride, job.col_off, job.k_cols, job.downpack_q6k, mut tile)
         } else {
-            pack_one_tile_ex(job.fmt, job.src_wtype, job.flags,
-                bytes, base, job.row_stride, job.col_off, job.k_cols, job.downpack_q6k, mut tile)
+            let base = job.file_off + i * rows * job.row_stride
+            if job.pad_rows > 0 && (i + 1) * rows == job.nrows {
+                // Materialize only the last tile. Zero scales make padded quantized rows exact zeros.
+                let raw = std.bytes.Bytes.zeroed(rows * job.row_stride)
+                raw.copy_from_slice(0, bytes, base, (rows - job.pad_rows) * job.row_stride)
+                pack_one_tile_ex(job.fmt, job.src_wtype, job.flags, raw, 0, job.row_stride, 0, job.k_cols, false, mut tile)
+            } else {
+                pack_one_tile_ex(job.fmt, job.src_wtype, job.flags,
+                    bytes, base, job.row_stride, job.col_off, job.k_cols, job.downpack_q6k, mut tile)
+            }
         }
     }
 }
@@ -2497,10 +2672,16 @@ pub fn cdsp_init_session_with_kv_layers(
     fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_ARENA_OFF, atw, atw.len())
 
     let layer_b = hexnpu_ir.kv_layer_bytes(ctx_len, kv_dim, kv_fmt)
+    let conv_stride = if layout.deltanet_spec != 0 {
+        hexnpu_ir.deltanet_layer_bytes(layout.shortconv_l_cache - 1, layout.conv_dim, layout.deltanet_spec)
+    } else {
+        hexnpu_ir.conv_layer_bytes(dim, layout.shortconv_l_cache)
+    }
+    let conv_slots = if layout.deltanet_spec != 0 { hexnpu_ir.HEX2_DELTANET_SLOTS } else { hexnpu_ir.HEX2_CONV_SLOTS }
+    let conv_dim_wire = if layout.deltanet_spec != 0 { layout.conv_dim } else { dim }
     if layer_b == 0 || layer_b.to_u64() > hexnpu_ir.HEX2_ARENA_MAX_BYTES ||
        kv_layers > hexnpu_ir.HEX2_MAX_LAYERS || layout.n_conv_layers >= kv_layers ||
-       (layout.n_conv_layers > 0 && (layout.layer_kv_heads.len() != kv_layers ||
-        hexnpu_ir.conv_layer_bytes(dim, layout.shortconv_l_cache) == 0)) {
+       (layout.n_conv_layers > 0 && (layout.layer_kv_heads.len() != kv_layers || conv_stride == 0)) {
         arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
         release_mapped_arena(move work, true)
         let _ = fastrpc_cdsp_close(handle)
@@ -2527,8 +2708,7 @@ pub fn cdsp_init_session_with_kv_layers(
 
     // The optional last mapping shares the KV lifetime but is absent from kt.slabs.
     if layout.n_conv_layers != 0 {
-        let stride = hexnpu_ir.conv_layer_bytes(dim, layout.shortconv_l_cache)
-        kv_sizes.push(stride * layout.n_conv_layers.to_u64() * hexnpu_ir.HEX2_CONV_SLOTS.to_u64())
+        kv_sizes.push(conv_stride * layout.n_conv_layers.to_u64() * conv_slots.to_u64())
     }
     let kv_slabs: Vec<MappedArena> = Vec.new_linear()
     ki = 0u64
@@ -2579,10 +2759,10 @@ pub fn cdsp_init_session_with_kv_layers(
         let table = Vec.with_capacity<u8>(24)
         table.push_u32_le(slab.fd.to_u32())
         table.push_u32_le(slab.bytes.to_u32())
-        table.push_u32_le(hexnpu_ir.HEX2_CONV_SLOTS)
+        table.push_u32_le(conv_slots)
         table.push_u32_le(layout.n_conv_layers)
         table.push_u32_le(layout.shortconv_l_cache - 1)
-        table.push_u32_le(dim)
+        table.push_u32_le(conv_dim_wire)
         fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_CONV_TABLE_OFF, table, table.len())
     }
     fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_KV_TABLE_OFF, ktw, ktw.len())
@@ -2614,6 +2794,7 @@ pub fn cdsp_init_session_with_kv_layers(
         work: work,
         arenas: arenas,
         kv_slabs: kv_slabs, has_conv: layout.n_conv_layers > 0,
+        conv_slots: if layout.n_conv_layers > 0 { conv_slots } else { 0u32 },
         dim: dim.to_u64(),
         max_seq: ctx_len,
         m_cap: info_out[1],
@@ -2692,12 +2873,18 @@ priv fn plan_dense_indexed(
     let nl_u = n_layers.to_u64()
     let attn = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
     let gated = ["attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"]
+    let qwen35_attn = ["attn_q_qwen35", "attn_k", "attn_v", "attn_output", "attn_qgate_qwen35", "ffn_gate", "ffn_up", "ffn_down"]
+    let qwen35_dn = ["dn_qkv", "dn_z", "dn_ba", "ssm_out", "ffn_gate", "ffn_up", "ffn_down"]
     let conv = ["shortconv.in_proj", "shortconv.out_proj", "ffn_gate", "ffn_up", "ffn_down"]
+    let is_qwen35 = meta.arch == "qwen35"
     let weights: Vec<(u64, str, GgufTensorLoc)> = Vec.with_capacity(nl_u * attn.len())
     let pure_tiles_est: u64 = 0
     for l in 0..nl_u {
-        let kinds: [str] = if meta.layout.layer_kv_heads[l] == 0 { conv[..] }
-            else if meta.arch == "lfm3" { gated[..] } else { attn[..] }
+        let kinds: [str] = if meta.layout.layer_kv_heads[l] == 0 {
+            if is_qwen35 { qwen35_dn[..] } else { conv[..] }
+        } else if is_qwen35 {
+            qwen35_attn[..]
+        } else if meta.arch == "lfm3" { gated[..] } else { attn[..] }
         for kind in kinds {
             let ti = meta.weight(tensors, l, kind)?
             let .Some(orig) = dense_tile_fmt(kind, ti.elem_type) else { fail NpuError.GgufFailed(-34) }
@@ -2713,8 +2900,9 @@ priv fn plan_dense_indexed(
 
     let n_conv_layers = meta.layout.n_conv_layers
     let shortconv_l_cache = meta.layout.shortconv_l_cache
-    let sram_est = (nl_u * (if windows.is_empty() { 4u64 } else { 6u64 }) + 4 + n_conv_layers.to_u64() * shortconv_l_cache.to_u64()) *
-        align_up_u64(dim.to_u64() * 4, 128)
+    let conv_sram_row = if meta.layout.deltanet_spec != 0 { meta.layout.conv_dim.to_u64() } else { dim.to_u64() }
+    let sram_est = (nl_u * (if windows.is_empty() { 4u64 } else { 6u64 }) + 4) * align_up_u64(dim.to_u64() * 4, 128) +
+        n_conv_layers.to_u64() * (align_up_u64(shortconv_l_cache.to_u64() * conv_sram_row * 4, 128) + 2048)
     // On-demand GGUF vocab only allocates the 2-bit FWHT sketch (~0.25 B/weight) unless exact b8/s8 is requested!
     let sketch_est = ((vocab_size.to_u64() + 31u64) / 32u64) * (dim.to_u64() / 2u64) * 16u64 + vocab_rows.to_u64() * 8u64
     let vocab_bytes_est = if opts.need_exact_vocab {
@@ -2723,15 +2911,21 @@ priv fn plan_dense_indexed(
         sketch_est
     }
     let spec = hexnpu_ir.ModelSpec {
-        n_layers, kv_slots: n_kv_slots, n_conv_layers, shortconv_l_cache, dim, ffn_dim,
+        n_layers, kv_slots: n_kv_slots, n_conv_layers, shortconv_l_cache,
+        deltanet_spec: meta.layout.deltanet_spec, dim, ffn_dim,
         n_kv_heads: n_kv_heads, head_dim: head_dim, vocab_size: vocab_size,
         sram_bytes: sram_est, tiles_bytes: pure_tiles_est, vocab_bytes: vocab_bytes_est,
     }
     let fit = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, ctx_len, kv_bits, qp, opts.cpu_r_explicit)
     let r_cpu = compile_cpu_rows(opts, fit, ffn_dim)?
     let f_dsp = ffn_dim - r_cpu
-    let kv_bytes = hexnpu_ir.estimate_kv_bytes(n_kv_slots - n_conv_layers, ctx_len, n_kv_heads * head_dim, kv_bits) +
+    let conv_state_bytes = if meta.layout.deltanet_spec != 0 {
+        hexnpu_ir.deltanet_layer_bytes(shortconv_l_cache - 1, meta.layout.conv_dim, meta.layout.deltanet_spec) *
+            n_conv_layers.to_u64() * hexnpu_ir.HEX2_DELTANET_SLOTS.to_u64()
+    } else {
         hexnpu_ir.conv_layer_bytes(dim, shortconv_l_cache) * n_conv_layers.to_u64() * hexnpu_ir.HEX2_CONV_SLOTS.to_u64()
+    }
+    let kv_bytes = hexnpu_ir.estimate_kv_bytes(n_kv_slots - n_conv_layers, ctx_len, n_kv_heads * head_dim, kv_bits) + conv_state_bytes
     let is_hmx_pol = qp.use_hmx
     let pf_split_meta: u64 = if r_cpu > 0u32 && is_hmx_pol {
         nl_u * ((dim.to_u64() + 63u64) / 64u64) * 1024u64
@@ -2756,15 +2950,23 @@ priv fn plan_dense_indexed(
         if layer.post_attn != 0 { extra += 2 }
         if sram.gate_heads > 0 && layer.conv_w_off == 0 { extra += 2 }
     }
-    let decode_count = extra + visits.len() * (if split { 13u64 } else { 11u64 }) + 2 - 2 * n_conv_layers.to_u64()
-    let prefill_count = if pf_full { extra + visits.len() * 12 + 2 - 2 * n_conv_layers.to_u64() } else { 0u64 }
+    let conv_delta = if meta.layout.deltanet_spec != 0 { 0u64 } else { 2 * n_conv_layers.to_u64() }
+    let decode_count = extra + visits.len() * (if split { 13u64 } else { 11u64 }) + 2 - conv_delta
+    let prefill_count = if pf_full { extra + visits.len() * 12 + 2 - conv_delta } else { 0u64 }
     let manifest_off: u64 = 4096
     let manifest_capacity = (decode_count + prefill_count) * 40
     let (sram_off, prefix, packer) = plan_weight_arenas(manifest_off, manifest_capacity, sram_bytes)?
     let jobs: Vec<GgufPackJob> = Vec.with_capacity(nl_u * 8)
     let stats = DenseTileStats { max_k: dim }
     for (l, kind, ti) in weights {
-        plan_dense_matrix(mut jobs, mut packer, mut stats, ti, kind, l, nl_u, qp, f_dsp.to_u64(), pf_full)?
+        let iblk = if kind is "attn_q_qwen35" | "attn_qgate_qwen35" { head_dim.to_u64() } else { 0u64 }
+        let ihalf = if kind == "attn_qgate_qwen35" { 1u64 } else { 0u64 }
+        let (cshard, coff, csplit) = if kind == "dn_ba" && !tensors.contains("blk.$l.ssm_beta_alpha.weight") {
+            let .Some(ta) = tensors.lookup("blk.$l.ssm_alpha.weight") else { fail NpuError.GgufFailed(-33) }
+            (ta.shard, ta.file_off, meta.layout.ssm_hv.to_u64())
+        } else { (0u32, 0u64, 0u64) }
+        plan_dense_matrix(mut jobs, mut packer, mut stats, ti, kind, l, nl_u, qp, f_dsp.to_u64(), pf_full,
+            iblk, ihalf, cshard, coff, csplit)?
     }
     let (arena_sizes, tiles_bytes) = hexnpu_ir.ArenaPacker.finish(move packer)
     let ir_ops = dense_program(visits, jobs, sram, dim, q_dim, kv_dim, f_dsp, ffn_dim, false, windows)
@@ -2883,9 +3085,10 @@ priv fn compile_gguf_for_skel(
         let size = job.nrows / hexnpu_ir.tile_fmt_rows(job.fmt) * job.tile_bytes
         if size > scratch.len() { scratch.resize_u8(size, 0) }
         let gbytes = maps[job.shard.to_u64()].view_of()
-        pack_dense_job(job, gbytes, mut scratch.items.slice_mut(0, size))
+        let cat_bytes = if job.cat_split_row > 0 { maps[job.cat_shard.to_u64()].view_of() } else { gbytes }
+        pack_dense_job_ex(job, gbytes, cat_bytes, mut scratch.items.slice_mut(0, size))
         fastrpc_rpcmem_write(av[job.arena.to_u64()].addr, job.dst_off, scratch[..size], size)
-        if job.file_bytes > 0 { safe_madv_dontneed(gbytes, job.file_off, job.file_bytes) }
+        if job.file_bytes > 0 && job.cat_split_row == 0 { safe_madv_dontneed(gbytes, job.file_off, job.file_bytes) }
     }
     for m in maps { safe_madv_dontneed(m.view_of(), 0, m.len()) }
 

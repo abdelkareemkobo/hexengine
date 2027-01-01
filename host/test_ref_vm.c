@@ -1085,12 +1085,390 @@ static void test_window_gate(uint32_t fmt, int swa, int per_head, int scale_embd
     free(tiles.data);
 }
 
+static void test_deltanet(void) {
+    enum { D = 64, HK = 2, HV = 4, DH = 32, KD = HK * DH, VD = HV * DH, CD = 2 * KD + VD, BA = 32, TAPS = 4, M = 4 };
+    float x[M * D], y_batch[M * D], y_seq[M * D], y_nowrite[D];
+    float w_qkv[CD * D], w_z[VD * D], w_ba[BA * D], w_out[D * VD];
+    float conv_w[TAPS * CD], params[BA + DH];
+    rng_state = 0x51A7E35U;
+    for (unsigned i = 0; i < M * D; ++i) x[i] = rng_f32(0.5f);
+    for (unsigned i = 0; i < CD * D; ++i) w_qkv[i] = rng_f32(0.25f);
+    for (unsigned i = 0; i < VD * D; ++i) w_z[i] = rng_f32(0.25f);
+    for (unsigned i = 0; i < BA * D; ++i) w_ba[i] = rng_f32(0.25f);
+    for (unsigned i = 0; i < D * VD; ++i) w_out[i] = rng_f32(0.15f);
+    for (unsigned i = 0; i < TAPS * CD; ++i) conv_w[i] = rng_f32(0.5f);
+    memset(params, 0, sizeof(params));
+    for (unsigned h = 0; h < HV; ++h) {
+        params[h] = -(0.2f + 0.1f * (float)h); /* ssm_a < 0 */
+        params[HV + h] = -0.3f + 0.2f * (float)h; /* ssm_dt_bias */
+    }
+    for (unsigned i = 0; i < DH; ++i) params[BA + i] = 0.8f + 0.01f * (float)i; /* ssm_norm */
+
+    buf_t sram = {0}, tiles = {0}, vocab = {0};
+    const uint32_t conv_off = buf_append(&sram, conv_w, sizeof(conv_w), 128);
+    const uint32_t prm_off  = buf_append(&sram, params, sizeof(params), 128);
+    hex2_header_t h = { .magic = HEX2_MAGIC, .version = HEX2_VERSION, .n_layers = 1, .dim = D,
+        .ffn_dim = D, .n_heads = 1, .n_kv_heads = 1, .head_dim = D, .max_seq = M + 4,
+        .n_instructions = 5, .rms_eps = 1e-6f };
+    hex2_ext_hdr_t ext = { .magic = HEX2_EXT_MAGIC, .size = 128, .shortconv_l_cache = TAPS,
+        .n_conv_layers = 1, .pad = HEX2_DELTANET_PACK(HV, HK, DH) };
+    hex2_vm_inst_t prog[] = {
+        q4_mm(&tiles, w_qkv, CD, D, HEX2_SLOT_X, HEX2_SLOT_Q),
+        q4_mm(&tiles, w_z,   VD, D, HEX2_SLOT_X, HEX2_SLOT_K),
+        q4_mm(&tiles, w_ba,  BA, D, HEX2_SLOT_X, HEX2_SLOT_V),
+        mk_inst(HEX2_OP_DELTANET, 0, (uint16_t)((HV << 8) | HK), 0, VD, TAPS, 0, 0, conv_off, prm_off),
+        q4_mm(&tiles, w_out, D, VD, HEX2_SLOT_XNORM, HEX2_SLOT_X),
+    };
+    prog[4].flags |= HEX2_MM_ADD_TO_DST;
+    size_t size;
+    uint8_t *image = build_hex2_blob(&h, &ext, prog, 5, NULL, &sram, &tiles, &vocab, &size);
+    hex2_ref_vm_t *vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+    assert(vm);
+    /* Batched prefill M=4 */
+    assert(!hex2_ref_vm_step(vm, x, y_batch, M, 0));
+    /* Sequential decode M=1 x 4 must match batched prefill */
+    for (unsigned t = 0; t < M; ++t)
+        assert(!hex2_ref_vm_step(vm, x + t * D, y_seq + t * D, 1, t));
+    for (unsigned i = 0; i < M * D; ++i)
+        assert(fabsf(y_batch[i] - y_seq[i]) < 1e-5f);
+    /* NO_WRITE preserves state across repeated calls */
+    prog[3].flags = HEX2_SC_NO_WRITE;
+    free(image);
+    hex2_ref_vm_close(vm);
+    image = build_hex2_blob(&h, &ext, prog, 5, NULL, &sram, &tiles, &vocab, &size);
+    vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+    assert(vm);
+    assert(!hex2_ref_vm_step(vm, x, y_seq, 1, 0));
+    assert(!hex2_ref_vm_step(vm, x, y_nowrite, 1, 1));
+    for (unsigned i = 0; i < D; ++i)
+        assert(fabsf(y_seq[i] - y_nowrite[i]) < 1e-6f);
+    hex2_ref_vm_close(vm);
+    free(image);
+    free(sram.data);
+    free(tiles.data);
+    puts("[PASS] DeltaNet: batched M=4 vs sequential M=1 parity, grouped H_v>H_k, and NO_WRITE passed");
+}
+
+/* Regression: two-window ping-pong KV attention across partial (non-dividing) window boundaries
+ * (e.g. 96-row window inside a 128-row attention block over 192 and 320 KV rows) must read every
+ * KV row contiguously and match contiguous single-pass attention. */
+static void test_pf_kv_two_window_continuity(void) {
+    const uint32_t lens[] = {192U, 320U, 257U};
+    const uint32_t windows[] = {96U, 64U};
+    enum { BLOCK = 128, HD = 16, N_KV = 4, NB = 2 };
+    float k[320 * N_KV * HD], v[320 * N_KV * HD], q[N_KV * HD];
+    rng_state = 0x20270101U;
+    for (unsigned i = 0; i < 320 * N_KV * HD; ++i) {
+        k[i] = rng_f32(0.4f);
+        v[i] = rng_f32(0.4f);
+    }
+    for (unsigned i = 0; i < N_KV * HD; ++i) q[i] = rng_f32(0.5f);
+    const float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
+
+    for (unsigned li = 0; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+        const uint32_t kv_len = lens[li];
+        const uint32_t lt = (kv_len + 31U) / 32U;
+        const uint32_t block_tiles = BLOCK / 32U;
+        /* Contiguous ground-truth attention output for each KV head */
+        float ref_out[N_KV * HD];
+        for (uint32_t h = 0; h < N_KV; ++h) {
+            float m_max = -1e30f, l_sum = 0.0f;
+            float acc[HD] = {0};
+            for (uint32_t pos = 0; pos < kv_len; ++pos) {
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < HD; ++d) dot += q[h * HD + d] * k[(pos * N_KV + h) * HD + d];
+                dot *= inv_sqrt_hd;
+                const float nm = dot > m_max ? dot : m_max;
+                const float alpha = expf(m_max - nm);
+                const float w = expf(dot - nm);
+                l_sum = l_sum * alpha + w;
+                for (uint32_t d = 0; d < HD; ++d) acc[d] = acc[d] * alpha + w * v[(pos * N_KV + h) * HD + d];
+                m_max = nm;
+            }
+            for (uint32_t d = 0; d < HD; ++d) ref_out[h * HD + d] = acc[d] / l_sum;
+        }
+
+        /* Two-window ping-pong schedule matching dsp/hex2_vm.c:run_attention_pf */
+        for (unsigned wi = 0; wi < sizeof(windows) / sizeof(windows[0]); ++wi) {
+            const uint32_t window = windows[wi];
+            float win_k[2][128 * N_KV * HD], win_v[2][128 * N_KV * HD];
+            uint32_t win_len[2] = {0, 0};
+            uint32_t kv_slot = 0U;
+            const uint32_t first_blk = block_tiles * 32U < kv_len ? block_tiles * 32U : kv_len;
+            const uint32_t init_take = first_blk < window ? first_blk : window;
+            memcpy(win_k[0], k, init_take * N_KV * HD * sizeof(float));
+            memcpy(win_v[0], v, init_take * N_KV * HD * sizeof(float));
+            win_len[0] = init_take;
+
+            float got_out[N_KV * HD];
+            for (uint32_t kh = 0; kh < N_KV; kh += NB) {
+                float m_max[NB], l_sum[NB], acc[NB][HD];
+                uint8_t seen[320];
+                memset(seen, 0, sizeof(seen));
+                for (uint32_t b = 0; b < NB; ++b) {
+                    m_max[b] = -1e30f;
+                    l_sum[b] = 0.0f;
+                    memset(acc[b], 0, sizeof(acc[b]));
+                }
+                for (uint32_t jt = 0; jt < lt; jt += block_tiles) {
+                    const uint32_t n = lt - jt < block_tiles ? lt - jt : block_tiles;
+                    const uint32_t rows = jt + n < lt ? n * 32U : kv_len - jt * 32U;
+                    float blk_k[BLOCK * NB * HD], blk_v[BLOCK * NB * HD];
+                    for (uint32_t off = 0U; off < rows; off += window) {
+                        const uint32_t cur = rows - off < window ? rows - off : window;
+                        uint32_t next = jt * 32U + off + cur, next_kh = kh;
+                        if (next >= kv_len) { next = 0U; next_kh += NB; }
+                        if (next_kh < N_KV) {
+                            const uint32_t left = kv_len - next;
+                            const uint32_t blk_rem = block_tiles * 32U - (next % (block_tiles * 32U));
+                            uint32_t take = left < window ? left : window;
+                            if (take > blk_rem) take = blk_rem;
+                            memcpy(win_k[kv_slot ^ 1U], k + next * N_KV * HD, take * N_KV * HD * sizeof(float));
+                            memcpy(win_v[kv_slot ^ 1U], v + next * N_KV * HD, take * N_KV * HD * sizeof(float));
+                            win_len[kv_slot ^ 1U] = take;
+                        }
+                        assert(win_len[kv_slot] >= cur);
+                        for (uint32_t r = 0; r < cur; ++r) {
+                            seen[jt * 32U + off + r]++;
+                            for (uint32_t b = 0; b < NB; ++b) {
+                                memcpy(&blk_k[((off + r) * NB + b) * HD],
+                                       &win_k[kv_slot][(r * N_KV + (kh + b)) * HD], HD * sizeof(float));
+                                memcpy(&blk_v[((off + r) * NB + b) * HD],
+                                       &win_v[kv_slot][(r * N_KV + (kh + b)) * HD], HD * sizeof(float));
+                            }
+                        }
+                        kv_slot ^= 1U;
+                    }
+                    for (uint32_t b = 0; b < NB; ++b) {
+                        const uint32_t h = kh + b;
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            float dot = 0.0f;
+                            for (uint32_t d = 0; d < HD; ++d) dot += q[h * HD + d] * blk_k[(r * NB + b) * HD + d];
+                            dot *= inv_sqrt_hd;
+                            const float nm = dot > m_max[b] ? dot : m_max[b];
+                            const float alpha = expf(m_max[b] - nm);
+                            const float w = expf(dot - nm);
+                            l_sum[b] = l_sum[b] * alpha + w;
+                            for (uint32_t d = 0; d < HD; ++d)
+                                acc[b][d] = acc[b][d] * alpha + w * blk_v[(r * NB + b) * HD + d];
+                            m_max[b] = nm;
+                        }
+                    }
+                }
+                for (uint32_t pos = 0; pos < kv_len; ++pos) assert(seen[pos] == 1U);
+                for (uint32_t b = 0; b < NB; ++b)
+                    for (uint32_t d = 0; d < HD; ++d)
+                        got_out[(kh + b) * HD + d] = acc[b][d] / l_sum[b];
+            }
+            for (uint32_t i = 0; i < N_KV * HD; ++i)
+                assert(fabsf(got_out[i] - ref_out[i]) < 1e-5f);
+        }
+    }
+    puts("[PASS] Prefill two-window KV continuity across partial 96+32 / 192 / 320 boundaries");
+}
+
+static float host_pow2_scale(float amax) {
+    if (amax <= 1.0e-6f) return 1.0f;
+    uint32_t bits;
+    memcpy(&bits, &amax, 4);
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFU) - 127 - 3;
+    if (exp < -16) exp = -16;
+    if (exp > 16) exp = 16;
+    uint32_t sbits = (uint32_t)(exp + 127) << 23;
+    float s;
+    memcpy(&s, &sbits, 4);
+    return s;
+}
+
+/* Regression: FP16 state hygiene rescale after strong decay (stored max 12, scale 2, zero update,
+ * decay 2^-17 -> opt_s 2^-16 -> ratio 131072 > FP16 max 65504) must multiply in FP32 before
+ * narrowing back to FP16 so the state stays finite and exact on the next token. */
+static void test_deltanet_strong_decay_rescale(void) {
+    const float s_scale = 2.0f;
+    const float decay = ldexpf(1.0f, -17);
+    const uint16_t stored[4] = {
+        hex2_ref_f32_to_f16(12.0f), hex2_ref_f32_to_f16(-6.0f),
+        hex2_ref_f32_to_f16(0.0f),  hex2_ref_f32_to_f16(3.0f),
+    };
+    uint16_t decayed[4];
+    float amax_scaled = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float v = hex2_ref_f16_to_f32(stored[i]) * decay;
+        decayed[i] = hex2_ref_f32_to_f16(v);
+        const float a = fabsf(hex2_ref_f16_to_f32(decayed[i]));
+        if (a > amax_scaled) amax_scaled = a;
+    }
+    assert(amax_scaled > 1.0e-5f && amax_scaled < 0.5f);
+    const float opt_s = host_pow2_scale(amax_scaled * s_scale);
+    const float ratio = s_scale / opt_s;
+    assert(opt_s == ldexpf(1.0f, -16) && ratio == 131072.0f);
+    /* FP32 multiply before FP16 narrowing (matches dsp/hex2_hvx_pool.c:dn_fp16_rescale_state). */
+    const float want_real[4] = {
+        12.0f * s_scale * decay, -6.0f * s_scale * decay, 0.0f, 3.0f * s_scale * decay,
+    };
+    for (int i = 0; i < 4; ++i) {
+        const uint16_t rescaled = hex2_ref_f32_to_f16(hex2_ref_f16_to_f32(decayed[i]) * ratio);
+        const float val = hex2_ref_f16_to_f32(rescaled);
+        assert(isfinite(val));
+        assert(fabsf(val * opt_s - want_real[i]) <= 1e-7f);
+    }
+    /* Next-token update after strong decay: verify finite next-token state with delta = 0.5. */
+    const float next_decay = 0.5f;
+    const float next_val = hex2_ref_f16_to_f32(hex2_ref_f32_to_f16(hex2_ref_f16_to_f32(decayed[0]) * ratio)) * opt_s * next_decay + 0.5f;
+    assert(isfinite(next_val) && fabsf(next_val - (want_real[0] * next_decay + 0.5f)) <= 1e-7f);
+    puts("[PASS] DeltaNet strong-decay FP32 rescale avoids binary16 overflow (ratio=131072)");
+}
+
+/* Independent pure-FP32 reference check for 128-wide DeltaNet heads across a >64-token chunk boundary:
+ * compares batched prefill (M=68), sequential decode (M=1 x 68), and a fresh naive reference
+ * implementation of the Gated DeltaNet recurrence, plus a continuation token at pos=68. */
+static void test_deltanet_dh128_independent_ref(void) {
+    enum { D = 128, HK = 2, HV = 4, DH = 128, KD = HK * DH, VD = HV * DH, CD = 2 * KD + VD, BA = 32, TAPS = 4, M = 68 };
+    float *x = calloc((size_t)(M + 1) * D, sizeof(float));
+    float *y_batch = calloc((size_t)(M + 1) * D, sizeof(float));
+    float *y_seq = calloc((size_t)(M + 1) * D, sizeof(float));
+    float *y_ref = calloc((size_t)(M + 1) * D, sizeof(float));
+    float *w_qkv = calloc((size_t)CD * D, sizeof(float));
+    float *w_z = calloc((size_t)VD * D, sizeof(float));
+    float *w_ba = calloc((size_t)BA * D, sizeof(float));
+    float *w_out = calloc((size_t)D * VD, sizeof(float));
+    float *conv_w = calloc((size_t)TAPS * CD, sizeof(float));
+    float *params = calloc((size_t)(BA + DH), sizeof(float));
+    assert(x && y_batch && y_seq && y_ref && w_qkv && w_z && w_ba && w_out && conv_w && params);
+
+    rng_state = 0xD128CAFEU;
+    for (unsigned i = 0; i < (M + 1) * D; ++i) x[i] = rng_f32(0.4f);
+    /* Use exact Q4_0 diagonal/sparse weights so projections are bit-exact in FP32 and Q4_0. */
+    for (unsigned r = 0; r < CD; ++r) w_qkv[r * D + (r % D)] = (r % 3 == 0 ? 1.0f : -0.5f);
+    for (unsigned r = 0; r < VD; ++r) w_z[r * D + (r % D)] = 0.5f;
+    for (unsigned h = 0; h < HV; ++h) {
+        w_ba[h * D + h] = 0.5f;                /* beta projection */
+        w_ba[(HV + h) * D + (HV + h)] = 0.5f;  /* alpha projection */
+        params[h] = (h == 0) ? -12.0f : -(0.2f + 0.15f * (float)h); /* head 0 exercises strong decay */
+        params[HV + h] = (h == 0) ? 0.5f : (-0.2f + 0.1f * (float)h);
+    }
+    for (unsigned r = 0; r < D; ++r) w_out[r * VD + r] = 0.5f;
+    for (unsigned i = 0; i < TAPS * CD; ++i) conv_w[i] = rng_f32(0.3f);
+    for (unsigned i = 0; i < DH; ++i) params[BA + i] = 0.9f + 0.002f * (float)i;
+
+    buf_t sram = {0}, tiles = {0}, vocab = {0};
+    const uint32_t conv_off = buf_append(&sram, conv_w, TAPS * CD * sizeof(float), 128);
+    const uint32_t prm_off  = buf_append(&sram, params, (BA + DH) * sizeof(float), 128);
+    hex2_header_t h = { .magic = HEX2_MAGIC, .version = HEX2_VERSION, .n_layers = 1, .dim = D,
+        .ffn_dim = D, .n_heads = 1, .n_kv_heads = 1, .head_dim = D, .max_seq = M + 4,
+        .n_instructions = 5, .rms_eps = 1e-6f };
+    hex2_ext_hdr_t ext = { .magic = HEX2_EXT_MAGIC, .size = 128, .shortconv_l_cache = TAPS,
+        .n_conv_layers = 1, .pad = HEX2_DELTANET_PACK(HV, HK, DH) };
+    hex2_vm_inst_t prog[] = {
+        q4_mm(&tiles, w_qkv, CD, D, HEX2_SLOT_X, HEX2_SLOT_Q),
+        q4_mm(&tiles, w_z,   VD, D, HEX2_SLOT_X, HEX2_SLOT_K),
+        q4_mm(&tiles, w_ba,  BA, D, HEX2_SLOT_X, HEX2_SLOT_V),
+        mk_inst(HEX2_OP_DELTANET, 0, (uint16_t)((HV << 8) | HK), 0, VD, TAPS, 0, 0, conv_off, prm_off),
+        q4_mm(&tiles, w_out, D, VD, HEX2_SLOT_XNORM, HEX2_SLOT_X),
+    };
+    prog[4].flags |= HEX2_MM_ADD_TO_DST;
+    size_t size;
+    uint8_t *image = build_hex2_blob(&h, &ext, prog, 5, NULL, &sram, &tiles, &vocab, &size);
+    hex2_ref_vm_t *vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+    assert(vm);
+
+    /* 1. Batched prefill M=68 followed by continuation token at pos=68 */
+    assert(!hex2_ref_vm_step(vm, x, y_batch, M, 0));
+    assert(!hex2_ref_vm_step(vm, x + (size_t)M * D, y_batch + (size_t)M * D, 1, M));
+    /* 2. Sequential decode M=1 x 69 */
+    for (unsigned t = 0; t <= M; ++t)
+        assert(!hex2_ref_vm_step(vm, x + (size_t)t * D, y_seq + (size_t)t * D, 1, t));
+
+    /* 3. Independent naive FP32 DeltaNet reference */
+    float *conv_hist = calloc((size_t)(TAPS - 1) * CD, sizeof(float));
+    float *S = calloc((size_t)HV * DH * DH, sizeof(float));
+    float *qkv_t = calloc(CD, sizeof(float));
+    float *conv_out = calloc(CD, sizeof(float));
+    float *z_t = calloc(VD, sizeof(float));
+    float *y_dn = calloc(VD, sizeof(float));
+    assert(conv_hist && S && qkv_t && conv_out && z_t && y_dn);
+    const float q_scale = 1.0f / sqrtf((float)DH);
+    for (unsigned t = 0; t <= M; ++t) {
+        const float *xt = x + (size_t)t * D;
+        for (unsigned r = 0; r < CD; ++r) qkv_t[r] = (r % 3 == 0 ? 1.0f : -0.5f) * xt[r % D];
+        for (unsigned r = 0; r < VD; ++r) z_t[r] = 0.5f * xt[r % D];
+        for (unsigned c = 0; c < CD; ++c) {
+            float acc = 0.0f;
+            for (unsigned k = 0; k < TAPS - 1; ++k) acc += conv_hist[k * CD + c] * conv_w[k * CD + c];
+            acc += qkv_t[c] * conv_w[(TAPS - 1) * CD + c];
+            for (unsigned k = 0; k + 1 < TAPS - 1; ++k) conv_hist[k * CD + c] = conv_hist[(k + 1) * CD + c];
+            conv_hist[(TAPS - 2) * CD + c] = qkv_t[c];
+            conv_out[c] = acc / (1.0f + expf(-acc)); /* SiLU */
+        }
+        for (unsigned head = 0; head < HV; ++head) {
+            const unsigned kh = head / (HV / HK);
+            const float *qr = conv_out + kh * DH;
+            const float *kr = conv_out + KD + kh * DH;
+            const float *vr = conv_out + 2 * KD + head * DH;
+            float qn = 0.0f, kn = 0.0f;
+            for (unsigned i = 0; i < DH; ++i) { qn += qr[i] * qr[i]; kn += kr[i] * kr[i]; }
+            const float qinv = 1.0f / sqrtf(qn + h.rms_eps);
+            const float kinv = 1.0f / sqrtf(kn + h.rms_eps);
+            const float beta_in = 0.5f * xt[head];
+            const float alpha_in = 0.5f * xt[HV + head];
+            const float beta = 1.0f / (1.0f + expf(-beta_in));
+            const float sp = log1pf(expf(alpha_in + params[HV + head]));
+            const float decay = expf(params[head] * sp);
+            float *Sh = S + (size_t)head * DH * DH;
+            float o[DH] = {0};
+            for (unsigned j = 0; j < DH; ++j) {
+                float sk = 0.0f;
+                for (unsigned i = 0; i < DH; ++i) sk += Sh[i * DH + j] * (kr[i] * kinv);
+                const float delta = (vr[j] - decay * sk) * beta;
+                float qdot = 0.0f;
+                for (unsigned i = 0; i < DH; ++i) {
+                    const float ns = decay * Sh[i * DH + j] + (kr[i] * kinv) * delta;
+                    Sh[i * DH + j] = ns;
+                    qdot += (qr[i] * qinv) * ns;
+                }
+                o[j] = qdot * q_scale;
+            }
+            float ss = 0.0f;
+            for (unsigned j = 0; j < DH; ++j) ss += o[j] * o[j];
+            const float rinv = 1.0f / sqrtf(ss / (float)DH + h.rms_eps);
+            for (unsigned j = 0; j < DH; ++j) {
+                const float zv = z_t[head * DH + j];
+                const float sz = zv / (1.0f + expf(-zv));
+                y_dn[head * DH + j] = o[j] * rinv * params[BA + j] * sz;
+            }
+        }
+        for (unsigned r = 0; r < D; ++r) y_ref[(size_t)t * D + r] = xt[r] + 0.5f * y_dn[r];
+    }
+
+    float max_b_vs_s = 0.0f, max_b_vs_ref = 0.0f;
+    for (unsigned i = 0; i < (M + 1) * D; ++i) {
+        const float d1 = fabsf(y_batch[i] - y_seq[i]);
+        const float d2 = fabsf(y_batch[i] - y_ref[i]);
+        if (d1 > max_b_vs_s) max_b_vs_s = d1;
+        if (d2 > max_b_vs_ref) max_b_vs_ref = d2;
+    }
+    assert(max_b_vs_s < 1e-5f);
+    assert(max_b_vs_ref < 1e-4f);
+    printf("[PASS] DeltaNet DH=128 (M=68+1): prefill vs decode max_err=%.2e, vs independent FP32 ref max_err=%.2e\n",
+           max_b_vs_s, max_b_vs_ref);
+
+    free(conv_hist); free(S); free(qkv_t); free(conv_out); free(z_t); free(y_dn);
+    hex2_ref_vm_close(vm);
+    free(image); free(sram.data); free(tiles.data);
+    free(x); free(y_batch); free(y_seq); free(y_ref);
+    free(w_qkv); free(w_z); free(w_ba); free(w_out); free(conv_w); free(params);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) return run_cli(argc, argv);
     test_fp16();
     test_all_5_tile_formats();
     test_dense_kv_q8_vs_q4();
     test_shortconv();
+    test_deltanet();
+    test_pf_kv_two_window_continuity();
+    test_deltanet_strong_decay_rescale();
+    test_deltanet_dh128_independent_ref();
     test_geglu_post_norm();
     for (int local = 0; local <= 1; ++local) {
         test_window_gate(HEX2_KV_Q8_0, local, 1, 0);

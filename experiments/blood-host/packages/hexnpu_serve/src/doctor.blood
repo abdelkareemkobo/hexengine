@@ -34,7 +34,9 @@ priv fn model_fit_input(
     let header = read_gguf_prefix(path, size) ?? std.bytes.Bytes.new()
     let info = gguf.inspect(header, size)
     let arch = if valid_gguf_prefix(info, header.len(), size) { gguf.get_str(header, "general.architecture") ?? "" } else { "" }
-    let n_layer = gguf.get_u32(header, "$arch.block_count") ?? 0
+    let raw_layers = gguf.get_u32(header, "$arch.block_count") ?? 0
+    let nextn = if arch == "qwen35" { gguf.get_u32(header, "qwen35.nextn_predict_layers") ?? 0 } else { 0u32 }
+    let n_layer = if raw_layers > nextn { raw_layers - nextn } else { 0u32 }
     let dim = gguf.get_u32(header, "$arch.embedding_length") ?? 0
     let heads = gguf.get_u32(header, "$arch.attention.head_count") ?? 0
     let layout = hexnpu_cdsp.gguf_layer_layout(header, arch, n_layer) ?? hexnpu_cdsp.LayerLayout {}

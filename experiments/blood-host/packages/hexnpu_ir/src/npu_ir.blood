@@ -28,6 +28,7 @@ pub enum NpuOp {
         aux1: u32,
     },
     ShortConv { layer: u16, flags: u16, dim: u32, l_cache: u32, conv_w_off: u32 },
+    DeltaNet { layer: u16, hv: u8, hk: u8, flags: u16, val_dim: u32, l_cache: u32, conv_w_off: u32, params_off: u32 },
     Attention { layer: u16, flags: u16, n: u32, k: u32, q_norm_off: u32, k_norm_off: u32 },
     SwiGlu { layer: u16, flags: u16, n: u32, k: u32 },
     CpuExport { layer: u16, flags: u16, n: u32 },
@@ -103,6 +104,8 @@ pub enum IrError {
     InvalidPostNorm { pc: u32 },
     InvalidGate { pc: u32 },
     InvalidShortConv { pc: u32, layer: u16 },
+    InvalidDeltaNet { pc: u32, layer: u16 },
+    DeltaNetUnsupportedOnGpu { pc: u32 },
     DuplicateConvSlot { pc: u32, layer: u16 },
     MissingConvSlot { layer: u16 },
 }
@@ -130,6 +133,12 @@ pub fn lift_vm_inst(ins: Hex2VmInst) -> NpuOp {
     }
     if ins.op == HEX2_OP_SHORTCONV {
         return .ShortConv { layer: ins.layer, flags: ins.flags, dim: ins.n, l_cache: ins.k, conv_w_off: ins.aux0 }
+    }
+    if ins.op == HEX2_OP_DELTANET {
+        return .DeltaNet {
+            layer: ins.layer, hv: ((ins.fmt >> 8u16) & 0xFFu16).to_u8(), hk: (ins.fmt & 0xFFu16).to_u8(),
+            flags: ins.flags, val_dim: ins.n, l_cache: ins.k, conv_w_off: ins.aux0, params_off: ins.aux1,
+        }
     }
     if ins.op == HEX2_OP_ATTENTION {
         return NpuOp.Attention { layer: ins.layer, flags: ins.flags, n: ins.n, k: ins.k, q_norm_off: ins.aux0, k_norm_off: ins.aux1 }
@@ -179,6 +188,10 @@ pub fn lower_npu_op(node: NpuOp) -> Hex2VmInst {
         NpuOp.ShortConv { layer, flags, dim, l_cache, conv_w_off } => Hex2VmInst {
             op: HEX2_OP_SHORTCONV, layer, fmt: 0, flags, n: dim, k: l_cache,
             w_off: 0, tile_bytes: 0, aux0: conv_w_off, aux1: 0, arena: 0,
+        }
+        NpuOp.DeltaNet { layer, hv, hk, flags, val_dim, l_cache, conv_w_off, params_off } => Hex2VmInst {
+            op: HEX2_OP_DELTANET, layer, fmt: (hv.to_u16() << 8u16) | hk.to_u16(), flags, n: val_dim, k: l_cache,
+            w_off: 0, tile_bytes: 0, aux0: conv_w_off, aux1: params_off, arena: 0,
         }
         NpuOp.Attention { layer, flags, n, k, q_norm_off, k_norm_off } => Hex2VmInst {
             op: HEX2_OP_ATTENTION, layer: layer, fmt: 0u16, flags: flags, n: n, k: k,
@@ -319,6 +332,35 @@ pub fn verify_npu_ir_for(
                 if off % 128 != 0 { return .Err(.UnalignedWeightOffset { pc: at, w_off: off, align: 128 }) }
                 if off + l_cache.to_u64() * dim.to_u64() * 4 > sram_bytes {
                     return .Err(.SramOutOfBounds { pc: at, off: conv_w_off, sram_bytes })
+                }
+                taps = l_cache
+            }
+            NpuOp.DeltaNet { layer, hv, hk, flags, val_dim, l_cache, conv_w_off, params_off } => {
+                if gpu { return .Err(.DeltaNetUnsupportedOnGpu { pc: at }) }
+                verify_flags(at, HEX2_OP_DELTANET, flags, 0, HEX2_SC_NO_WRITE)?
+                let hv_u = hv.to_u32()
+                let hk_u = hk.to_u32()
+                let dh = if hv_u > 0u32 { val_dim / hv_u } else { 0u32 }
+                let slot = layer.to_u64()
+                if slot >= HEX2_MAX_LAYERS || hv_u == 0 || hk_u == 0 || hv_u % hk_u != 0 ||
+                   dh < 32 || dh % 32 != 0 || dh > 256 || hv_u * dh != val_dim ||
+                   ext.pad != deltanet_pack_spec(hv_u, hk_u, dh) ||
+                   l_cache < 2 || l_cache > 8 || (taps != 0 && taps != l_cache) {
+                    return .Err(.InvalidDeltaNet { pc: at, layer })
+                }
+                if seen_conv[slot] { return .Err(.DuplicateConvSlot { pc: at, layer }) }
+                seen_conv[slot] = true
+                n_conv += 1
+                let conv_dim = deltanet_conv_dim(hv_u, hk_u, dh).to_u64()
+                let off0 = conv_w_off.to_u64()
+                let off1 = params_off.to_u64()
+                if off0 % 128 != 0 { return .Err(.UnalignedWeightOffset { pc: at, w_off: off0, align: 128 }) }
+                if off1 % 128 != 0 { return .Err(.UnalignedWeightOffset { pc: at, w_off: off1, align: 128 }) }
+                if off0 + l_cache.to_u64() * conv_dim * 4 > sram_bytes {
+                    return .Err(.SramOutOfBounds { pc: at, off: conv_w_off, sram_bytes })
+                }
+                if off1 + deltanet_params_floats(hv_u, dh).to_u64() * 4 > sram_bytes {
+                    return .Err(.SramOutOfBounds { pc: at, off: params_off, sram_bytes })
                 }
                 taps = l_cache
             }
@@ -500,7 +542,7 @@ pub fn verify_npu_ir_for(
     for slot in 0..n_conv {
         if !seen_conv[slot] { return .Err(.MissingConvSlot { layer: slot.to_u16() }) }
     }
-    let vtcm_peak = hybrid_vtcm_peak(sram_bytes, dim, ffn_dim, taps, caps.vtcm_bytes, head_dim)
+    let vtcm_peak = hybrid_vtcm_peak(sram_bytes, dim, ffn_dim, taps, caps.vtcm_bytes, head_dim, ext.pad)
     if vtcm_peak > caps.vtcm_bytes {
         return .Err(.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes })
     }

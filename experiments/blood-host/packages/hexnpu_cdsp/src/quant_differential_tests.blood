@@ -807,6 +807,28 @@ test "Sketch sums widen after 128 groups and preserve exact channel corrections 
     check_sketch_scores(codes, table)
 }
 
+test "Sketch scorers match scalar sums across 254/255/256 and 511/512 group boundaries" {
+    let alpha: [f32; 32] = [1.0; 32]
+    let scales: [f32; 32] = [0.0; 32]
+    let w0: [u8; 64] = [0; 64]
+    let w1: [u8; 64] = [0; 64]
+    let offsets: [u64; 8] = [0; 8]
+    let act: [i32; 8] = [0; 8]
+    for g_nib in [254u64, 255, 256, 511, 512] {
+        let codes = Vec.filled(g_nib * 16, 0u8)
+        let table = Vec.filled(g_nib * 16, 255u8)
+        let pure: [f32; 32] = [0.0; 32]
+        let packed: [f32; 32] = [0.0; 32]
+        let mx = sketch_score_block32_pure(codes, table, alpha, g_nib, mut pure)
+        let corrected = sketch_score_block32(codes, table, w0, w1, alpha, scales, offsets, offsets, act, 0.0, g_nib, mut packed)
+        let expected = (g_nib * 127).to_f32()
+        assert mx == expected && corrected == expected
+        for i in 0u64..32u64 {
+            assert pure[i] == expected && packed[i] == expected
+        }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn check_topk_chunks(mut sk: SketchLm) {
     let first = empty_chunk_res()

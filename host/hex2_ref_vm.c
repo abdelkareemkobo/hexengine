@@ -31,6 +31,7 @@ static inline float    rd_f32(const uint8_t *p) { float    v; memcpy(&v, p, 4); 
 static inline uint32_t umax32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static inline float    sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 static inline float    silu_f(float x)    { return x * sigmoid_f(x); }
+static inline float    softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 static inline float    gelu_f(float x)    { return x * sigmoid_f(1.5957691216f * x * (1.0f + 0.044715f * x * x)); }
 static inline int      range_ok(size_t total, uint64_t off, uint64_t len) { return off <= total && len <= total - off; }
 
@@ -503,6 +504,89 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
                     for (uint32_t j = 0; j < d; ++j) state[j * dim + c] = window[j];
             }
             slot_w[HEX2_SLOT_XNORM] = dim;
+        } else if (ins.op == HEX2_OP_DELTANET) {
+            const uint32_t spec = vm->has_ext ? vm->ext.pad : 0U;
+            const uint32_t hv = HEX2_DELTANET_HV(spec), hk = HEX2_DELTANET_HK(spec), dh = HEX2_DELTANET_DHEAD(spec);
+            const uint32_t key_dim = hk * dh, val_dim = hv * dh, conv_dim = 2U * key_dim + val_dim;
+            const uint32_t ba_stride = HEX2_DELTANET_BA_STRIDE(hv);
+            if (is_enc || !spec || !hv || !hk || (hv % hk) || !dh || (dh % 32U) || dh > 256U ||
+                ins.layer >= vm->ext.n_conv_layers || ins.n != val_dim || ins.k != vm->ext.shortconv_l_cache ||
+                ins.fmt != (uint16_t)((hv << 8) | hk) || (ins.flags & ~HEX2_SC_NO_WRITE) ||
+                slot_w[HEX2_SLOT_Q] != conv_dim || slot_w[HEX2_SLOT_K] != val_dim || slot_w[HEX2_SLOT_V] != ba_stride)
+                return -1;
+            const uint32_t d = ins.k - 1U;
+            const float *cw = sram_f32(vm, ins.aux0, (uint64_t)ins.k * conv_dim);
+            const float *pr = sram_f32(vm, ins.aux1, HEX2_DELTANET_PARAMS_FLOATS(hv, dh));
+            if (!cw || !pr) return -1;
+            const float *ssm_a = pr, *ssm_dt_bias = pr + hv, *ssm_norm = pr + ba_stride;
+            const size_t hist_floats = hex2_conv_hist_bytes(d, conv_dim) / 4U;
+            float *layer_st = vm->conv + (size_t)ins.layer * vm->conv_stride;
+            float *conv_st = layer_st;
+            float *ssm_st = layer_st + hist_floats;
+            const int no_write = (ins.flags & HEX2_SC_NO_WRITE) != 0U;
+            for (uint32_t c = 0; c < conv_dim; ++c) {
+                float window[8];
+                for (uint32_t j = 0; j < d; ++j) window[j] = conv_st[(size_t)j * conv_dim + c];
+                for (uint32_t m = 0; m < M; ++m) {
+                    window[d] = slots[HEX2_SLOT_Q][(size_t)m * conv_dim + c];
+                    float sum = 0.0f;
+                    for (uint32_t j = 0; j <= d; ++j) sum += window[j] * cw[(size_t)j * conv_dim + c];
+                    slots[HEX2_SLOT_Q][(size_t)m * conv_dim + c] = silu_f(sum);
+                    memmove(window, window + 1, d * sizeof(float));
+                }
+                if (!no_write)
+                    for (uint32_t j = 0; j < d; ++j) conv_st[(size_t)j * conv_dim + c] = window[j];
+            }
+            for (uint32_t m = 0; m < M; ++m) {
+                float *row = slots[HEX2_SLOT_Q] + (size_t)m * conv_dim;
+                for (uint32_t h = 0; h < 2U * hk; ++h) {
+                    float *xh = row + (size_t)h * dh;
+                    float ss = 0.0f;
+                    for (uint32_t i = 0; i < dh; ++i) ss += xh[i] * xh[i];
+                    const float inv = 1.0f / sqrtf(ss + hdr->rms_eps);
+                    for (uint32_t i = 0; i < dh; ++i) xh[i] *= inv;
+                }
+            }
+            float *s_tmp = no_write ? (float *)malloc((size_t)dh * dh * sizeof(float)) : NULL;
+            if (no_write && !s_tmp) return -1;
+            const float scale = 1.0f / sqrtf((float)dh);
+            for (uint32_t h = 0; h < hv; ++h) {
+                float *S = no_write ? s_tmp : (ssm_st + (size_t)h * dh * dh);
+                if (no_write) memcpy(S, ssm_st + (size_t)h * dh * dh, (size_t)dh * dh * sizeof(float));
+                const uint32_t qk_h = h % hk;
+                for (uint32_t m = 0; m < M; ++m) {
+                    const float *q = slots[HEX2_SLOT_Q] + (size_t)m * conv_dim + (size_t)qk_h * dh;
+                    const float *k = slots[HEX2_SLOT_Q] + (size_t)m * conv_dim + key_dim + (size_t)qk_h * dh;
+                    const float *v = slots[HEX2_SLOT_Q] + (size_t)m * conv_dim + 2U * key_dim + (size_t)h * dh;
+                    const float *z = slots[HEX2_SLOT_K] + (size_t)m * val_dim + (size_t)h * dh;
+                    const float beta = sigmoid_f(slots[HEX2_SLOT_V][(size_t)m * ba_stride + h]);
+                    const float g = ssm_a[h] * softplus_f(slots[HEX2_SLOT_V][(size_t)m * ba_stride + hv + h] + ssm_dt_bias[h]);
+                    const float decay = expf(g);
+                    float out[256];
+                    float ss = 0.0f;
+                    for (uint32_t j = 0; j < dh; ++j) {
+                        float *srow = S + (size_t)j * dh;
+                        float dot_k = 0.0f;
+                        for (uint32_t i = 0; i < dh; ++i) {
+                            srow[i] *= decay;
+                            dot_k += srow[i] * k[i];
+                        }
+                        const float delta = (v[j] - dot_k) * beta;
+                        float dot_q = 0.0f;
+                        for (uint32_t i = 0; i < dh; ++i) {
+                            srow[i] += delta * k[i];
+                            dot_q += srow[i] * q[i];
+                        }
+                        out[j] = dot_q * scale;
+                        ss += out[j] * out[j];
+                    }
+                    const float inv = 1.0f / sqrtf(ss / (float)dh + hdr->rms_eps);
+                    float *dst = slots[HEX2_SLOT_XNORM] + (size_t)m * val_dim + (size_t)h * dh;
+                    for (uint32_t j = 0; j < dh; ++j) dst[j] = out[j] * inv * ssm_norm[j] * silu_f(z[j]);
+                }
+            }
+            free(s_tmp);
+            slot_w[HEX2_SLOT_XNORM] = val_dim;
         } else if (ins.op == HEX2_OP_ATTENTION) {
             if (ins.layer >= hdr->n_layers || pos0 + M > vm->max_seq) return -1;
             const uint32_t hd = hdr->head_dim, q_dim = hdr->n_heads * hd;
@@ -644,11 +728,22 @@ hex2_ref_vm_t *hex2_ref_vm_open_mem(const uint8_t *data, size_t size, uint32_t m
         (kv_dim % (vm->kv_fmt == HEX2_KV_Q4_0 ? 64U : 32U))) { free(vm); return NULL; }
     if (vm->ext.n_conv_layers) {
         const uint32_t taps = vm->ext.shortconv_l_cache;
-        if (taps < 2 || taps > 8 || vm->ext.n_conv_layers > h->n_layers || h->dim % 32 || h->dim > 65536) {
+        const uint32_t spec = vm->ext.pad;
+        if (taps < 2 || taps > 8 || vm->ext.n_conv_layers > h->n_layers || !h->dim || h->dim > 65536 || h->dim % 32) {
             free(vm);
             return NULL;
         }
-        vm->conv_stride = (size_t)(taps - 1) * h->dim;
+        if (spec) {
+            const uint32_t hv = HEX2_DELTANET_HV(spec), hk = HEX2_DELTANET_HK(spec), dh = HEX2_DELTANET_DHEAD(spec);
+            const uint32_t conv_dim = HEX2_DELTANET_CONV_DIM(hv, hk, dh);
+            if (!hv || !hk || (hv % hk) || !dh || (dh % 32U) || dh > 256U || conv_dim > 65536U) {
+                free(vm);
+                return NULL;
+            }
+            vm->conv_stride = hex2_conv_layer_bytes(taps - 1U, conv_dim, spec) / 4U;
+        } else {
+            vm->conv_stride = (size_t)(taps - 1) * h->dim;
+        }
         vm->conv = (float *)calloc(vm->ext.n_conv_layers * vm->conv_stride, sizeof(float));
         if (!vm->conv) { free(vm); return NULL; }
     }
@@ -721,9 +816,14 @@ int hex2_ref_vm_step(hex2_ref_vm_t *vm, const float *hidden_in, float *hidden_ou
     const hex2_header_t *h = &vm->hdr;
     const uint32_t dim = h->dim, qd = h->n_heads * h->head_dim, kd = h->n_kv_heads * h->head_dim;
     const uint32_t ffn = umax32(h->ffn_dim, vm->has_ext ? vm->ext.expert_ffn_dim : 0U);
+    const uint32_t spec = vm->has_ext ? vm->ext.pad : 0U;
+    const uint32_t dn_hv = HEX2_DELTANET_HV(spec), dn_hk = HEX2_DELTANET_HK(spec), dn_dh = HEX2_DELTANET_DHEAD(spec);
+    const uint32_t dn_val = spec ? dn_hv * dn_dh : 0U;
+    const uint32_t dn_conv = spec ? HEX2_DELTANET_CONV_DIM(dn_hv, dn_hk, dn_dh) : 0U;
+    const uint32_t dn_ba = spec ? HEX2_DELTANET_BA_STRIDE(dn_hv) : 0U;
     if (vm->conv && pos0 == 0) hex2_ref_vm_reset_kv(vm);
-    const uint32_t q_width = umax32(umax32(qd, ffn), vm->conv ? 3U * dim : dim);
-    const uint32_t w[6] = { dim, umax32(dim, ffn), q_width, umax32(kd, ffn), kd, qd };
+    const uint32_t q_width = umax32(umax32(qd, ffn), spec ? dn_conv : (vm->conv ? 3U * dim : dim));
+    const uint32_t w[6] = { dim, umax32(umax32(dim, ffn), dn_val), q_width, umax32(umax32(kd, ffn), dn_val), umax32(kd, dn_ba), qd };
     float *slots[8] = { 0 };
     uint32_t slot_w[8] = { dim, 0, 0, 0, 0, 0, 0, 0 };
     for (int i = 0; i < 6; ++i)

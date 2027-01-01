@@ -240,6 +240,33 @@ test "head gates keep their broadcast width on the wire" {
     assert lift_vm_inst(lower_npu_op(op)) == op
 }
 
+test "DeltaNet op wire round-trip and IR verifier bounds/spec/GPU checks" {
+    let op = NpuOp.DeltaNet { layer: 3, hv: 16, hk: 16, flags: HEX2_SC_NO_WRITE, val_dim: 2048, l_cache: 4, conv_w_off: 128, params_off: 98432 }
+    assert lift_vm_inst(lower_npu_op(op)) == op
+    let caps = snapdragon_x2_elite_caps()
+    let ext = hex2_ext_hdr_empty()
+    ext.shortconv_l_cache = 4
+    ext.n_conv_layers = 1
+    ext.pad = deltanet_pack_spec(16, 16, 128)
+    let valid: Vec<NpuOp> = [
+        .DeltaNet { layer: 0, hv: 16, hk: 16, flags: 0, val_dim: 2048, l_cache: 4, conv_w_off: 128, params_off: 98432 },
+        .Halt { layer: 0 },
+    ]
+    assert verify_npu_ir(valid, caps, [], 131072, 1024, 3584, 256, ext, 64).is_ok()
+    assert verify_npu_ir_for(.AdrenoGpu, valid, caps, [], 131072, 1024, 3584, 256, ext, 64) is .Err(.DeltaNetUnsupportedOnGpu { .. })
+    // Reject bad spec mismatch
+    let bad_ext = ext
+    bad_ext.pad = deltanet_pack_spec(32, 16, 128)
+    assert verify_npu_ir(valid, caps, [], 131072, 1024, 3584, 256, bad_ext, 64) is .Err(.InvalidDeltaNet { .. })
+    // Reject unaligned params_off & OOB conv_w_off
+    let unaligned: Vec<NpuOp> = [
+        .DeltaNet { layer: 0, hv: 16, hk: 16, flags: 0, val_dim: 2048, l_cache: 4, conv_w_off: 128, params_off: 98436 },
+        .Halt { layer: 0 },
+    ]
+    assert verify_npu_ir(unaligned, caps, [], 131072, 1024, 3584, 256, ext, 64) is .Err(.UnalignedWeightOffset { .. })
+    assert verify_npu_ir(valid, caps, [], 98500, 1024, 3584, 256, ext, 64) is .Err(.SramOutOfBounds { .. })
+}
+
 test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K, and u64 DMA overflow" {
     let caps = snapdragon_x2_elite_caps()
     let arenas: Vec<u64> = [4194304u64]

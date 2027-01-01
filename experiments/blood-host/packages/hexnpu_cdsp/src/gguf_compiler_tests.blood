@@ -868,3 +868,129 @@ test "GGUF preflight packs portable HEX2 for X1 without changing native v79 and 
         assert plan.stats.hmx_sc_tensors == 0 && plan.stats.hmx_c_tensors == 0
     }
 }
+
+priv fn qwen35_fixture(fused: bool) -> std.bytes.Bytes {
+    // 2-layer trunk (blk.0 DeltaNet + blk.1 full attention) + optional MTP draft blk.2 (nextn=1 when fused)
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let dim: u64 = 128
+    let ffn: u64 = 256
+    let hd: u64 = 256
+    let n_heads: u64 = 2
+    let n_kv: u64 = 1
+    let q_dim: u64 = n_heads * hd
+    let kv_dim: u64 = n_kv * hd
+    let hk: u64 = 2
+    let hv: u64 = 4
+    let dh: u64 = 32
+    let vdim: u64 = hv * dh
+    let cdim: u64 = (2 * hk + hv) * dh
+    // Tensors: token_embd + output_norm + blk.0 (12 fused / 14 sep) + blk.1 (11)
+    let n_tensors: u64 = 2 + (if fused { 12u64 } else { 14u64 }) + 11
+    let n_kv_meta: u64 = if fused { 16u64 } else { 15u64 }
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le(n_tensors)
+    w.push_u64_le(n_kv_meta)
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, "qwen35")
+    for (key, val) in [
+        ("block_count", if fused { 3u32 } else { 2u32 }),
+        ("embedding_length", dim.to_u32()), ("feed_forward_length", ffn.to_u32()),
+        ("attention.head_count", n_heads.to_u32()), ("attention.head_count_kv", n_kv.to_u32()),
+        ("attention.key_length", hd.to_u32()), ("attention.value_length", hd.to_u32()),
+        ("rope.dimension_count", 64u32), ("full_attention_interval", 2u32),
+        ("ssm.conv_kernel", 4u32), ("ssm.state_size", dh.to_u32()),
+        ("ssm.group_count", hk.to_u32()), ("ssm.time_step_rank", hv.to_u32()),
+        ("ssm.inner_size", vdim.to_u32()),
+    ] {
+        moe_test_string(mut w, "qwen35.$key")
+        w.push_u32_le(4)
+        w.push_u32_le(val)
+    }
+    if fused {
+        moe_test_string(mut w, "qwen35.nextn_predict_layers")
+        w.push_u32_le(4)
+        w.push_u32_le(1)
+    }
+    moe_test_tensor(mut w, mut data, "token_embd", [dim, 64], 0, 0)
+    moe_test_tensor(mut w, mut data, "output_norm", [dim], 0, 0)
+    // blk.0: DeltaNet layer
+    moe_test_tensor(mut w, mut data, "blk.0.attn_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.post_attention_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ssm_conv1d", [4, cdim], 0, 0)
+    // Raw non-.weight tensor `blk.0.ssm_a` and `.bias` tensor `blk.0.ssm_dt.bias`
+    for (raw_name, len) in [("blk.0.ssm_a", hv), ("blk.0.ssm_dt.bias", hv), ("blk.0.ssm_norm.weight", dh)] {
+        moe_test_string(mut w, raw_name)
+        w.push_u32_le(1)
+        w.push_u64_le(len)
+        w.push_u32_le(0)
+        let off = align_up_u64(data.len(), 32)
+        data.resize(off + len * 4, 0)
+        w.push_u64_le(off)
+    }
+    if fused {
+        moe_test_tensor(mut w, mut data, "blk.0.attn_qkv_gate", [dim, cdim + vdim], 2, 0)
+        moe_test_tensor(mut w, mut data, "blk.0.ssm_beta_alpha", [dim, 2 * hv], 2, 0)
+    } else {
+        moe_test_tensor(mut w, mut data, "blk.0.attn_qkv", [dim, cdim], 2, 0)
+        moe_test_tensor(mut w, mut data, "blk.0.attn_gate", [dim, vdim], 2, 0)
+        moe_test_tensor(mut w, mut data, "blk.0.ssm_beta", [dim, hv], 8, 0)
+        moe_test_tensor(mut w, mut data, "blk.0.ssm_alpha", [dim, hv], 8, 0)
+    }
+    moe_test_tensor(mut w, mut data, "blk.0.ssm_out", [vdim, dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ffn_gate", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ffn_up", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ffn_down", [ffn, dim], 2, 0)
+    // blk.1: Full-attention layer (interleaved attn_q [dim, 2*q_dim])
+    moe_test_tensor(mut w, mut data, "blk.1.attn_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.post_attention_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_q_norm", [hd], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_k_norm", [hd], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_q", [dim, 2 * q_dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_k", [dim, kv_dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_v", [dim, kv_dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_output", [q_dim, dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.ffn_gate", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.ffn_up", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.ffn_down", [ffn, dim], 2, 0)
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data)
+    w
+}
+
+test "Qwen3.5 compiles fused and separate DeltaNet, nextn trim, and interleaved Q+gate" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    for fused in [true, false] {
+        let bytes = qwen35_fixture(fused)
+        let plan = plan_dense_gguf(bytes, caps, dense_loop_options())?
+        assert plan.hdr.n_layers == 2 && plan.hdr.ext_off == hexnpu_ir.HEX2_EXT_OFF_STD
+        assert plan.sram.ext.n_conv_layers == 1 && plan.sram.ext.shortconv_l_cache == 4
+        assert plan.sram.ext.pad == hexnpu_ir.deltanet_pack_spec(4, 2, 32)
+        let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest, plan.hdr.n_instructions) else { assert false; return }
+        let dn_seen = 0u32
+        let gate_seen = 0u32
+        for i in 0..prog.len() {
+            let ins = prog[i]
+            if ins.op == hexnpu_ir.HEX2_OP_DELTANET {
+                dn_seen += 1
+                assert ins.layer == 0 && ins.fmt == ((4u16 << 8u16) | 2u16) && ins.n == 128 && ins.k == 4
+                assert prog[i - 3].n == 256 && prog[i - 2].n == 128 && prog[i - 1].n == 32
+                assert prog[i + 1].k == 128 && prog[i + 1].n == 128
+            }
+            if ins.op == hexnpu_ir.HEX2_OP_SWIGLU && ins.flags == hexnpu_ir.HEX2_SWIGLU_SIGMOID_MUL {
+                gate_seen += 1
+                assert ins.n == 512 && ins.k == 0
+            }
+        }
+        assert dn_seen == 1 && gate_seen == 1
+        provide { std.tasks.PoolTasks } {
+            for job in plan.jobs {
+                let sz = job.nrows / hexnpu_ir.tile_fmt_rows(job.fmt) * job.tile_bytes
+                let dst = Vec.filled(sz, 0u8)
+                pack_dense_job_ex(job, bytes, bytes, mut dst)
+            }
+        }
+    }
+}

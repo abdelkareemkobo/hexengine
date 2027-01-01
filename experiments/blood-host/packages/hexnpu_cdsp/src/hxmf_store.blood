@@ -75,8 +75,11 @@ priv fn hxmf_stat_expected_key(
     let .Some(arch) = gguf.get_str(bytes, "general.architecture") else { return .None }
     let sw = gguf_sliding_window(bytes, arch)
     if sw > 0 && opts.ctx_len > sw && (hexnpu_ir.block_contract_for_arch(arch).required_caps & hexnpu_ir.BCAP_SWA_RING) == 0 { return .None }
-    let layout = if arch is "lfm2" | "lfm3" {
-        let .Ok(l) = try gguf_layer_layout(bytes, arch, gguf.get_u32(bytes, "$arch.block_count") ?? 0) else { return .None }
+    let layout = if arch is "lfm2" | "lfm3" | "qwen35" {
+        let total = gguf.get_u32(bytes, "$arch.block_count") ?? 0
+        let nextn = if arch == "qwen35" { gguf.get_u32(bytes, "qwen35.nextn_predict_layers") ?? 0 } else { 0u32 }
+        if nextn >= total { return .None }
+        let .Ok(l) = try gguf_layer_layout(bytes, arch, total - nextn) else { return .None }
         l
     } else { LayerLayout {} }
     let exp = hexnpu_ir.HxmfExpectedKey {

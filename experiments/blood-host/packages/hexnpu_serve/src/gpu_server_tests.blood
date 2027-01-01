@@ -93,6 +93,9 @@ priv struct DeviceTrace {
     steps: u64 = 0,
     gpu_cc: u16 = 0,
     ring_kv: bool = false,
+    conv_slots: u32 = 0,
+    conv_state: Vec<Vec<u32>> = [],
+    max_conv_slot: u32 = 0,
     gpu_rows: Vec<(u32, u32)> = [],
     fail_at: Option<u32> = .None,
     nan_at: Option<u32> = .None,
@@ -140,15 +143,25 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
     defer release_trace(move trace)
     fn open_npu(slot: hexnpu_cdsp.CdspSlot, path: str, _root: str, opts: hexnpu_cdsp.CompileOptions)
         -> hexnpu_cdsp.ActiveServerEngine fails { hexnpu_cdsp.NpuError } {
-        let enabled = Shared.with_mutex(trace) { mut t =>
+        let (enabled, conv_slots) = Shared.with_mutex(trace) { mut t =>
             if t.single_chat { assert t.opens == t.closes }
             t.npu += 1
-            t.mock_npu
+            (t.mock_npu, t.conv_slots)
         }
         if path.ends_with("broken.gguf") { fail .GgufFailed(-37) }
         if !enabled { fail .OpenFailed(AEE_EUNABLETOLOAD) }
         let eng = hexnpu_cdsp.test_server_engine(slot, mock_vocab(path, opts.ctx_len)?, opts.ctx_len)?
-        Shared.with_mutex(trace) { mut t => t.npu_opens += 1 }
+        if conv_slots > 0 {
+            eng.sess.has_conv = true
+            eng.sess.conv_slots = conv_slots
+        }
+        Shared.with_mutex(trace) { mut t =>
+            t.npu_opens += 1
+            if conv_slots > 0 {
+                t.conv_state = []
+                for _i in 0..conv_slots { t.conv_state.push([]) }
+            }
+        }
         eng
     }
 
@@ -157,8 +170,30 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
         Shared.with_mutex(trace) { mut t => t.npu_closes += 1 }
     }
 
-    fn prefill_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], _reuse: u64, _base: u32, _command: hexnpu_ir.RingState,
+    fn prefill_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], reuse: u64, _base: u32, command: hexnpu_ir.RingState,
         mut _input: [f32], mut output: [f32]) fails { hexnpu_cdsp.NpuError } {
+        let bad_slot = Shared.with_mutex(trace) { mut t =>
+            if t.conv_slots == 0 { return false }
+            if command.active_slot >= t.conv_slots { return true }
+            let act = command.action
+            let uses_aux = act == hexnpu_ir.HEX2_CONV_ACT_RESTORE ||
+                act == hexnpu_ir.HEX2_CONV_ACT_SNAP || act == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP
+            if uses_aux && command.aux_slot >= t.conv_slots { return true }
+            if command.active_slot > t.max_conv_slot { t.max_conv_slot = command.active_slot }
+            let slot = command.active_slot.to_u64()
+            if act == hexnpu_ir.HEX2_CONV_ACT_ZERO || act == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP {
+                t.conv_state[slot] = []
+            } else if act == hexnpu_ir.HEX2_CONV_ACT_RESTORE {
+                t.conv_state[slot] = t.conv_state[command.aux_slot.to_u64()].clone()
+            }
+            for i in reuse..ids.len() { t.conv_state[slot].push(ids[i]) }
+            assert t.conv_state[slot] == ids
+            if act == hexnpu_ir.HEX2_CONV_ACT_SNAP || act == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP {
+                t.conv_state[command.aux_slot.to_u64()] = t.conv_state[slot].clone()
+            }
+            false
+        }
+        if bad_slot { fail .StepFailed(-12) }
         mock_npu_step(trace, ids.len().to_u32() - 1, mut output)?
     }
 

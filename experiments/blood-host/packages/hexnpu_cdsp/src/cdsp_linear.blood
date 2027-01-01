@@ -98,6 +98,7 @@ pub linear struct CdspSession {
     pub arenas: Vec<MappedArena>,
     pub kv_slabs: Vec<MappedArena>,
     pub has_conv: bool,
+    pub conv_slots: u32 = 0,
     priv ring: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     pub dim: u64,
     pub max_seq: u32,

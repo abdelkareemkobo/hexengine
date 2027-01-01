@@ -482,3 +482,27 @@ test "both decision routes score five native choices by code and agree with an i
         }
     }
 }
+
+test "decision sequence scoring keeps shared-prefix choices within four DeltaNet slots" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_deltanet_slots_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace {
+            mock_npu: true, conv_slots: hexnpu_ir.HEX2_DELTANET_SLOTS, tokens: Vec.filled(512, 2),
+        })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            rt.tok = decision_test_tokenizer()
+            let body = r#"{"state":"xxxx","scoring":"seq","z_mass_mode":"exact","questions":{"q1":{"type":"choice","question":"x","options":["xxxx","xxxy","xxyx","xy"]},"q2":{"type":"choice","question":"y","options":["xxx","xxy","xy"]}}}"#
+            let .Ok(req) = parse_decision_request(body) else { assert false; return }
+            let batch = execute_decisions(mut rt, mut dev, req, "", 1)?
+            assert batch.backend == "npu" && batch.decisions.len() == 2
+            assert batch.decisions[0].scoring_mode == "sequence_log_prob" && batch.decisions[0].winner_label == "xy"
+            assert batch.decisions[1].scoring_mode == "sequence_log_prob" && batch.decisions[1].winner_label == "xy"
+            assert Shared.with_mutex(trace) { t => t.max_conv_slot == 3 && t.npu_steps > 0 }
+        }
+    }
+}
