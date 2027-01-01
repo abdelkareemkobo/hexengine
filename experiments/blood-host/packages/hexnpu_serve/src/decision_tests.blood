@@ -251,7 +251,9 @@ priv fn decision_history_step(
     let dst = command.active_slot.to_u64()
     let aux = command.aux_slot.to_u64()
     assert base == 0 && dst < slots.len() && aux < slots.len()
-    if command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO || command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP {
+    // As on CDSP, an ordinary step at position zero starts a fresh history.
+    if (reuse == 0 && command.action == hexnpu_ir.HEX2_CONV_ACT_RW) ||
+        command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO || command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP {
         slots[dst].clear()
     } else if command.action == hexnpu_ir.HEX2_CONV_ACT_RESTORE {
         let saved = slots[aux].clone()
@@ -277,8 +279,8 @@ test "decision branches replay from retained recurrent slots and preserve exact 
         let z = std.f64.ln(std.f64.exp(1.0) + 7.0)
         let scores = [1.0 - z, 2.0 - 2.0 * z, 1.0 - 2.0 * z, 2.0 - 3.0 * z, -3.0 * z]
         let (expected, _, _, _, _) = hexnpu_ir.calibrate_candidate_logits(scores, 1.0)?
-        for count in [hexnpu_ir.HEX2_DELTANET_SLOTS, hexnpu_ir.HEX2_CONV_SLOTS] {
-            let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, history: Vec.filled(count.to_u64(), []) })
+        for (count, compact) in [(hexnpu_ir.HEX2_DELTANET_SLOTS, false), (hexnpu_ir.HEX2_CONV_SLOTS, false), (hexnpu_ir.HEX2_CONV_SLOTS, true)] {
+            let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: compact, history: Vec.filled(count.to_u64(), []) })
             defer release_trace(move trace)
             provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
                 let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
@@ -296,9 +298,16 @@ test "decision branches replay from retained recurrent slots and preserve exact 
                 for request in 1..=2u64 {
                     let batch = execute_decisions(mut rt, mut dev, req, "", request)?
                     assert batch.decisions.len() == req.questions.len()
-                    assert batch.shared_prefix_tokens == prefix.len() && prefix.len() >= 8
-                    assert batch.total_prefill_tokens == prompts + 2 * rows
-                    assert Shared.with_mutex(trace) { t => t.history[1] == prefix }
+                    if compact {
+                        // Each prompt descends four rows, then replays two siblings of depths four and three.
+                        assert batch.shared_prefix_tokens == 0
+                        assert batch.total_prefill_tokens == 3 * (prompts + prefix.len()) + 2 * (4 + 4 + 3)
+                        assert Shared.with_mutex(trace) { t => t.history[1].is_empty() }
+                    } else {
+                        assert batch.shared_prefix_tokens == prefix.len() && prefix.len() >= 8
+                        assert batch.total_prefill_tokens == prompts + 2 * rows
+                        assert Shared.with_mutex(trace) { t => t.history[1] == prefix }
+                    }
                     assert rt.active_kv_tokens.is_empty() && rt.scheduler.is_slot_free(0)
                     for answer in batch.decisions {
                         for i in 0..expected.len() { assert std.f64.abs(answer.probs[i] - expected[i]) < 1.0e-12 }

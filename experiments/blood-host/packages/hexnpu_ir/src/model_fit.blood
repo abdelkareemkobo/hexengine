@@ -51,6 +51,7 @@ pub struct ModelFitInput {
     pub file_bytes: u64,
     pub n_layer: u32,
     pub layout_valid: bool = true,
+    pub npu_kv_bytes: Option<u64> = .None,
     pub recurrent_bytes: u64 = 0,
     pub recurrent_gpu_bytes: u64 = 0,
     pub n_embd: u32,
@@ -78,19 +79,17 @@ pub struct ModelFitReport {
 
 priv const MIB: u64 = 1_048_576
 
-priv fn model_memory(input: ModelFitInput, chat: bool) -> (u64, u64) {
-    let kv: u64 = 0
-    let va: u64 = 0
-    if chat {
-        // Two head-width K/V vectors per head, packed to four bits above 4K.
-        let per_head = input.head_dim.to_u64() * (if input.ctx_len > 4096 { 1u64 } else { 2u64 })
-        kv = sat_mul_u64(input.n_layer.to_u64() * input.ctx_len.to_u64(),
-            sat_mul_u64(std.num.max(input.n_kv_head, 1).to_u64(), per_head))
-        // Roughly 72% of weights after CPU embeddings and the output head.
-        let weights = input.file_bytes / 100 * 72 + input.file_bytes % 100 * 72 / 100
-        va = sat_add_u64(weights + 64 * MIB, sat_add_u64(kv, input.recurrent_bytes))
-    }
-    (kv, va)
+priv fn model_memory(input: ModelFitInput, chat: bool) -> (u64, u64, u64) {
+    if !chat { return (0, 0, 0) }
+    // Keep the rough full-context estimate for GPU and headers without an NPU slot plan.
+    let per_head = input.head_dim.to_u64() * (if input.ctx_len > 4096 { 1u64 } else { 2u64 })
+    let full = sat_mul_u64(input.n_layer.to_u64() * input.ctx_len.to_u64(),
+        sat_mul_u64(std.num.max(input.n_kv_head, 1).to_u64(), per_head))
+    let npu = input.npu_kv_bytes ?? full
+    // Roughly 72% of weights after CPU embeddings and the output head.
+    let weights = input.file_bytes / 100 * 72 + input.file_bytes % 100 * 72 / 100
+    let va = sat_add_u64(weights + 64 * MIB, sat_add_u64(npu, input.recurrent_bytes))
+    (npu, full, va)
 }
 
 pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
@@ -99,10 +98,10 @@ pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
     let npu_ok = contract.supports_backend(true)
     let gpu_ok = contract.supports_backend(false)
     let embedding = input.arch is "nomic-bert" | "bert" | "jina-bert-v2"
-    let (kv, va) = model_memory(input, recipe.runnable_chat)
-    let base = sat_add_u64(input.file_bytes, sat_add_u64(kv, 512 * MIB))
-    let npu_ram = sat_add_u64(base, input.recurrent_bytes)
-    let gpu_ram = sat_add_u64(base, input.recurrent_gpu_bytes)
+    let (nkv, gkv, va) = model_memory(input, recipe.runnable_chat)
+    let base = sat_add_u64(input.file_bytes, 512 * MIB)
+    let npu_ram = sat_add_u64(base, sat_add_u64(nkv, input.recurrent_bytes))
+    let gpu_ram = sat_add_u64(base, sat_add_u64(gkv, input.recurrent_gpu_bytes))
     let ram = if !gpu_ok || (input.npu_ready && npu_ok && va <= 3840 * MIB && input.ctx_len <= 8192) { npu_ram } else { gpu_ram }
     let (verdict, reason): (ModelFitVerdict, str) = match input.arch {
         _ if input.file_bytes == 0 || input.arch.is_empty() => (.InvalidModel, "Expected a nonempty GGUF with general.architecture")
@@ -159,8 +158,8 @@ pub fn evaluate_dual_fit(npu_in: ModelFitInput, gpu_in: ModelFitInput, avail_ram
     let gpu = evaluate_model_fit(ModelFitInput { avail_ram_bytes, npu_ready: false, ..gpu_in.clone() })
     let nrecipe = resolve_model_recipe(npu_in.arch, npu_in.ctx_len, 1, .Auto)
     let grecipe = resolve_model_recipe(gpu_in.arch, gpu_in.ctx_len, 1, .Auto)
-    let (nkv, va) = model_memory(npu_in, nrecipe.runnable_chat)
-    let (gkv, _) = model_memory(gpu_in, grecipe.runnable_chat)
+    let (nkv, _, va) = model_memory(npu_in, nrecipe.runnable_chat)
+    let (_, gkv, _) = model_memory(gpu_in, grecipe.runnable_chat)
     let npu_ram_bytes = sat_add_u64(npu_in.file_bytes, sat_add_u64(nkv, npu_in.recurrent_bytes))
     let gpu_ram_bytes = sat_add_u64(gpu_in.file_bytes, sat_add_u64(gkv, gpu_in.recurrent_gpu_bytes))
     let required_ram_bytes = sat_add_u64(sat_add_u64(npu_ram_bytes, gpu_ram_bytes), 512 * MIB)

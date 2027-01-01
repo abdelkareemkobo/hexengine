@@ -529,7 +529,6 @@ priv fn decision_pass(
     req: DecisionRequest, q: DecisionQuestion, plan: DecisionPlan, reversed: bool,
 ) -> hexnpu_ir.DecisionResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { DecisionFailure } {
-    if work.ring { clear_all_kv_state(mut rt) }
     let reuse = if work.conv_slots > 0 {
         let (n, command) = hexnpu_ir.decision_hybrid_transition(work.active, prompt, work.checkpoint)
         work.command = command
@@ -657,7 +656,12 @@ priv fn execute_decisions(
     }
     let contract = decision_contract(rt)
     let (max_seq, dim, cpu_r, ring, conv_slots) = match dev.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.conv_slots)
+        .Npu(eng) => {
+            // A recurrent checkpoint cannot restore overwritten attention rows.
+            // Use only the live state in slot zero when replaying a sliding window.
+            let slots = if eng.sess.ring_kv { 0u32 } else { eng.sess.conv_slots }
+            (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, eng.sess.ring_kv, slots)
+        }
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, 0u32)
     }
     let hybrid = conv_slots > 0

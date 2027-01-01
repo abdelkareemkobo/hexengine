@@ -13,6 +13,9 @@ test "JSON flags work before or after the operands without becoming model names,
         assert e.json && e.model == "m" && e.texts == ["a", "b"] && e.pooling == "last"
         assert parse_command(["embed", "--json", "m", "t"]) is .Ok(.Embed(e)) && e.json && e.pooling == "mean"
         assert parse_command(["doctor", "--json", "m"]) is .Ok(.Doctor(d)) && d.json && d.model is .Some("m")
+        assert parse_command(["--json", "bench", "m.gguf"]) is .Ok(.Bench(b)) && b.json
+        let .Ok(.Bench(b)) = parse_command(["bench", "m.gguf", "--json", "backend=gpu", "--repeat", "1"]) else { assert false; return }
+        assert b.json && b.repeat == 1 && b.run.args.prompt == "backend=gpu" && b.run.backend == .Npu
     }
 }
 
@@ -36,6 +39,8 @@ test "invalid usage emits structured JSON before backend dispatch even when an o
             ["doctor", "--json", "--ctx"], ["pull", "--json"], ["pull", "o/r", "file.gguf", "--dir", "--json"],
             ["pull", "o/r", "f.gguf", "--json", "--bad"], ["plan-moe", "--json"], ["plan-moe", "a", "b", "--json"],
             ["embed", "m", "--json"], ["embed", "m", "t", "--pooling", "--json"],
+            ["bench", "--json"], ["bench", "m.gguf", "--n", "--json"], ["bench", "--json", "m.gguf", "--ctx"],
+            ["bench", "m.gguf", "--expect-ids", "--json"], ["--json", "bench", "m.gguf", "--repeat=21"],
             ["embed", "--json", "m", "t", "--pooling", "bad\"\nvalue"],
         ]
         for argv in invalid {

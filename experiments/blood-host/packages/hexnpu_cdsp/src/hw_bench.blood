@@ -18,9 +18,14 @@ pub fn run_live_multi_seq_bench(
         .Err(_) => fail NpuError.GgufFailed { code: -50i32 }
     }
     let cache_root = resolve_hxmf_cache_root()
-    let eng = active_engine_open(slot, gguf_path, cache_root, opts.for_arch(tok.arch))?
-    let max_cc = active_engine_max_cc_m(eng)
-    let cc_u = if req_cc.to_u32() > max_cc { max_cc.to_u64() } else if req_cc < 2u16 { 2u64 } else { req_cc.to_u64() }
+    // Even a request for one stream benchmarks at least two disjoint KV slots.
+    let batch = CompileOptions { cc: std.num.max(req_cc, 2), ..opts }
+    let eng = active_engine_open(slot, gguf_path, cache_root, batch.for_arch(tok.arch))?
+    let cc_u = std.num.min(batch.cc.to_u64(), active_engine_max_cc_m(eng).to_u64())
+    if cc_u < 2 {
+        active_engine_close(slot, move eng)
+        fail .StepFailed(-5)
+    }
     let max_seq = active_engine_max_seq(eng)
     let slot_cap = ((max_seq / cc_u.to_u32()) / 128u32) * 128u32
     if slot_cap < 128u32 {

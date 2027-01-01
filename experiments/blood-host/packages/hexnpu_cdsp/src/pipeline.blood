@@ -744,6 +744,40 @@ pub struct SpecRunSummary {
     pub lm_ns: u64,
 }
 
+pub struct RunMeasurement {
+    pub startup_ms: f64,
+    pub cache: str,
+    pub kv_bytes: u64,
+    pub n_prompt: u32,
+    pub prefill_ns: u64,
+    pub decode_ns: u64,
+    pub decode_steps: u32,
+    pub device_us: u64,
+    pub lm_ns: u64,
+    pub mismatches: u64,
+    pub peak_c: i32,
+    pub backoff_ms: u64,
+    pub tokens: Vec<u32>,
+}
+
+pub fn measure_generation(
+    startup_ms: f64, cache: str, kv_bytes: u64, stats: StreamStats,
+    move summary: SpecRunSummary, speculative: bool, mismatches: u64, peak_c: i32, backoff_ms: u64,
+) -> RunMeasurement {
+    // A verify batch can emit multiple tokens; the first token came from prefill.
+    let count = summary.tokens.len().to_u32()
+    let decode_steps = if count > 0 { count - 1 } else { 0 }
+    let lm_ns = if speculative { summary.lm_ns } else { stats.sum_lm_ns }
+    let layers_ns = if speculative { summary.draft_ns + summary.verify_ns } else { stats.sum_wall_ns }
+    RunMeasurement {
+        startup_ms, cache: cache.clone(), kv_bytes, n_prompt: stats.n_prompt,
+        prefill_ns: if speculative { summary.pf_ns } else { stats.pf_ns },
+        decode_ns: layers_ns + lm_ns, decode_steps,
+        device_us: if speculative { summary.verify_dsp_us } else { stats.sum_dsp_us },
+        lm_ns, mismatches, peak_c, backoff_ms, tokens: summary.tokens,
+    }
+}
+
 // Unified `StepBatch(M)` EngineRunner for:
 //   - `SpecMode.Suffix64` (zero extra weights; works on every model incl. Qwen3-8B!)
 //   - `SpecMode.Eagle3` (neural 1-layer EAGLE-3 with Hexagon `HEX2_STEP_TAP_HIDDEN` taps!)

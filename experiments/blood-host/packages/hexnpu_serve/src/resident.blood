@@ -454,6 +454,8 @@ priv fn prepare_runtime(
     alias: str = "", no_model_switch: bool = false, requested: TargetBackend = .Npu, eagle3_path: str = "",
 ) -> UnitCommon needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
+    // Keep slot geometry and KV planning in sync on first load and reload.
+    let configured = hexnpu_cdsp.CompileOptions { cc: eff_cc, ..compile_opts }
     let sched = match try { BatchScheduler.new(eff_cc)? } {
         .Ok(s) => s
         .Err(_) => fail hexnpu_cdsp.NpuError.InitFailed { code: -22i32 }
@@ -498,7 +500,7 @@ priv fn prepare_runtime(
         model_name: if alias.is_empty() { model_name } else { alias.clone() },
         aliased: !alias.is_empty(),
         no_model_switch,
-        requested, backend: if requested == .Gpu { .Gpu } else { .Npu }, configured: compile_opts,
+        requested, backend: if requested == .Gpu { .Gpu } else { .Npu }, configured,
         max_cc: eff_cc,
         slot_cap: compute_slot_cap(compile_opts.ctx_len, eff_cc),
         scheduler: sched,
@@ -506,7 +508,7 @@ priv fn prepare_runtime(
         slot_namespaces: Vec.filled(eff_cc.to_u64(), 0u64),
         batched_steps: 0u64,
         batched_rows: 0u64,
-        compile_opts: compile_opts,
+        compile_opts: configured,
         idle_timeout_ms: idle_ms,
         spec_mode, eagle3_path: eagle3_path.clone(),
         spec_k: spec_k,

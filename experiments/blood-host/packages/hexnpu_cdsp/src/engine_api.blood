@@ -73,6 +73,7 @@ pub fn active_engine_max_seq(eng: ActiveServerEngine) -> u32 {
 }
 
 pub fn active_engine_max_cc_m(eng: ActiveServerEngine) -> u32 {
+    if eng.sess.ring_kv || eng.sess.conv_slots > 0 { return 1 }
     let dim = eng.vocab.hdr.dim.to_u64()
     let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
     let use_hmx = eng.sess.pf_cap >= 2u32 && eng.has_native_hmx && (eng.cpu_r == 0u32 || eng.pf_full)
@@ -127,8 +128,10 @@ pub fn active_engine_step_multi_seq(
     seq_pos: [u32],
     mut out_h: [f32],
 ) needs { CdspHw } fails { NpuError } {
+    // Even a one-row wave at base zero carries MULTI_SEQ.
+    if eng.sess.ring_kv || eng.sess.conv_slots > 0 { fail .StepFailed(-5) }
     let m = seq_base.len().to_u32()
-    if m == 0u32 { fail NpuError.StepFailed { code: -1i32 } }
+    if m == 0 || seq_pos.len() != seq_base.len() { fail .StepFailed(-1) }
     // Use 82.7 TOPS HMX path when native HMX (`pf_full`) is active and M >= 2 (or single-slot prefill);
     // fall back to HVX decode path for M == 1 or legacy Q4_0/Q4_K models.
     let single_slot = if m > 1u32 {
@@ -410,8 +413,8 @@ pub fn active_engine_prefill_slot(
     mut step_in: [f32],
     mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
-    // A normal chat/C-ABI caller has no checkpoint for an arbitrary KV prefix.
-    let start = if eng.sess.conv_slots > 0 { 0u64 } else { reuse_n }
+    // A cached prompt does not prove its window survived subsequent generation.
+    let start = if eng.sess.ring_kv || eng.sess.conv_slots > 0 { 0u64 } else { reuse_n }
     active_engine_prefill_slot_conv(mut eng, prompt_ids, start, kv_base, hexnpu_ir.RingState {}, mut step_in, mut step_out)?
 }
 
@@ -419,6 +422,8 @@ pub fn active_engine_prefill_slot_conv(
     mut eng: ActiveServerEngine, prompt_ids: [u32], reuse_n: u64, kv_base: u32, ring: hexnpu_ir.RingState,
     mut step_in: [f32], mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
+    // Unlike prefix reuse, a chronological decision descent appends at reuse_n.
+    if kv_base != 0 && (eng.sess.ring_kv || eng.sess.conv_slots > 0) { fail .StepFailed(-5) }
     if reuse_n > prompt_ids.len() { fail NpuError.StepFailed(-5) }
     if reuse_n == prompt_ids.len() { return }
     let dim = active_engine_dim(eng)
@@ -893,7 +898,11 @@ priv fn execute_live_session_hw(
     cpu_r: u32,
     pf_full: bool,
     n_gen: u32,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    startup_ms: f64,
+    cache: str,
+    kv_bytes: u64,
+    report: bool,
+) -> RunMeasurement needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let dim = hdr.dim.to_u64()
     let max_seq = sess.max_seq
     let spec_cfg = session_spec(requested, sess)
@@ -907,8 +916,10 @@ priv fn execute_live_session_hw(
             process_cdsp_release(move proc_guard)
             fail e
         }}
-        let e3_ms = (std.perf.now_ns() - t_e30).to_f64() / 1.0e6
-        cdsp_write("  Pure Blood EAGLE-3 loaded (${e3.info.draft_vocab} draft vocab, taps=[${e3.info.tap_layers[0]},${e3.info.tap_layers[1]},${e3.info.tap_layers[2]}]) in ${e3_ms} ms\n")
+        if report {
+            let e3_ms = (std.perf.now_ns() - t_e30).to_f64() / 1.0e6
+            cdsp_write("  Pure Blood EAGLE-3 loaded (${e3.info.draft_vocab} draft vocab, taps=[${e3.info.tap_layers[0]},${e3.info.tap_layers[1]},${e3.info.tap_layers[2]}]) in ${e3_ms} ms\n")
+        }
         opt_eagle3.push(e3)
     }
 
@@ -951,8 +962,10 @@ priv fn execute_live_session_hw(
             process_cdsp_release(move proc_guard)
             fail e
         }}
-        let cs_ms = (std.perf.now_ns() - t_cs0).to_f64() / 1.0e6
-        cdsp_write("  Pure Blood Multi-Quant FFN Co-Stream loaded (${cpu_r}/${hdr.ffn_dim} neurons/layer) in ${cs_ms} ms\n")
+        if report {
+            let cs_ms = (std.perf.now_ns() - t_cs0).to_f64() / 1.0e6
+            cdsp_write("  Pure Blood Multi-Quant FFN Co-Stream loaded (${cpu_r}/${hdr.ffn_dim} neurons/layer) in ${cs_ms} ms\n")
+        }
         loaded
     } else {
         preloaded_cs
@@ -1052,9 +1065,10 @@ priv fn execute_live_session_hw(
         .Ok(s) => s
         .Err(e) => fail e
     }
-    let gen_toks = summary.tokens
+    let gen_toks = summary.tokens.view_of()
+    let peak_c = std.num.max(t_npu, std.num.max(t_cpu, t_gpu))
 
-    if use_spec {
+    if report && use_spec {
         let n_out = if gen_toks.len() > 1u64 { (gen_toks.len() - 1u64).to_f64() } else { 1.0 }
         let pf_ms = summary.pf_ns.to_f64() / 1.0e6
         let pf_dsp_ms = summary.pf_dsp_us.to_f64() / 1000.0
@@ -1084,7 +1098,7 @@ priv fn execute_live_session_hw(
             let txt = hexnpu_tok.tokenizer_decode(tok, gen_toks, true)
             cdsp_write("  JSON Output: ${txt}\n")
         }
-    } else {
+    } else if report {
         let steps = if st.n_decode_steps > 0u32 { st.n_decode_steps.to_f64() } else { 1.0 }
         let pf_ms = st.pf_ns.to_f64() / 1.0e6
         let pf_dsp_ms = st.pf_dsp_us.to_f64() / 1000.0
@@ -1106,15 +1120,16 @@ priv fn execute_live_session_hw(
             cdsp_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${st.n_decode_steps + 1u32} steps\n")
         }
     }
-    if t_npu >= 0i32 || t_cpu >= 0i32 || t_gpu >= 0i32 {
+    if report && peak_c >= 0 {
         cdsp_write("  ThermalWrap: peak NPU=${t_npu} C / CPU=${t_cpu} C / GPU=${t_gpu} C | surf=${t_surf} guard=${t_guard} backoff=${t_ms} ms (0 CDSP restarts)\n")
     }
-    if gen_toks.len() >= 16u64 {
+    if report && gen_toks.len() >= 16u64 {
         cdsp_write("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
     }
-    if tokenizer is .Some(tok) && spec_cfg.print_text && spec_cfg.json_schema.is_empty() {
+    if report && tokenizer is .Some(tok) && spec_cfg.print_text && spec_cfg.json_schema.is_empty() {
         cdsp_write("\n${hexnpu_tok.tokenizer_decode(tok, gen_toks, true)}\n")
     }
+    measure_generation(startup_ms, cache, kv_bytes, st, move summary, use_spec, mm_total, peak_c, t_ms)
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -1133,7 +1148,8 @@ pub fn run_live_npu_gguf(
     spec_cfg: SpecRunConfig,
     opts_in: CompileOptions,
     n_gen: u32,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    report: bool = true,
+) -> RunMeasurement needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_sketch = lm_mode != LmMode.Exact
     let verify_sketch = lm_mode == LmMode.SketchVerified
     let proc_guard = process_cdsp_acquire()?
@@ -1162,39 +1178,45 @@ pub fn run_live_npu_gguf(
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
     let vocab_rows = hdr.vocab_rows.to_u64()
-    let vtcm_mib = sess.vtcm_bytes / 1048576u32
-    let kv_name = hexnpu_ir.kv_fmt_name(opts.kv_fmt)
+    let kv_bytes = match fit {
+        hexnpu_ir.ModelFit.PureNpu { kv_bytes, .. } => kv_bytes
+        hexnpu_ir.ModelFit.CoStream { kv_bytes, .. } => kv_bytes
+        hexnpu_ir.ModelFit.HybridGpu { kv_bytes, .. } => kv_bytes
+        hexnpu_ir.ModelFit.Unsafe { .. } => 0u64
+    }
+    let cache = if cache_hit { "warm" } else if cache_saved { "cold" } else if !opts.use_cache { "bypass" } else { "uncached" }
 
-    cdsp_write("=== HexEngine-Blood [Direct Pure-Blood GGUF -> NPU | M4c HxmfV2 + Zero-Copy Vocab] ===\n")
-    cdsp_write("  ChipProfile: ${profile.name}\n")
-    cdsp_write("  Pre-flight: ${format_fit_desc_cdsp(fit)} | KV=${kv_name}\n")
-    cdsp_write("  IR Proof: ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, ${ir_proof.n_sync_pairs} sync pairs, VTCM peak ${ir_proof.vtcm_peak / 1024u64} KiB\n")
-    let cache_tag = if cache_hit {
-        "HxmfV2 WARM HIT"
-    } else if cache_saved {
-        "HxmfV2 COLD (cached)"
-    } else if !opts.use_cache {
-        "HxmfV2 BYPASSED (--no-cache)"
-    } else {
-        "HxmfV2 COLD (uncached)"
-    }
-    cdsp_write("  Startup [${cache_tag}]: total=${total_start_ms} ms (arenas=${load_ms} ms, sketch=${sketch_ms} ms, costream=${costream_ms} ms)\n")
-    if sketch_raw_bytes > 0u64 {
-        cdsp_write("  HxmfV2 Sketch [raw]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk\n")
-    }
-    let packed_mib = vocab.hdr.tiles_bytes.to_f64() / 1048576.0
-    if qp.use_hmx && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32 || hmx_c_tensors > 0u32) {
-        let mode_tag = if opts.has_custom_policy {
-            hexnpu_ir.quant_policy_encode_spec(qp)
-        } else {
-            hexnpu_ir.hxmf_policy_label(opts.policy)
+    if report {
+        let vtcm_mib = sess.vtcm_bytes / 1048576u32
+        let kv_name = hexnpu_ir.kv_fmt_name(opts.kv_fmt)
+        cdsp_write("=== HexEngine-Blood [Direct Pure-Blood GGUF -> NPU | M4c HxmfV2 + Zero-Copy Vocab] ===\n")
+        cdsp_write("  ChipProfile: ${profile.name}\n")
+        cdsp_write("  Pre-flight: ${format_fit_desc_cdsp(fit)} | KV=${kv_name}\n")
+        cdsp_write("  IR Proof: ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, ${ir_proof.n_sync_pairs} sync pairs, VTCM peak ${ir_proof.vtcm_peak / 1024u64} KiB\n")
+        let cache_tag = match cache {
+            "warm" => "HxmfV2 WARM HIT"
+            "cold" => "HxmfV2 COLD (cached)"
+            "bypass" => "HxmfV2 BYPASSED (--no-cache)"
+            _ => "HxmfV2 COLD (uncached)"
         }
-        cdsp_write("  HMX-Native (${mode_tag}): ${hmx_n2x_tensors} HMX N2X (4-bit), ${hmx_sc_tensors} HMX SC (2-bit), ${hmx_c_tensors} HMX C (2-bit) tensors packed (saved ${hmx_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
-    } else if qp.downpack_mid_q6k && mixed_tensors > 0u32 {
-        cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+        cdsp_write("  Startup [${cache_tag}]: total=${total_start_ms} ms (arenas=${load_ms} ms, sketch=${sketch_ms} ms, costream=${costream_ms} ms)\n")
+        if sketch_raw_bytes > 0u64 {
+            cdsp_write("  HxmfV2 Sketch [raw]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk\n")
+        }
+        let packed_mib = vocab.hdr.tiles_bytes.to_f64() / 1048576.0
+        if qp.use_hmx && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32 || hmx_c_tensors > 0u32) {
+            let mode_tag = if opts.has_custom_policy {
+                hexnpu_ir.quant_policy_encode_spec(qp)
+            } else {
+                hexnpu_ir.hxmf_policy_label(opts.policy)
+            }
+            cdsp_write("  HMX-Native (${mode_tag}): ${hmx_n2x_tensors} HMX N2X (4-bit), ${hmx_sc_tensors} HMX SC (2-bit), ${hmx_c_tensors} HMX C (2-bit) tensors packed (saved ${hmx_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+        } else if qp.downpack_mid_q6k && mixed_tensors > 0u32 {
+            cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
+        }
+        cdsp_write("  Packed DSP: ${packed_mib} MiB (policy=${hexnpu_ir.quant_policy_encode_spec(qp)})\n")
+        cdsp_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) R=${cpu_r} pf_full=${pf_full} | VTCM=${vtcm_mib} MiB | Vocab RAM: on-demand mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB, emb=${vocab.emb.len() / 1048576u64} MiB)\n")
     }
-    cdsp_write("  Packed DSP: ${packed_mib} MiB (policy=${hexnpu_ir.quant_policy_encode_spec(qp)})\n")
-    cdsp_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size} (rows=${vocab_rows}) R=${cpu_r} pf_full=${pf_full} | VTCM=${vtcm_mib} MiB | Vocab RAM: on-demand mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB, emb=${vocab.emb.len() / 1048576u64} MiB)\n")
 
     let ex_scratch = if !use_sketch || verify_sketch {
         exact_lm_scratch_new(dim, vocab_rows)
@@ -1212,5 +1234,6 @@ pub fn run_live_npu_gguf(
     execute_live_session_hw(
         slot, move proc_guard, move slot_permit, move sess, move assets_s, move cs, hdr, rope_neox, gguf_path,
         tokenizer, prompt_buf, use_sketch, verify_sketch, spec_cfg, cpu_r, pf_full, n_gen,
+        total_start_ms, cache, kv_bytes, report,
     )?
 }

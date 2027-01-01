@@ -1,0 +1,139 @@
+namespace hexnpu_serve
+
+@derive(std.Json)
+priv struct BenchSample {
+    cache: str,
+    startup_ms: f64,
+    prompt_tokens: u32,
+    prefill_ms: f64,
+    prefill_tps: Option<f64>,
+    output_tokens: u64,
+    decode_steps: u32,
+    decode_ms: f64,
+    decode_tps: Option<f64>,
+    device_decode_ms: f64,
+    lm_ms: f64,
+    kv_bytes: u64,
+    peak_c: i32,
+    backoff_ms: u64,
+    first_difference: Option<u64>,
+    oracle_mismatches: u64,
+}
+
+@derive(std.Json)
+priv struct BenchReport {
+    ok: bool,
+    model: str,
+    backend: str,
+    ctx: u32,
+    kv: str,
+    recipe: str,
+    lm: str,
+    token_check: str,
+    token_ids: Vec<u32>,
+    peak_host_rss_kib: Option<u64>,
+    median_prefill_tps: Option<f64>,
+    median_decode_tps: Option<f64>,
+    runs: Vec<BenchSample>,
+}
+
+priv fn first_difference(expected: [u32], actual: [u32]) -> Option<u64> {
+    let common = std.num.min(expected.len(), actual.len())
+    for i in 0..common { if expected[i] != actual[i] { return .Some(i) } }
+    if expected.len() != actual.len() { return .Some(common) }
+    .None
+}
+
+priv fn token_rate(n: u32, ns: u64) -> Option<f64> {
+    if n == 0 || ns == 0 { return .None }
+    .Some(n.to_f64() * 1.0e9 / ns.to_f64())
+}
+
+priv fn median_rate(runs: [BenchSample], prefill: bool) -> Option<f64> {
+    let rates = Vec.with_capacity<f64>(runs.len())
+    for r in runs {
+        let rate = if prefill { r.prefill_tps } else { r.decode_tps }
+        if rate is .Some(tps) { rates.push(tps) }
+    }
+    if rates.is_empty() { return .None }
+    std.perf.stats.sort_f64(mut rates)
+    .Some(std.perf.stats.median_sorted(rates))
+}
+
+priv fn rate_text(rate: Option<f64>) -> str {
+    if rate is .Some(tps) { return "${std.text.fmt_f64_fixed(tps, 2)} tok/s" }
+    "n/a"
+}
+
+priv fn bench_text(b: BenchReport) -> str {
+    let text = "${std.text.escape_term_hazards(b.model)} | ${b.backend} ctx=${b.ctx} ${b.kv} ${b.recipe} ${b.lm}\n"
+    for i in 0..b.runs.len() {
+        let r = b.runs[i]
+        text.push("  ${i + 1}. ${r.cache} ${std.text.fmt_f64_fixed(r.startup_ms, 1)} ms startup | ${r.prompt_tokens} in, ${r.output_tokens} out | KV ${r.kv_bytes} B\n")
+        if r.first_difference is .Some(pos) { text.push("     Token mismatch at index $pos\n") }
+        if r.oracle_mismatches > 0 { text.push("     INT8 oracle mismatches: ${r.oracle_mismatches}\n") }
+    }
+    text.push("Median prefill: ${rate_text(b.median_prefill_tps)} | decode: ${rate_text(b.median_decode_tps)}\n")
+    if b.peak_host_rss_kib is .Some(peak) { text.push("Peak host RSS: $peak KiB\n") }
+    let result = if !b.ok { "failed" } else if b.token_check == "none" { "not checked" } else { "passed" }
+    text.push("Token check (${b.token_check}): $result\n")
+    text
+}
+
+priv fn run_bench(move args: BenchArgs) -> u8 needs {
+    std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim,
+} {
+    let BenchArgs { run, repeat, json, expected } = args
+    if run.backend == .Auto { auto_backend(mut run, false) }
+    if !(run.backend is .Npu | .Gpu) || !run.args.safetensors.is_empty() {
+        return cli_error("bench requires a generative GGUF", json)
+    }
+    let gpu = run.backend == .Gpu
+    let backend = if gpu { "gpu" } else { "npu" }
+    let mode = lm_mode(run.args)
+    let lm = match mode { .Exact => "exact", .Sketch => "sketch", .SketchVerified => "verified" }
+    let opts = match compile_options(run) {
+        .Ok(c) => c
+        .Err(msg) => return cli_error(msg, json)
+    }
+    if opts.recipe_mode == .Tuned { opts = opts.for_arch(hexnpu_cdsp.gguf_architecture(run.model)) }
+    let slot = hexnpu_cdsp.cdsp_slot_new()
+    let runs: Vec<BenchSample> = Vec.with_capacity(repeat.to_u64())
+    let token_ids: Vec<u32> = []
+    let ok = true
+    for i in 0..repeat.to_u64() {
+        let result = if gpu {
+            try { run_live_gpu_gguf(run.model, [], run.args.prompt, mode, run.spec, opts, run.tokens, false)? }
+        } else {
+            try { hexnpu_cdsp.run_live_npu_gguf(slot, run.model, [], run.args.prompt, mode, run.spec, opts, run.tokens, false)? }
+        }
+        let r = match result {
+            .Ok(measured) => measured
+            .Err(e) => return cli_error("$backend run ${i + 1} failed: ${std.text.show(e)}", json, "bench_failed", "Use hexnpu doctor with the same GGUF and context")
+        }
+        let difference: Option<u64> = if !expected.is_empty() { first_difference(expected, r.tokens) }
+            else if i > 0 { first_difference(token_ids, r.tokens) } else { .None }
+        if difference.is_some() || r.mismatches != 0 || r.tokens.is_empty() { ok = false }
+        runs.push(BenchSample {
+            cache: r.cache, startup_ms: r.startup_ms, prompt_tokens: r.n_prompt,
+            prefill_ms: r.prefill_ns.to_f64() / 1.0e6, prefill_tps: token_rate(r.n_prompt, r.prefill_ns),
+            output_tokens: r.tokens.len(), decode_steps: r.decode_steps,
+            decode_ms: r.decode_ns.to_f64() / 1.0e6, decode_tps: token_rate(r.decode_steps, r.decode_ns),
+            device_decode_ms: r.device_us.to_f64() / 1.0e3, lm_ms: r.lm_ns.to_f64() / 1.0e6,
+            kv_bytes: r.kv_bytes, peak_c: r.peak_c, backoff_ms: r.backoff_ms,
+            first_difference: difference, oracle_mismatches: r.mismatches,
+        })
+        if i == 0 { token_ids = r.tokens }
+    }
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let kib = hexnpu_ir.parse_meminfo_kb(status, "VmHWM")
+    let report = BenchReport {
+        ok, model: run.model, backend, ctx: opts.ctx_len, kv: hexnpu_ir.kv_fmt_name(opts.kv_fmt),
+        recipe: run.args.recipe, lm,
+        token_check: if !expected.is_empty() { "reference" } else if repeat > 1 { "repeatability" } else { "none" },
+        token_ids, peak_host_rss_kib: if kib > 0 { .Some(kib) } else { .None },
+        median_prefill_tps: median_rate(runs, true), median_decode_tps: median_rate(runs, false), runs,
+    }
+    if json { write_line("${std.json.encode(report)}\n") } else { write_line(bench_text(report)) }
+    if ok { 0 } else { 1 }
+}

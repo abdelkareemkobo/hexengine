@@ -176,6 +176,73 @@ test "verify: pure preflight_estimate classifies PureNpu, CoStream, HybridGpu, a
     assert fit_bad is ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { .. } }
 }
 
+test "KV packs repeated physical windows in visit order across exact slab boundaries" {
+    let .Ok(visits) = build_visit_schedule(LoopSchedule { physical_layers: 2, loop_start: 0, loop_end: 2, loop_count: 2 })
+        else { assert false; return }
+    let heads = [2u32, 4]
+    let windows = [64u32, 0]
+    // 127 and 513 rows at maximum width 256; quant and scale planes round independently.
+    for (fmt, local, full) in [(KvFmt.Q4_0, 40960u64, 163840u64), (KvFmt.Q8_0, 73728u64, 294912u64)] {
+        let caps = HwCaps { max_arenas: 2, arena_max_bytes: local + full, ..snapdragon_x2_elite_caps() }
+        let .Some(plan) = plan_kv(caps, 513, 256, fmt, 4, visits, heads, windows, 1) else { assert false; return }
+        assert plan.ring_kv && plan.kv_bytes == 2 * (local + full)
+        assert plan.slabs == [local + full, local + full]
+        for i in 0..2u64 {
+            assert plan.slots[2 * i].arena == (HEX2_KV_RING | i.to_u32()) && plan.slots[2 * i].off == 0
+            assert plan.slots[2 * i + 1].arena == i && plan.slots[2 * i + 1].off == local
+        }
+        caps.arena_max_bytes -= 1
+        assert plan_kv(caps, 513, 256, fmt, 4, visits, heads, windows).is_none()
+        let .Some(multi) = plan_kv(snapdragon_x2_elite_caps(), 513, 256, fmt, 4, visits, heads, windows, 2)
+            else { assert false; return }
+        assert !multi.ring_kv && multi.kv_bytes == 4 * full && multi.slots[2].off == 2 * full
+    }
+    visits[2].kv_slot = 1
+    assert plan_kv(snapdragon_x2_elite_caps(), 513, 256, .Q8_0, 4, visits, heads, windows).is_none()
+}
+
+test "KV keeps W-1 history plus a full batch and rejects unmappable geometry" {
+    let caps = snapdragon_x2_elite_caps()
+    assert kv_rows(65, 1) == 64 && kv_rows(64, 1) == 64
+    assert kv_rows(128, 0) == 128 && kv_rows(128, 64, 2) == 128
+    assert kv_rows(std.u32.MAX, std.u32.MAX) == std.u32.MAX
+    let .Some(edge) = plan_kv(caps, 127, 256, .Q4_0, 1, [], [], [64]) else { assert false; return }
+    let .Some(ring) = plan_kv(caps, 128, 256, .Q4_0, 1, [], [], [64]) else { assert false; return }
+    assert !edge.ring_kv && edge.slots[0].arena == 0 && ring.slots[0].arena == HEX2_KV_RING
+    assert edge.kv_bytes == ring.kv_bytes
+    assert plan_kv(caps, 0, 256, .Q8_0, 1).is_none()
+    assert plan_kv(caps, 128, 256, .Q8_0, 129).is_none()
+    assert plan_kv(caps, 128, 256, .Q8_0, 1, [], [0], [1]).is_none()
+    assert plan_kv(caps, 128, 256, .Q8_0, 2, [], [1], [64]).is_none()
+    assert kv_layer_bytes_u64(std.u32.MAX, std.u32.MAX, .Q8_0) == std.u64.MAX
+    assert estimate_kv_bytes(128, std.u32.MAX, std.u32.MAX, 4) == std.u64.MAX
+    assert plan_kv(caps, std.u32.MAX, 8192, .Q8_0, 1).is_none()
+    assert plan_kv(caps, 65536, 8192, .Q8_0, 1, [], [], [128]).is_some()
+    assert plan_kv(caps, 65536, 8192, .Q8_0, 2, [], [], [128, 0]).is_none()
+    // 128 MiB plus scales: one such slot per 256 MiB slab.
+    assert plan_kv(caps, 8192, 8192, .Q8_0, 24).is_some()
+    assert plan_kv(caps, 8192, 8192, .Q8_0, 25).is_none()
+}
+
+test "mixed KV admission keeps recurrent state outside ModelFit and inside both DSP budgets" {
+    let caps = snapdragon_x2_elite_caps()
+    let spec = ModelSpec {
+        n_layers: 3, n_conv_layers: 1, shortconv_l_cache: 3, dim: 256, ffn_dim: 512,
+        n_kv_heads: 4, head_dim: 64, vocab_size: 64, sram_bytes: 4096, tiles_bytes: 65536, vocab_bytes: 8192,
+    }
+    let .Some(plan) = plan_kv(caps, 513, 256, .Q4_0, 3, [], [0, 2, 4], [64, 64, 0]) else { assert false; return }
+    assert plan.slots[0].arena == std.u32.MAX && plan.slots[1].off == 0 && plan.slots[2].off == 40960
+    let state = recurrent_state_bytes(1, 256, 3, 0)
+    caps.cdsp_va_budget = HEX2_WORK_KV_OFF + spec.tiles_bytes + spec.sram_bytes + state + 204800
+    let .PureNpu { kv_bytes, .. } = preflight_estimate(caps, spec, 513, 4, .Some(plan)) else { assert false; return }
+    assert kv_bytes == 204800
+    assert preflight_pf_full_eligible(caps, spec.tiles_bytes, spec.sram_bytes, kv_bytes + state, 256)
+    assert preflight_estimate(caps, spec, 513, 8, .Some(plan)) is .Unsafe(.InvalidModelDims)
+    caps.cdsp_va_budget -= 1
+    assert !preflight_pf_full_eligible(caps, spec.tiles_bytes, spec.sram_bytes, kv_bytes + state, 256)
+    assert preflight_estimate(caps, spec, 513, 4, .Some(plan)) is .CoStream { kv_bytes: split, .. } && split == kv_bytes
+}
+
 test "DeltaNet checkpoints stay fixed when attention context doubles" {
     let caps = snapdragon_x2_elite_caps()
     let shape = deltanet_pack_spec(16, 16, 128)

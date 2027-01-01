@@ -43,6 +43,49 @@ test "HXMF validates recurrent slot geometry against the GGUF trunk and arena ex
     }
 }
 
+test "HXMF rejects stale KV totals, changed windows and mismatched local slots in either program" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = CompileOptions { ctx_len: 512, req_cpu_r: 256, cpu_r_explicit: true, ..dense_loop_options() }
+    let bytes = lfm_fixture(7, 4, true, true)
+    let tensors: Map<str, GgufTensorLoc> = Map.new()
+    gguf_index_shard_bytes(0, bytes, mut tensors)?
+    let meta = parse_dense_gguf_meta(bytes, tensors, true)?
+    let plan = plan_dense_indexed(bytes, .None, tensors, caps, opts)?
+    let hdr = plan.hdr
+    let .PureNpu { kv_bytes, .. } = plan.fit else { assert false; return }
+    let .Some((kv, state)) = hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, kv_bytes) else { assert false; return }
+    assert kv.ring_kv && kv.slabs == plan.kv.slabs && state > 0
+    let full = hexnpu_ir.estimate_kv_bytes(2, opts.ctx_len, 256, 8)
+    assert hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, full).is_none()
+    assert hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, kv_bytes + state).is_none()
+    let multi = CompileOptions { cc: 2, ..opts }
+    assert hxmf_cached_kv(caps, meta, multi, plan.arena_sizes, kv_bytes).is_none()
+    let .Some((unmarked, _)) = hxmf_cached_kv(caps, meta, multi, plan.arena_sizes, full) else { assert false; return }
+    assert !unmarked.ring_kv && unmarked.slots[1].arena == 0
+    let tight = hexnpu_ir.HwCaps { cdsp_va_budget: hexnpu_ir.HEX2_WORK_KV_OFF + plan.arena_sizes[0] + kv_bytes + state - 1, ..caps }
+    assert hxmf_cached_kv(tight, meta, opts, plan.arena_sizes, kv_bytes).is_none()
+
+    let encoded = hexnpu_ir.encode_hex2_header(hdr)
+    let image = std.bytes.Bytes.zeroed(hdr.manifest_off + hdr.manifest_bytes)
+    image.copy_from_slice(0, encoded, 0, encoded.len())
+    image.copy_from_slice(hdr.ext_off.to_u64(), hexnpu_ir.encode_hex2_ext_hdr(plan.sram.ext), 0, 128)
+    image.copy_from_slice(hdr.manifest_off, plan.manifest, 0, hdr.manifest_bytes)
+    assert hxmf_arena_header_matches(image, encoded, hdr, meta.layout, 256)
+    assert !hxmf_arena_header_matches(image, encoded, hdr, meta.layout, 255)
+    assert hxmf_windows_match(image, hdr, kv, meta.visits, meta.windows)
+    assert !hxmf_windows_match(image, hdr, kv, meta.visits, [0, 0, 256])
+    assert hdr.pf_n_instructions > 0
+    for start in [0u64, hdr.n_instructions.to_u64()] {
+        let at = hdr.manifest_off + start * 40
+        while at < image.len() && read_u16_le(image, at) != hexnpu_ir.HEX2_OP_ATTENTION { at += 40 }
+        assert at < image.len()
+        let flags = read_u16_le(image, at + 6)
+        image.put_u16_le(at + 6, flags ^ hexnpu_ir.HEX2_ATT_SWA)
+        assert !hxmf_windows_match(image, hdr, kv, meta.visits, meta.windows)
+        image.put_u16_le(at + 6, flags)
+    }
+}
+
 test "verify: @derive(bind.Pack) SketchCacheMeta canonical wire round-trip (100 trials)" {
     verify.property(verify.TrialOptions { seed: 4242u64, trials: 100u64, name: "bind_pack_meta" }) { mut t =>
         let m = hexnpu_ir.SketchCacheMeta {

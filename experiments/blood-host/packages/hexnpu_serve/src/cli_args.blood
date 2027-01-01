@@ -452,6 +452,82 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
     })
 }
 
+priv struct BenchArgs {
+    run: RunOptions,
+    repeat: u32,
+    json: bool,
+    expected: Vec<u32>,
+}
+
+// Unlike run's legacy shortcuts, a benchmark must never ignore a misspelled
+// flag or silently fall back to a different workload.
+@derive(cli.Command)
+@cli.Command(name: "hexnpu bench")
+priv struct BenchFlags {
+    @cli.Command(positional: true) model: str,
+    @cli.Command(positional: true) prompt: Option<str>,
+    backend: Option<str>,
+    n: Option<u32>,
+    ctx: Option<u32>,
+    kv: Option<str>,
+    recipe: Option<str>,
+    @cli.Command(default: "3") repeat: u32,
+    expect_ids: Option<str>,
+    verify_sketch: bool,
+    exact_lm: bool,
+    no_cache: bool,
+    spec: Option<str>,
+    spec_k: Option<u64>,
+    eagle3: Option<str>,
+    json: bool,
+}
+
+priv fn parse_bench(args: Vec<str>) -> Result<BenchArgs, str> needs { std.sys.Fs, std.sys.Env } {
+    let b = cli.parse<BenchFlags>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
+    if !b.model.ends_with(".gguf") || b.model.starts_with("-") { return .Err("bench requires a GGUF model path") }
+    if b.repeat < 1 || b.repeat > 20 { return .Err("--repeat must be in 1..20") }
+    if b.verify_sketch && b.exact_lm { return .Err("Choose either --verify-sketch or --exact-lm") }
+    let expected: Vec<u32> = []
+    if b.expect_ids is .Some(ids) {
+        if ids.is_empty() || ids.ends_with(",") { return .Err("--expect-ids requires comma-separated token IDs") }
+        for id in ids.split(",") {
+            expected.push(std.num.parse_u32(id) ?? return .Err("Invalid token ID '$id' in --expect-ids"))
+        }
+    }
+    let prompt = b.prompt.take() ?? "The capital of France is"
+    if prompt.is_empty() { return .Err("bench requires a nonempty prompt") }
+    let words: Vec<str> = ["run", std.mem.take(mut b.model), "--prompt=$prompt"]
+    if b.backend is .Some(v) { words.push("--backend=$v") }
+    if b.n is .Some(v) { words.push("--n=$v") }
+    if b.ctx is .Some(v) { words.push("--ctx=$v") }
+    if b.kv is .Some(v) { words.push("--kv=$v") }
+    if b.recipe is .Some(v) { words.push("--recipe=$v") }
+    if b.verify_sketch { words.push("--verify-sketch") }
+    if b.exact_lm { words.push("--exact-lm") }
+    if b.no_cache { words.push("--no-cache") }
+    if b.spec is .Some(v) {
+        if !(v is "suffix" | "suffix64" | "eagle3" | "none") { return .Err("Invalid --spec '$v'") }
+        if b.eagle3.is_some() && v != "eagle3" { return .Err("--eagle3 conflicts with --spec $v") }
+        words.push("--spec=$v")
+    }
+    if b.eagle3 is .Some(path) {
+        if path.is_empty() || path.starts_with("-") { return .Err("--eagle3 requires a draft model path") }
+        words.push("--eagle3=$path")
+    }
+    if b.spec_k is .Some(v) {
+        if v == 0 { return .Err("--spec-k must be positive") }
+        words.push("--spec-k=$v")
+    }
+    let run = parse_run(words)?
+    if !run.explicit_model || !run.model.ends_with(".gguf") { return .Err("bench requires a GGUF model path") }
+    if b.n.is_some() && !run.explicit_tokens { return .Err("--n must be in 1..4096") }
+    if b.ctx.is_some() && !run.explicit_ctx { return .Err("--ctx must be in 256..524288") }
+    if b.spec_k.is_some() && run.spec.mode == .None { return .Err("--spec-k requires speculative decoding") }
+    if run.spec.mode == .Eagle3 && run.backend == .Gpu { return .Err("--spec eagle3 requires the NPU") }
+    run.spec.print_text = false
+    .Ok(BenchArgs { run, repeat: b.repeat, json: b.json, expected })
+}
+
 priv struct DecideArgs {
     run: RunOptions,
     request: DecisionRequest,
@@ -527,6 +603,7 @@ priv enum Command {
     Pull(PullArgs),
     Embed(EmbedArgs),
     Decide(DecideArgs),
+    Bench(BenchArgs),
     PlanMoe(PlanMoeArgs),
     PlanSafetensors(str),
     PlanBatch(str, u16),
@@ -557,8 +634,8 @@ priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs
         words.push(word.clone())
         if words.len() == 1 { words.push("--json") }
     }
-    if words.is_empty() || !(words[0] is "doctor" | "status" | "list" | "pull" | "plan-moe" | "embed" | "decide") {
-        return .Err("Expected doctor, status, list, pull, plan-moe, embed or decide with --json")
+    if words.is_empty() || !(words[0] is "doctor" | "status" | "list" | "pull" | "plan-moe" | "embed" | "decide" | "bench") {
+        return .Err("Expected doctor, status, list, pull, plan-moe, embed, decide or bench with --json")
     }
     parse_words(words)
 }
@@ -613,6 +690,7 @@ priv fn parse_words(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, 
             .Ok(.Pull(pull))
         }
         "decide" => .Ok(.Decide(parse_decide(args)?))
+        "bench" => .Ok(.Bench(parse_bench(args)?))
         "embed" => {
             let usage = "Usage: hexnpu embed <model> <text> [text...] [--pooling mean|last] [--json]"
             if args[args.len() - 1] == "--pooling" { return .Err("--pooling requires a value (mean or last)") }
@@ -634,6 +712,11 @@ priv const HELP: str = """
       doctor [model.gguf | --model path] [--gpu-model path] [--gpu-ctx N] [--json] [--ctx N]
       status [--json] [--state-file PATH]
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
+      bench MODEL.gguf [prompt] [--backend npu|gpu|auto] [--n N] [--ctx N] [--kv q4|q8]
+            [--recipe auto|standard|tuned] [--repeat 1..20] [--expect-ids 1,2,3]
+            [--verify-sketch | --exact-lm] [--no-cache] [--json]
+            [--spec suffix|eagle3] [--spec-k N] [--eagle3 path] (EAGLE3 requires NPU)
+            Compare greedy token IDs across runs (default: 3 runs, prompt "The capital of France is").
       serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--backend auto|npu|gpu]
             [--asr-model path] [--gpu-model path] [--gpu-ctx N]
             [--cc N] (continuous batching on NPU and full-attention GPU)

@@ -489,6 +489,12 @@ test "HxmfV2 skips both split GGUF entries and keys a single file within its win
         assert hxmf_stat_expected_key(single, profile, opts, 32, DspSkeleton {}).is_some()
         let longer = CompileOptions { ctx_len: opts.ctx_len + 1, ..opts }
         assert hxmf_stat_expected_key(single, profile, longer, 32, DspSkeleton {}).is_none()
+        // A 127-row ring and 128 full rows cost the same number of pages.
+        std.sys.Fs.write(single, gemma_fixture("gemma3").into_vec())?
+        let .Some((key, _)) = hxmf_stat_expected_key(single, profile, opts, 32, DspSkeleton {}) else { assert false; return }
+        let multi = CompileOptions { cc: 2, ..opts }
+        let .Some((other, _)) = hxmf_stat_expected_key(single, profile, multi, 32, DspSkeleton {}) else { assert false; return }
+        assert key != other
     }
 }
 
@@ -642,8 +648,8 @@ test "LFM2 signed and unsigned layer maps, transposed taps, sparse KV, split dec
         assert plan.hdr.ext_off == 192 && plan.output.file_off == plan.emb.file_off
         assert plan.hdr.n_instructions == 26 && plan.hdr.pf_n_instructions == 24
         assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == hexnpu_ir.estimate_kv_bytes(1, 128, 128, 8)
-        let (indices, offsets) = kv_layer_locations(plan.layout, 2, 1, 4096)
-        assert indices[0] == std.u32.MAX && indices[1] == 0 && offsets[1] == 0
+        assert !plan.kv.ring_kv && plan.kv.slots[0].arena == std.u32.MAX
+        assert plan.kv.slots[1].arena == 0 && plan.kv.slots[1].off == 0
         let off = plan.sram.layers[0].conv_w_off
         assert off % 128 == 0 && off > 0
         for j in 0..taps.to_u64() {
@@ -729,6 +735,34 @@ test "LFM3 rejects non-causal attention" {
     let bytes = lfm_fixture(7, 4, true, true, 2, false)
     let caps = hexnpu_ir.snapdragon_x2_elite_caps()
     assert (try plan_dense_gguf(bytes, caps, dense_loop_options())) is .Err(NpuError.GgufFailed(-37))
+}
+
+test "NPU uses maximum KV width for mixed windows and reserves full context for concurrent sessions" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let bytes = lfm_fixture(7, 4, true, true)
+    for fmt in [hexnpu_ir.KvFmt.Q4_0, hexnpu_ir.KvFmt.Q8_0] {
+        let opts = CompileOptions { ctx_len: 512, kv_fmt: fmt, cc: 1, ..dense_loop_options() }
+        let plan = plan_dense_gguf(bytes, caps, opts)?
+        let local = hexnpu_ir.kv_layer_bytes_u64(319, 256, fmt)
+        let full = hexnpu_ir.kv_layer_bytes_u64(512, 256, fmt)
+        assert plan.hdr.max_seq == 512 && plan.kv.ring_kv && plan.kv.slabs == [local + full]
+        assert plan.kv.slots[0].arena == std.u32.MAX && plan.kv.slots[1].arena == hexnpu_ir.HEX2_KV_RING
+        assert plan.kv.slots[2].arena == 0 && plan.kv.slots[2].off == local
+        assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == local + full
+        let multi = plan_dense_gguf(bytes, caps, CompileOptions { cc: 2, ..opts })?
+        assert multi.hdr.max_seq == 512 && !multi.kv.ring_kv && multi.kv.slots[1].arena == 0
+        assert multi.fit is .PureNpu { kv_bytes, .. } && kv_bytes == 2 * full
+    }
+}
+
+test "compact sessions reject both raw and explicit multi-sequence posts before mailbox access" {
+    provide { CdspHw } {
+        let sess = test_session(512)
+        defer close_test_session(move sess)
+        sess.ring_kv = true
+        assert (try cdsp_step_post(mut sess, [], 1, 0, hexnpu_ir.HEX2_STEP_MULTI_SEQ)) is .Err(NpuError.StepFailed(-1))
+        assert (try cdsp_step_post_multi_seq(mut sess, [], [0], [0], 0)) is .Err(NpuError.StepFailed(-1))
+    }
 }
 
 test "LFM3 compiles causal, local and ShortConv layers with padded gates and optional paired norms" {

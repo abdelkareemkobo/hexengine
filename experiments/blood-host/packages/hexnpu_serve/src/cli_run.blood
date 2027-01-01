@@ -197,7 +197,7 @@ priv fn run_embed_cli_texts(
     }
 }
 
-priv fn auto_backend(mut opts: RunOptions) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn auto_backend(mut opts: RunOptions, announce: bool = true) needs { std.sys.Fs, std.sys.Stdio } {
     let path = if !opts.args.safetensors.is_empty() { opts.args.safetensors.clone() } else { opts.model.clone() }
     let (is_dir, bytes): (bool, u64) = match try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } {
         .Ok(st) => if st.kind == .Dir { (true, dir_safetensors_bytes(path)) } else { (false, st.len) }
@@ -217,7 +217,9 @@ priv fn auto_backend(mut opts: RunOptions) needs { std.sys.Fs, std.sys.Stdio } {
             dec.reason = "Model requires Hexagon"
         }
     }
-    write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, recommended_kv_q4=${dec.recommended_kv_q4})\n")
+    if announce {
+        write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, recommended_kv_q4=${dec.recommended_kv_q4})\n")
+    }
     if opts.recipe_mode == .Auto && dec.recommended_kv_q4 && opts.args.kv.is_empty() { opts.kv = .Q4_0 }
     if is_dir && opts.args.safetensors.is_empty() { opts.args.safetensors = opts.model.clone() }
     opts.backend = dec.backend
@@ -321,7 +323,7 @@ priv fn run_npu(
             let effective = if compile.recipe_mode == .Tuned {
                 compile.for_arch(hexnpu_cdsp.gguf_architecture(opts.model))
             } else { compile }
-            hexnpu_cdsp.run_live_npu_gguf(slot, opts.model, [], a.prompt, lm_mode(a), opts.spec, effective, opts.tokens)?
+            let _ = hexnpu_cdsp.run_live_npu_gguf(slot, opts.model, [], a.prompt, lm_mode(a), opts.spec, effective, opts.tokens)?
         }
         .Serve | .EmitAbi | .BenchDyn => return 1
     }
@@ -370,7 +372,7 @@ priv fn run_gpu(
             [], a.prompt, lm_mode(a), opts.spec, compile, opts.explicit_ctx, parse_f32_default(a.temp, 0.0), opts.tokens,
         )?
     } else {
-        run_live_gpu_gguf(opts.model, [], a.prompt, lm_mode(a), opts.spec, compile, opts.tokens)?
+        let _ = run_live_gpu_gguf(opts.model, [], a.prompt, lm_mode(a), opts.spec, compile, opts.tokens)?
     }
 }
 

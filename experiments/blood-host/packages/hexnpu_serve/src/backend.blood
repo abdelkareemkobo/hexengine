@@ -167,9 +167,9 @@ priv fn close_chat_engine(slots: [hexnpu_cdsp.CdspSlot], move engine: ChatEngine
     }
 }
 
-priv fn check_pair(npu: str, gpu: str, ctx: u32, gpu_ctx: u32, asr: bool) -> Result<(), str> needs { std.sys.Fs } {
+priv fn check_pair(npu: str, gpu: str, ctx: u32, gpu_ctx: u32, asr: bool, cc: u16 = 0) -> Result<(), str> needs { std.sys.Fs } {
     let ram = available_ram()
-    let n = model_fit_input(npu, ctx, ram, true, .UnknownArm64)
+    let n = model_fit_input(npu, ctx, ram, true, .UnknownArm64, cc)
     let g = model_fit_input(gpu, gpu_ctx, ram, false, .UnknownArm64)
     let pair = hexnpu_ir.evaluate_dual_fit(n, g, ram)
     if !pair.fits { return .Err(pair.reason) }
@@ -247,8 +247,7 @@ priv fn install_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice, move engine
         if rt.max_cc > 1 { allocate_wave(mut rt, hexnpu_gpu.ADRENO_MAX_TOKENS.to_u64(), eng.sess.dim.to_u64()) }
     }
     if engine is .Npu(eng) {
-        // Step 2A has a single active chronological sequence per step.
-        if eng.sess.conv_slots > 0 { rt.max_cc = 1 }
+        if eng.sess.ring_kv || eng.sess.conv_slots > 0 { rt.max_cc = 1 }
         if rt.max_cc > 1 {
             allocate_wave(mut rt, hexnpu_cdsp.active_engine_max_cc_m(eng).to_u64(), hexnpu_cdsp.active_engine_dim(eng))
         } else if eng.sess.conv_slots == 0 && rt.spec_mode == .Eagle3 && !rt.eagle3_path.is_empty() {

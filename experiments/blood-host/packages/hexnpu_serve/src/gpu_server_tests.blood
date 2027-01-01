@@ -149,10 +149,12 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
         if path.ends_with("broken.gguf") { fail .GgufFailed(-37) }
         if !enabled { fail .OpenFailed(AEE_EUNABLETOLOAD) }
         let eng = hexnpu_cdsp.test_server_engine(slot, mock_vocab(path, opts.ctx_len)?, opts.ctx_len)?
-        eng.sess.conv_slots = Shared.with_mutex(trace) { mut t =>
+        let (slots, ring_kv) = Shared.with_mutex(trace) { mut t =>
             t.npu_opens += 1
-            t.history.len().to_u32()
+            (t.history.len().to_u32(), t.ring_kv)
         }
+        eng.sess.conv_slots = slots
+        eng.sess.ring_kv = ring_kv
         eng
     }
 
@@ -169,9 +171,9 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
         } else { mock_npu_step(trace, ids.len().to_u32() - 1, mut output)? }
     }
 
-    fn step_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, _input: [f32], _rows: u32, pos: u32, mut output: [f32])
+    fn step_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, _input: [f32], rows: u32, pos: u32, mut output: [f32])
         fails { hexnpu_cdsp.NpuError } {
-        mock_npu_step(trace, pos, mut output)?
+        for i in 0..rows.to_u64() { mock_npu_step(trace, pos + i.to_u32(), mut output[i * 128..(i + 1) * 128])? }
     }
 
     fn wave_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, _input: [f32], _bases: [u32], positions: [u32], mut output: [f32])
@@ -263,6 +265,36 @@ priv fn gpu_test_runtime(root: str, requested: TargetBackend, native: bool = fal
     errdefer close_device(move dev)
     server_ensure_active(mut rt, mut dev, 1)?
     (move rt, move dev)
+}
+
+test "compact NPU chat replays repeated prompts but retains suffix history across a rejected draft" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("chat_ring_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: true, tokens: [1, 1, 1, 1, 2, 1] })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            rt.tok = decision_test_tokenizer()
+            rt.spec_mode = .Suffix64
+            let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"xxxx"}],"max_tokens":3,"temperature":0}"#, .OpenAi)
+                else { assert false; return }
+            for id in 1..=2u64 {
+                let meta = http.RequestMeta { route_id: 3, request_id: id, conn_id: http.ConnId { slot: 1, gen: 1 } }
+                let fl = server_begin_flight(mut rt, mut dev, id, req, .OpenAi, meta, "", 0)?
+                defer sse_flight_close(move fl)
+                while !flight_is_done(fl) { let _ = server_advance_flight(mut rt, mut dev, mut fl, 0) }
+                scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+                // The target replaces the proposed x with y, then overwrites the rejected row.
+                assert fl.emitted_ids == [1, 2, 1] && fl.kv_pos == 6
+                assert rt.active_kv_tokens == [1, 1, 1, 1, 1, 2]
+                assert rt.spec_drafted == id && rt.spec_accepted == 0
+                assert rt.prefix_hits == 0 && rt.prefix_trie.len() == 0 && rt.max_cc == 1
+            }
+        }
+    }
 }
 
 priv fn gpu_slots(move rt: UnitCommon, move dev: UnitDevice)

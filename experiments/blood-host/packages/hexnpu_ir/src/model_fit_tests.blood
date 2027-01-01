@@ -117,6 +117,15 @@ test "recurrent checkpoints can change the backend recommendation independently 
     assert evaluate_model_fit(input).verdict == .InvalidModel
 }
 
+test "a compact NPU slot plan does not discount the other model's GPU cache" {
+    let input = ModelFitInput { npu_kv_bytes: .Some(12 * MIB), ..fit_input("gemma3") }
+    let budget = (2 * 750 + 12 + 128 + 512) * MIB
+    let pair = evaluate_dual_fit(input, input, budget)
+    assert pair.fits && pair.required_ram_bytes == budget
+    assert pair.npu_ram_bytes == (750 + 12) * MIB && pair.gpu_ram_bytes == (750 + 128) * MIB
+    assert !evaluate_dual_fit(input, input, budget - 1).fits
+}
+
 test "dual fit checks target capabilities and counts OS headroom exactly once" {
     let n = fit_input("llama")
     let g = fit_input("qwen3")

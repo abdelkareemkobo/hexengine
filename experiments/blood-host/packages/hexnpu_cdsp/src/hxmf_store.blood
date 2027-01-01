@@ -56,12 +56,13 @@ priv fn hxmf_skel_build_id(dir: str, skel_name: str) -> u64 needs { std.sys.Fs }
     hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
 }
 
-// Bind recurrent geometry to the existing policy fingerprint without
-// invalidating caches for models whose state layout has not changed.
-priv fn hxmf_policy_id(opts: CompileOptions, spec: u32) -> u32 {
+// Separate compact and full-context fits even if page rounding masks the
+// byte difference. Keep the v2 keys for unchanged full-context layouts.
+priv fn hxmf_policy_id(opts: CompileOptions, spec: u32, window: u32 = 0) -> u32 {
     let policy = hexnpu_ir.quant_policy_hash_u32(compile_opts_effective_policy(opts))
-    if spec == 0 { return policy }
-    policy ^ (spec << 8u32) ^ hexnpu_ir.recurrent_slots(spec)
+    if spec != 0 { policy = policy ^ (spec << 8u32) ^ hexnpu_ir.recurrent_slots(spec) }
+    if hexnpu_ir.kv_rows(opts.ctx_len, window, opts.cc) < opts.ctx_len { policy = policy ^ 0x52494E47u32 }
+    policy
 }
 
 priv fn hxmf_stat_expected_key(
@@ -96,7 +97,7 @@ priv fn hxmf_stat_expected_key(
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,
         kv_fmt_flag: hexnpu_ir.kv_fmt_flag(opts.kv_fmt),
-        policy_id: hxmf_policy_id(opts, layout.deltanet_spec),
+        policy_id: hxmf_policy_id(opts, layout.deltanet_spec, sw),
         sketch_k_global: k_global,
     }
     let key = hexnpu_ir.hxmf_cache_key(exp)
@@ -189,14 +190,55 @@ priv fn hxmf_validate_cached_hdr(
     true
 }
 
-priv fn hxmf_arena_header_matches(arena: [u8], encoded: [u8], hdr: hexnpu_ir.Hex2Header, layout: LayerLayout) -> bool {
+priv fn hxmf_arena_header_matches(
+    arena: [u8], encoded: [u8], hdr: hexnpu_ir.Hex2Header, layout: LayerLayout, window: u32 = 0,
+) -> bool {
     if arena.len() < encoded.len() || !arena[..encoded.len()].eq(encoded) { return false }
-    if hdr.ext_off == 0 { return layout.n_conv_layers == 0 }
+    if hdr.ext_off == 0 { return layout.n_conv_layers == 0 && window == 0 }
     let off = hdr.ext_off.to_u64()
     if off != hexnpu_ir.HEX2_EXT_OFF_STD || arena.len() < off + 128 { return false }
     let .Some(ext) = hexnpu_ir.parse_hex2_ext_hdr(arena[off..off + 128]) else { return false }
     ext.size == 128 && ext.pad == layout.deltanet_spec && ext.shortconv_l_cache == layout.shortconv_l_cache &&
-        ext.n_conv_layers == layout.n_conv_layers
+        ext.n_conv_layers == layout.n_conv_layers && ext.sliding_window == window
+}
+
+// Equal totals don't prove which slots are local. Compare both cached
+// programs to the GGUF schedule without materializing another IR.
+priv fn hxmf_windows_match(
+    arena: [u8], hdr: hexnpu_ir.Hex2Header, kv: hexnpu_ir.KvPlan, visits: [hexnpu_ir.LayerVisit], windows: [u32],
+) -> bool {
+    if windows.is_empty() { return true }
+    let at = hdr.manifest_off
+    let bytes = (hdr.n_instructions.to_u64() + hdr.pf_n_instructions.to_u64()) * 40
+    if hdr.n_instructions == 0 || bytes != hdr.manifest_bytes || at > arena.len() || bytes > arena.len() - at {
+        return false
+    }
+    for count in [hdr.n_instructions, hdr.pf_n_instructions] {
+        if count == 0 { break }
+        let next = 0u64
+        for _ in 0..count {
+            if read_u16_le(arena, at) == hexnpu_ir.HEX2_OP_ATTENTION {
+                while next < kv.slots.len() && kv.slots[next].arena == std.u32.MAX { next += 1 }
+                if next >= visits.len() || read_u16_le(arena, at + 2) != next { return false }
+                let local = (read_u16_le(arena, at + 6) & hexnpu_ir.HEX2_ATT_SWA) != 0
+                if local != (windows[visits[next].physical_layer.to_u64()] != 0) { return false }
+                next += 1
+            }
+            at += 40
+        }
+        while next < kv.slots.len() && kv.slots[next].arena == std.u32.MAX { next += 1 }
+        if next != visits.len() { return false }
+    }
+    true
+}
+
+priv fn hxmf_cached_kv(
+    caps: hexnpu_ir.HwCaps, meta: DenseGgufHeaderMeta, opts: CompileOptions, sizes: [u64], expected_bytes: u64,
+) -> Option<(hexnpu_ir.KvPlan, u64)> {
+    let (kv, state) = session_kv_plan(caps, meta.layout, meta.dim, opts.ctx_len, meta.n_kv_heads * meta.head_dim,
+        opts.kv_fmt, meta.visits.len().to_u32(), meta.visits, meta.windows, opts.cc)?
+    if expected_bytes != kv.kv_bytes || !dense_mapping_fits(caps, sizes, kv.kv_bytes + state) { return .None }
+    .Some((kv, state))
 }
 
 priv fn hxmf_save_bundle(
@@ -368,6 +410,7 @@ priv fn hxmf_try_load_cached(
     gguf_path: str,
     exp: hexnpu_ir.HxmfExpectedKey,
     opts: CompileOptions,
+    caps: hexnpu_ir.HwCaps,
     k_global: u64,
     want_sketch: bool,
     skel: DspSkeleton,
@@ -390,7 +433,6 @@ priv fn hxmf_try_load_cached(
     if !hxmf_validate_cached_hdr(hdr, opts) { return .None }
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()
-    let kv_dim = hdr.n_kv_heads * hdr.head_dim
 
     // P0-4: Exact expected sketch payload size derived from validated `(dim, vocab_size)`!
     let exp_sk_raw = hexnpu_ir.hxmf_expected_sketch_raw_bytes(dim, vocab_size)
@@ -421,6 +463,11 @@ priv fn hxmf_try_load_cached(
         gguf_archive_close(move ar)
         return .None
     }
+    let .Some((kv, state)) = hxmf_cached_kv(caps, meta, opts, man.arena_sizes, man.kv_bytes) else {
+        gguf_archive_close(move ar)
+        return .None
+    }
+    let window = if meta.windows.is_empty() { 0u32 } else { meta.sliding_window }
     let layout = meta.layout
     let visits = meta.visits
     let physical = meta.n_layers
@@ -429,9 +476,8 @@ priv fn hxmf_try_load_cached(
        meta.n_heads != hdr.n_heads || meta.head_dim != hdr.head_dim || meta.n_kv_heads != hdr.n_kv_heads ||
        meta.rope_dim != hdr.rope_dim || meta.vocab_size != hdr.vocab_size || meta.vocab_rows != hdr.vocab_rows ||
        layout.n_conv_layers != man.n_conv_layers || layout.shortconv_l_cache != man.shortconv_l_cache ||
-       man.policy_id != hxmf_policy_id(opts, layout.deltanet_spec) ||
-       man.kv_bytes != hexnpu_ir.estimate_kv_bytes(hdr.n_layers - layout.n_conv_layers, opts.ctx_len, kv_dim,
-           hexnpu_ir.kv_fmt_bits(opts.kv_fmt)) ||
+       man.policy_id != hxmf_policy_id(opts, layout.deltanet_spec, window) ||
+       (man.pf_full != 0) != (hdr.pf_n_instructions != 0) ||
        hdr.ext_off != (if layout.n_conv_layers > 0 || !meta.windows.is_empty() { hexnpu_ir.HEX2_EXT_OFF_STD } else { 0u32 }) {
         gguf_archive_close(move ar)
         return .None
@@ -484,7 +530,8 @@ priv fn hxmf_try_load_cached(
             return .None
         }}
         let fbytes = amap_file.view_of()
-        if fbytes.len() != abytes || (a == 0 && !hxmf_arena_header_matches(fbytes, man.hdr_bytes, hdr, layout)) {
+        if fbytes.len() != abytes || (a == 0 && (!hxmf_arena_header_matches(fbytes, man.hdr_bytes, hdr, layout, window) ||
+            !hxmf_windows_match(fbytes, hdr, kv, visits, meta.windows))) {
             let _ = close_readmap_checked(move amap_file)
             rpcmem_free_linear(move abuf)
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
@@ -535,7 +582,7 @@ priv fn hxmf_try_load_cached(
         a += 1u64
     }
 
-    let sess = match try { cdsp_init_session_from_mapped_arenas(handle, move work, move arenas, hdr.n_layers, hdr.dim, kv_dim, opts.ctx_len, opts.kv_fmt, layout)? } {
+    let sess = match try { cdsp_init_planned(handle, move work, move arenas, hdr.dim, opts.ctx_len, layout, kv, state)? } {
         .Ok(s) => s
         .Err(_) => {
             close_gguf_vocab_source(move vsrc)
@@ -650,7 +697,7 @@ pub fn load_or_compile_gguf_bundle(
     }
 
     if cache_info is .Some((cdir, _key, exp)) {
-        if hxmf_try_load_cached(cdir, gguf_path, exp, opts, k_global, want_sketch, skel) is .Some(bundle) {
+        if hxmf_try_load_cached(cdir, gguf_path, exp, opts, profile.caps, k_global, want_sketch, skel) is .Some(bundle) {
             return bundle
         }
     }

@@ -148,8 +148,9 @@ priv fn server_begin_flight(
     if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
     let prompt_len = prompt_ids.len().to_u32()
 
-    let (eff_max_seq, dim, cpu_r, ring_kv) = match dev.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, eng.sess.conv_slots > 0)
+    let (eff_max_seq, dim, cpu_r, replay) = match dev.active_eng.view_linear()[0] {
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r,
+            eng.sess.ring_kv || eng.sess.conv_slots > 0)
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
     }
     rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)
@@ -164,12 +165,11 @@ priv fn server_begin_flight(
         gs_list.push_linear(hexnpu_tok.grammar_session_json_schema(rt.gv_list.view_linear()[0], schema_str)?)
     }
     // Neither sliding windows nor recurrent state can rewind to a KV-only prefix.
-    if ring_kv { clear_all_kv_state(mut rt) }
-    let ns = request_namespace(rt, cpu_r, tenant)
-    let (batch_slot, reuse_n) = match (try admit_prompt(mut rt, meta.request_id, ns, prompt_ids)) {
-        .Ok(h) => h
-        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len }
-    }
+    let ns: Option<PrefixNamespace> = if replay { .None } else { .Some(request_namespace(rt, cpu_r, tenant)) }
+    let (batch_slot, reuse_n) = try {
+        if ns is .Some(key) { admit_prompt(mut rt, meta.request_id, key, prompt_ids)? }
+        else { (rt.scheduler.admit(meta.request_id)?, 0u64) }
+    } catch { _ => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len } }
     errdefer {
         if rt.max_cc <= 1 { clear_active_kv(mut rt) } else { clear_slot_kv(mut rt, batch_slot.index) }
         scheduler_release_slot(mut rt.scheduler, batch_slot)
@@ -195,10 +195,12 @@ priv fn server_begin_flight(
         mut batch_in[..dim], mut batch_out[..dim], mut samp, mut gs_list, rt.tok,
     )?
     if first.is_none() && gs_list.is_empty() { fail hexnpu_cdsp.NpuError.StepFailed(-41) }
-    if !ring_kv {
+    // Speculation needs this request's token history, not a reusable KV prefix.
+    if ns.is_some() || rows > 1 {
         prompt_ids.reserve(std.num.min(req.max_tokens, kv_cap - prompt_len).to_u64())
-        remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
-    }
+        if ns is .Some(key) { remember_prompt(mut rt, batch_slot.index, key, move prompt_ids) }
+        else { rt.active_kv_tokens = prompt_ids }
+    } else { rt.active_kv_tokens.clear() }
     let first_tok = first ?? 0u32
     if first.is_some() { scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_len, first_tok) }
 
@@ -523,7 +525,7 @@ priv fn decode_npu(
     } else {
         step_slot(mut eng, fl.kv_base, pos, m, fl.batch_in[..m * dim], mut fl.batch_out[..m * dim])?
         if m == 1 {
-            if eng.sess.conv_slots == 0 { rt.active_kv_tokens.push(cur_tok) }
+            if !rt.active_kv_tokens.is_empty() { rt.active_kv_tokens.push(cur_tok) }
             fl.kv_pos += 1
             let next = server_pick_token(eng.vocab, mut eng.sk, fl.batch_out[..dim], mut fl.sampler, mut fl.grammar_list, rt.tok)
             flight_pick(mut fl, next)
@@ -599,9 +601,9 @@ pub struct HttpOptions {
 @derive(Copy)
 pub enum HttpStartError { Signals, Bind, Preflight }
 
-priv fn validate_pair(npu: str, gpu: str, ctx: u32, gpu_ctx: u32, asr: bool) needs { std.sys.Fs, std.sys.Stdio }
+priv fn validate_pair(npu: str, gpu: str, ctx: u32, gpu_ctx: u32, asr: bool, cc: u16 = 0) needs { std.sys.Fs, std.sys.Stdio }
     fails { HttpStartError } {
-    if check_pair(npu, gpu, ctx, gpu_ctx, asr) is .Err(message) {
+    if check_pair(npu, gpu, ctx, gpu_ctx, asr, cc) is .Err(message) {
         std.sys.Stdio.eprintln("[hexnpu-server] $message")
         fail .Preflight
     }
@@ -628,7 +630,7 @@ priv fn boot_slots(
     }
     let gpu_path = if gpu_first { chat.clone() } else { options.gpu_model.clone() }
     if !gpu_path.is_empty() {
-        if !gpu_first && !chat.is_empty() { validate_pair(chat, gpu_path, ctx, gpu_ctx, false)? }
+        if !gpu_first && !chat.is_empty() { validate_pair(chat, gpu_path, ctx, gpu_ctx, false, max_cc_req)? }
         if !speech.is_empty() { validate_pair(speech, gpu_path, ctx, gpu_ctx, true)? }
     }
     let gpu_primary = gpu_first || (chat.is_empty() && dedicated)
@@ -639,7 +641,7 @@ priv fn boot_slots(
     errdefer close_common(move n)
     let nd = unit_device(true)
     errdefer close_device(move nd)
-    let gopts = hexnpu_cdsp.CompileOptions { ctx_len: gpu_ctx, cc: max_cc_req, ..compile_opts }
+    let gopts = hexnpu_cdsp.CompileOptions { ctx_len: gpu_ctx, ..compile_opts }
     let g = prepare_runtime(gpu_path, "", asr_policy, gopts, idle_ms, .None, 0, max_cc_req, prefix_cache,
         if gpu_primary { options.alias } else { "" }, options.no_model_switch, .Gpu)?
     errdefer close_common(move g)

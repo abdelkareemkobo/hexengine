@@ -21,6 +21,9 @@ pub fn main() -> u8 {
             .Ok(.Decide(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim, LiveChatDevices } {
                 run_decide_cli(opts)
             }
+            .Ok(.Bench(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+                run_bench(move opts)
+            }
             .Ok(.Run(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
                 execute_run(opts.clone())
             }

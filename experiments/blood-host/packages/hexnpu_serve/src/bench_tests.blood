@@ -1,0 +1,15 @@
+namespace hexnpu_serve
+
+test "bench distinguishes an early stop, a trailing token and an interior substitution" {
+    let reference = [12u32, 23, 45]
+    assert first_difference(reference, [12, 23]) == .Some(2)
+    assert first_difference(reference, [12, 23, 45, 0]) == .Some(3)
+    assert first_difference(reference, [12, 0, 45]) == .Some(1)
+    assert first_difference(reference, reference).is_none()
+}
+
+test "bench cannot infer decode throughput from the prefill token or an empty timer" {
+    assert token_rate(0, 8500).is_none()
+    assert token_rate(23, 0).is_none()
+    assert token_rate(23, 125_000_000) == .Some(184.0)
+}

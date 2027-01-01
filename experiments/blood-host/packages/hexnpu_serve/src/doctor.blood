@@ -28,15 +28,35 @@ priv struct DoctorReport {
 }
 
 priv fn model_fit_input(
-    path: str, ctx: u32, ram: u64, ready: bool, sku: hexnpu_ir.SocSku,
+    path: str, ctx: u32, ram: u64, ready: bool, sku: hexnpu_ir.SocSku, cc: u16 = 0,
 ) -> hexnpu_ir.ModelFitInput needs { std.sys.Fs } {
     let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { std.sys.IoError { .. } => 0 }
     let header = read_gguf_prefix(path, size) ?? std.bytes.Bytes.new()
     let info = gguf.inspect(header, size)
     let arch = if valid_gguf_prefix(info, header.len(), size) { gguf.get_str(header, "general.architecture") ?? "" } else { "" }
-    let (layout, n_layer, layout_valid) = match try hexnpu_cdsp.gguf_trunk(header, arch) {
-        .Ok((l, visits)) => (l, visits.len().to_u32(), true)
-        .Err(_) => (hexnpu_cdsp.LayerLayout {}, 0u32, !hexnpu_ir.is_supported_dense_arch(arch))
+    let (layout, visits, layout_valid) = match try hexnpu_cdsp.gguf_trunk(header, arch) {
+        .Ok((l, schedule)) => (l, schedule, true)
+        .Err(_) => (hexnpu_cdsp.LayerLayout {}, Vec.new<hexnpu_ir.LayerVisit>(), !hexnpu_ir.is_supported_dense_arch(arch))
+    }
+    let n_layer = visits.len().to_u32()
+    let npu_kv_bytes: Option<u64> = .None
+    if n_layer > 0 && (hexnpu_ir.block_contract_for_arch(arch).required_caps & hexnpu_ir.BCAP_SWA_RING) != 0 {
+        let sw = hexnpu_cdsp.gguf_sliding_window(header, arch)
+        let heads = layout.layer_kv_heads
+        match try hexnpu_cdsp.gguf_windows(header, arch, heads.len().to_u32(), sw) {
+            .Err(_) => layout_valid = false
+            .Ok(windows) => {
+                let width = layout.n_kv_heads.to_u64() * layout.head_dim.to_u64()
+                if width > std.u32.MAX { layout_valid = false }
+                else {
+                    let fmt: hexnpu_ir.KvFmt = if ctx > 4096 { .Q4_0 } else { .Q8_0 }
+                    if hexnpu_ir.plan_kv(hexnpu_ir.snapdragon_x2_elite_caps(), ctx, width.to_u32(), fmt,
+                        n_layer, visits, heads, windows, cc) is .Some(plan) {
+                        npu_kv_bytes = .Some(plan.kv_bytes)
+                    }
+                }
+            }
+        }
     }
     let dim = layout.dim
     let conv = layout.n_conv_layers
@@ -44,7 +64,7 @@ priv fn model_fit_input(
     let spec = layout.deltanet_spec
     hexnpu_ir.ModelFitInput {
         file_bytes: size, ctx_len: ctx, avail_ram_bytes: ram, npu_ready: ready, sku,
-        n_layer: n_layer - conv, layout_valid,
+        n_layer: n_layer - conv, layout_valid, npu_kv_bytes,
         recurrent_bytes: hexnpu_ir.recurrent_state_bytes(conv, dim, taps, spec),
         recurrent_gpu_bytes: hexnpu_ir.recurrent_state_bytes(conv, dim, taps, spec, true),
         causal: gguf.get_bool(header, "$arch.attention.causal") ?? true,

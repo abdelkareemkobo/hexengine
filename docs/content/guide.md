@@ -95,6 +95,18 @@ Run the commands below from `experiments/blood-host`. Replace the SafeTensors ex
 
 `plan-safetensors` inspects tensor metadata and precision. `plan-batch` replays admission and prefix reuse. Compare `decode_rows` with `decode_steps` to see the batching opportunity. The planner reports work counts, so you still need a device to measure tokens per second.
 
+## Compare two runs
+
+Stop the server and run the same GGUF, prompt, context and token limit on each backend:
+
+```bash
+./.blood/hexnpu bench model.gguf "The capital of France is" --backend npu --ctx 2048 --n 24 --repeat 3 --json
+```
+
+Use `--backend gpu` for the comparison. The report separates startup from prompt processing and decoding. A cold launch is not averaged into a warm startup figure. The first token comes from prefill, so a one-token reply has no decode throughput. Peak host RSS is the process high-water mark across repetitions, not device memory.
+
+By default, repeated greedy generations must produce the same token IDs. This checks repeatability, not agreement with another engine. Pass the reference IDs as `--expect-ids 123,456,789` to check every token and the output length. `--verify-sketch` additionally compares the shortlist with the exact INT8 head. A mismatch exits nonzero.
+
 ## CLI reference
 
 | Command | What it does |
@@ -106,6 +118,7 @@ Run the commands below from `experiments/blood-host`. Replace the SafeTensors ex
 | `plan-batch TRACE.json --cc N` | Replay token IDs through the offline scheduler. |
 | `embed MODEL.gguf TEXT` | Pool token embeddings with `--pooling mean` or `last`. |
 | `asr CLIP.wav --lang ar` | Transcribe a local WAV or native FLAC file with a compatible speech model. |
+| `bench MODEL.gguf [prompt] --repeat 3` | Measure GGUF load, prefill, decode and memory, and compare token IDs. |
 | `bench-cc MODEL.gguf --cc 4` | Run a device batch benchmark. Stop the server first. |
 
 | Option | Meaning |

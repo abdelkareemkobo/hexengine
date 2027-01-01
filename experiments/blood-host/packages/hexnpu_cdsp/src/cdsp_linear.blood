@@ -100,6 +100,7 @@ pub linear struct CdspSession {
     pub arenas: Vec<MappedArena>,
     pub kv_slabs: Vec<MappedArena>,
     pub conv_slots: u32, // Zero for sessions without recurrent state.
+    pub ring_kv: bool = false,
     priv ring: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     pub dim: u64,
     pub max_seq: u32,
@@ -162,7 +163,9 @@ pub fn cdsp_step_post_with_taps(
     tap_layers: [u32; 3],
     n_taps: u32,
 ) needs { FastrpcShim } fails { NpuError } {
-    if m == 0u32 { fail NpuError.StepFailed { code: -1i32 } }
+    if m == 0 || (sess.ring_kv && (flags & hexnpu_ir.HEX2_STEP_MULTI_SEQ) != 0) {
+        fail NpuError.StepFailed { code: -1i32 }
+    }
     let is_pf = (flags & hexnpu_ir.HEX2_STEP_PREFILL) != 0u32
     if is_pf {
         if sess.pf_cap == 0u32 || m > sess.pf_cap { fail NpuError.StepFailed { code: -1i32 } }
@@ -233,7 +236,7 @@ pub fn cdsp_step_post_multi_seq(
     flags: u32,
 ) needs { FastrpcShim } fails { NpuError } {
     let m_u = seq_base.len()
-    if m_u == 0u64 || m_u > hexnpu_ir.HEX2_MAX_SEQ_BATCH || seq_pos.len() != m_u {
+    if sess.ring_kv || m_u == 0u64 || m_u > hexnpu_ir.HEX2_MAX_SEQ_BATCH || seq_pos.len() != m_u {
         fail NpuError.StepFailed { code: -1i32 }
     }
     let m = m_u.to_u32()
