@@ -325,6 +325,26 @@ test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K,
     assert (try { verify_npu_ir(ops_ovf, caps, arenas, sram, 2048u32, 8192u32)? }) is .Err(IrError.DmaRangeOverflow { .. })
 }
 
+test "MatMul accepts only defined weight formats supported by each target" {
+    let caps = snapdragon_x2_elite_caps()
+    for target in [IrTarget.CdspV81, .CdspV79, .CdspV73, .AdrenoGpu] {
+        for fmt in [0u16, HEX2_W4G32_Q4_0, HEX2_W8G32_Q8_0, HEX2_W_FP32, HEX2_W_FP16, HEX2_W2_HMX_C, HEX2_W2_HMX_C + 1] {
+            let tile: TileFmt = if fmt == HEX2_W2_HMX_C { .HmxC } else if fmt == HEX2_W8G32_Q8_0 { .Q8_0 } else { .Q4_0 }
+            let ops: Vec<NpuOp> = [.MatMul {
+                layer: 0, fmt, flags: 0, n: 64, k: 256, arena: 0, w_off: 0,
+                tile_bytes: tile_fmt_tile_bytes(tile, 256).to_u32(), aux0: 0, aux1: 0,
+            }]
+            let result = verify_npu_ir_for(target, ops, caps, [32768u64], 0, 256, 256)
+            if fmt == HEX2_W4G32_Q4_0 || fmt == HEX2_W8G32_Q8_0 ||
+                (fmt == HEX2_W2_HMX_C && target is .CdspV81 | .CdspV79) {
+                assert result.is_ok()
+            } else {
+                assert result is .Err(.InvalidMatMulFmt { pc: 0, fmt: bad }) && bad == fmt
+            }
+        }
+    }
+}
+
 test "only a routed CPU export can start a program" {
     let caps = snapdragon_x2_elite_caps()
     let ops: Vec<NpuOp> = [.CpuExport { layer: 0, flags: 5, n: 128 }, .CpuAdd { layer: 0, flags: 0x50, n: 128 }]

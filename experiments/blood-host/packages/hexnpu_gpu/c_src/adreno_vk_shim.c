@@ -175,19 +175,19 @@ enum {
     PIPE_SWIGLU,
     PIPE_MM_Q4_0_M1,
     PIPE_MM_Q4_0_M8,
-    PIPE_MM_Q4_0_M32,
+    PIPE_MM_Q4_0_M16,
     PIPE_MM_Q4_1_M1,
     PIPE_MM_Q4_1_M8,
-    PIPE_MM_Q4_1_M32,
+    PIPE_MM_Q4_1_M16,
     PIPE_MM_Q4_K_M1,
     PIPE_MM_Q4_K_M8,
-    PIPE_MM_Q4_K_M32,
+    PIPE_MM_Q4_K_M16,
     PIPE_MM_Q6_K_M1,
     PIPE_MM_Q6_K_M8,
-    PIPE_MM_Q6_K_M32,
+    PIPE_MM_Q6_K_M16,
     PIPE_MM_Q8_0_M1,
     PIPE_MM_Q8_0_M8,
-    PIPE_MM_Q8_0_M32,
+    PIPE_MM_Q8_0_M16,
     PIPE_DN_PREP,
     PIPE_DN_UPDATE,
     PIPE_DN_NORM,
@@ -1340,19 +1340,19 @@ uint64_t avk_create(const uint8_t *hdr_bytes, uint64_t hdr_len,
     }
     if (create_compute_pipe(ctx, spv_matmul_q4_0_m1,  spv_matmul_q4_0_m1_size,  &ctx->pipes[PIPE_MM_Q4_0_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_0_m8,  spv_matmul_q4_0_m8_size,  &ctx->pipes[PIPE_MM_Q4_0_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q4_0_m32, spv_matmul_q4_0_m32_size, &ctx->pipes[PIPE_MM_Q4_0_M32]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q4_0_m16, spv_matmul_q4_0_m16_size, &ctx->pipes[PIPE_MM_Q4_0_M16]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_1_m1,  spv_matmul_q4_1_m1_size,  &ctx->pipes[PIPE_MM_Q4_1_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_1_m8,  spv_matmul_q4_1_m8_size,  &ctx->pipes[PIPE_MM_Q4_1_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q4_1_m32, spv_matmul_q4_1_m32_size, &ctx->pipes[PIPE_MM_Q4_1_M32]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q4_1_m16, spv_matmul_q4_1_m16_size, &ctx->pipes[PIPE_MM_Q4_1_M16]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_k_m1,  spv_matmul_q4_k_m1_size,  &ctx->pipes[PIPE_MM_Q4_K_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q4_k_m8,  spv_matmul_q4_k_m8_size,  &ctx->pipes[PIPE_MM_Q4_K_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q4_k_m32, spv_matmul_q4_k_m32_size, &ctx->pipes[PIPE_MM_Q4_K_M32]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q4_k_m16, spv_matmul_q4_k_m16_size, &ctx->pipes[PIPE_MM_Q4_K_M16]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q6_k_m1,  spv_matmul_q6_k_m1_size,  &ctx->pipes[PIPE_MM_Q6_K_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q6_k_m8,  spv_matmul_q6_k_m8_size,  &ctx->pipes[PIPE_MM_Q6_K_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q6_k_m32, spv_matmul_q6_k_m32_size, &ctx->pipes[PIPE_MM_Q6_K_M32]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q6_k_m16, spv_matmul_q6_k_m16_size, &ctx->pipes[PIPE_MM_Q6_K_M16]) != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q8_0_m1,  spv_matmul_q8_0_m1_size,  &ctx->pipes[PIPE_MM_Q8_0_M1])  != 0) goto fail;
     if (create_compute_pipe(ctx, spv_matmul_q8_0_m8,  spv_matmul_q8_0_m8_size,  &ctx->pipes[PIPE_MM_Q8_0_M8])  != 0) goto fail;
-    if (create_compute_pipe(ctx, spv_matmul_q8_0_m32, spv_matmul_q8_0_m32_size, &ctx->pipes[PIPE_MM_Q8_0_M32]) != 0) goto fail;
+    if (create_compute_pipe(ctx, spv_matmul_q8_0_m16, spv_matmul_q8_0_m16_size, &ctx->pipes[PIPE_MM_Q8_0_M16]) != 0) goto fail;
 
     VkCommandPoolCreateInfo cpci = {
         .sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1569,7 +1569,7 @@ static int32_t avk_step_core(avk_ctx_t *ctx, const float *x_in, float *x_out, ui
     uint32_t slot_w[AVK_N_SLOTS] = {0};
     slot_w[AVK_SLOT_X] = dim;
 
-    const uint32_t bm       = (m_tokens >= 17U) ? 32U : (m_tokens > 1U) ? 8U : 1U;
+    const uint32_t bm       = (m_tokens >= 17U) ? 16U : (m_tokens > 1U) ? 8U : 1U;
     const uint32_t gy_mm    = (m_tokens + bm - 1U) / bm;
     const uint32_t m_stride = (m_tokens == 1U) ? 1U : ((m_tokens + 3U) & ~3U);
 

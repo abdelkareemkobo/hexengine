@@ -103,7 +103,7 @@ priv fn plan_step_schedule(
         return .Err(GpuPlanError.InvalidModelDims)
     }
 
-    let bm: u32 = if m_tokens >= 17u32 { 32u32 } else if m_tokens > 1u32 { 8u32 } else { 1u32 }
+    let bm: u32 = if m_tokens >= 17u32 { 16u32 } else if m_tokens > 1u32 { 8u32 } else { 1u32 }
     let gy_mm = (m_tokens + bm - 1u32) / bm
     let m_stride = if m_tokens == 1u32 { 1u32 } else { ((m_tokens + 3u32) / 4u32) * 4u32 }
     let rep = n_heads / n_kv_heads
@@ -640,7 +640,7 @@ test "KV planning rejects invalid formats and overflowing strides or byte counts
     assert plan_kv_chunks(1, 50_000_000, 128, std.u32.MAX, GPU_KV_Q4_0, ext, ADRENO_MAX_SSBO_RANGE) is .Err(.KvLayerExceedsChunk { .. })
 }
 
-test "gpu_plan: hazard-tracked step schedule reuses QuantQ8 across Q/K/V and gate/up and selects BM=1/8/32" {
+test "gpu_plan: hazard-tracked step schedule reuses QuantQ8 across Q/K/V and gate/up and selects BM=1/8/16" {
     let (ops, tiles_b) = make_sample_layer_ops(2u32, 256u32, 512u32, 128u32, 256u32, 512u32)
     let ext = gpu_ext_cfg_default(2u32)
     let .Ok(w_plan) = plan_weight_chunks(ops.view_of(), tiles_b, 0u32, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
@@ -653,18 +653,25 @@ test "gpu_plan: hazard-tracked step schedule reuses QuantQ8 across Q/K/V and gat
     assert s1.n_quant_reuses == 6u32
     assert s1.n_barriers > 0u32 && s1.n_barriers < s1.dispatches.len().to_u32()
 
-    // M=8 batch -> BM=8; M=32 prefill -> BM=32
+    // A full 32-token prefill dispatches two independent 16-token tiles.
     let .Ok(s8) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 1u32, 8u32) else { assert false; return }
     let .Ok(s32) = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 9u32, 32u32) else { assert false; return }
-    let saw_bm8 = false
-    let saw_bm32 = false
+    for i in 0..s1.dispatches.len() {
+        if s1.dispatches[i].pipe is GpuPipeKind.MatMul { bm, .. } {
+            assert bm == 1u32 && s1.dispatches[i].gy == 1u32
+        }
+    }
+    assert s8.n_matmuls == s1.n_matmuls && s32.n_matmuls == s1.n_matmuls
     for i in 0..s8.dispatches.len() {
-        if s8.dispatches[i].pipe is GpuPipeKind.MatMul { bm: 8u32, .. } { saw_bm8 = true }
+        if s8.dispatches[i].pipe is GpuPipeKind.MatMul { bm, .. } {
+            assert bm == 8u32 && s8.dispatches[i].gy == 1u32
+        }
     }
     for i in 0..s32.dispatches.len() {
-        if s32.dispatches[i].pipe is GpuPipeKind.MatMul { bm: 32u32, .. } { saw_bm32 = true }
+        if s32.dispatches[i].pipe is GpuPipeKind.MatMul { bm, .. } {
+            assert bm == 16u32 && s32.dispatches[i].gy == 2u32
+        }
     }
-    assert saw_bm8 && saw_bm32
 
     // Exceeding max_seq on non-ring layer fails closed with SeqOverflow (including u32::MAX pos wrap!)
     let ovf = plan_step_schedule(ops.view_of(), w_plan, kv_plan, 256u32, 512u32, 4u32, 2u32, 250u32, 8u32)

@@ -52,6 +52,53 @@ done
 
 ---
 
+### GPU and serving reliability checks on Snapdragon X2 Elite, 2027-01-01
+
+Blood 0.0.30, Linux ARM64, Adreno X2-90, power-saver. The reference is the tested X1 compatibility branch at `e98a0b1`, identical to the tree merged in `2b476c1`. A 63-token prompt exercises two prefill chunks. These are correctness checks with one run per build and mode.
+
+| Llama 3.2 1B Q4_0 | Peak host RSS, reference → candidate | Peak reported temperature, reference → candidate | Token IDs matching reference | Candidate oracle mismatches |
+|---|---:|---:|---:|---:|
+| Single-token decode | 679.3 → 679.8 MiB | 56 → 57 °C | 16/16 | 0/16 |
+| Suffix64, three verification rounds | 677.9 → 679.3 MiB | 55 → 56 °C | 16/16 | 0/16 |
+
+Run each release build with `MODEL` pointing to `Llama-3.2-1B-Instruct-Q4_0.gguf`.
+
+```sh
+prompt="Continue the sequence. $(for i in 1 2 3 4 5; do printf 'one two three four five six seven eight nine ten. '; done)one two three"
+set -- run "$MODEL" "$prompt" --backend gpu --ctx 1024 --kv q4 --temp 0 --n 16 --verify-sketch
+powerprofilesctl launch -p power-saver -- .blood/hexnpu "$@"
+powerprofilesctl launch -p power-saver -- .blood/hexnpu "$@" --spec suffix64 --spec-k 5
+```
+
+### GPU prefix reuse on Snapdragon X2 Elite, 2027-01-01
+
+On Adreno X2-90, a cache hit changes the number of tokens in the next GPU dispatch. The old kernels rounded their sums differently for one, eight and 32 tokens. Only 25 of 32 concurrent Llama replies matched their serial references in the original reproduction. The fix groups superblocks by index modulo four and sums them as `(0 + 1) + (2 + 3)` for every batch size. Q6_K combines both scaled integer sums before converting to FP32. Prefill still accepts 32 tokens at once and dispatches two 16-token tiles. Prefix selection, KV storage, GGUF, HEX2 and HXMF are unchanged.
+
+Blood 0.0.30, Linux ARM64, temporary power-saver profile, `serve --backend gpu --ctx 4096 --kv q4 --no-model-switch`, temperature zero, streaming, 12 output tokens maximum. Each model ran with `--cc 1` and `--cc 4`, both with and without `--no-prefix-cache`. Compare text deltas, finish reason and usage with serial uncached responses from the same build. All eight servers released every slot and removed their state on shutdown.
+
+| Model | References | Matches | Concurrent replies | Reused tokens | Peak sampled temperature |
+|---|---:|---:|---:|---:|---:|
+| Llama 3.2 1B Q4_0 | 14 | 186/186 | 64 | 1,579 | 60.2 °C |
+| Qwen 2.5 1.5B Q4_K_M | 4 | 60/60 | 36 | 1,902 | 62.9 °C |
+
+`gpu/test_vk_ops.c` compares every batched output bit with single-token decode across 14 batch sizes, all five formats, and both full and uneven groups of superblocks. These tests require Vulkan hardware. Run from the repository root, with `HOME` unset for the unit suite to skip optional model benchmarks.
+
+```sh
+cc -O2 -std=gnu11 -Iinclude -Ihost -Igpu gpu/test_vk_ops.c gpu/hex2_vk.c host/hex2_ref_vm.c -ldl -lm -o /tmp/hex2-test-vk
+powerprofilesctl launch -p power-saver -- env -u HOME /tmp/hex2-test-vk
+```
+
+Compared with `ed55215`, both 63-token prompt commands above matched all 16 output IDs and reported zero oracle mismatches. The two candidate runs peaked at 679.9 and 677.3 MiB RSS and 61 °C. Other greedy answers can change across builds because rounding changed.
+
+The following changes in GPU time are medians of 60 paired samples per size and model. A measurement build alternated the two shader sets in one Vulkan session on the same input. It used three runs of 24 pairs, discarded four warmups per run and kept the device governor unchanged. Negative values mean less time. Peak sampled temperature was 69.9 °C.
+
+| Model | 1 token | 4 | 8 | 16 | 24 | 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| Llama | +0.01% | +1.11% | +0.87% | −0.11% | −14.87% | +1.11% |
+| Qwen | −0.22% | +1.20% | +1.65% | +0.97% | −15.07% | −10.67% |
+
+Separate release processes gave mixed HTTP results. Median time for one streamed token with caching off fell from 96.00 to 86.90 ms for Llama (124 input tokens) and 153.27 to 138.29 ms for Qwen (122 tokens), with 16 measured requests per build and model. For exact hits, Llama went from 18.02 to 17.41 ms and Qwen from 15.19 to 17.29 ms across 48 requests each. A second Qwen run was also slower on hits, while restricting both builds to CPUs 6–11 reversed that result. Production scheduling and thermal controls are unchanged. Treat consistent end-to-end performance as an open check.
+
 ## 2. Milestone Scoreboard & Hard Pass/Fail Gates
 
 ### ✅ M0 - Blood Host Core & Architecture Foundation (DONE)
@@ -143,12 +190,16 @@ done
 
 *This section is the single living technical source of truth for open Core work (synced with Super Productivity `NEXT` tracks as of 2026-12-28).*
 
-#### Track 1: Core Reliability & Contract Hardening (`book.weightle.ss` Audit, Pruned to Live Gaps)
-*(Already shipped on `main`: `clear_all_kv_state`, `"length"`/`"max_tokens"`, server full-vocab grammar fallback, `eagle3` overflow bounds, Muse `<|eot|>`, `HxmfExpectedKey.skel_build_id`, and `/health` `SpecStats`.)*
-- [ ] **Exhaustive `FlightTerminal` state machine (`server.blood`, `http_exchange.blood`):** replace 4 flight booleans, fix silent HTTP `200 OK` on NPU failure, fix `--cc > 1` `kv_cap` `PullStep.Wait` hang, call `clear_all_kv_state` on ring-KV `server_begin_flight`, backed by `pkg/verify` `Model` deadlock-freedom proof.
-- [ ] **Fail-closed allowlist `verify_npu_ir` (`npu_ir.blood`):** per-opcode bitmask allowlists, slot bounds (`0..7`), `CpuExport` site check, and `IrTarget` shared across CDSP & Adreno GPU (`verify.breaks` proofs).
-- [ ] **Pure multi-chunk `op_profile_merge` (`abi_types.blood`, `pipeline.blood`, `diagnose.blood`):** sum `OpProfile` across prefill chunks instead of overwriting (`requires`/`ensures`).
-- [ ] **Targeted bounds & protocol fixes:** 5 unchecked multiplies in `gpu_runner.blood` (`sat_mul_u64`), lift `max_tokens > 2048` clamp (`chat_protocol.blood:251`), fix `eos_id == 0`/`bos_id == 0` (`tokenizer.blood`), resolve real `eot_id` (`gguf_compiler.blood`), and add CLI `GrammarMaskSamplerLayer` full-vocab fallback.
+#### Track 1 — Core reliability and contract checks
+
+- [x] Flight termination handles backend failures, KV capacity, grammar completion and ring resets. The flight model checks progress and catches the silent success and missed wake mutations.
+- [x] The IR verifier checks opcode flags, slots, CPU export sites and target-specific formats. Regression tests reject undefined MatMul format zero on v73, v79, v81 and Adreno.
+- [x] Prefill diagnostics accumulate all chunks with saturating counters.
+- [x] Request handling preserves zero token IDs, resolves end-of-turn markers, supports token limits above 2,048 and falls back to the full vocabulary for grammar constraints.
+- [x] GPU prefill, decode and batch verification reject short buffers before dispatch. Tests verify that rejected calls leave the step count and ring cursor unchanged.
+- [x] Live four-request SSE tests check valid per-slot row order, including reuse after completion. A separate fixed-clock test admits all four streams before any pull and checks distinct KV bases across two four-row decode waves.
+- [x] **GPU prefix-cache reproducibility.** Decode and prefill now combine four FP32 partial sums in the same order. X2 cache-on and cache-off checks passed for Llama and Qwen. See the GPU measurements in Section 1.
+- [ ] **GPU performance follow-up.** Repeat sustained serving on X2 and verify the shader change on X1. Track thermal pauses separately from GPU dispatch time. Keep prefix reuse, batching and thermal safeguards enabled.
 
 #### Track 2: Universal Smart GGUF Loader (`BlockContract` + Quant Bridge + SentencePiece + Split GGUF)
 - [ ] **Declarative `BlockContract` (`caps: []`, `model_recipe.blood`, `model_fit.blood`):** replace the 3-arch whitelist (`llama`/`qwen2`/`qwen3`) with capability-driven routing (`NormKind`, `ActKind`, `WeightLayout`, `required_caps`) unlocking **Phi-3/4** (compile-time virtual row-slicing of fused `attn_qkv`/`ffn_up`, zero DSP edits), **Mistral**, **SmolLM/SmolLM2**, **DeepSeek-Distill**, and clean fail-closed `.FitsGpu` routing for **Gemma 2/3**.

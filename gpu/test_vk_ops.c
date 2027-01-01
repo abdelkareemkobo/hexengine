@@ -7,7 +7,8 @@
  *      ADD_TO_DST / BIAS / HALF_RES), attention (Llama RoPE, NeoX + QK-norm,
  *      NoPE, sliding window ring buffer, gated attention, Q8_0 / Q4_0 / FP16 KV),
  *      swiglu (SWIGLU, SILU, RELU, GLU).
- *   2. Real model validation & benchmarks on llama1b.hex2 and qwen3_8b.hex2
+ *   2. Bitwise batched matmul parity against single-token decode for all five formats.
+ *   3. Real model validation & benchmarks on llama1b.hex2 and qwen3_8b.hex2
  *      (4.68 GiB multi-chunk SSBO) against pure-C CPU reference (hex2_ref_vm).
  */
 #define _POSIX_C_SOURCE 200809L
@@ -448,8 +449,35 @@ static int test_matmul_unit(uint32_t fmt, const char *name, int test_flags) {
     return ok ? 0 : -1;
 }
 
-static int test_matmul_outlier_unit(uint32_t fmt, const char *name) {
-    const uint32_t N = 64, K = 4096, M = 64;
+/* Reuse the outlier fixture so even 256-element superblocks span multiple
+ * reduction iterations. Compare every token, including partially filled tiles. */
+static int check_matmul_parity(hex2_vk_ctx_t *ctx, const char *name, uint32_t N, uint32_t K,
+                               const float *x, float *dum, float *single, float *batch) {
+    static const uint32_t sizes[] = { 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64 };
+    for (uint32_t m = 0; m < 64; ++m) {
+        if (hex2_vk_step(ctx, x + m * K, dum, 0, 1) != 0 ||
+            hex2_vk_read_slot(ctx, HEX2_SLOT_OUT, single + m * N, N) != 0) return -1;
+    }
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        const uint32_t M = sizes[i];
+        /* A skipped tail store must not inherit a correct value from a prior dispatch. */
+        memset(batch, 0xff, M * N * sizeof(float));
+        if (hex2_vk_write_slot(ctx, HEX2_SLOT_OUT, batch, M * N) != 0 ||
+            hex2_vk_step(ctx, x, dum, 0, M) != 0 ||
+            hex2_vk_read_slot(ctx, HEX2_SLOT_OUT, batch, M * N) != 0) return -1;
+        for (uint32_t j = 0; j < M * N; ++j) {
+            if (memcmp(&single[j], &batch[j], sizeof(float)) != 0) {
+                fprintf(stderr, "matmul_%s K=%u M=%u token=%u output=%u decode=%a batch=%a\n",
+                        name, K, M, j / N, j % N, single[j], batch[j]);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_matmul_outlier_unit(uint32_t fmt, const char *name, uint32_t K) {
+    const uint32_t N = 64, M = 64;
     uint8_t *tiles = NULL;
     size_t tiles_bytes = 0;
     uint32_t tb = 0;
@@ -502,9 +530,13 @@ static int test_matmul_outlier_unit(uint32_t fmt, const char *name) {
     }
     double cs, mx;
     compare_vec(ref, got, (size_t)M * N, &cs, &mx);
-    printf("  [UNIT] matmul_%-4s M=64 K=4096 (amax=200): cos=%.6f max_err=%.2e nan=%d %s\n",
-           name, cs, mx, nans, (ok && cs >= 0.9999 && nans == 0) ? "PASS" : "FAIL");
+    printf("  [UNIT] matmul_%-4s M=64 K=%u (amax=200): cos=%.6f max_err=%.2e nan=%d %s\n",
+           name, K, cs, mx, nans, (ok && cs >= 0.9999 && nans == 0) ? "PASS" : "FAIL");
     if (cs < 0.9999 || nans != 0) ok = 0;
+
+    int parity = check_matmul_parity(ctx, name, N, K, x, dum, ref, got);
+    printf("  [UNIT] matmul_%-4s bitwise decode parity: %s\n", name, parity == 0 ? "PASS" : "FAIL");
+    if (parity != 0) ok = 0;
 
     free(x); free(ref); free(got); free(dum);
     hex2_vk_free(ctx);
@@ -963,11 +995,15 @@ int main(int argc, char **argv) {
     if (test_matmul_unit(HEX2_W4G32_Q4_K, "q4_k", 0) != 0) fail++;
     if (test_matmul_unit(HEX2_W6G16_Q6_K, "q6_k", 0) != 0) fail++;
     if (test_matmul_unit(HEX2_W8G32_Q8_0, "q8_0", 0) != 0) fail++;
-    if (test_matmul_outlier_unit(HEX2_W4G32_Q4_0, "q4_0") != 0) fail++;
-    if (test_matmul_outlier_unit(HEX2_W4G32_Q4_1, "q4_1") != 0) fail++;
-    if (test_matmul_outlier_unit(HEX2_W4G32_Q4_K, "q4_k") != 0) fail++;
-    if (test_matmul_outlier_unit(HEX2_W6G16_Q6_K, "q6_k") != 0) fail++;
-    if (test_matmul_outlier_unit(HEX2_W8G32_Q8_0, "q8_0") != 0) fail++;
+    /* Exercise both full and uneven groups of four superblocks. */
+    for (uint32_t tail = 0; tail <= 1; ++tail) {
+        const uint32_t k64 = 4096 - tail * 64, k256 = 4096 - tail * 256;
+        if (test_matmul_outlier_unit(HEX2_W4G32_Q4_0, "q4_0", k64) != 0) fail++;
+        if (test_matmul_outlier_unit(HEX2_W4G32_Q4_1, "q4_1", k64) != 0) fail++;
+        if (test_matmul_outlier_unit(HEX2_W4G32_Q4_K, "q4_k", k256) != 0) fail++;
+        if (test_matmul_outlier_unit(HEX2_W6G16_Q6_K, "q6_k", k256) != 0) fail++;
+        if (test_matmul_outlier_unit(HEX2_W8G32_Q8_0, "q8_0", k64) != 0) fail++;
+    }
     if (test_swiglu_unit() != 0) fail++;
     if (test_attention_case("Llama RoPE (Q8_0 KV)",     0, HEX2_VK_KV_Q8_0, 0, 0) != 0) fail++;
     if (test_attention_case("Llama RoPE (FP16 KV)",     0, HEX2_VK_KV_FP16, 0, 0) != 0) fail++;
