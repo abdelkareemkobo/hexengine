@@ -183,13 +183,15 @@ priv fn wait_for_unit_workers(slots: ServerSlots, count: u64, unit: TargetBacken
     false
 }
 
+priv const ADMISSION_BODY: str = r#"{"messages":[{"content":"x"}],"max_tokens":3,"stream":true}"#
+
 priv fn admission_client(port: u16, slots: ServerSlots, gate: DeviceGate, idle: bool, unit: TargetBackend)
     -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     defer gate.resume.count_down()
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
     let streams: Vec<std.os.Fd> = Vec.new_linear()
     defer streams.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-    let body = r#"{"messages":[{"content":"x"}],"max_tokens":3,"stream":true}"#
+    let body = ADMISSION_BODY
     let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
     if idle && !gate.arrived.wait_timeout(std.time.millis(5000)) { return false }
     let count = if idle { 1u64 } else { 4u64 }
@@ -250,7 +252,7 @@ priv fn run_admission_test(root: str, idle: bool, gate: DeviceGate, unit: Target
         assert h.idle_releases == 1 && h.idle_resumes == 1
     } else {
         assert h.max_cc == 4 && h.batched_steps > 0 && h.batched_rows == 8
-        if unit == .Gpu { assert h.gpu_active && h.batched_rows > h.batched_steps }
+        if unit == .Gpu { assert h.gpu_active }
     }
 }
 
@@ -278,7 +280,7 @@ test "PoolTasks admits four simultaneous SSE requests on --cc 4 without a busy r
     }
 }
 
-test "PoolTasks serves four simultaneous GPU SSE requests with distinct prefill and decode rows" {
+test "PoolTasks serves four simultaneous GPU SSE requests with ordered rows per slot" {
     provide { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
         let dir = std.r#test.TempDir.with_prefix("gpu_four_")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -293,8 +295,56 @@ test "PoolTasks serves four simultaneous GPU SSE requests with distinct prefill 
         }
         let cap = compute_slot_cap(1024, 4)
         assert rows.len() == 12
-        for base in [0u32, cap, 2 * cap, 3 * cap] {
-            for pos in 0..3u32 { assert rows.contains((base, pos)) }
+        // Three waiting workers do not yet own slots. A fast stream can
+        // finish before the fourth admission, freeing its slot for reuse.
+        let next = [0u32; 4]
+        for (base, pos) in rows {
+            assert base % cap == 0 && base / cap < 4
+            let slot = (base / cap).to_u64()
+            assert pos == next[slot]
+            next[slot] = (pos + 1) % 3
+        }
+        for pos in next { assert pos == 0 }
+    }
+}
+
+test "Four resident GPU streams use distinct slots for prefill and both decode waves" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_rows_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace {})
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Clock.Fixed } {
+            let slots = single_fixture(dir.path(), .Gpu, 1024, 4)?
+            defer server_slots_close(move slots)
+            // Admit all four before any pull. A fixed clock prevents the
+            // partial-wave deadline from firing between pulls.
+            let streams: Vec<(http.RequestMeta, http.FlightId)> = []
+            for i in 0..4u64 {
+                let meta = http.RequestMeta { route_id: 3, request_id: i + 1, conn_id: http.ConnId { slot: i.to_u32(), gen: 1 } }
+                let req = mock_post("/v1/chat/completions", ADMISSION_BODY)?
+                let .Pull { flight, .. } = handle_request(slots, "", meta, req) else { assert false; return }
+                streams.push((meta, flight))
+            }
+            assert health_reply(slots).gpu_flights == 4
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let out = std.bytes.Bytes.new()
+                for round in 0..3u64 {
+                    for (meta, flight) in streams {
+                        let step = http.Exchange.pull(meta, flight, mut out)
+                        if round == 2 { assert step == .Done } else { assert step == .Wait || step == .More }
+                    }
+                }
+            }
+            let h = health_reply(slots)
+            assert h.gpu_flights == 0 && owners_empty(slots)
+            assert h.batched_steps == 2 && h.batched_rows == 8
+            let rows = Shared.with_mutex(trace) { t => t.gpu_rows.clone() }
+            let cap = compute_slot_cap(1024, 4)
+            assert rows.len() == 12
+            for base in [0u32, cap, 2 * cap, 3 * cap] {
+                for pos in 0..3u32 { assert rows.contains((base, pos)) }
+            }
         }
     }
 }

@@ -389,7 +389,8 @@ pub fn verify_npu_ir_for(
                 let modes = HEX2_MM_ADD_TO_DST | HEX2_MM_BIAS | HEX2_MM_HALF_RES
                 verify_flags(at, HEX2_OP_MATMUL, flags, 0xFF, if native_hmx { modes | HEX2_MM_FWHT128 } else { modes })?
                 let is_hmx = hex2_fmt_is_hmx(fmt)
-                if fmt > HEX2_W2_HMX_C || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 || (is_hmx && !native_hmx) {
+                if fmt < HEX2_W4G32_Q4_0 || fmt > HEX2_W2_HMX_C ||
+                    fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 || (is_hmx && !native_hmx) {
                     return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
                 }
                 let tile_rows = hex2_fmt_tile_rows(fmt)

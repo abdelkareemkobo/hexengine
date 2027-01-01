@@ -1,0 +1,46 @@
+namespace hexnpu_serve
+
+test "short GPU buffers fail before dispatch reserves a ring slice" {
+    provide { std.sys.Host, hexnpu_gpu.AdrenoVkShim } {
+        let sess = hexnpu_gpu.test_adreno_session(64, 128)?
+        let state = std.sync.Mutex.new(GpuStepState { sess, scratch_out: Vec.filled(128, 0.0f32) })
+        let therm = std.sync.Shared.new_mutex(hexnpu_cdsp.thermal_monitor_init_domain(4, .Gpu))
+        provide { LiveAdrenoGpuBackend(state, move therm, false) } {
+            let input = [0.0f32; 128]
+            let output = [0.0f32; 128]
+            let taps: Vec<f32> = []
+            assert (try hexnpu_cdsp.ComputeBackend.prefill(input, 2, mut output[..127])) is .Err(.StepFailed(-5))
+            assert (try hexnpu_cdsp.ComputeBackend.prefill(input[..127], 2, mut output)) is .Err(.StepFailed(-5))
+            assert (try hexnpu_cdsp.ComputeBackend.decode_step(input, 0, mut output[..63])) is .Err(.StepFailed(-5))
+            assert (try hexnpu_cdsp.ComputeBackend.decode_step(input[..63], 0, mut output)) is .Err(.StepFailed(-1))
+            assert (try hexnpu_cdsp.ComputeBackend.decode_step(input[..63], 0, mut output[..63])) is .Err(.StepFailed(-1))
+            assert (try hexnpu_cdsp.ComputeBackend.forward_batch(input, 2, 0, 0, [0; 3], 0, mut output[..127], mut taps)) is .Err(.StepFailed(-5))
+            assert (try hexnpu_cdsp.ComputeBackend.forward_batch(input[..127], 2, 0, 0, [0; 3], 0, mut output, mut taps)) is .Err(.StepFailed(-1))
+            assert (try hexnpu_cdsp.ComputeBackend.forward_batch(input[..127], 2, 0, 0, [0; 3], 0, mut output[..127], mut taps)) is .Err(.StepFailed(-1))
+        }
+        let GpuStepState { sess, scratch_out: _ } = std.sync.Mutex.into_inner(move state)
+        assert sess.step_count == 0
+        assert sess.ring.alloc(256, 256) is .Some(slice) && slice.offset == 0
+        hexnpu_gpu.adreno_session_close(move sess)
+    }
+}
+
+test "recurrent GPU rejects speculative suffixes before changing the session" {
+    provide { std.sys.Host, hexnpu_gpu.AdrenoVkShim } {
+        let sess = hexnpu_gpu.test_adreno_session(64, 128)?
+        sess.recurrent = true
+        let state = std.sync.Mutex.new(GpuStepState { sess, scratch_out: Vec.filled(128, 0.0f32) })
+        let therm = std.sync.Shared.new_mutex(hexnpu_cdsp.thermal_monitor_init_domain(4, .Gpu))
+        provide { LiveAdrenoGpuBackend(state, move therm, false) } {
+            assert hexnpu_cdsp.ComputeBackend.max_verify_m() == 1
+            let input = [0.0f32; 128]
+            let output = [0.0f32; 128]
+            let taps: Vec<f32> = []
+            assert (try hexnpu_cdsp.ComputeBackend.forward_batch(input, 2, 0, 0, [0; 3], 0, mut output, mut taps)) is .Err(.StepFailed(-46))
+        }
+        let GpuStepState { sess, scratch_out: _ } = std.sync.Mutex.into_inner(move state)
+        assert sess.step_count == 0
+        assert sess.ring.alloc(256, 256) is .Some(slice) && slice.offset == 0
+        hexnpu_gpu.adreno_session_close(move sess)
+    }
+}
