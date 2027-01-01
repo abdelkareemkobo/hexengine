@@ -64,7 +64,7 @@ test "Cohere uses the ASR HMX policy in auto and tuned" {
 }
 
 test "dense recipes and model fit report missing backend operations" {
-    for name in ["smollm", "smollm2", "deepseek", "yi", "internlm2"] {
+    for name in ["nanbeige", "smollm", "smollm2", "deepseek", "yi", "internlm2"] {
         assert block_contract_for_arch(name) == ArchFamily.DenseLlama.block_contract()
     }
     for (name, preset) in [("mistral", "mistral-tuned"), ("phi3", "phi-tuned"), ("phi4", "phi-tuned")] {

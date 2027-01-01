@@ -4,7 +4,7 @@ test "checked-in C and WGSL ABI headers match emit-abi byte for byte" {
     provide { std.sys.Host } {
         let root = resolve_repo_root()?
         let c_hdr = std.sys.Fs.read(std.path.join(root, "include/hex2_blood_abi.h"))?
-        let wgsl_hdr = std.sys.Fs.read(std.path.join(root, "experiments/blood-host/packages/hexnpu_cdsp/generated/hex2_blood_abi.wgsl"))?
+        let wgsl_hdr = std.sys.Fs.read(std.path.join(root, "packages/hexnpu_cdsp/generated/hex2_blood_abi.wgsl"))?
         assert c_hdr == std.bytes.of_str(hexnpu_ir.generate_c11_abi_header())
         assert wgsl_hdr == std.bytes.of_str(hexnpu_ir.generate_wgsl_abi_header())
     }

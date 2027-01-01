@@ -7,7 +7,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
 priv fn resolve_repo_root() -> str needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
     for candidate in [".", "..", "../..", "../../..", "../../../.."] {
         if std.sys.Fs.exists(std.path.join(candidate, "include/hex2_format.h"))? &&
-            std.sys.Fs.exists(std.path.join(candidate, "experiments/blood-host/workspace.blood"))? {
+            std.sys.Fs.exists(std.path.join(candidate, "workspace.blood"))? {
             return candidate.clone()
         }
     }
@@ -18,9 +18,9 @@ priv fn emit_abi_headers() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     let root = resolve_repo_root()?
     let c_hdr = hexnpu_ir.generate_c11_abi_header()
     let wgsl_hdr = hexnpu_ir.generate_wgsl_abi_header()
-    std.sys.Fs.make_dir_all(std.path.join(root, "experiments/blood-host/packages/hexnpu_cdsp/generated"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "packages/hexnpu_cdsp/generated"))?
     std.sys.write_text(std.path.join(root, "include/hex2_blood_abi.h"), c_hdr)?
-    std.sys.write_text(std.path.join(root, "experiments/blood-host/packages/hexnpu_cdsp/generated/hex2_blood_abi.wgsl"), wgsl_hdr)?
+    std.sys.write_text(std.path.join(root, "packages/hexnpu_cdsp/generated/hex2_blood_abi.wgsl"), wgsl_hdr)?
     write_line("Generated hex2_blood_abi.h (${c_hdr.len()} B) and hex2_blood_abi.wgsl (${wgsl_hdr.len()} B)\n")
 }
 
@@ -410,7 +410,7 @@ priv fn execute_run(
     }
     if opts.mode == .EmitAbi {
         emit_abi_headers() catch {
-            NotFound {} => return cli_error("Cannot find the HexEngine repository root. Run emit-abi from the root or experiments/blood-host")
+            NotFound {} => return cli_error("Cannot find the HexEngine repository root. Run emit-abi from the repository root")
             std.sys.IoError { path, .. } => return cli_error("ABI header I/O error at $path")
         }
         return 0

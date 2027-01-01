@@ -58,8 +58,10 @@ priv fn hxmf_skel_build_id(dir: str, skel_name: str) -> u64 needs { std.sys.Fs }
 
 // Separate compact and full-context fits even if page rounding masks the
 // byte difference. Keep the v2 keys for unchanged full-context layouts.
-priv fn hxmf_policy_id(opts: CompileOptions, spec: u32, window: u32 = 0) -> u32 {
+priv fn hxmf_policy_id(opts: CompileOptions, spec: u32, window: u32 = 0, loop_norms: u32 = 0) -> u32 {
     let policy = hexnpu_ir.quant_policy_hash_u32(compile_opts_effective_policy(opts))
+    // Old manifests may have the same visit count but no inter-pass RMSNorm.
+    if loop_norms != 0 { policy = policy ^ 0x4C4F4F00u32 ^ loop_norms }
     if spec != 0 { policy = policy ^ (spec << 8u32) ^ hexnpu_ir.recurrent_slots(spec) }
     if hexnpu_ir.kv_rows(opts.ctx_len, window, opts.cc) < opts.ctx_len { policy = policy ^ 0x52494E47u32 }
     policy
@@ -97,7 +99,7 @@ priv fn hxmf_stat_expected_key(
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,
         kv_fmt_flag: hexnpu_ir.kv_fmt_flag(opts.kv_fmt),
-        policy_id: hxmf_policy_id(opts, layout.deltanet_spec, sw),
+        policy_id: hxmf_policy_id(opts, layout.deltanet_spec, sw, layout.loop_norms),
         sketch_k_global: k_global,
     }
     let key = hexnpu_ir.hxmf_cache_key(exp)
@@ -476,7 +478,7 @@ priv fn hxmf_try_load_cached(
        meta.n_heads != hdr.n_heads || meta.head_dim != hdr.head_dim || meta.n_kv_heads != hdr.n_kv_heads ||
        meta.rope_dim != hdr.rope_dim || meta.vocab_size != hdr.vocab_size || meta.vocab_rows != hdr.vocab_rows ||
        layout.n_conv_layers != man.n_conv_layers || layout.shortconv_l_cache != man.shortconv_l_cache ||
-       man.policy_id != hxmf_policy_id(opts, layout.deltanet_spec, window) ||
+       man.policy_id != hxmf_policy_id(opts, layout.deltanet_spec, window, layout.loop_norms) ||
        (man.pf_full != 0) != (hdr.pf_n_instructions != 0) ||
        hdr.ext_off != (if layout.n_conv_layers > 0 || !meta.windows.is_empty() { hexnpu_ir.HEX2_EXT_OFF_STD } else { 0u32 }) {
         gguf_archive_close(move ar)

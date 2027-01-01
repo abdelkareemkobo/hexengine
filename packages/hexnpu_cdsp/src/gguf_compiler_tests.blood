@@ -92,7 +92,7 @@ test "GGUF vocabulary rejects a mismatched shape and transfers the live map on s
     }
 }
 
-priv fn dense_loop_fixture(count: u32) -> std.bytes.Bytes {
+priv fn dense_loop_fixture(loops: [(str, u32)], arch: str = "llama", skip: Option<bool> = .None) -> std.bytes.Bytes {
     let w = std.bytes.Bytes.new()
     let data = std.bytes.Bytes.new()
     w.push_str("GGUF")
@@ -100,14 +100,23 @@ priv fn dense_loop_fixture(count: u32) -> std.bytes.Bytes {
     w.push_u64_le(20)
     let keys: Vec<(str, u32)> = [
         ("block_count", 2), ("embedding_length", 128), ("attention.head_count", 2),
-        ("feed_forward_length", 256), ("loop.start", 0), ("loop.end", 2), ("loop.count", count),
+        ("attention.head_count_kv", 1), ("attention.key_length", 128), ("feed_forward_length", 256),
     ]
-    w.push_u64_le(keys.len() + 1)
+    for key in loops { keys.push(key.clone()) }
+    w.push_u64_le(keys.len() + 2 + (if skip.is_some() { 1u64 } else { 0u64 }))
     moe_test_string(mut w, "general.architecture")
     w.push_u32_le(8)
-    moe_test_string(mut w, "llama")
+    moe_test_string(mut w, arch)
+    moe_test_string(mut w, "$arch.rope.freq_base")
+    w.push_u32_le(6)
+    w.push_u32_le(std.f32.to_bits(65536.0f32))
+    if skip is .Some(value) {
+        moe_test_string(mut w, "$arch.skip_loop_final_norm")
+        w.push_u32_le(7)
+        w.push_byte(if value { 1u8 } else { 0u8 })
+    }
     for key in keys {
-        moe_test_string(mut w, "llama.${key.0}")
+        moe_test_string(mut w, "$arch.${key.0}")
         w.push_u32_le(4)
         w.push_u32_le(key.1)
     }
@@ -117,9 +126,11 @@ priv fn dense_loop_fixture(count: u32) -> std.bytes.Bytes {
         let marker = (l + 1).to_u8()
         moe_test_tensor(mut w, mut data, "blk.$l.attn_norm", [128], 0, marker)
         moe_test_tensor(mut w, mut data, "blk.$l.ffn_norm", [128], 0, marker)
-        for role in ["attn_q", "attn_k", "attn_v", "attn_output"] {
-            moe_test_tensor(mut w, mut data, "blk.$l.$role", [128, 128], 2, marker)
-        }
+        // Expanded query projection: head width comes from metadata, not dim / heads.
+        moe_test_tensor(mut w, mut data, "blk.$l.attn_q", [128, 256], 2, marker)
+        moe_test_tensor(mut w, mut data, "blk.$l.attn_k", [128, 128], 2, marker)
+        moe_test_tensor(mut w, mut data, "blk.$l.attn_v", [128, 128], 2, marker)
+        moe_test_tensor(mut w, mut data, "blk.$l.attn_output", [256, 128], 2, marker)
         moe_test_tensor(mut w, mut data, "blk.$l.ffn_gate", [128, 256], 2, marker)
         moe_test_tensor(mut w, mut data, "blk.$l.ffn_up", [128, 256], 2, marker)
         moe_test_tensor(mut w, mut data, "blk.$l.ffn_down", [256, 128], 2, marker)
@@ -139,9 +150,9 @@ priv fn dense_loop_options() -> CompileOptions {
 test "dense GGUF packs two physical layers into HEX2 with four independent KV slots" {
     let caps = hexnpu_ir.snapdragon_x2_elite_caps()
     let opts = dense_loop_options()
-    let bytes = dense_loop_fixture(2)
+    let bytes = dense_loop_fixture([("loop.count", 2)])
     let plan = plan_dense_gguf(bytes, caps, opts)?
-    let once = plan_dense_gguf(dense_loop_fixture(1), caps, opts)?
+    let once = plan_dense_gguf(dense_loop_fixture([("loop.count", 1)]), caps, opts)?
     assert plan.jobs.len() == 14 && plan.hdr.tiles_bytes == once.hdr.tiles_bytes
     assert plan.sram.bytes == once.sram.bytes && plan.arena_sizes == once.arena_sizes
     assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == hexnpu_ir.estimate_kv_bytes(4, 128, 128, 8)
@@ -168,7 +179,8 @@ test "dense GGUF packs two physical layers into HEX2 with four independent KV sl
         ops.push(hexnpu_ir.lift_vm_inst(ins))
     }
     assert slots == [0, 1, 2, 3]
-    assert hexnpu_ir.verify_npu_ir(ops, caps, plan.arena_sizes, hdr.sram_bytes, hdr.dim, hdr.ffn_dim).is_ok()
+    assert hexnpu_ir.verify_npu_ir(ops, caps, plan.arena_sizes, hdr.sram_bytes, hdr.dim, hdr.ffn_dim,
+        hdr.head_dim, plan.sram.ext, hdr.rope_dim).is_ok()
     assert prog[1].op == hexnpu_ir.HEX2_OP_MATMUL && prog[1].w_off != prog[12].w_off
     assert image.view_of()[prog[1].w_off] != image.view_of()[prog[12].w_off]
     for i in 0..22u64 {
@@ -180,14 +192,83 @@ test "dense GGUF packs two physical layers into HEX2 with four independent KV sl
 test "dense GGUF validates the loop and schedules split decode and full prefill independently" {
     let caps = hexnpu_ir.snapdragon_x2_elite_caps()
     let opts = CompileOptions { req_cpu_r: 128, cpu_r_explicit: true, ..dense_loop_options() }
-    assert (try plan_dense_gguf(dense_loop_fixture(0), caps, opts)) is .Err(NpuError.GgufFailed(-32))
-    assert (try plan_dense_gguf(dense_loop_fixture(65), caps, opts)) is .Err(NpuError.GgufFailed(-32))
-    let plan = plan_dense_gguf(dense_loop_fixture(2), caps, opts)?
+    assert (try plan_dense_gguf(dense_loop_fixture([("loop.count", 0)]), caps, opts)) is .Err(NpuError.GgufFailed(-32))
+    assert (try plan_dense_gguf(dense_loop_fixture([("loop.count", 65)]), caps, opts)) is .Err(NpuError.GgufFailed(-32))
+    let plan = plan_dense_gguf(dense_loop_fixture([("loop.count", 2)]), caps, opts)?
     assert plan.jobs.len() == 16 && plan.ir_proof.n_sync_pairs == 4
     assert plan.hdr.n_instructions == 54 && plan.hdr.pf_n_instructions == 50
     let .Some(prefill) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest[54 * 40..], 50) else { assert false; return }
     assert prefill[4].layer == 0 && prefill[28].layer == 2 && prefill[1].w_off == prefill[25].w_off
     assert prefill[11].aux1 == 128 && prefill[11].w_off == prefill[35].w_off
+}
+
+test "num_loops honors the half-open core and rejects invalid or conflicting metadata" {
+    let core: Vec<(str, u32)> = [("num_loops", 2), ("loop.count", 2), ("loop.start", 1), ("loop.end", 2)]
+    let (_, visits) = gguf_trunk(dense_loop_fixture(core, "nanbeige", .Some(true)), "nanbeige")?
+    assert visits.len() == 3 && visits[0].physical_layer == 0 && visits[1].physical_layer == 1
+    assert visits[2].physical_layer == 1 && visits[2].pass == 1 && visits[2].kv_slot == 2
+    assert (try gguf_trunk(dense_loop_fixture(core, "nanbeige", .Some(false)), "nanbeige")).is_err()
+    let invalid: Vec<Vec<(str, u32)>> = [
+        [("num_loops", 0)], [("num_loops", 65)], [("num_loops", 2), ("loop.count", 1)],
+        [("num_loops", 2), ("skip_loop_final_norm", 1)],
+    ]
+    for bad in invalid {
+        assert (try gguf_trunk(dense_loop_fixture(bad, "nanbeige"), "nanbeige")) is .Err(NpuError.GgufFailed(-32))
+    }
+    // A present but mistyped alias must not fall back to the valid loop.count.
+    let wrong = dense_loop_fixture(core, "nanbeige", .Some(true))
+    let .Some(entry) = gguf.find_kv(wrong, "nanbeige.num_loops") else { assert false; return }
+    put_u32_le(mut wrong.slice_mut(entry.value_offset - 4, entry.value_offset), 0, gguf.ValueType.Float32.to_u32())
+    assert (try gguf_trunk(wrong, "nanbeige")) is .Err(NpuError.GgufFailed(-32))
+}
+
+test "dense passes reuse weights, normalize only at selected boundaries and use adjacent RoPE pairs" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = CompileOptions { req_cpu_r: 128, cpu_r_explicit: true, ..dense_loop_options() }
+    for skip in [Option<bool>.None, .Some(false), .Some(true)] {
+        let bytes = dense_loop_fixture([("num_loops", 3)], "nanbeige", skip)
+        let tensors: Map<str, GgufTensorLoc> = Map.new()
+        gguf_index_shard_bytes(0, bytes, mut tensors)?
+        let plan = plan_dense_indexed(bytes, .None, tensors, caps, opts)?
+        let hdr = plan.hdr
+        assert hdr.n_layers == 6 && plan.jobs.len() == 16 && plan.ir_proof.n_sync_pairs == 6
+        assert hdr.rope_theta == 65536.0 && hdr.rope_dim == 128
+        assert read_u32_le(plan.sram.bytes, hdr.sram_rope_freq_off.to_u64() + 32 * 4) == std.f32.to_bits(0.00390625f32)
+        let norms = if skip == .Some(true) { 1u32 } else { 3u32 }
+        assert hdr.n_instructions == 6 * 13 + norms + 1 && hdr.pf_n_instructions == 6 * 12 + norms + 1
+        let start = 0u64
+        for count in [hdr.n_instructions, hdr.pf_n_instructions] {
+            let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest[start..], count) else { assert false; return }
+            let slot = 0u16
+            let boundaries: Vec<u16> = []
+            for i in 0..prog.len() {
+                let ins = prog[i]
+                if ins.op == hexnpu_ir.HEX2_OP_ATTENTION {
+                    assert ins.layer == slot && ins.n == 256 && ins.k == 128
+                    assert (ins.flags & (hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_NO_ROPE)) == 0
+                    slot += 1
+                }
+                if ins.op == hexnpu_ir.HEX2_OP_RMSNORM && ins.flags == hexnpu_ir.HEX2_NORM_INPLACE {
+                    assert ins.aux0 == plan.sram.output_norm && ins.layer == slot
+                    assert prog[i + 1].op == (if slot == 6 { hexnpu_ir.HEX2_OP_HALT } else { hexnpu_ir.HEX2_OP_RMSNORM })
+                    boundaries.push(slot)
+                }
+            }
+            assert slot == 6
+            if norms == 1 { assert boundaries == [6] } else { assert boundaries == [2, 4, 6] }
+            start += count.to_u64() * 40
+        }
+        let meta = parse_dense_gguf_meta(bytes, tensors, false)?
+        let gpu = plan_dense_gpu_weights(meta, tensors, false)?
+        let ops = dense_program(meta.visits, gpu.jobs, plan.sram, meta.dim, meta.n_heads * meta.head_dim,
+            meta.n_kv_heads * meta.head_dim, meta.ffn_dim, meta.ffn_dim, false, meta.windows)
+        assert gpu.jobs.len() == 14 && ops.len() == 6 * 11 + norms + 1
+        assert hexnpu_ir.verify_npu_ir_for(.AdrenoGpu, ops, caps, [gpu.bytes], hdr.sram_bytes, hdr.dim, hdr.ffn_dim,
+            hdr.head_dim, plan.sram.ext, hdr.rope_dim).is_ok()
+        let .Some((kv, _)) = hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, plan.kv.kv_bytes) else { assert false; return }
+        assert kv.slots.len() == 6 && kv.slabs == plan.kv.slabs
+        assert (hxmf_policy_id(opts, 0, 0, meta.layout.loop_norms) == hxmf_policy_id(opts, 0)) == (norms == 1)
+    }
 }
 
 // Vary every bit plane, row and block. Exact powers of two keep the reference
@@ -906,7 +987,7 @@ test "Gemma 2 and 3 compile 256-wide GQA, preserve GGUF norms and scale only the
 }
 
 test "GGUF preflight packs portable HEX2 for X1 without changing native v79 and v81 plans" {
-    let bytes = dense_loop_fixture(2)
+    let bytes = dense_loop_fixture([("loop.count", 2)])
     let tensors: Map<str, GgufTensorLoc> = Map.new()
     gguf_index_shard_bytes(0, bytes, mut tensors)?
     let opts = CompileOptions { policy: .HmxA1, ..dense_loop_options() }

@@ -63,16 +63,14 @@ jobs:
             host/test_sampler.c host/hex2_sampler.c host/hex2_sme_lmhead.c -lpthread -lm -o /tmp/test_sampler
           /tmp/test_sampler
 
-  blood-host:
+  blood-core:
     runs-on: ubuntu-24.04-arm
     container: ubuntu:26.04
     defaults:
       run:
         shell: bash
-        working-directory: experiments/blood-host
     steps:
       - name: Install Clang, jq and ARM emulation
-        working-directory: .
         run: |
           apt-get update
           apt-get install -y --no-install-recommends clang jq lld libc6-dev git ca-certificates curl qemu-user
@@ -87,6 +85,13 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Verify the standalone Blood DSP planner
+        working-directory: experiments/blood-dsp
+        run: |
+          blood check --offline
+          blood test --offline --engine vm
+          blood lint
 
       - name: Check and lint the Blood workspace
         run: |

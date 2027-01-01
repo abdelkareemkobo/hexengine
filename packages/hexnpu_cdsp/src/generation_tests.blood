@@ -607,13 +607,17 @@ test "speculative decode counts committed tokens and includes draft time and fin
     stats.sum_wall_ns = 5000
     stats.sum_dsp_us = 4
     stats.sum_lm_ns = 200
+    let draft = hexnpu_ir.spec_stats_new()
+    draft.drafted_tokens = 4
+    draft.accepted_tokens = 1
     let summary = SpecRunSummary {
-        tokens: [11, 12, 13], stats: hexnpu_ir.spec_stats_new(), pf_ns: 8000, pf_dsp_us: 6,
+        tokens: [11, 12, 13], stats: draft, pf_ns: 8000, pf_dsp_us: 6,
         draft_ns: 1000, verify_ns: 9000, verify_dsp_us: 7, lm_ns: 400,
     }
     let run = measure_generation(1.0, "cold", 1024, stats, move summary, true, 0, 51, 0)
     assert run.n_prompt == 3 && run.prefill_ns == 8000
     assert run.decode_steps == 2 && run.tokens[2] == 13
+    assert run.speculative && run.drafted == 4 && run.accepted == 1
     assert run.decode_ns == 10400 && run.device_us == 7 && run.lm_ns == 400
 }
 

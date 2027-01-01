@@ -9,7 +9,6 @@ Build the Blood host and try the scheduler offline. Then wake Hexagon to serve a
 The host tests run offline after fetching packages. You can stop after step 3 without opening a CDSP session.
 
 ```sh
-cd experiments/blood-host
 blood pkg fetch
 blood check && blood lint packages/ && blood test
 ```
@@ -43,16 +42,17 @@ Look for `peak_batch` of 2. Three decode rows fit into two steps because both re
 
 ### 4. Build the DSP skeleton
 
-Return to the repository root so Podman can mount both `dsp/` and `include/`. The skeleton is the shared library that runs on Hexagon. Choose `v81` for the X2 Elite, `v79` for Snapdragon 8 Elite, or `v73` for Snapdragon X Elite and X Plus. Separate build directories keep their compiler settings apart.
+Generate the Blood VM planner on the host with Clang, `wasm-ld` and Python 3.10+. The SDK then compiles it into the shared library that runs on Hexagon. Choose `v81` for the X2 Elite, `v79` for Snapdragon 8 Elite, or `v73` for Snapdragon X Elite and X Plus. Separate build directories keep their compiler settings apart.
 
 ```sh
-cd ../..
+bash experiments/blood-dsp/scripts/generate_vm_core.sh experiments/blood-dsp/build
 ARCH=v81
 podman run --rm -v "$PWD:/work:Z" -w /work/dsp -e ARCH="$ARCH" \
   ghcr.io/snapdragon-toolchain/arm64-linux:v0.8 \
   bash -ec '
     SDK=/opt/hexagon/6.7.0.0
     cmake -B "build_$ARCH" \
+      -DBLOOD_VM_CORE_DIR=/work/experiments/blood-dsp/build \
       -DCMAKE_TOOLCHAIN_FILE="$SDK/build/cmake/hexagon_toolchain.cmake" \
       -DHEXAGON_SDK_ROOT="$SDK" \
       -DHEXAGON_TOOLS_ROOT="$SDK/tools/HEXAGON_Tools/21.0.04" \
@@ -76,7 +76,6 @@ HexEngine reads the chip from sysfs and falls back to the device tree. For a ded
 Use an X2 Elite with the FastRPC driver and runtime library available. Put a supported chat GGUF in `~/models/`. The example uses `Qwen3-8B-Q4_K_M.gguf`. Change the path and API model name together if yours differs.
 
 ```sh
-cd experiments/blood-host
 ./.blood/hexnpu "$HOME/models/Qwen3-8B-Q4_K_M.gguf" \
   --serve --port 8080 --cc 4 --hxmf-hmx --kv q4
 ```
@@ -85,7 +84,7 @@ Leave this terminal open. In a second terminal, [list the models](#local-api) an
 
 ## Offline planning
 
-Run the commands below from `experiments/blood-host`. Replace the SafeTensors example path with a model directory, a single shard or an index file.
+Run the commands below from the repository root. Replace the SafeTensors example path with a model directory, a single shard or an index file.
 
 ```sh
 ./.blood/hexnpu plan-safetensors "$HOME/models/my-model"
@@ -106,6 +105,8 @@ Stop the server and run the same GGUF, prompt, context and token limit on each b
 Use `--backend gpu` for the comparison. The report separates startup from prompt processing and decoding. A cold launch is not averaged into a warm startup figure. The first token comes from prefill, so a one-token reply has no decode throughput. Peak host RSS is the process high-water mark across repetitions, not device memory.
 
 By default, repeated greedy generations must produce the same token IDs. This checks repeatability, not agreement with another engine. Pass the reference IDs as `--expect-ids 123,456,789` to check every token and the output length. `--verify-sketch` additionally compares the shortlist with the exact INT8 head. A mismatch exits nonzero.
+
+To compare a compatible NPU draft against serial generation, repeat the command with `--spec eagle3 --eagle3 draft.gguf` and the serial `--expect-ids` list. Check `drafted_tokens` and `accepted_tokens`. If a recurrent model cannot roll back a rejected batch, `bench` rejects the speculative request rather than timing a serial fallback.
 
 ## CLI reference
 

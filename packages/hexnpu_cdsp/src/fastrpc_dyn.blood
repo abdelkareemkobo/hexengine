@@ -8,7 +8,6 @@ namespace hexnpu_cdsp
 //   - Try HEXENGINE_CDSPRPC first. On Windows prefer the MCDM package over the DLL search path.
 //   - POSIX candidates include `libcdsprpc.so.1`, `./libcdsprpc.so.1`,
 //     `packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
-//     `experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `/usr/lib/libcdsprpc.so.1`, `/usr/lib64/libcdsprpc.so.1`,
 //     `/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1`, `libcdsprpc.so`,
 //     `/vendor/lib64/libcdsprpc.so`, and `$HOME/.local/share/hexengine/libcdsprpc.so.1`.
@@ -96,11 +95,10 @@ priv fn fastrpc_probe_library() -> u64 needs { FastrpcDl } {
         let _ = FastrpcDl.find_mcdm_cdsprpc(mut path)
         return open_windows_cdsprpc(path) { p => FastrpcDl.open_bytes(p) }
     }
-    let candidates: [std.ffi.CStr; 9] = [
+    let candidates: [std.ffi.CStr; 8] = [
         c"libcdsprpc.so.1",
         c"./libcdsprpc.so.1",
         c"packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1",
-        c"experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1",
         c"/usr/lib/libcdsprpc.so.1",
         c"/usr/lib64/libcdsprpc.so.1",
         c"/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1",

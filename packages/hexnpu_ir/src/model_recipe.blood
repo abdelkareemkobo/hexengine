@@ -45,7 +45,7 @@ pub struct BlockContract {
 
 pub fn classify_arch_family(arch: str) -> ArchFamily {
     match arch {
-        "llama" | "smollm" | "smollm2" | "deepseek" | "yi" | "internlm2" => .DenseLlama
+        "llama" | "nanbeige" | "smollm" | "smollm2" | "deepseek" | "yi" | "internlm2" => .DenseLlama
         "qwen2" => .DenseQwen2
         "qwen3" => .DenseQwen3
         "mistral" => .DenseMistral

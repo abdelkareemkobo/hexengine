@@ -18,3 +18,10 @@ __pycache__/
 .env
 .DS_Store
 /dist/
+.blood/
+hexnpu_blood*
+*.so.*
+*.dylib
+*.a
+*.profraw
+*.profdata

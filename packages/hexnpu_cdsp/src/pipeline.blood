@@ -752,6 +752,9 @@ pub struct RunMeasurement {
     pub prefill_ns: u64,
     pub decode_ns: u64,
     pub decode_steps: u32,
+    pub speculative: bool,
+    pub drafted: u64,
+    pub accepted: u64,
     pub device_us: u64,
     pub lm_ns: u64,
     pub mismatches: u64,
@@ -773,6 +776,7 @@ pub fn measure_generation(
         startup_ms, cache: cache.clone(), kv_bytes, n_prompt: stats.n_prompt,
         prefill_ns: if speculative { summary.pf_ns } else { stats.pf_ns },
         decode_ns: layers_ns + lm_ns, decode_steps,
+        speculative, drafted: summary.stats.drafted_tokens, accepted: summary.stats.accepted_tokens,
         device_us: if speculative { summary.verify_dsp_us } else { stats.sum_dsp_us },
         lm_ns, mismatches, peak_c, backoff_ms, tokens: summary.tokens,
     }

@@ -1831,6 +1831,7 @@ pub struct GgufSram {
     pub layers: Vec<GgufLayerSram>,
     pub att_flags: u16,
     pub output_norm: u32,
+    pub loop_norms: u32,
     pub rope: u32,
     pub gate_heads: u32,
     pub geglu: bool,
@@ -2007,7 +2008,7 @@ pub fn build_gguf_sram_archive(
                 hexnpu_ir.rope_inv_freq(rope_dim, local, [], 1.0))
         }
     }
-    GgufSram { bytes: sram, layers, att_flags, output_norm, rope, ext, gate_heads, geglu }
+    GgufSram { bytes: sram, layers, att_flags, output_norm, loop_norms: layout.loop_norms, rope, ext, gate_heads, geglu }
 }
 
 priv fn build_rope_inv_freq(
@@ -2123,11 +2124,15 @@ priv struct DenseGgufPlan {
     priv cpu_r: u32,
 }
 
-priv fn gguf_u32_or(bytes: [u8], key: str, fallback: u32) -> u32 fails { NpuError } {
-    let .Some(entry) = gguf.find_kv(bytes, key) else { return fallback }
-    if entry.as_u32(bytes) is .Some(v) { return v }
-    if entry.as_u64(bytes) is .Some(v) && v <= std.u32.MAX { return v.to_u32() }
+priv fn gguf_optional_u32(bytes: [u8], key: str) -> Option<u32> fails { NpuError } {
+    let .Some(entry) = gguf.find_kv(bytes, key) else { return .None }
+    if entry.as_u32(bytes) is .Some(v) { return .Some(v) }
+    if entry.as_u64(bytes) is .Some(v) && v <= std.u32.MAX { return .Some(v.to_u32()) }
     fail NpuError.GgufFailed(-32)
+}
+
+priv fn gguf_u32_or(bytes: [u8], key: str, fallback: u32) -> u32 fails { NpuError } {
+    (gguf_optional_u32(bytes, key)?) ?? fallback
 }
 
 // The draft suffix owns no trunk weights or recurrent slots. Resolve it before
@@ -2141,16 +2146,29 @@ pub fn gguf_trunk(bytes: [u8], arch: str) -> (LayerLayout, Vec<hexnpu_ir.LayerVi
     if nextn >= total_layers { fail NpuError.GgufFailed(-32) }
     let n_layers = total_layers - nextn
     let s = hexnpu_ir.loop_schedule_identity(n_layers)
-    s.loop_count = gguf_u32_or(bytes, "$arch.loop.count", s.loop_count)?
+    let count = gguf_optional_u32(bytes, "$arch.num_loops")?
+    s.loop_count = gguf_u32_or(bytes, "$arch.loop.count", count ?? s.loop_count)?
+    if count is .Some(n) && n != s.loop_count { fail NpuError.GgufFailed(-32) }
     s.loop_start = gguf_u32_or(bytes, "$arch.loop.start", s.loop_start)?
     s.loop_end = gguf_u32_or(bytes, "$arch.loop.end", s.loop_end)?
+    // Nanbeige defaults to normalizing between passes; legacy loop cores do not.
+    let skip = if gguf.find_kv(bytes, "$arch.skip_loop_final_norm") is .Some(entry) {
+        entry.as_bool(bytes) ?? fail NpuError.GgufFailed(-32)
+    } else { arch != "nanbeige" }
     let .Ok(visits) = hexnpu_ir.build_visit_schedule(s) else { fail NpuError.GgufFailed(-32) }
     let layout = gguf_layer_layout(bytes, arch, n_layers, caps)?
-    if layout.n_conv_layers != 0 && visits.len() != n_layers { fail NpuError.GgufFailed(-32) }
+    if s.loop_count > 1 {
+        if layout.n_conv_layers != 0 { fail NpuError.GgufFailed(-32) }
+        if !skip {
+            if s.loop_start != 0 || s.loop_end != n_layers { fail NpuError.GgufFailed(-32) }
+            layout.loop_norms = s.loop_count - 1
+        }
+    }
     (layout, visits)
 }
 
 pub struct LayerLayout {
+    pub loop_norms: u32 = 0,
     pub dim: u32 = 0,
     pub n_heads: u32 = 0,
     pub head_dim: u32 = 0,
@@ -2667,10 +2685,12 @@ pub fn dense_program(
         if norm.post_ffn != 0 {
             ops.push(.RmsNorm { layer, flags: post, n: 0, gamma_off: norm.post_ffn, beta_off: 0 })
         }
+        if visit.kv_slot + 1 == visits.len() || (sram.loop_norms != 0 && physical + 1 == sram.layers.len()) {
+            ops.push(.RmsNorm {
+                layer: layer + 1, flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0, gamma_off: sram.output_norm, beta_off: 0,
+            })
+        }
     }
-    ops.push(.RmsNorm {
-        layer: visits.len().to_u16(), flags: hexnpu_ir.HEX2_NORM_INPLACE, n: 0, gamma_off: sram.output_norm, beta_off: 0,
-    })
     ops.push(.Halt { layer: 0 })
     ops
 }
@@ -3005,7 +3025,7 @@ priv fn plan_dense_indexed(
 
     // Reserve manifest space for every visit, then place physical tensors once.
     let split = r_cpu > 0
-    let extra = 0u64
+    let extra = sram.loop_norms.to_u64()
     for visit in visits {
         let layer = sram.layers[visit.physical_layer.to_u64()]
         if layer.post_attn != 0 { extra += 2 }

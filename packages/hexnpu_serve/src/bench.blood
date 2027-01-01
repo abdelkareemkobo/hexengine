@@ -9,6 +9,8 @@ priv struct BenchSample {
     prefill_tps: Option<f64>,
     output_tokens: u64,
     decode_steps: u32,
+    drafted_tokens: u64,
+    accepted_tokens: u64,
     decode_ms: f64,
     decode_tps: Option<f64>,
     device_decode_ms: f64,
@@ -29,6 +31,7 @@ priv struct BenchReport {
     kv: str,
     recipe: str,
     lm: str,
+    spec: str,
     token_check: str,
     token_ids: Vec<u32>,
     peak_host_rss_kib: Option<u64>,
@@ -70,6 +73,7 @@ priv fn bench_text(b: BenchReport) -> str {
     for i in 0..b.runs.len() {
         let r = b.runs[i]
         text.push("  ${i + 1}. ${r.cache} ${std.text.fmt_f64_fixed(r.startup_ms, 1)} ms startup | ${r.prompt_tokens} in, ${r.output_tokens} out | KV ${r.kv_bytes} B\n")
+        if b.spec != "none" { text.push("     ${b.spec}: ${r.accepted_tokens}/${r.drafted_tokens} draft tokens accepted\n") }
         if r.first_difference is .Some(pos) { text.push("     Token mismatch at index $pos\n") }
         if r.oracle_mismatches > 0 { text.push("     INT8 oracle mismatches: ${r.oracle_mismatches}\n") }
     }
@@ -91,6 +95,7 @@ priv fn run_bench(move args: BenchArgs) -> u8 needs {
     let gpu = run.backend == .Gpu
     let backend = if gpu { "gpu" } else { "npu" }
     let mode = lm_mode(run.args)
+    let spec = match run.spec.mode { .None => "none", .Eagle3 => "eagle3", .Suffix64 => "suffix" }
     let lm = match mode { .Exact => "exact", .Sketch => "sketch", .SketchVerified => "verified" }
     let opts = match compile_options(run) {
         .Ok(c) => c
@@ -111,6 +116,9 @@ priv fn run_bench(move args: BenchArgs) -> u8 needs {
             .Ok(measured) => measured
             .Err(e) => return cli_error("$backend run ${i + 1} failed: ${std.text.show(e)}", json, "bench_failed", "Use hexnpu doctor with the same GGUF and context")
         }
+        if run.spec.mode != .None && !r.speculative {
+            return cli_error("The selected model cannot roll back $spec verification on $backend", json, "unsupported_spec", "Use serial generation without --spec")
+        }
         let difference: Option<u64> = if !expected.is_empty() { first_difference(expected, r.tokens) }
             else if i > 0 { first_difference(token_ids, r.tokens) } else { .None }
         if difference.is_some() || r.mismatches != 0 || r.tokens.is_empty() { ok = false }
@@ -118,6 +126,7 @@ priv fn run_bench(move args: BenchArgs) -> u8 needs {
             cache: r.cache, startup_ms: r.startup_ms, prompt_tokens: r.n_prompt,
             prefill_ms: r.prefill_ns.to_f64() / 1.0e6, prefill_tps: token_rate(r.n_prompt, r.prefill_ns),
             output_tokens: r.tokens.len(), decode_steps: r.decode_steps,
+            drafted_tokens: r.drafted, accepted_tokens: r.accepted,
             decode_ms: r.decode_ns.to_f64() / 1.0e6, decode_tps: token_rate(r.decode_steps, r.decode_ns),
             device_decode_ms: r.device_us.to_f64() / 1.0e3, lm_ms: r.lm_ns.to_f64() / 1.0e6,
             kv_bytes: r.kv_bytes, peak_c: r.peak_c, backoff_ms: r.backoff_ms,
@@ -129,7 +138,7 @@ priv fn run_bench(move args: BenchArgs) -> u8 needs {
     let kib = hexnpu_ir.parse_meminfo_kb(status, "VmHWM")
     let report = BenchReport {
         ok, model: run.model, backend, ctx: opts.ctx_len, kv: hexnpu_ir.kv_fmt_name(opts.kv_fmt),
-        recipe: run.args.recipe, lm,
+        recipe: run.args.recipe, lm, spec,
         token_check: if !expected.is_empty() { "reference" } else if repeat > 1 { "repeatability" } else { "none" },
         token_ids, peak_host_rss_kib: if kib > 0 { .Some(kib) } else { .None },
         median_prefill_tps: median_rate(runs, true), median_decode_tps: median_rate(runs, false), runs,

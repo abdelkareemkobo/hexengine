@@ -107,7 +107,7 @@ pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
         _ if input.file_bytes == 0 || input.arch.is_empty() => (.InvalidModel, "Expected a nonempty GGUF with general.architecture")
         "eagle3" | "dflash" => (.UnsupportedArch, "Draft model; pass with --eagle3 alongside a dense base model")
         "inkling2_loop" | "qwen3moe" => (.UnsupportedArch, "Sparse MoE GGUF; inspect with hexnpu plan-moe (dense NPU path does not load MoE directly)")
-        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Dense models include llama, qwen2, qwen3, qwen35, mistral, phi3, phi4, lfm2, lfm3, gemma2 and gemma3. ASR supports cohere_asr and cohere_v2.")
+        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Dense models include llama, nanbeige, qwen2, qwen3, qwen35, mistral, phi3, phi4, lfm2, lfm3, gemma2 and gemma3. ASR supports cohere_asr and cohere_v2.")
         _ if !input.layout_valid => (.InvalidModel, "Invalid GGUF layer layout or recurrent dimensions")
         _ if recipe.runnable_chat && !input.causal => (.UnsupportedArch, "Dense models require causal attention")
         _ if !embedding && !recipe.runnable_asr && !npu_ok && !gpu_ok =>

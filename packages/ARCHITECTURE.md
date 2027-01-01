@@ -1,6 +1,6 @@
 # HexEngine v0.4 - Pure-Blood Heterogeneous Architecture (Snapdragon X2 Elite)
 
-> **Status:** Authoritative blueprint for `experiments/blood-host` (`HexEngine v0.4`). Verified baselines and milestone gates live in [MILESTONES.md](MILESTONES.md); coding idioms live in [AGENTS.md](AGENTS.md).
+> **Status:** Blueprint for the HexEngine v0.4 Blood workspace at the repository root. Verified baselines and milestone gates live in [MILESTONES.md](MILESTONES.md); coding idioms live in [AGENTS.md](AGENTS.md).
 
 ---
 
