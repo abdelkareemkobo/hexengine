@@ -240,6 +240,55 @@ test "head gates keep their broadcast width on the wire" {
     assert lift_vm_inst(lower_npu_op(op)) == op
 }
 
+test "DeltaNet op wire round-trip and IR verifier bounds/spec/GPU checks" {
+    let op = NpuOp.DeltaNet { layer: 3, hv: 16, hk: 16, flags: HEX2_SC_NO_WRITE, val_dim: 2048, l_cache: 4, conv_w_off: 128, params_off: 98432 }
+    assert lift_vm_inst(lower_npu_op(op)) == op
+    let caps = snapdragon_x2_elite_caps()
+    let ext = hex2_ext_hdr_empty()
+    ext.shortconv_l_cache = 4
+    ext.n_conv_layers = 1
+    ext.pad = deltanet_pack_spec(16, 16, 128)
+    let valid: Vec<NpuOp> = [
+        .DeltaNet { layer: 0, hv: 16, hk: 16, flags: 0, val_dim: 2048, l_cache: 4, conv_w_off: 128, params_off: 98432 },
+        .Halt { layer: 0 },
+    ]
+    for target in [IrTarget.CdspV73, .CdspV79, .CdspV81, .AdrenoGpu] {
+        assert verify_npu_ir_for(target, valid, caps, [], 131072, 1024, 3584, 256, ext, 64).is_ok()
+    }
+    let bad_ext = ext
+    bad_ext.n_conv_layers = 2
+    assert verify_npu_ir(valid, caps, [], 131072, 1024, 3584, 256, bad_ext, 64) is .Err(.MissingConvSlot { layer: 1 })
+    let mixed: Vec<NpuOp> = [valid[0], .ShortConv { layer: 1, flags: 0, dim: 1024, l_cache: 4, conv_w_off: 128 }]
+    assert verify_npu_ir(mixed, caps, [], 131072, 1024, 3584, 256, bad_ext, 64) is .Err(.InvalidShortConv { .. })
+    bad_ext = ext
+    bad_ext.shortconv_l_cache = 3
+    assert verify_npu_ir_for(.AdrenoGpu, valid, caps, [], 131072, 1024, 3584, 256, bad_ext, 64) is .Err(.InvalidDeltaNet { .. })
+    bad_ext = ext
+    bad_ext.pad = deltanet_pack_spec(32, 16, 128)
+    assert verify_npu_ir(valid, caps, [], 131072, 1024, 3584, 256, bad_ext, 64) is .Err(.InvalidDeltaNet { .. })
+    // Reject unaligned params_off & OOB conv_w_off
+    let unaligned: Vec<NpuOp> = [
+        .DeltaNet { layer: 0, hv: 16, hk: 16, flags: 0, val_dim: 2048, l_cache: 4, conv_w_off: 128, params_off: 98436 },
+        .Halt { layer: 0 },
+    ]
+    assert verify_npu_ir(unaligned, caps, [], 131072, 1024, 3584, 256, ext, 64) is .Err(.UnalignedWeightOffset { .. })
+    assert verify_npu_ir(valid, caps, [], 98500, 1024, 3584, 256, ext, 64) is .Err(.SramOutOfBounds { .. })
+}
+
+test "elementwise sigmoid gates require the adjacent projection into Q on both backends" {
+    let caps = snapdragon_x2_elite_caps()
+    let ops: Vec<NpuOp> = [
+        .Attention { layer: 1, flags: HEX2_ATT_NEOX, n: 512, k: 256, q_norm_off: 0, k_norm_off: 0 },
+        .MatMul { layer: 1, fmt: HEX2_W4G32_Q4_0, flags: HEX2_SLOT_XNORM | (HEX2_SLOT_Q << 4),
+            n: 512, k: 256, arena: 0, w_off: 0, tile_bytes: 4608, aux0: 0, aux1: 0 },
+        .SwiGlu { layer: 1, flags: HEX2_SWIGLU_SIGMOID_MUL, n: 512, k: 0 },
+    ]
+    for target in [IrTarget.CdspV81, .AdrenoGpu] {
+        assert verify_npu_ir_for(target, ops, caps, [73728], 4096, 256, 1024, 256).is_ok()
+        assert verify_npu_ir_for(target, ops[1..], caps, [73728], 4096, 256, 1024, 256) is .Err(.InvalidGate { .. })
+    }
+}
+
 test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K, and u64 DMA overflow" {
     let caps = snapdragon_x2_elite_caps()
     let arenas: Vec<u64> = [4194304u64]

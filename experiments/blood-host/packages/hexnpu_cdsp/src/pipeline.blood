@@ -312,7 +312,7 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
     fn max_verify_m() -> u32 {
         sess_m.with { s =>
             let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (s.dim * 4u64)).to_u32()
-            let cap = if s.has_conv { 1u32 } else if s.pf_cap > 0u32 { s.pf_cap } else { s.m_cap }
+            let cap = if s.conv_slots > 0 { 1u32 } else if s.pf_cap > 0u32 { s.pf_cap } else { s.m_cap }
             let lim = if cap < max_buf_m { cap } else { max_buf_m }
             if lim > 8u32 { 8u32 } else if lim > 0u32 { lim } else { 1u32 }
         }
@@ -430,7 +430,7 @@ pub layer LiveCoStreamBackend(
     }
 
     fn max_verify_m() -> u32 {
-        if cs_sess_m.with({ pair => pair.sess.has_conv }) { return 1 }
+        if cs_sess_m.with({ pair => pair.sess.conv_slots > 0 }) { return 1 }
         let dim = sh.dim
         let pf_cap = cs_sess_m.with { pair => pair.sess.pf_cap }
         let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()

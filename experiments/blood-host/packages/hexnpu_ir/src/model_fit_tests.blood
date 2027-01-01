@@ -102,6 +102,21 @@ test "ShortConv needs Hexagon even when GPU fallback would be available for a de
     assert evaluate_model_fit(input).verdict == .FitsNpu
 }
 
+test "recurrent checkpoints can change the backend recommendation independently of KV" {
+    let input = ModelFitInput { recurrent_bytes: 80 * MIB, recurrent_gpu_bytes: 20 * MIB, ..fit_input("qwen35") }
+    let budget = (750 + 128 + 512) * MIB
+    input.avail_ram_bytes = budget + 80 * MIB
+    assert evaluate_model_fit(input).verdict == .FitsNpu
+    input.avail_ram_bytes = budget + 20 * MIB
+    assert evaluate_model_fit(input).verdict == .FitsGpu
+    input.avail_ram_bytes -= 1
+    assert evaluate_model_fit(input).verdict == .InsufficientRam
+    let pair = evaluate_dual_fit(input, input, 8192 * MIB)
+    assert pair.fits && pair.required_ram_bytes == (2 * (750 + 128) + 80 + 20 + 512) * MIB
+    input.layout_valid = false
+    assert evaluate_model_fit(input).verdict == .InvalidModel
+}
+
 test "dual fit checks target capabilities and counts OS headroom exactly once" {
     let n = fit_input("llama")
     let g = fit_input("qwen3")

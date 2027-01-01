@@ -349,14 +349,15 @@ test "GGUF attention windows follow a full-layer period or an explicit SWA mask"
     let at = b.len()
     b.push_u32_le(gguf.ValueType.Uint32.to_u32())
     b.push_u32_le(4)
-    assert gpu_gguf_ext(b, "llama", 4)?.sliding_window == [2048, 2048, 2048, 0]
+    let sw = hexnpu_cdsp.gguf_sliding_window(b, "llama")
+    assert hexnpu_cdsp.gguf_windows(b, "llama", 4, sw)? == [2048, 2048, 2048, 0]
     b.truncate(at)
     b.push_u32_le(gguf.ValueType.Array.to_u32())
     b.push_u32_le(gguf.ValueType.Bool.to_u32())
     b.push_u64_le(4)
     b.push_bytes([1, 0, 0, 1])
-    assert gpu_gguf_ext(b, "llama", 4)?.sliding_window == [2048, 0, 0, 2048]
-    assert (try gpu_gguf_ext(b, "llama", 3)).is_err()
+    assert hexnpu_cdsp.gguf_windows(b, "llama", 4, sw)? == [2048, 0, 0, 2048]
+    assert (try hexnpu_cdsp.gguf_windows(b, "llama", 3, sw)).is_err()
 }
 
 test "GGUF header selects the tuned preset even under a misleading filename" {

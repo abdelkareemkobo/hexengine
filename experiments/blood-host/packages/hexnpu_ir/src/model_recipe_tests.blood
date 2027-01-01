@@ -71,11 +71,12 @@ test "dense recipes and model fit report missing backend operations" {
         let r = resolve_model_recipe(name, 4096, 1, .Tuned)
         assert r.runnable_chat && r.name == preset && r.quant_policy == quant_policy_from_preset(.HmxA1)
     }
-    for name in ["lfm2", "lfm3", "gemma2", "gemma3"] {
+    for name in ["lfm2", "lfm3", "qwen35", "gemma2", "gemma3"] {
         let c = block_contract_for_arch(name)
-        let hybrid = name is "lfm2" | "lfm3"
-        assert c.supports_backend(true) && c.supports_backend(false) == !hybrid
-        assert npu_only_arch(name) == hybrid
+        let shortconv = name is "lfm2" | "lfm3"
+        assert c.is_recurrent() == (shortconv || name == "qwen35")
+        assert c.supports_backend(true) && c.supports_backend(false) == !shortconv
+        assert npu_only_arch(name) == shortconv
         assert evaluate_model_fit(fit_input(name)).verdict == .FitsNpu
         assert resolve_model_recipe(name, 4096, 1, .Tuned).name == "$name-tuned"
     }
@@ -83,6 +84,7 @@ test "dense recipes and model fit report missing backend operations" {
     assert report.verdict == .UnsupportedArch && !is_supported_dense_arch("command-r")
     assert report.reason.contains("parallel residual")
     assert describe_bcaps(block_contract_for_arch("lfm3").required_caps).contains("attention gate")
+    assert describe_bcaps(block_contract_for_arch("qwen35").required_caps).contains("DeltaNet")
 }
 
 test "GGML bridge preserves source geometry and limits two-bit policies to low-bit inputs" {
@@ -114,7 +116,7 @@ impl verify.Named<u16> for LoaderModel {
 priv fn check_backend_case(i: u16, mutant: bool) -> bool {
     let families: Vec<ArchFamily> = [
         .DenseLlama, .DenseQwen2, .DenseQwen3, .DenseMistral, .DensePhi,
-        .HybridLfm2, .HybridLfm3, .DenseGemma2, .DenseGemma3, .DenseCommandR, .CohereAsr, .Unsupported,
+        .HybridLfm2, .HybridLfm3, .HybridQwen35, .DenseGemma2, .DenseGemma3, .DenseCommandR, .CohereAsr, .Unsupported,
     ]
     let c = families[(i / 2).to_u64()].block_contract()
     let npu = i % 2 == 0
@@ -122,7 +124,7 @@ priv fn check_backend_case(i: u16, mutant: bool) -> bool {
     if c.family is .CohereAsr | .Unsupported | .DenseCommandR { return !accepted }
     if c.act == .GeGlu && ((c.required_caps & BCAP_GEGLU) == 0 || !accepted) { return false }
     if accepted && (c.norm != .Rms || (c.required_caps & BCAP_PARALLEL_RES) != 0) { return false }
-    if c.family == .HybridLfm3 && (c.required_caps & BCAP_ATTN_GATE) == 0 { return false }
+    if c.family is .HybridLfm3 | .HybridQwen35 && (c.required_caps & BCAP_ATTN_GATE) == 0 { return false }
     if c.family is .HybridLfm2 | .HybridLfm3 { return accepted == npu }
     accepted
 }
@@ -155,7 +157,7 @@ impl verify.Model<u16, u16> for LoaderModel {
     fn init(_m: LoaderModel, mut out: Vec<u16>) { out.push(0) }
     fn actions(m: LoaderModel, s: u16, mut out: Vec<u16>) {
         if s != 0 { return }
-        let limit: u16 = if m.split { 34 } else { 24 }
+        let limit: u16 = if m.split { 34 } else { 26 }
         for i in 0..limit { out.push(i) }
     }
     fn step(_m: LoaderModel, _s: u16, a: u16) -> Option<u16> { .Some(a + 1) }
@@ -166,7 +168,7 @@ impl verify.Model<u16, u16> for LoaderModel {
     }
 }
 
-test "verify every backend pair and split round trip, catch GeGLU and traversal mutants" {
+test "verify every backend pair and split round trip, catch ShortConv and traversal mutants" {
     for split in [false, true] {
         let name = if split { "split_paths" } else { "block_caps" }
         let clean = LoaderModel { split, mutant: false }

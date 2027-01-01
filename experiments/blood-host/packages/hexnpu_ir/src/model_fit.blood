@@ -50,6 +50,9 @@ pub struct ModelFitInput {
     pub arch: str,
     pub file_bytes: u64,
     pub n_layer: u32,
+    pub layout_valid: bool = true,
+    pub recurrent_bytes: u64 = 0,
+    pub recurrent_gpu_bytes: u64 = 0,
     pub n_embd: u32,
     pub n_kv_head: u32,
     pub head_dim: u32 = 128,
@@ -85,7 +88,7 @@ priv fn model_memory(input: ModelFitInput, chat: bool) -> (u64, u64) {
             sat_mul_u64(std.num.max(input.n_kv_head, 1).to_u64(), per_head))
         // Roughly 72% of weights after CPU embeddings and the output head.
         let weights = input.file_bytes / 100 * 72 + input.file_bytes % 100 * 72 / 100
-        va = sat_add_u64(weights + 64 * MIB, kv)
+        va = sat_add_u64(weights + 64 * MIB, sat_add_u64(kv, input.recurrent_bytes))
     }
     (kv, va)
 }
@@ -97,15 +100,21 @@ pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
     let gpu_ok = contract.supports_backend(false)
     let embedding = input.arch is "nomic-bert" | "bert" | "jina-bert-v2"
     let (kv, va) = model_memory(input, recipe.runnable_chat)
-    let ram = sat_add_u64(input.file_bytes, sat_add_u64(kv, 512 * MIB))
+    let base = sat_add_u64(input.file_bytes, sat_add_u64(kv, 512 * MIB))
+    let npu_ram = sat_add_u64(base, input.recurrent_bytes)
+    let gpu_ram = sat_add_u64(base, input.recurrent_gpu_bytes)
+    let ram = if !gpu_ok || (input.npu_ready && npu_ok && va <= 3840 * MIB && input.ctx_len <= 8192) { npu_ram } else { gpu_ram }
     let (verdict, reason): (ModelFitVerdict, str) = match input.arch {
         _ if input.file_bytes == 0 || input.arch.is_empty() => (.InvalidModel, "Expected a nonempty GGUF with general.architecture")
         "eagle3" | "dflash" => (.UnsupportedArch, "Draft model; pass with --eagle3 alongside a dense base model")
         "inkling2_loop" | "qwen3moe" => (.UnsupportedArch, "Sparse MoE GGUF; inspect with hexnpu plan-moe (dense NPU path does not load MoE directly)")
-        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Dense models include llama, qwen2, qwen3, mistral, phi3, phi4, lfm2, lfm3, gemma2 and gemma3. ASR supports cohere_asr and cohere_v2.")
+        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Dense models include llama, qwen2, qwen3, qwen35, mistral, phi3, phi4, lfm2, lfm3, gemma2 and gemma3. ASR supports cohere_asr and cohere_v2.")
+        _ if !input.layout_valid => (.InvalidModel, "Invalid GGUF layer layout or recurrent dimensions")
         _ if recipe.runnable_chat && !input.causal => (.UnsupportedArch, "Dense models require causal attention")
         _ if !embedding && !recipe.runnable_asr && !npu_ok && !gpu_ok =>
             (.UnsupportedArch, "Unsupported block for ${input.arch}. Missing ${describe_bcaps(contract.missing_caps(false))}")
+        _ if gpu_ok && ram > input.avail_ram_bytes && gpu_ram <= input.avail_ram_bytes =>
+            (.FitsGpu, "Not enough RAM for Hexagon checkpoints. Use --backend gpu")
         _ if input.avail_ram_bytes > 0 && ram > input.avail_ram_bytes => (.InsufficientRam, "Free RAM or choose a smaller model (need about ${ram / MIB} MiB)")
         _ if embedding => (.FitsCpuEmbedding, "Run on CPU with hexnpu embed")
         _ if recipe.runnable_asr => (.FitsNpu, if input.npu_ready { "Run with hexnpu transcribe" } else { "ASR requires a working Hexagon CDSP" })
@@ -152,8 +161,8 @@ pub fn evaluate_dual_fit(npu_in: ModelFitInput, gpu_in: ModelFitInput, avail_ram
     let grecipe = resolve_model_recipe(gpu_in.arch, gpu_in.ctx_len, 1, .Auto)
     let (nkv, va) = model_memory(npu_in, nrecipe.runnable_chat)
     let (gkv, _) = model_memory(gpu_in, grecipe.runnable_chat)
-    let npu_ram_bytes = sat_add_u64(npu_in.file_bytes, nkv)
-    let gpu_ram_bytes = sat_add_u64(gpu_in.file_bytes, gkv)
+    let npu_ram_bytes = sat_add_u64(npu_in.file_bytes, sat_add_u64(nkv, npu_in.recurrent_bytes))
+    let gpu_ram_bytes = sat_add_u64(gpu_in.file_bytes, sat_add_u64(gkv, gpu_in.recurrent_gpu_bytes))
     let required_ram_bytes = sat_add_u64(sat_add_u64(npu_ram_bytes, gpu_ram_bytes), 512 * MIB)
     let reason = if npu_in.ctx_len == 0 || gpu_in.ctx_len == 0 {
         "Both contexts must be positive"

@@ -55,6 +55,15 @@ hexnpu serve Qwen3-8B --port 8080 --cc 4
 hexnpu transcribe cohere-nano audio.wav --lang en
 ```
 
+For dense Qwen3.5 GGUFs (`qwen35`), use `--backend npu` with a matching, rebuilt
+DSP library or `--backend gpu` on Adreno. Serve one sequence at a time (`--cc 1`).
+The recurrent layers retain state between tokens, so speculative decoding is disabled.
+This does not enable Qwen3.5 MoE or multimodal input.
+
+Thanks to [@CyberZenSec](https://github.com/CyberZenSec) for the original
+Qwen3.5 GGUF loader and Hexagon Gated DeltaNet implementation in
+[#28](https://github.com/abdelkareemkobo/hexengine/pull/28).
+
 Use `hexnpu status --json` to find a running server's URL, active model and endpoints.
 `doctor`, `list`, `pull`, `plan-moe` and `embed` also accept `--json`.
 The installer puts the [HexEngine agent skill](skills/hexengine/SKILL.md) in

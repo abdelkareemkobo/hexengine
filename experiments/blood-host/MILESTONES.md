@@ -37,6 +37,18 @@
 | **Windows 11 ARM64 + Resident Adreno GPU (`PR #9`, `PR #12`, QDC X2 Elite live)** | Linux-only | **`100.55 tok/s`** (`9.95 ms/tok`, `Llama-3.2-1B Q4_0`, Adreno X2-90 `dp4a`, `15.66 GiB` UMA) | `hexnpu.exe` + `hexengine.dll` + `--backend auto` NPU-to-GPU fallback + live HTTP `/v1/chat/completions` + `hexengine_studio.exe` D3D12 GUI |
 | **Hexagon v73 / Snapdragon X1 (`X1E`/`X1P`, `PR #10`)** | `v81`/`v79` only | `X1P-42-100`: **`96.72 tok/s`** Llama-1B (`43 °C`), **`66.87 tok/s`** Qwen2.5-1.5B (`42 °C`) | Compile-time `#if` isolated (`0` binary impact on `v81`/`v79`), runtime `AT_HWCAP2` `wfet` + SME-to-NEON fallback, `v81`/`v79`/`v73` DSP builds verified |
 | **Verification proofs** | `3,085` LOC C unit tests | **`344` native + `92` VM + `284` ASan/UBSan** pure-Blood `pkg/verify` + `pkg/gpu` `Gpu.Sim` proofs | Pure `caps: []` `hexnpu_ir` & `hexnpu_tok` (`slru_moe`, `safetensors`, `kld_audit`, `ThermalWrap`, MoE IR, HF `tokenizer.json`), `SimClock`, `MemFs`, multipart RFC 2046 & server proofs |
+| **Qwen3.5-2B UD-Q4_K_XL** ([CyberZenSec’s #28](https://github.com/abdelkareemkobo/hexengine/pull/28), X2 Elite, 2027-01-01) | — | Warm NPU: **2,279 tok/s prefill, 83.4 tok/s decode**, 285 MiB peak host RSS, peak 66 °C. Adreno: **463 / 49.1 tok/s**, 771 MiB, peak 67.2 °C. | `power-saver`, CPUs 0–5, median of 3, 142 input / 24 output tokens. Includes thermal backoff. Greedy text matched llama.cpp CPU on 9/9 cases (3 prompts × 0.8B Q4_K_M, 0.8B and 2B UD-Q4_K_XL). |
+
+Reproduce the Qwen3.5 run after warming the NPU cache:
+
+```bash
+prompt="Continue the list of integers, separated by commas, in strictly increasing order.
+$(seq -s ', ' 1 34),"
+for backend in npu gpu; do
+    powerprofilesctl launch -p power-saver -- taskset -c 0-5 hexnpu run \
+        Qwen3.5-2B-UD-Q4_K_XL.gguf --backend "$backend" --ctx 2048 --temp 0 --n 24 --prompt "$prompt"
+done
+```
 
 ---
 

@@ -5,7 +5,7 @@ namespace hexnpu_cdsp
 priv fn test_session(ctx: u32) -> CdspSession {
     CdspSession {
         handle: 0, serve_ctx: 0, work: MappedArena { addr: 0, fd: -1, bytes: 0 },
-        arenas: Vec.new_linear(), kv_slabs: Vec.new_linear(), has_conv: false, dim: 128,
+        arenas: Vec.new_linear(), kv_slabs: Vec.new_linear(), conv_slots: 0, dim: 128,
         max_seq: ctx, m_cap: 8, pf_cap: 8, vtcm_bytes: 0, go_seq: 0,
     }
 }

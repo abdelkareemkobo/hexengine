@@ -369,7 +369,7 @@ priv struct DecisionWork {
     base: u32,
     cap: u64,
     ring: bool,
-    hybrid: bool = false,
+    conv_slots: u32,
     checkpoint: hexnpu_ir.DecisionCheckpoint = hexnpu_ir.DecisionCheckpoint {},
     command: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     active: Vec<u32>,
@@ -382,25 +382,26 @@ priv struct DecisionWork {
 // Put the linear engine back before propagating any device or scoring error.
 priv fn decision_step(
     mut engines: Vec<ChatEngine>, mut work: DecisionWork, reuse: u64, ids: [u32],
-    policy: hexnpu_ir.CalibrationPolicy, sequence: bool,
+    policy: hexnpu_ir.CalibrationPolicy, sequence: bool, depth: u64 = 0,
 ) -> DecisionRows needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices }
     fails { DecisionFailure } {
     if work.active.is_empty() || work.active.len() > work.cap { fail .Invalid("Decision exceeds model context") }
     work.prefilled += work.active.len() - reuse
-    // A one-row cache hit and a cold batched prefill can use different
-    // quantized kernels. Always finish with one row, scoring the head once.
-    let last = work.active.len() - 1
-    let spans = [(reuse, last), (last, work.active.len())]
+    // Batched prefill and single-row decode can use different quantized
+    // kernels. Replay the last prompt row and each continuation as before.
+    let prefill_end = work.active.len() - depth - 1
+    let start = reuse
     let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
     match move engine {
         .Npu(eng) => {
             let result = try {
-                for (start, end) in spans {
-                    if start == end { continue }
+                while start < work.active.len() {
+                    let end = std.num.max(start + 1, prefill_end)
                     let command = work.command.chunk(start - reuse, end - reuse, work.active.len() - reuse)
                     ChatDevices.prefill_npu(
                         mut eng, work.active[..end], start, work.base, command, mut work.input, mut work.hidden,
                     ) catch { e => fail decision_device_error(false, e) }
+                    start = end
                 }
                 decision_rows(eng.vocab, mut eng.sk, work.hidden, ids, policy, sequence, false)?
             }
@@ -409,9 +410,10 @@ priv fn decision_step(
         }
         .Gpu(eng) => {
             let result = try {
-                for (start, end) in spans {
-                    if start == end { continue }
+                while start < work.active.len() {
+                    let end = std.num.max(start + 1, prefill_end)
                     prefill_gpu(mut eng, work.active[..end], start, work.base, mut work.hidden) catch { e => fail decision_device_error(true, e) }
+                    start = end
                 }
                 decision_rows(eng.vocab, mut eng.sk, work.hidden, ids, policy, sequence, true)?
             }
@@ -441,12 +443,33 @@ priv fn direct_scores(
 }
 
 priv struct Continuation {
-    prefix: Vec<u32>,
+    depth: u64,
     options: Vec<u64>,
 }
 
-// Depth-first traversal keeps every parent resident until all of its children
-// have been scored. Options sharing a prefix share both prefill and LM head.
+// Slot 1 holds the shared prompt checkpoint, 2 holds this question's root.
+// Keep as many ancestors as fit, then extend slot 0 in place. Only a fork
+// below the last saved ancestor needs to replay the intervening tokens.
+priv fn continuation_start(mut work: DecisionWork, root: u64, depth: u64) -> u64 {
+    let parent = root + depth - 1
+    // In a depth-first walk only a direct descent grows the active path.
+    let descending = work.active.len() == parent
+    if work.ring && !descending { return 0 }
+    if work.conv_slots == 0 { return parent }
+    let slot = 2 + depth.to_u32()
+    if slot > work.conv_slots && descending {
+        work.command = hexnpu_ir.RingState {}
+        return parent
+    }
+    let saved = std.num.min(slot, work.conv_slots) - 1
+    work.command = hexnpu_ir.RingState {
+        active_slot: if slot < work.conv_slots { slot } else { 0 },
+        action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: saved,
+    }
+    root + (saved - 2).to_u64()
+}
+
+// Options sharing a prefix share both prefill and LM head.
 priv fn sequence_scores(
     mut engines: Vec<ChatEngine>, mut work: DecisionWork, reuse: u64, plan: DecisionPlan, policy: hexnpu_ir.CalibrationPolicy,
 ) -> (Vec<f64>, Option<f64>, Option<u32>)
@@ -458,18 +481,20 @@ priv fn sequence_scores(
         if root > work.cap || plan.groups[i].len() - 1 > work.cap - root { fail .Invalid("Sequence exceeds model context") }
         options.push(i)
     }
-    let stack: Vec<Continuation> = [Continuation { prefix: [], options }]
+    if work.conv_slots > 0 { work.command.active_slot = 2 }
+    let stack: Vec<Continuation> = [Continuation { depth: 0, options }]
     let mass: Option<f64> = .None
     let outside: Option<u32> = .None
     while (try stack.pop()) is .Ok(branch) {
-        let depth = branch.prefix.len()
+        let depth = branch.depth
         let start = reuse
         let step_policy = policy
         if depth > 0 {
-            start = root + depth - 1
-            if work.ring && start != work.active.len() { start = 0 }
-            work.active.truncate(root)
-            for id in branch.prefix { work.active.push(id) }
+            start = continuation_start(mut work, root, depth)
+            let keep = std.num.max(start, root)
+            work.active.truncate(keep)
+            let tokens = plan.groups[branch.options[0]].view_of()
+            for i in (keep - root)..depth { work.active.push(tokens[i]) }
             if step_policy.z_mass_mode == .SketchTop256 { step_policy.z_mass_mode = .Fast }
             step_policy.temperature = 1.0
         }
@@ -478,19 +503,7 @@ priv fn sequence_scores(
             let id = plan.groups[i][depth]
             if !ids.contains(id) { ids.push(id) }
         }
-        if work.hybrid {
-            // Each depth is its own active slot. Restoring into the child keeps
-            // the parent snapshot intact even for a one-token fork.
-            let slot = 2 + depth.to_u32()
-            if slot >= hexnpu_ir.HEX2_CONV_SLOTS { fail .Invalid("Decision branch exceeds convolution slots") }
-            if depth == 0 { work.command.active_slot = slot }
-            else {
-                work.command = hexnpu_ir.RingState {
-                    active_slot: slot, action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: slot - 1,
-                }
-            }
-        }
-        let rows = decision_step(mut engines, mut work, start, ids, step_policy, true)?
+        let rows = decision_step(mut engines, mut work, start, ids, step_policy, true, depth)?
         if depth == 0 { mass = rows.mass; outside = rows.outside }
         for j in 0..ids.len() {
             let children: Vec<u64> = []
@@ -501,9 +514,7 @@ priv fn sequence_scores(
                 if depth + 1 < plan.groups[i].len() { children.push(i) }
             }
             if !children.is_empty() {
-                let prefix = branch.prefix.clone()
-                prefix.push(ids[j])
-                stack.push(Continuation { prefix, options: children })
+                stack.push(Continuation { depth: depth + 1, options: children })
             }
         }
     }
@@ -519,13 +530,13 @@ priv fn decision_pass(
 ) -> hexnpu_ir.DecisionResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { DecisionFailure } {
     if work.ring { clear_all_kv_state(mut rt) }
-    let reuse = if work.hybrid {
+    let reuse = if work.conv_slots > 0 {
         let (n, command) = hexnpu_ir.decision_hybrid_transition(work.active, prompt, work.checkpoint)
         work.command = command
         if n == 0 { work.checkpoint.valid = false }
         n
     } else if work.ring { 0u64 } else { hexnpu_ir.common_token_prefix_len(work.active, prompt) }
-    let first = work.hybrid && work.active.len() == reuse
+    let first = work.conv_slots > 0 && work.active.len() == reuse
     work.active = prompt
     if !first { work.reused += reuse }
     if rt.prefix_cache_enabled && !work.ring && !first {
@@ -623,7 +634,7 @@ priv fn checkpoint_prefill(
         }
         .Gpu(eng) => {
             engines.push_linear(.Gpu(move eng))
-            fail .Invalid("ShortConv requires the NPU backend")
+            fail .Invalid("Recurrent checkpoints require the NPU backend")
         }
     }
     work.checkpoint = hexnpu_ir.DecisionCheckpoint { prefix_len: prefix.len(), valid: true }
@@ -645,10 +656,11 @@ priv fn execute_decisions(
         e => fail .Backend(if e.backend == .Gpu { "gpu_error" } else { "npu_error" }, chat_open_message(e))
     }
     let contract = decision_contract(rt)
-    let (max_seq, dim, cpu_r, ring, hybrid) = match dev.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.has_conv)
-        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, false)
+    let (max_seq, dim, cpu_r, ring, conv_slots) = match dev.active_eng.view_linear()[0] {
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.conv_slots)
+        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, 0u32)
     }
+    let hybrid = conv_slots > 0
     rt.slot_cap = compute_slot_cap(max_seq, rt.max_cc)
     let slot = rt.scheduler.admit(request_id) catch { _ => fail .Busy }
     defer {
@@ -669,7 +681,7 @@ priv fn execute_decisions(
         rt.eagle3 = .Some(move e3)
     }
     let work = DecisionWork {
-        base: slot.index.to_u32() * rt.slot_cap, cap: rt.slot_cap.to_u64(), ring, hybrid, active,
+        base: slot.index.to_u32() * rt.slot_cap, cap: rt.slot_cap.to_u64(), ring, conv_slots, active,
         input: Vec.filled(dim, 0.0f32), hidden: Vec.filled(dim, 0.0f32),
     }
     let batch = prepare_decisions(rt.tok, req, contract, work.cap)?

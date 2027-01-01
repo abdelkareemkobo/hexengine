@@ -34,15 +34,21 @@ priv fn model_fit_input(
     let header = read_gguf_prefix(path, size) ?? std.bytes.Bytes.new()
     let info = gguf.inspect(header, size)
     let arch = if valid_gguf_prefix(info, header.len(), size) { gguf.get_str(header, "general.architecture") ?? "" } else { "" }
-    let n_layer = gguf.get_u32(header, "$arch.block_count") ?? 0
-    let dim = gguf.get_u32(header, "$arch.embedding_length") ?? 0
-    let heads = gguf.get_u32(header, "$arch.attention.head_count") ?? 0
-    let layout = hexnpu_cdsp.gguf_layer_layout(header, arch, n_layer) ?? hexnpu_cdsp.LayerLayout {}
+    let (layout, n_layer, layout_valid) = match try hexnpu_cdsp.gguf_trunk(header, arch) {
+        .Ok((l, visits)) => (l, visits.len().to_u32(), true)
+        .Err(_) => (hexnpu_cdsp.LayerLayout {}, 0u32, !hexnpu_ir.is_supported_dense_arch(arch))
+    }
+    let dim = layout.dim
+    let conv = layout.n_conv_layers
+    let taps = layout.shortconv_l_cache
+    let spec = layout.deltanet_spec
     hexnpu_ir.ModelFitInput {
         file_bytes: size, ctx_len: ctx, avail_ram_bytes: ram, npu_ready: ready, sku,
-        n_layer: n_layer - layout.n_conv_layers,
+        n_layer: n_layer - conv, layout_valid,
+        recurrent_bytes: hexnpu_ir.recurrent_state_bytes(conv, dim, taps, spec),
+        recurrent_gpu_bytes: hexnpu_ir.recurrent_state_bytes(conv, dim, taps, spec, true),
         causal: gguf.get_bool(header, "$arch.attention.causal") ?? true,
-        head_dim: gguf.get_u32(header, "$arch.attention.key_length") ?? (if heads > 0 { dim / heads } else { 128u32 }),
+        head_dim: layout.head_dim,
         n_embd: dim,
         n_kv_head: layout.n_kv_heads,
         arch,

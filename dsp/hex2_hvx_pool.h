@@ -7,6 +7,7 @@
 #define HEX2_PF_LT_BLK 16U
 
 #define HEX2_HVX_MAX_WORKERS 8U
+#define HEX2_DN_HMX_SCRATCH_FLOATS 256U /* per worker: two slots of 128 floats */
 #define HEX2_GEMV_MAX_ITEMS 64U  /* split-K work items per chunk */
 #define HEX2_ABLK_PER_ROW 1U     /* per-row whole-K symmetric int8 (native HMX N2X / SC / C GEMV) */
 
@@ -44,6 +45,12 @@ typedef enum {
     HEX2_JOB_PF_PACK       = 28, /* FP32 rows -> FP16 activation tiles */
     HEX2_JOB_RMSNORM_QUANT = 29, /* Fused RMSNorm -> FP32 dst + per-32/256 int8 aq/as/asum16 */
     HEX2_JOB_SWIGLU_QUANT  = 30, /* Fused SwiGLU/GeGLU -> FP32 dst + per-32/256 int8 aq/as/asum16 */
+    HEX2_JOB_DELTANET_CONV = 31, /* DeltaNet causal conv1d + SiLU + per-head Q/K L2-norm */
+    HEX2_JOB_DELTANET_STEP = 32, /* DeltaNet transposed-S M=1/small-M recurrence + gated RMSNorm (+ optional Q8_0 quant) */
+    HEX2_JOB_DELTANET_CHUNK = 33, /* DeltaNet chunkwise WY-form FP32 prefill (C<=32) -> FP16 pf_a */
+    HEX2_JOB_DELTANET_HMX_PREP = 34, /* HMX chunkwise DeltaNet: pack K, Q, S_T, K^T, K_dec^T */
+    HEX2_JOB_DELTANET_HMX_MID  = 35, /* HMX chunkwise DeltaNet: solve T=(I+A)^-1, pack A_T, A_P, W_BRHS */
+    HEX2_JOB_DELTANET_HMX_OUT  = 36, /* HMX chunkwise DeltaNet: gated RMSNorm -> pf_a + S_T update */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -62,6 +69,18 @@ typedef struct {
     float        eps;
     float       *conv_state;    /* chronological VTCM rows, oldest first */
     uint32_t     d_conv, skip_state_write;
+    /* DeltaNet parameters */
+    uint32_t     dn_hv, dn_hk, dn_dh, dn_h0, dn_wave_heads, dn_quant_ablk, dn_m0, dn_c;
+    uint32_t     dn_slot, dn_qk_reuse;
+    const float *dn_ba;           /* SLOT_V: [M x align32(2*H_v)] */
+    float       *dn_ssm_stage;    /* VTCM [dn_wave_heads x dh x dh] (or 32 KiB HMX-aligned FP16 W_S per head) */
+    float       *dn_s_scales;     /* VTCM [dn_hv] per-head FP16 state scales (128-B aligned, 0 = uninitialized) */
+    uint8_t     *dn_chunk_scratch;/* VTCM scratch from idle pf_e[0..1] */
+    uint8_t     *dn_qk_cache;     /* optional VTCM shared Q/K/KT/KK/QK cache (4 x 14 tiles = 112 KiB) */
+    float       *dn_ddr_scratch;  /* per worker: 2 x 32 x dh floats (FP32) or HEX2_DN_HMX_SCRATCH_FLOATS */
+    float        dn_s_scale[HEX2_HVX_MAX_WORKERS];
+    float        dn_wd_scale[HEX2_HVX_MAX_WORKERS];
+    float        dn_dec_end[HEX2_HVX_MAX_WORKERS];
 
     /* Quantized activations (cached DDR: the GEMV reads them with scalar loads, which stall on VTCM):
      * token m at aq + m*act_stride, as + m*act_stride/32, asum16 + m*act_stride/16 */

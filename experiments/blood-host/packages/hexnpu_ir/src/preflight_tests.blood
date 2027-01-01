@@ -176,6 +176,32 @@ test "verify: pure preflight_estimate classifies PureNpu, CoStream, HybridGpu, a
     assert fit_bad is ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { .. } }
 }
 
+test "DeltaNet checkpoints stay fixed when attention context doubles" {
+    let caps = snapdragon_x2_elite_caps()
+    let shape = deltanet_pack_spec(16, 16, 128)
+    let spec = ModelSpec {
+        n_layers: 24, n_conv_layers: 18, shortconv_l_cache: 4, deltanet_spec: shape,
+        dim: 2048, ffn_dim: 6144, n_kv_heads: 2, head_dim: 256, vocab_size: 248320,
+        sram_bytes: 2200000, tiles_bytes: 640000000, vocab_bytes: 128000000,
+    }
+    let per_layer = 3u64 * 6144 * 4 + 16 * 128 * 128 * 4
+    assert recurrent_state_bytes(18, 2048, 4, shape) == 18 * 4 * per_layer
+    assert recurrent_state_bytes(18, 2048, 4, shape, true) == 18 * per_layer
+    for ctx in [2048u32, 4096u32] {
+        let kv = 6 * kv_layer_bytes_u64(ctx, 512, .Q8_0)
+        caps.host_ram_bytes = spec.tiles_bytes + spec.vocab_bytes + kv + HEX2_WORK_KV_OFF + 18 * 4 * per_layer + 134217728
+        let .PureNpu { kv_bytes, .. } = preflight_estimate(caps, spec, ctx, 8) else { assert false; return }
+        assert kv_bytes == kv
+        caps.host_ram_bytes -= 1
+        assert preflight_estimate(caps, spec, ctx, 8) is .Unsafe(.HostRamOverflow { .. })
+    }
+    for invalid in [deltanet_pack_spec(16, 3, 128), deltanet_pack_spec(16, 0, 128),
+                    deltanet_pack_spec(16, 16, 24), shape | 0x01000000u32] {
+        assert preflight_estimate(caps, ModelSpec { deltanet_spec: invalid, ..spec }, 4096, 8) is .Unsafe(.InvalidModelDims)
+    }
+    assert preflight_estimate(caps, ModelSpec { shortconv_l_cache: 9, ..spec }, 4096, 8) is .Unsafe(.InvalidModelDims)
+}
+
 test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 preflight fit" {
     assert hex2_fmt_tile_rows(HEX2_W4G32_Q4_0) == 32u32
     assert hex2_fmt_tile_rows(HEX2_W4_HMX_N2X) == 64u32
