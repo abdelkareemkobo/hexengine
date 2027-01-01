@@ -108,6 +108,7 @@ typedef enum {
     HEX2_OP_CONV_DW     = 10, /* 1D depthwise conv over [T x D] with folded BN (aux0 = w[k x D], aux1 = b[D]) */
     HEX2_OP_CROSS_ATTN  = 11, /* bit0 WRITE_KV: encoder writes cross_kv[layer]; bit0=0: decoder cross-attn */
     HEX2_OP_SHORTCONV   = 12, /* layer=conv index, n=dim, k=taps, aux0=tap-major SRAM offset */
+    HEX2_OP_DELTANET    = 13, /* layer=ssm index, fmt=(H_v<<8)|H_k, n=val_dim, k=taps, aux0=conv_w, aux1=params */
 } hex2_vm_op_t;
 
 /* RMSNORM / LayerNorm flags */
@@ -165,6 +166,32 @@ typedef enum {
 #define HEX2_CONV_ACT_RESTORE 2U
 #define HEX2_CONV_ACT_ZERO 3U
 #define HEX2_CONV_ACT_ZERO_SNAP 4U
+#define HEX2_CONV_SLOTS 18U
+#define HEX2_DELTANET_SLOTS 4U
+
+/* DeltaNet spec packed into Hex2ExtHdr.pad (0 = ShortConv / non-DeltaNet) */
+#define HEX2_DELTANET_PACK(hv, hk, dh) \
+    ((((uint32_t)(hv) & 0xFFU) << 16) | (((uint32_t)(hk) & 0xFFU) << 8) | ((((uint32_t)(dh)) >> 3) & 0xFFU))
+#define HEX2_DELTANET_HV(s)    (((s) >> 16) & 0xFFU)
+#define HEX2_DELTANET_HK(s)    (((s) >> 8) & 0xFFU)
+#define HEX2_DELTANET_DHEAD(s) (((s) & 0xFFU) << 3)
+#define HEX2_DELTANET_CONV_DIM(hv, hk, dh) ((2U * (hk) + (hv)) * (dh))
+#define HEX2_DELTANET_BA_STRIDE(hv)        (((2U * (hv)) + 31U) & ~31U)
+#define HEX2_DELTANET_PARAMS_FLOATS(hv, dh) (HEX2_DELTANET_BA_STRIDE(hv) + (dh))
+
+static inline uint32_t hex2_conv_hist_bytes(uint32_t d_conv, uint32_t conv_dim) {
+    return ((d_conv * conv_dim * 4U) + 127U) & ~127U;
+}
+
+static inline uint32_t hex2_conv_layer_bytes(uint32_t d_conv, uint32_t conv_dim, uint32_t deltanet_spec) {
+    uint32_t b = hex2_conv_hist_bytes(d_conv, conv_dim);
+    if (deltanet_spec) {
+        const uint32_t hv = HEX2_DELTANET_HV(deltanet_spec);
+        const uint32_t dh = HEX2_DELTANET_DHEAD(deltanet_spec);
+        b += hv * dh * dh * 4U;
+    }
+    return (b + 4095U) & ~4095U;
+}
 
 #define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
 #define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */

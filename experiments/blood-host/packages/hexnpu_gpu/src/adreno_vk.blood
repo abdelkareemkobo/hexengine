@@ -101,6 +101,8 @@ pub linear struct AdrenoSession {
     pub max_seq: u32,
     pub kv_type: u32,
     pub max_storage_buffer_range: u64 = ADRENO_MAX_SSBO_RANGE,
+    pub upload_chunks: Vec<WeightChunk> = [],
+    pub recurrent: bool = false,
     pub n_weight_chunks: u32,
     pub n_kv_chunks: u32,
     pub total_weight_bytes: u64,
@@ -148,18 +150,43 @@ pub fn adreno_session_open(
     kv_type: u32,
     ext: GpuExtCfg,
 ) -> AdrenoSession needs { AdrenoVkShim } fails { AdrenoError } {
+    let recurrent = ext.deltanet_spec != 0
+    if recurrent {
+        let wire = hexnpu_ir.hex2_ext_hdr_empty()
+        wire.pad = ext.deltanet_spec
+        wire.shortconv_l_cache = ext.shortconv_l_cache
+        wire.n_conv_layers = ext.n_conv_layers
+        wire.sram_rope_freq_swa_off = ext.sram_rope_freq_swa_off
+        if hexnpu_ir.verify_npu_ir_for(
+            .AdrenoGpu, ops, hexnpu_ir.snapdragon_x2_elite_caps(), [tiles_bytes], sram.len(),
+            hdr.dim, hdr.ffn_dim, hdr.head_dim, wire, hdr.rope_dim,
+        ) is .Err(error) {
+            fail AdrenoError.PlanRejected { reason: .InvalidProgram { error } }
+        }
+    }
     let (hw_max_ssbo, hw_uma_bytes) = adreno_probe_limits()
     let w_plan = match plan_weight_chunks(ops, tiles_bytes, ext.max_chunk_mib, hw_max_ssbo) {
         .Ok(p) => p
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
     let eff_seq = if max_seq > 0u32 { max_seq } else if hdr.max_seq > 0u32 { hdr.max_seq } else { 1024u32 }
-    let kv_plan = match plan_kv_chunks(hdr.n_layers, hdr.n_kv_heads, hdr.head_dim, eff_seq, kv_type, ext, hw_max_ssbo) {
+    let kv_plan = match plan_kv_chunks(hdr.n_layers, hdr.n_kv_heads, hdr.head_dim, eff_seq, kv_type, ext, hw_max_ssbo, ops) {
         .Ok(p) => p
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
-    let slot_lay = plan_slot_layout(hdr.dim, hdr.ffn_dim, hdr.n_heads, hdr.n_kv_heads, hdr.head_dim, ops)
-    match verify_uma_budget(w_plan, kv_plan, sram.len(), slot_lay.slots_bytes, hw_uma_bytes) {
+    let slots = plan_slot_layout(hdr.dim, hdr.ffn_dim, hdr.n_heads, hdr.n_kv_heads, hdr.head_dim, ops, hdr.max_k)
+    let sram_size = if sram.is_empty() { 256u64 } else { sram.len() }
+    let workspace = 0u64
+    for bytes in [slots.slots_bytes, slots.aq_bytes, slots.as_bytes, slots.asum16_bytes, slots.gate_bytes] {
+        if bytes > hw_max_ssbo {
+            fail AdrenoError.PlanRejected { reason: .BufferExceedsRange { bytes, limit: hw_max_ssbo } }
+        }
+        workspace += bytes
+    }
+    if sram_size > hw_max_ssbo {
+        fail AdrenoError.PlanRejected { reason: .BufferExceedsRange { bytes: sram_size, limit: hw_max_ssbo } }
+    }
+    match verify_uma_budget(w_plan, kv_plan, sram_size, workspace, hw_uma_bytes) {
         .Ok(_) => ()
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
@@ -169,11 +196,8 @@ pub fn adreno_session_open(
     let inst_bytes = hexnpu_ir.encode_vm_insts(insts, [])
 
     // Ensure non-empty slices for FFI pointers even if caller passed empty vecs
-    let sw_slice: Vec<u32> = if ext.sliding_window.len() > 0u64 {
-        std.slice.to_vec(ext.sliding_window.view_of())
-    } else {
-        Vec.filled<u32>(1u64, 0u32)
-    }
+    let dummy_sw: Vec<u32> = [0]
+    let sw_slice: view Vec<u32> = if ext.sliding_window.is_empty() { dummy_sw } else { ext.sliding_window }
     let sw_n = ext.sliding_window.len().to_u32()
 
     let dummy: Vec<u8> = [0]
@@ -182,18 +206,14 @@ pub fn adreno_session_open(
     let kv_types_slice: view Vec<u8> = if ext.kv_types.is_empty() { dummy } else { ext.kv_types }
     let kv_types_n = std.num.min(ext.kv_types.len(), hdr.n_layers.to_u64()).to_u32()
 
-    let sram_buf: Vec<u8> = if sram.len() > 0u64 {
-        std.slice.to_vec(sram)
-    } else {
-        Vec.filled<u8>(16u64, 0u8)
-    }
+    let sram_buf: [u8] = if sram.is_empty() { dummy.view_of() } else { sram }
 
     let handle = AdrenoVkShim.create(
         hdr_bytes.view_of(),
         hdr_bytes.len(),
         inst_bytes.view_of(),
         insts.len().to_u32(),
-        sram_buf.view_of(),
+        sram_buf,
         sram.len(),
         hex2_fd,
         tiles_file_off,
@@ -220,15 +240,18 @@ pub fn adreno_session_open(
         fail AdrenoError.CreateFailed
     }
 
+    let WeightChunkPlan { chunks, total_weight_bytes, .. } = w_plan
     AdrenoSession {
         handle: handle,
         dim: hdr.dim,
         max_seq: eff_seq,
         kv_type: kv_type,
         max_storage_buffer_range: hw_max_ssbo,
-        n_weight_chunks: w_plan.chunks.len().to_u32(),
+        recurrent,
+        n_weight_chunks: chunks.len().to_u32(),
+        upload_chunks: if hex2_fd < 0 { chunks } else { [] },
         n_kv_chunks: kv_plan.chunk_bytes.len().to_u32(),
-        total_weight_bytes: w_plan.total_weight_bytes,
+        total_weight_bytes,
         total_kv_bytes: kv_plan.total_kv_bytes,
         lease: lease,
         ring: ring,
@@ -249,6 +272,7 @@ pub fn adreno_session_upload_chunk(
 pub fn adreno_session_finalize_weights(mut sess: AdrenoSession) needs { AdrenoVkShim } fails { AdrenoError } {
     let rc = AdrenoVkShim.finalize_weights(sess.handle)
     if rc != 0i32 { fail AdrenoError.UploadFailed { code: rc } }
+    sess.upload_chunks = []
 }
 
 pub fn adreno_session_step(
@@ -279,7 +303,7 @@ pub fn adreno_session_step_multi_seq(
     mut sess: AdrenoSession, x_in: [f32], mut x_out: [f32], seq_base: [u32], seq_pos: [u32],
 ) -> AdrenoStepMetrics needs { AdrenoVkShim } fails { AdrenoError } {
     let rows = seq_base.len()
-    if rows == 0 || rows > ADRENO_MAX_TOKENS.to_u64() || seq_pos.len() != rows {
+    if sess.recurrent || rows == 0 || rows > ADRENO_MAX_TOKENS.to_u64() || seq_pos.len() != rows {
         fail AdrenoError.StepFailed { code: -1 }
     }
     let need = rows * sess.dim.to_u64()
@@ -318,20 +342,7 @@ pub fn adreno_session_info(sess: AdrenoSession) -> AdrenoSessionInfo needs { Adr
 
 @cold
 pub fn adreno_session_close(move sess: AdrenoSession) needs { AdrenoVkShim } {
-    let AdrenoSession {
-        handle,
-        dim: _,
-        max_seq: _,
-        kv_type: _,
-        max_storage_buffer_range: _,
-        n_weight_chunks: _,
-        n_kv_chunks: _,
-        total_weight_bytes: _,
-        total_kv_bytes: _,
-        lease,
-        ring,
-        step_count: _,
-    } = sess
+    let AdrenoSession { handle, lease, ring, .. } = sess
     let _ = lease.retire_device(1u64)
     let _ = ring.slot_count()
     if handle != 0u64 {

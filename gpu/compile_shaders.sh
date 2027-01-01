@@ -44,6 +44,10 @@ for file in rmsnorm.comp quant_act_q8.comp attn_prep.comp attention.comp swiglu.
     emit_spv "${file%.*}" "${SHADER_DIR}/${file}"
 done
 
+emit_spv deltanet_prep   "${SHADER_DIR}/deltanet.comp" -DDN_PREP
+emit_spv deltanet_update "${SHADER_DIR}/deltanet.comp" -DDN_UPDATE
+emit_spv deltanet_norm   "${SHADER_DIR}/deltanet.comp" -DDN_NORM
+
 for fmt in q4_0 q4_1 q4_k q6_k q8_0; do
     emit_spv "matmul_${fmt}_m1"  "${SHADER_DIR}/matmul_${fmt}.comp" -DBM=1
     emit_spv "matmul_${fmt}_m8"  "${SHADER_DIR}/matmul_${fmt}.comp" -DBM=8

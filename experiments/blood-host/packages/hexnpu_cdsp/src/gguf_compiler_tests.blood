@@ -48,18 +48,19 @@ test "GGUF SRAM preserves optional bias and norm order and the zero sentinel" {
     let data = moe_test_gguf(false)
     let tensors: Map<str, GgufTensorLoc> = Map.new()
     gguf_index_shard_bytes(0, data, mut tensors)?
-    let plain = build_gguf_sram_archive(data, .None, tensors, "llama", 1, 1024, 64, 10000.0)?
+    let layout = LayerLayout { dim: 64, n_heads: 1, head_dim: 64, layer_kv_heads: [1] }
+    let plain = build_gguf_sram_archive(data, .None, tensors, "llama", 1, 1024, 64, 10000.0, layout)?
     assert plain.att_flags == 0 && plain.layers[0].attn_norm == 128
     assert plain.layers[0].bias[0] == 0 && plain.layers[0].q_norm == 0
     assert plain.layers[0].ffn_norm == 384 && plain.output_norm == 640 && plain.rope == 896
     assert plain.bytes.len() == 1024
     let .Some(v) = tensors.lookup("blk.0.attn_norm.weight") else { assert false; return }
     tensors.insert("blk.0.attn_q.bias", v.clone())
-    assert (try build_gguf_sram_archive(data, .None, tensors, "qwen3", 1, 1024, 64, 10000.0)) is .Err(NpuError.GgufFailed { code: -30 })
+    assert (try build_gguf_sram_archive(data, .None, tensors, "qwen3", 1, 1024, 64, 10000.0, layout)) is .Err(NpuError.GgufFailed { code: -30 })
     for suffix in ["k.bias", "v.bias", "q_norm.weight", "k_norm.weight"] {
         tensors.insert("blk.0.attn_$suffix", v.clone())
     }
-    let q = build_gguf_sram_archive(data, .None, tensors, "qwen3", 1, 1024, 64, 10000.0)?
+    let q = build_gguf_sram_archive(data, .None, tensors, "qwen3", 1, 1024, 64, 10000.0, layout)?
     assert q.att_flags == (hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_QK_NORM)
     let layer = q.layers[0]
     assert layer.bias[0] == 384 && layer.bias[1] == 640 && layer.bias[2] == 896
@@ -153,7 +154,7 @@ test "dense GGUF packs two physical layers into HEX2 with four independent KV sl
         for job in plan.jobs {
             let end = job.dst_off + job.nrows / hexnpu_ir.tile_fmt_rows(job.fmt) * job.tile_bytes
             let dst = image.slice_mut(job.dst_off, end)
-            pack_dense_job(job, bytes, mut dst)
+            pack_dense_job(job, bytes, bytes, mut dst)
         }
     }
     let .Some(hdr) = hexnpu_ir.parse_hex2_header(image) else { assert false; return }
@@ -735,7 +736,7 @@ test "LFM3 compiles causal, local and ShortConv layers with padded gates and opt
             gates += 1
             assert job.nrows == 32 && job.pad_rows == 28 && job.fmt == .Q4_0
             let tile = Vec.filled(job.tile_bytes, 255u8)
-            pack_dense_job(job, bytes, mut tile)
+            pack_dense_job(job, bytes, bytes, mut tile)
             for r in 0..32u64 { assert tile[1024 + 2 * r] == (if r < 4 { 1u8 } else { 0u8 }) }
         }
     }
@@ -866,5 +867,246 @@ test "GGUF preflight packs portable HEX2 for X1 without changing native v79 and 
         assert (plan.stats.hmx_n2x_tensors > 0) == (sku != .X1EliteV73)
         assert plan.hdr.magic == hexnpu_ir.HEX2_MAGIC && plan.hdr.n_layers == 4
         assert plan.stats.hmx_sc_tensors == 0 && plan.stats.hmx_c_tensors == 0
+    }
+}
+
+test "live DeltaNet: paired prefill rows and the following decode agree with split prefill" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CdspHw } {
+        let path = std.sys.Env.var_non_empty("HEXENGINE_TEST_DELTANET_GGUF") ?? ""
+        if path.is_empty() { return }
+        let slot = cdsp_slot_new()
+        let eng = active_engine_open(slot, path, "", dense_loop_options())?
+        defer active_engine_close(slot, move eng)
+        assert eng.sess.conv_slots == hexnpu_ir.HEX2_DELTANET_SLOTS && eng.sess.pf_cap >= 5
+        let dim = active_engine_dim(eng)
+        let ids: [u32; 6] = [43, 17, 81, 22, 59, 13]
+        let input = Vec.filled(6 * dim, 0.0f32)
+        for t in 0..6 {
+            active_engine_read_emb(eng, ids[t], mut input[t * dim..(t + 1) * dim])?
+        }
+
+        // The 5-row chunk uses HMX for the recurrence. Splitting it into 3+2
+        // keeps the projections in HMX but uses HVX for each recurrent step.
+        let chunk = Vec.filled(6 * dim, 0.0f32)
+        let split = Vec.filled(6 * dim, 0.0f32)
+        active_engine_step_batch(mut eng, input[..5 * dim], 5, 0, mut chunk[..5 * dim])?
+        active_engine_step_m1(mut eng, input[5 * dim..], 5, mut chunk[5 * dim..])?
+        active_engine_step_batch(mut eng, input[..3 * dim], 3, 0, mut split[..3 * dim])?
+        active_engine_step_batch(mut eng, input[3 * dim..5 * dim], 2, 3, mut split[3 * dim..5 * dim])?
+        active_engine_step_m1(mut eng, input[5 * dim..], 5, mut split[5 * dim..])?
+
+        // Check every row: a broken reduction on the odd lane can leave the
+        // final (even) row intact. Allow rounding from the FP16 tile products.
+        for t in 0..6 {
+            let error = 0.0f32
+            let energy = 0.0f32
+            for i in t * dim..(t + 1) * dim {
+                let diff = chunk[i] - split[i]
+                error += diff * diff
+                energy += split[i] * split[i]
+            }
+            assert error < 0.0625f32 * energy
+        }
+    }
+}
+
+priv fn qwen35_fixture(fused: bool, replace_key: str = "", replace_value: u32 = 0) -> std.bytes.Bytes {
+    // 2-layer trunk (blk.0 DeltaNet + blk.1 full attention) + optional MTP draft blk.2 (nextn=1 when fused)
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let dim: u64 = 128
+    let ffn: u64 = 256
+    let hd: u64 = 256
+    let n_heads: u64 = 2
+    let n_kv: u64 = 1
+    let q_dim: u64 = n_heads * hd
+    let kv_dim: u64 = n_kv * hd
+    let hk: u64 = 2
+    let hv: u64 = 4
+    let dh: u64 = 32
+    let vdim: u64 = hv * dh
+    let cdim: u64 = (2 * hk + hv) * dh
+    // Tensors: token_embd + output_norm + blk.0 (12 fused / 14 sep) + blk.1 (11)
+    let n_tensors: u64 = 2 + (if fused { 12u64 } else { 14u64 }) + 11
+    let n_kv_meta: u64 = if fused { 16u64 } else { 15u64 }
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le(n_tensors)
+    w.push_u64_le(n_kv_meta)
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, "qwen35")
+    for (key, val) in [
+        ("block_count", if fused { 3u32 } else { 2u32 }),
+        ("embedding_length", dim.to_u32()), ("feed_forward_length", ffn.to_u32()),
+        ("attention.head_count", n_heads.to_u32()), ("attention.head_count_kv", n_kv.to_u32()),
+        ("attention.key_length", hd.to_u32()), ("attention.value_length", hd.to_u32()),
+        ("rope.dimension_count", 64u32), ("full_attention_interval", 2u32),
+        ("ssm.conv_kernel", 4u32), ("ssm.state_size", dh.to_u32()),
+        ("ssm.group_count", hk.to_u32()), ("ssm.time_step_rank", hv.to_u32()),
+        ("ssm.inner_size", vdim.to_u32()),
+    ] {
+        moe_test_string(mut w, "qwen35.$key")
+        w.push_u32_le(4)
+        w.push_u32_le(if key == replace_key { replace_value } else { val })
+    }
+    if fused {
+        moe_test_string(mut w, "qwen35.nextn_predict_layers")
+        w.push_u32_le(4)
+        w.push_u32_le(if replace_key == "nextn_predict_layers" { replace_value } else { 1 })
+    }
+    moe_test_tensor(mut w, mut data, "token_embd", [dim, 64], 0, 0)
+    moe_test_tensor(mut w, mut data, "output_norm", [dim], 0, 0)
+    // blk.0: DeltaNet layer
+    moe_test_tensor(mut w, mut data, "blk.0.attn_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.post_attention_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ssm_conv1d", [4, cdim], 0, 0)
+    // Raw non-.weight tensor `blk.0.ssm_a` and `.bias` tensor `blk.0.ssm_dt.bias`
+    for (raw_name, len) in [("blk.0.ssm_a", hv), ("blk.0.ssm_dt.bias", hv), ("blk.0.ssm_norm.weight", dh)] {
+        moe_test_string(mut w, raw_name)
+        w.push_u32_le(1)
+        w.push_u64_le(len)
+        w.push_u32_le(0)
+        let off = align_up_u64(data.len(), 32)
+        data.resize(off + len * 4, 0)
+        w.push_u64_le(off)
+    }
+    let qkv_offset = data.len()
+    if fused {
+        moe_test_tensor(mut w, mut data, "blk.0.attn_qkv_gate", [dim, cdim + vdim], 2, 1)
+        moe_test_tensor(mut w, mut data, "blk.0.ssm_beta_alpha", [dim, 2 * hv], 2, 0)
+    } else {
+        moe_test_tensor(mut w, mut data, "blk.0.attn_qkv", [dim, cdim], 2, 1)
+        moe_test_tensor(mut w, mut data, "blk.0.attn_gate", [dim, vdim], 2, 1)
+        moe_test_tensor(mut w, mut data, "blk.0.ssm_beta", [dim, hv], 8, 0)
+        moe_test_tensor(mut w, mut data, "blk.0.ssm_alpha", [dim, hv], 8, 0)
+    }
+    // Mark the first scale on each row so zero padding, halves and row
+    // order can be checked in the packed tiles, not just the descriptors.
+    let stride = ggml_tensor_row_bytes(2, dim)
+    let ba_stride = ggml_tensor_row_bytes(if fused { 2 } else { 8 }, dim)
+    let ba = qkv_offset + (cdim + vdim) * stride
+    for r in 0..vdim { data.copy_from_slice(qkv_offset + (cdim + r) * stride, [2u8], 0, 1) }
+    for r in 0..2 * hv { data.copy_from_slice(ba + r * ba_stride, [(r + 1).to_u8()], 0, 1) }
+    moe_test_tensor(mut w, mut data, "blk.0.ssm_out", [vdim, dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ffn_gate", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ffn_up", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.ffn_down", [ffn, dim], 2, 0)
+    // blk.1: Full-attention layer (interleaved attn_q [dim, 2*q_dim])
+    moe_test_tensor(mut w, mut data, "blk.1.attn_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.post_attention_norm", [dim], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_q_norm", [hd], 0, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_k_norm", [hd], 0, 0)
+    let q_offset = data.len()
+    moe_test_tensor(mut w, mut data, "blk.1.attn_q", [dim, 2 * q_dim], 2, 0)
+    for r in 0..2 * q_dim {
+        data.copy_from_slice(q_offset + r * stride, [(r / 32 + 1).to_u8()], 0, 1)
+    }
+    moe_test_tensor(mut w, mut data, "blk.1.attn_k", [dim, kv_dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_v", [dim, kv_dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.attn_output", [q_dim, dim], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.ffn_gate", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.ffn_up", [dim, ffn], 2, 0)
+    moe_test_tensor(mut w, mut data, "blk.1.ffn_down", [ffn, dim], 2, 0)
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data)
+    w
+}
+
+test "Qwen3.5 compiles fused and separate DeltaNet, nextn trim, and interleaved Q+gate" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    for fused in [true, false] {
+        let bytes = qwen35_fixture(fused)
+        let plan = plan_dense_gguf(bytes, caps, dense_loop_options())?
+        assert plan.hdr.n_layers == 2 && plan.hdr.ext_off == hexnpu_ir.HEX2_EXT_OFF_STD
+        assert plan.sram.ext.n_conv_layers == 1 && plan.sram.ext.shortconv_l_cache == 4
+        assert plan.sram.ext.pad == hexnpu_ir.deltanet_pack_spec(4, 2, 32)
+        let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest, plan.hdr.n_instructions) else { assert false; return }
+        let dn_seen = 0u32
+        let gate_seen = 0u32
+        for i in 0..prog.len() {
+            let ins = prog[i]
+            if ins.op == hexnpu_ir.HEX2_OP_DELTANET {
+                dn_seen += 1
+                assert ins.layer == 0 && ins.fmt == ((4u16 << 8u16) | 2u16) && ins.n == 128 && ins.k == 4
+                assert prog[i - 3].n == 256 && prog[i - 2].n == 128 && prog[i - 1].n == 32
+                assert prog[i + 1].k == 128 && prog[i + 1].n == 128
+            }
+            if ins.op == hexnpu_ir.HEX2_OP_SWIGLU && ins.flags == hexnpu_ir.HEX2_SWIGLU_SIGMOID_MUL {
+                gate_seen += 1
+                assert ins.n == 512 && ins.k == 0
+            }
+        }
+        assert dn_seen == 1 && gate_seen == 1
+        let tensors: Map<str, GgufTensorLoc> = Map.new()
+        gguf_index_shard_bytes(0, bytes, mut tensors)?
+        let meta = parse_dense_gguf_meta(bytes, tensors, false)?
+        let gpu = plan_dense_gpu_weights(meta, tensors, false)?
+        assert meta.n_layers == 2 && gpu.jobs.len() == 15
+        provide { std.tasks.PoolTasks } {
+            for i in [0u64, 1, 2, 7, 11] {
+                let job = plan.jobs[i]
+                let sz = job.nrows / hexnpu_ir.tile_fmt_rows(job.fmt) * job.tile_bytes
+                let dst = Vec.filled(sz, 255u8)
+                let device = Vec.filled(sz, 0u8)
+                pack_dense_job(job, bytes, bytes, mut dst)
+                pack_dense_job(gpu.jobs[i], bytes, bytes, mut device)
+                assert dst == device
+                if i == 2 {
+                    let scales = if fused { 1024u64 } else { 2048u64 }
+                    for r in 0..32u64 {
+                        assert dst[scales + r * 2] == (if r < 8 { (r + 1).to_u8() } else { 0u8 })
+                    }
+                } else if i < 2 {
+                    assert dst[1024] == i + 1
+                } else {
+                    for tile in 0..16u64 {
+                        let expected = (tile / 8) * 16 + tile % 8 + (if i == 7 { 1u64 } else { 9u64 })
+                        assert dst[tile * job.tile_bytes + 1024] == expected
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "DeltaNet rejects malformed MTP, state and attention dimensions before planning" {
+    for (key, value) in [
+        ("nextn_predict_layers", 3u32), ("nextn_predict_layers", std.u32.MAX),
+        ("full_attention_interval", 0u32), ("full_attention_interval", 1u32), ("full_attention_interval", 3u32),
+        ("ssm.group_count", 3u32), ("ssm.time_step_rank", std.u32.MAX),
+        ("ssm.state_size", std.u32.MAX), ("ssm.inner_size", 64u32), ("ssm.conv_kernel", 1u32),
+    ] {
+        let bytes = qwen35_fixture(true, key, value)
+        assert (try gguf_trunk(bytes, "qwen35")).is_err()
+    }
+    for (key, value) in [("attention.value_length", 128u32), ("attention.head_count", std.u32.MAX)] {
+        let bytes = qwen35_fixture(false, key, value)
+        let tensors: Map<str, GgufTensorLoc> = Map.new()
+        gguf_index_shard_bytes(0, bytes, mut tensors)?
+        for npu in [true, false] { assert (try parse_dense_gguf_meta(bytes, tensors, npu)).is_err() }
+    }
+}
+
+test "DeltaNet rejects truncated, overflowing and incorrectly shaped fused or separate matrices" {
+    for fused in [false, true] {
+        let bytes = qwen35_fixture(fused)
+        let tensors: Map<str, GgufTensorLoc> = Map.new()
+        gguf_index_shard_bytes(0, bytes, mut tensors)?
+        let meta = parse_dense_gguf_meta(bytes, tensors, true)?
+        let qkv = if fused { "blk.0.attn_qkv_gate.weight" } else { "blk.0.attn_gate.weight" }
+        let ba = if fused { "blk.0.ssm_beta_alpha.weight" } else { "blk.0.ssm_alpha.weight" }
+        for name in [qkv, ba, "blk.1.attn_q.weight"] {
+            let .Some(src) = tensors.lookup(name) else { assert false; return }
+            let bad = src.clone()
+            bad.dims[1] += 1
+            tensors.insert(name.clone(), bad)
+            assert (try plan_dense_gpu_weights(meta, tensors, false)).is_err()
+            tensors.insert(name.clone(), GgufTensorLoc { file_off: std.u64.MAX - 1, ..src.clone() })
+            assert (try plan_dense_gpu_weights(meta, tensors, false)).is_err()
+            tensors.insert(name.clone(), GgufTensorLoc { file_bytes: src.file_bytes - 1, ..src.clone() })
+            assert (try plan_dense_indexed(bytes, .None, tensors, hexnpu_ir.snapdragon_x2_elite_caps(), dense_loop_options())).is_err()
+            tensors.insert(name.clone(), src)
+        }
     }
 }

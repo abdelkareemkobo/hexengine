@@ -1,6 +1,6 @@
 namespace hexnpu_cdsp
 
-// Preserve the dense estimator. For NPU-only plans use the smaller VTCM
+// Preserve the dense estimator. For recurrent plans use the smaller VTCM
 // layout on devices where QuRT can grant just one 4 MiB page.
 priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { std.sys.Fs, std.os.Libc } {
     let (_, chip, _, sku) = read_soc()
@@ -9,7 +9,8 @@ priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { 
     if !gguf_path.is_empty() && (sku is .Snapdragon8EliteV79 | .X1EliteV73) {
         if (try std.os.mmap_ro(gguf_path)) is .Ok(map) {
             defer close_readmap_quiet(move map)
-            if hexnpu_ir.npu_only_arch(gguf.get_str(map.view_of(), "general.architecture") ?? "") { profile.caps.vtcm_bytes = 4194304 }
+            let arch = gguf.get_str(map.view_of(), "general.architecture") ?? ""
+            if hexnpu_ir.block_contract_for_arch(arch).is_recurrent() { profile.caps.vtcm_bytes = 4194304 }
         }
     }
     match sku {
@@ -230,12 +231,12 @@ pub struct SpecRunConfig {
 priv fn session_spec(cfg: SpecRunConfig, sess: CdspSession) -> SpecRunConfig {
     // Speculative rejection rolls back KV only. Keep the ring on committed tokens.
     let effective = cfg.clone()
-    if sess.has_conv { effective.mode = .None }
+    if sess.conv_slots > 0 { effective.mode = .None }
     effective
 }
 
 pub fn active_engine_max_verify_m(eng: ActiveServerEngine) -> u32 {
-    if eng.sess.has_conv { return 1 }
+    if eng.sess.conv_slots > 0 { return 1 }
     let dim = eng.vocab.hdr.dim.to_u64()
     let pf_cap = eng.sess.pf_cap
     let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
@@ -410,7 +411,7 @@ pub fn active_engine_prefill_slot(
     mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
     // A normal chat/C-ABI caller has no checkpoint for an arbitrary KV prefix.
-    let start = if eng.sess.has_conv { 0u64 } else { reuse_n }
+    let start = if eng.sess.conv_slots > 0 { 0u64 } else { reuse_n }
     active_engine_prefill_slot_conv(mut eng, prompt_ids, start, kv_base, hexnpu_ir.RingState {}, mut step_in, mut step_out)?
 }
 
@@ -449,7 +450,7 @@ priv fn prefill_slot(
             compiled_vocab_read_emb(vocab, prompt_ids[pos + k], mut input[k * dim..(k + 1) * dim])?
             positions[k] = (pos + k).to_u32()
         }
-        if sess.has_conv { sess.ring = ring.chunk(pos - reuse_n, pos + m - reuse_n, prompt_ids.len() - reuse_n) }
+        if sess.conv_slots > 0 { sess.ring = ring.chunk(pos - reuse_n, pos + m - reuse_n, prompt_ids.len() - reuse_n) }
         let chunk = input[..m * dim]
         let flags = if m > 1 { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }
         let multi = flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ
@@ -1202,7 +1203,7 @@ pub fn run_live_npu_gguf(
     }
 
     // Hybrid and Gemma models need their own token IDs for the default prompt.
-    let text = if (sess.has_conv || vocab.emb_scale != 1.0) && prompt_text_override.is_empty() { "The capital of France is" } else { prompt_text_override }
+    let text = if (sess.conv_slots > 0 || vocab.emb_scale != 1.0) && prompt_text_override.is_empty() { "The capital of France is" } else { prompt_text_override }
     let (prompt_buf, tokenizer) = prepare_gguf_prompt(
         gguf_path, prompt_override, text, vocab_size, spec_cfg,
     )

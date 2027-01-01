@@ -85,6 +85,7 @@ priv struct DeviceTrace {
     npu_opens: u64 = 0,
     npu_closes: u64 = 0,
     npu_steps: u64 = 0,
+    history: Vec<Vec<u32>> = [],
     asr_opens: u64 = 0,
     asr_closes: u64 = 0,
     transcriptions: u64 = 0,
@@ -148,7 +149,10 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
         if path.ends_with("broken.gguf") { fail .GgufFailed(-37) }
         if !enabled { fail .OpenFailed(AEE_EUNABLETOLOAD) }
         let eng = hexnpu_cdsp.test_server_engine(slot, mock_vocab(path, opts.ctx_len)?, opts.ctx_len)?
-        Shared.with_mutex(trace) { mut t => t.npu_opens += 1 }
+        eng.sess.conv_slots = Shared.with_mutex(trace) { mut t =>
+            t.npu_opens += 1
+            t.history.len().to_u32()
+        }
         eng
     }
 
@@ -157,9 +161,12 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
         Shared.with_mutex(trace) { mut t => t.npu_closes += 1 }
     }
 
-    fn prefill_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], _reuse: u64, _base: u32, _command: hexnpu_ir.RingState,
+    fn prefill_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], reuse: u64, base: u32, command: hexnpu_ir.RingState,
         mut _input: [f32], mut output: [f32]) fails { hexnpu_cdsp.NpuError } {
-        mock_npu_step(trace, ids.len().to_u32() - 1, mut output)?
+        if eng.sess.conv_slots > 0 {
+            let token = Shared.with_mutex(trace) { mut t => decision_history_step(mut t.history, ids, reuse, base, command) }
+            hexnpu_cdsp.active_engine_read_emb(eng, token, mut output)?
+        } else { mock_npu_step(trace, ids.len().to_u32() - 1, mut output)? }
     }
 
     fn step_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, _input: [f32], _rows: u32, pos: u32, mut output: [f32])
@@ -478,7 +485,9 @@ test "resident GPU releases slots after disconnect, step errors and failed picks
 
 test "Gemma 2 and 3 GPU compilation preserves scaled embeddings, final softcap and SWA rings" {
     provide { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
-        assert gpu_gguf_ext(gpu_fixture(false, "gemma2"), "gemma2", 2)?.sliding_window == [4096u32, 0]
+        let header = gpu_fixture(false, "gemma2")
+        let sw = hexnpu_cdsp.gguf_sliding_window(header, "gemma2")
+        assert hexnpu_cdsp.gguf_windows(header, "gemma2", 2, sw)? == [4096u32, 0]
         if !hexnpu_gpu.test_has_adreno() { return }
         let dir = std.r#test.TempDir.with_prefix("gpu_gemma_")?
         defer std.r#test.TempDir.close_quiet(move dir)

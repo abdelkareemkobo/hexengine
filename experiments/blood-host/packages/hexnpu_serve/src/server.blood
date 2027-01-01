@@ -106,7 +106,7 @@ priv fn prefill_and_pick(
                     eagle = .Some(move e3)
                     prefill?
                 } else {
-                    ChatDevices.prefill_npu(mut eng, ids, if eng.sess.has_conv { 0 } else { reuse }, base, hexnpu_ir.RingState {}, mut input, mut hidden)?
+                    ChatDevices.prefill_npu(mut eng, ids, reuse, base, hexnpu_ir.RingState {}, mut input, mut hidden)?
                 }
                 server_pick_token(eng.vocab, mut eng.sk, hidden, mut sampler, mut grammars, tok)
             }
@@ -149,7 +149,7 @@ priv fn server_begin_flight(
     let prompt_len = prompt_ids.len().to_u32()
 
     let (eff_max_seq, dim, cpu_r, ring_kv) = match dev.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, eng.sess.has_conv)
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, eng.sess.conv_slots > 0)
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
     }
     rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)
@@ -163,7 +163,7 @@ priv fn server_begin_flight(
         if rt.gv_list.is_empty() { fail hexnpu_ir.SchemaError.InvalidSchema }
         gs_list.push_linear(hexnpu_tok.grammar_session_json_schema(rt.gv_list.view_linear()[0], schema_str)?)
     }
-    // A sliding-window ring may already have overwritten an earlier prefix.
+    // Neither sliding windows nor recurrent state can rewind to a KV-only prefix.
     if ring_kv { clear_all_kv_state(mut rt) }
     let ns = request_namespace(rt, cpu_r, tenant)
     let (batch_slot, reuse_n) = match (try admit_prompt(mut rt, meta.request_id, ns, prompt_ids)) {
@@ -195,8 +195,10 @@ priv fn server_begin_flight(
         mut batch_in[..dim], mut batch_out[..dim], mut samp, mut gs_list, rt.tok,
     )?
     if first.is_none() && gs_list.is_empty() { fail hexnpu_cdsp.NpuError.StepFailed(-41) }
-    prompt_ids.reserve(std.num.min(req.max_tokens, kv_cap - prompt_len).to_u64())
-    remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
+    if !ring_kv {
+        prompt_ids.reserve(std.num.min(req.max_tokens, kv_cap - prompt_len).to_u64())
+        remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
+    }
     let first_tok = first ?? 0u32
     if first.is_some() { scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_len, first_tok) }
 
@@ -464,10 +466,11 @@ priv fn server_decode_next(mut rt: UnitCommon, mut dev: UnitDevice, mut fl: SseG
                 }
                 server_pick_token(g.vocab, mut g.sk, fl.batch_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
             }
+            let cacheable = !g.ring_kv
             dev.active_eng.push_linear(.Gpu(move g))
             match result {
                 .Ok(next) => {
-                    rt.active_kv_tokens.push(cur_tok)
+                    if cacheable { rt.active_kv_tokens.push(cur_tok) }
                     fl.kv_pos += 1
                     flight_pick(mut fl, next)
                 }
@@ -520,7 +523,7 @@ priv fn decode_npu(
     } else {
         step_slot(mut eng, fl.kv_base, pos, m, fl.batch_in[..m * dim], mut fl.batch_out[..m * dim])?
         if m == 1 {
-            rt.active_kv_tokens.push(cur_tok)
+            if eng.sess.conv_slots == 0 { rt.active_kv_tokens.push(cur_tok) }
             fl.kv_pos += 1
             let next = server_pick_token(eng.vocab, mut eng.sk, fl.batch_out[..dim], mut fl.sampler, mut fl.grammar_list, rt.tok)
             flight_pick(mut fl, next)

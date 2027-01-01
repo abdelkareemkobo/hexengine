@@ -807,6 +807,19 @@ test "Sketch sums widen after 128 groups and preserve exact channel corrections 
     check_sketch_scores(codes, table)
 }
 
+test "Sketch score tails at 255 and 511 groups keep the high bit of every widened sum" {
+    let codes: [u8; 8192] = [0; 8192]
+    let table: [u8; 8192] = [255; 8192]
+    let alpha: [f32; 32] = [1.0; 32]
+    let scores: [f32; 32] = [0.0; 32]
+    for count in [254u64, 255, 256, 511, 512] {
+        let want = 127.0f32 * count.to_f32()
+        let best = sketch_score_block32_pure(codes, table, alpha, count, mut scores)
+        assert best == want
+        for score in scores { assert score == want }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn check_topk_chunks(mut sk: SketchLm) {
     let first = empty_chunk_res()

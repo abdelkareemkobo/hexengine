@@ -97,7 +97,7 @@ pub linear struct CdspSession {
     pub work: MappedArena,
     pub arenas: Vec<MappedArena>,
     pub kv_slabs: Vec<MappedArena>,
-    pub has_conv: bool,
+    pub conv_slots: u32, // Zero for sessions without recurrent state.
     priv ring: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     pub dim: u64,
     pub max_seq: u32,
@@ -212,7 +212,7 @@ pub fn cdsp_step_post_with_taps(
     fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
     fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_IN_OFF, n_f32 * 4u64)
 
-    if sess.has_conv { post_conv_control(mut sess, pos0) }
+    if sess.conv_slots > 0 { post_conv_control(mut sess, pos0) }
     sess.go_seq += 1u32
     fastrpc_rpcmem_store_u32(mbox_addr, hexnpu_ir.MBOX_OFF_GO_SEQ, sess.go_seq)
 }
@@ -296,7 +296,7 @@ pub fn cdsp_step_post_multi_seq(
     fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
     fastrpc_dc_clean(work_addr, hexnpu_ir.HEX2_WORK_IN_OFF, n_f32 * 4u64)
 
-    if sess.has_conv { post_conv_control(mut sess, seq_pos[0]) }
+    if sess.conv_slots > 0 { post_conv_control(mut sess, seq_pos[0]) }
     sess.go_seq += 1u32
     fastrpc_rpcmem_store_u32(mbox_addr, hexnpu_ir.MBOX_OFF_GO_SEQ, sess.go_seq)
 }

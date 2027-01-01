@@ -1,0 +1,148 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* One subgroup per workgroup. The three passes share descriptors and push constants.
+ * Q = [Q,K,V], K = output gate, V = [beta,alpha,pad], XNORM = result.
+ * State in the layer's cache span: raw convolution history, then S[hv][dh][dh]. */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint M, reset, no_write;
+    uint hv, hk, dh, taps, conv_dim, ba_stride;
+    uint q_off, k_off, v_off, dst_off;
+    uint weights_off, params_off, state_off;
+    float eps;
+} pc;
+
+#if defined(DN_PREP) || defined(DN_UPDATE)
+layout(set = 0, binding = 1) buffer SlotsBuf { float slots[]; };
+layout(set = 0, binding = 1) buffer Slots2Buf { vec2 slots2[]; };
+
+/* Keep the packed XNORM rows intact. Their unused tail holds one pair
+ * per value head and token, shared across all rows of the state matrix. */
+uint coefficients(uint m, uint h) {
+    return (pc.dst_off + pc.M * pc.hv * pc.dh) / 2u + m * pc.hv + h;
+}
+#endif
+
+#if defined(DN_PREP) || defined(DN_NORM)
+layout(set = 0, binding = 0) readonly buffer Sram4Buf { vec4 weights4[]; };
+layout(set = 0, binding = 1) buffer Slots4Buf { vec4 slots4[]; };
+#endif
+
+#if defined(DN_PREP)
+/* Each lane owns four channels throughout the batch. Keep the raw samples in
+ * a private column of the ring so the input can be overwritten in place. */
+layout(set = 0, binding = 0) readonly buffer SramBuf { float sram[]; };
+layout(set = 1, binding = 0) buffer State4Buf { vec4 hist4[]; };
+shared vec4 ring[8][64];
+
+float softplus(float x) {
+    if (x > 20.0) return x;
+    const float e = exp(x);
+    const float u = 1.0 + e;
+    return u == 1.0 ? e : log(u) * (e / (u - 1.0));
+}
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint heads = 2u * pc.hk + pc.hv;
+    if (head >= heads) {
+        const uint m = head - heads;
+        for (uint h = lane; h < pc.hv; h += 64u) {
+            const uint ba = pc.v_off + m * pc.ba_stride + h;
+            const float beta = 1.0 / (1.0 + exp(-slots[ba]));
+            const float dt = slots[ba + pc.hv] + sram[pc.params_off + pc.hv + h];
+            const float decay = exp(sram[pc.params_off + h] * softplus(dt));
+            slots2[coefficients(m, h)] = vec2(beta, decay);
+        }
+        return;
+    }
+    if (4u * lane >= pc.dh) return;
+    const uint c = head * (pc.dh / 4u) + lane;
+    const uint width = pc.conv_dim / 4u;
+    const uint history = pc.state_off / 4u + c;
+    const uint kernel = pc.weights_off / 4u + c;
+    const uint depth = pc.taps - 1u;
+    for (uint t = 0u; t < depth; ++t) {
+        ring[t][lane] = pc.reset != 0u ? vec4(0.0) : hist4[history + t * width];
+    }
+    for (uint m = 0u; m < pc.M; ++m) {
+        const uint row = pc.q_off / 4u + m * width + c;
+        ring[(m + depth) & 7u][lane] = slots4[row];
+        vec4 x = vec4(0.0);
+        for (uint t = 0u; t < pc.taps; ++t) {
+            x += ring[(m + t) & 7u][lane] * weights4[kernel + t * width];
+        }
+        x *= 1.0 / (1.0 + exp(-x));
+        if (head < 2u * pc.hk) x *= inversesqrt(subgroupAdd(dot(x, x)) + pc.eps);
+        slots4[row] = x;
+    }
+    if (pc.no_write == 0u) {
+        for (uint t = 0u; t < depth; ++t) {
+            hist4[history + t * width] = ring[(pc.M + t) & 7u][lane];
+        }
+    }
+}
+
+#elif defined(DN_UPDATE)
+/* One subgroup owns one row of S. Two adjacent keys per lane cover 128-wide
+ * heads; a second pair covers up to 256. Only the final state goes to memory. */
+layout(set = 1, binding = 0) buffer State2Buf { vec2 state2[]; };
+
+void main() {
+    const uint j = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint i = 2u * gl_LocalInvocationID.x;
+    if (i >= pc.dh) return;
+    const bool wide = i + 128u < pc.dh;
+    const uint key_dim = pc.hk * pc.dh;
+    const uint val_dim = pc.hv * pc.dh;
+    const uint v = h * pc.dh + j;
+    const uint s = (pc.state_off + (pc.taps - 1u) * pc.conv_dim + v * pc.dh + i) / 2u;
+    vec4 row = vec4(0.0);
+    if (pc.reset == 0u) {
+        row.xy = state2[s];
+        if (wide) row.zw = state2[s + 64u];
+    }
+    const float scale = inversesqrt(float(pc.dh));
+    for (uint m = 0u; m < pc.M; ++m) {
+        const uint base = pc.q_off + m * pc.conv_dim;
+        const uint q_idx = (base + (h % pc.hk) * pc.dh + i) / 2u;
+        const uint k_idx = q_idx + key_dim / 2u;
+        vec4 q = vec4(slots2[q_idx], 0.0, 0.0);
+        vec4 k = vec4(slots2[k_idx], 0.0, 0.0);
+        if (wide) {
+            q.zw = slots2[q_idx + 64u];
+            k.zw = slots2[k_idx + 64u];
+        }
+        const vec2 bd = slots2[coefficients(m, h)];
+        row *= bd.y;
+        const float predicted = subgroupAdd(dot(row, k));
+        const float delta = (slots[base + 2u * key_dim + v] - predicted) * bd.x;
+        row += delta * k;
+        const float value = subgroupAdd(dot(row, q)) * scale;
+        if (i == 0u) slots[pc.dst_off + m * val_dim + v] = value;
+    }
+    if (pc.no_write == 0u) {
+        state2[s] = row.xy;
+        if (wide) state2[s + 64u] = row.zw;
+    }
+}
+
+#elif defined(DN_NORM)
+/* Independent RMS normalization per token and value head, then SiLU gate. */
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    if (4u * lane >= pc.dh) return;
+    const uint head = gl_WorkGroupID.y * pc.hv + gl_WorkGroupID.x;
+    const uint idx = head * (pc.dh / 4u) + lane;
+    const vec4 x = slots4[pc.dst_off / 4u + idx];
+    const vec4 z = slots4[pc.k_off / 4u + idx];
+    const vec4 gamma = weights4[(pc.params_off + pc.ba_stride) / 4u + lane];
+    const float inv = inversesqrt(subgroupAdd(dot(x, x)) / float(pc.dh) + pc.eps);
+    slots4[pc.dst_off / 4u + idx] = x * inv * gamma * (z / (1.0 + exp(-z)));
+}
+#endif

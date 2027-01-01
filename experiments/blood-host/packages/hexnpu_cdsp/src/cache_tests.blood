@@ -16,6 +16,33 @@ test "HXMF fingerprints the selected DSP skeleton or uses zero when absent" {
     }
 }
 
+test "HXMF validates recurrent slot geometry against the GGUF trunk and arena extension" {
+    let opts = dense_loop_options()
+    for delta in [true, false] {
+        let bytes = if delta { qwen35_fixture(true) } else { lfm_fixture(3, 4) }
+        let plan = plan_dense_gguf(bytes, hexnpu_ir.snapdragon_x2_elite_caps(), opts)?
+        let arch = if delta { "qwen35" } else { "lfm2" }
+        let (layout, visits) = gguf_trunk(bytes, arch)?
+        assert visits.len() == plan.hdr.n_layers
+        let spec = layout.deltanet_spec
+        assert hexnpu_ir.recurrent_slots(spec) == (if delta { 4u32 } else { 18u32 })
+        let encoded = hexnpu_ir.encode_hex2_header(plan.hdr)
+        let off = plan.hdr.ext_off.to_u64()
+        let image = std.bytes.Bytes.zeroed(off + 128)
+        image.copy_from_slice(0, encoded, 0, encoded.len())
+        image.copy_from_slice(off, hexnpu_ir.encode_hex2_ext_hdr(plan.sram.ext), 0, 128)
+        assert hxmf_arena_header_matches(image, encoded, plan.hdr, layout)
+        assert !hxmf_arena_header_matches(image.view_of()[..off + 127], encoded, plan.hdr, layout)
+        let other = if delta { 0u32 } else { hexnpu_ir.deltanet_pack_spec(4, 2, 32) }
+        assert hxmf_policy_id(opts, spec) != hxmf_policy_id(opts, other)
+        put_u32_le(mut image.slice_mut(off, off + 128), 124, other)
+        assert !hxmf_arena_header_matches(image, encoded, plan.hdr, layout)
+        put_u32_le(mut image.slice_mut(off, off + 128), 124, spec)
+        put_u32_le(mut image.slice_mut(off, off + 128), 120, layout.n_conv_layers + 1)
+        assert !hxmf_arena_header_matches(image, encoded, plan.hdr, layout)
+    }
+}
+
 test "verify: @derive(bind.Pack) SketchCacheMeta canonical wire round-trip (100 trials)" {
     verify.property(verify.TrialOptions { seed: 4242u64, trials: 100u64, name: "bind_pack_meta" }) { mut t =>
         let m = hexnpu_ir.SketchCacheMeta {

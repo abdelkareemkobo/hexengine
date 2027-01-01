@@ -56,6 +56,14 @@ priv fn hxmf_skel_build_id(dir: str, skel_name: str) -> u64 needs { std.sys.Fs }
     hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
 }
 
+// Bind recurrent geometry to the existing policy fingerprint without
+// invalidating caches for models whose state layout has not changed.
+priv fn hxmf_policy_id(opts: CompileOptions, spec: u32) -> u32 {
+    let policy = hexnpu_ir.quant_policy_hash_u32(compile_opts_effective_policy(opts))
+    if spec == 0 { return policy }
+    policy ^ (spec << 8u32) ^ hexnpu_ir.recurrent_slots(spec)
+}
+
 priv fn hxmf_stat_expected_key(
     gguf_path: str,
     profile: hexnpu_ir.ChipProfile,
@@ -75,10 +83,7 @@ priv fn hxmf_stat_expected_key(
     let .Some(arch) = gguf.get_str(bytes, "general.architecture") else { return .None }
     let sw = gguf_sliding_window(bytes, arch)
     if sw > 0 && opts.ctx_len > sw && (hexnpu_ir.block_contract_for_arch(arch).required_caps & hexnpu_ir.BCAP_SWA_RING) == 0 { return .None }
-    let layout = if arch is "lfm2" | "lfm3" {
-        let .Ok(l) = try gguf_layer_layout(bytes, arch, gguf.get_u32(bytes, "$arch.block_count") ?? 0) else { return .None }
-        l
-    } else { LayerLayout {} }
+    let .Ok((layout, _)) = try gguf_trunk(bytes, arch) else { return .None }
     let exp = hexnpu_ir.HxmfExpectedKey {
         shortconv_l_cache: layout.shortconv_l_cache, n_conv_layers: layout.n_conv_layers,
         src_path: resolved,
@@ -91,7 +96,7 @@ priv fn hxmf_stat_expected_key(
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,
         kv_fmt_flag: hexnpu_ir.kv_fmt_flag(opts.kv_fmt),
-        policy_id: hexnpu_ir.quant_policy_hash_u32(compile_opts_effective_policy(opts)),
+        policy_id: hxmf_policy_id(opts, layout.deltanet_spec),
         sketch_k_global: k_global,
     }
     let key = hexnpu_ir.hxmf_cache_key(exp)
@@ -176,10 +181,22 @@ priv fn hxmf_validate_cached_hdr(
     if hdr.magic != hexnpu_ir.HEX2_MAGIC || hdr.version != hexnpu_ir.HEX2_VERSION { return false }
     if hdr.dim == 0u32 || hdr.dim % 128u32 != 0u32 || hdr.ffn_dim == 0u32 || hdr.ffn_dim % 32u32 != 0u32 { return false }
     if hdr.vocab_size == 0u32 || hdr.n_layers == 0u32 || hdr.n_layers.to_u64() > hexnpu_ir.HEX2_MAX_LAYERS { return false }
-    if hdr.n_heads == 0u32 || hdr.n_kv_heads == 0u32 || !(hdr.head_dim is 64 | 128 | 256) { return false }
+    if hdr.dim > 65536 || hdr.ffn_dim > 65536 || hdr.vocab_size > 2097152 ||
+       hdr.n_heads == 0 || hdr.n_kv_heads == 0 || !(hdr.head_dim is 64 | 128 | 256) ||
+       hdr.n_heads > 8192 / hdr.head_dim || hdr.n_heads % hdr.n_kv_heads != 0 { return false }
     if hdr.max_seq != opts.ctx_len { return false }
     if hdr.runtime_flags != hexnpu_ir.kv_fmt_flag(opts.kv_fmt) { return false }
     true
+}
+
+priv fn hxmf_arena_header_matches(arena: [u8], encoded: [u8], hdr: hexnpu_ir.Hex2Header, layout: LayerLayout) -> bool {
+    if arena.len() < encoded.len() || !arena[..encoded.len()].eq(encoded) { return false }
+    if hdr.ext_off == 0 { return layout.n_conv_layers == 0 }
+    let off = hdr.ext_off.to_u64()
+    if off != hexnpu_ir.HEX2_EXT_OFF_STD || arena.len() < off + 128 { return false }
+    let .Some(ext) = hexnpu_ir.parse_hex2_ext_hdr(arena[off..off + 128]) else { return false }
+    ext.size == 128 && ext.pad == layout.deltanet_spec && ext.shortconv_l_cache == layout.shortconv_l_cache &&
+        ext.n_conv_layers == layout.n_conv_layers
 }
 
 priv fn hxmf_save_bundle(
@@ -385,33 +402,29 @@ priv fn hxmf_try_load_cached(
         if st_c.kind != std.sys.FileKind.File || st_c.len != man.costream_bytes || st_c.len < 48u64 { return .None }
     }
 
-    // Open zero-copy GGUF vocab source (validates exact `[dim, vocab_size]` shape & EOF bounds!)
-    let vsrc = match try { open_gguf_vocab_source(gguf_path, dim, vocab_size)? } {
-        .Ok(s) => s
-        .Err(_) => return .None
+    // Reuse the cold metadata checks before opening the device. CPU slices are
+    // stored by physical layer even when the DSP visits them more than once.
+    let .Ok(ar) = try gguf_archive_open(gguf_path) else { return .None }
+    let .Ok(meta) = try parse_dense_gguf_meta(ar.maps.view_linear()[0].view_of(), ar.tensors, true) else {
+        gguf_archive_close(move ar)
+        return .None
     }
-
-    // Reject stale single-pass images before opening the device. CPU slices
-    // are stored by physical layer, including when the DSP visits them again.
-    let (arch, contract, physical, visits) = match (try dense_gguf_layout(vsrc.maps.view_linear()[0].view_of(), true)) {
-        .Ok((a, c, layers, schedule)) if schedule.len() == hdr.n_layers => (a, c, layers, schedule)
-        _ => {
-            close_gguf_vocab_source(move vsrc)
-            return .None
-        }
+    let layout = meta.layout
+    let visits = meta.visits
+    let physical = meta.n_layers
+    let contract = meta.contract
+    if visits.len() != hdr.n_layers || meta.dim != hdr.dim || meta.ffn_dim != hdr.ffn_dim ||
+       meta.n_heads != hdr.n_heads || meta.head_dim != hdr.head_dim || meta.n_kv_heads != hdr.n_kv_heads ||
+       meta.rope_dim != hdr.rope_dim || meta.vocab_size != hdr.vocab_size || meta.vocab_rows != hdr.vocab_rows ||
+       layout.n_conv_layers != man.n_conv_layers || layout.shortconv_l_cache != man.shortconv_l_cache ||
+       man.policy_id != hxmf_policy_id(opts, layout.deltanet_spec) ||
+       man.kv_bytes != hexnpu_ir.estimate_kv_bytes(hdr.n_layers - layout.n_conv_layers, opts.ctx_len, kv_dim,
+           hexnpu_ir.kv_fmt_bits(opts.kv_fmt)) ||
+       hdr.ext_off != (if layout.n_conv_layers > 0 || !meta.windows.is_empty() { hexnpu_ir.HEX2_EXT_OFF_STD } else { 0u32 }) {
+        gguf_archive_close(move ar)
+        return .None
     }
-
-    let layout = if man.n_conv_layers != 0 {
-        let bytes = vsrc.maps.view_linear()[0].view_of()
-        match try gguf_layer_layout(bytes, arch, physical) {
-            .Ok(l) if l.n_conv_layers == man.n_conv_layers && l.shortconv_l_cache == man.shortconv_l_cache &&
-                hdr.ext_off == hexnpu_ir.HEX2_EXT_OFF_STD && hdr.n_layers == physical => l
-            _ => {
-                close_gguf_vocab_source(move vsrc)
-                return .None
-            }
-        }
-    } else { LayerLayout {} }
+    let vsrc = archive_vocab_source(move ar, meta.emb, meta.output)
     let h_out: Vec<u64> = [0u64]
     if fastrpc_cdsp_open(mut h_out, skel) != 0i32 {
         close_gguf_vocab_source(move vsrc)
@@ -459,22 +472,7 @@ priv fn hxmf_try_load_cached(
             return .None
         }}
         let fbytes = amap_file.view_of()
-        let hdr_ok = if a == 0u64 {
-            if fbytes.len() < 168u64 {
-                false
-            } else {
-                let eq = true
-                let hi: u64 = 0u64
-                while hi < 168u64 {
-                    if fbytes[hi] != man.hdr_bytes[hi] { eq = false; break }
-                    hi += 1u64
-                }
-                eq
-            }
-        } else {
-            true
-        }
-        if fbytes.len() != abytes || !hdr_ok {
+        if fbytes.len() != abytes || (a == 0 && !hxmf_arena_header_matches(fbytes, man.hdr_bytes, hdr, layout)) {
             let _ = close_readmap_checked(move amap_file)
             rpcmem_free_linear(move abuf)
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }

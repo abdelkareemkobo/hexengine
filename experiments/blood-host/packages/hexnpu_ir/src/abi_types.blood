@@ -34,6 +34,7 @@ pub const HEX2_OP_REL_POS_ATTN: u16 = 9u16
 pub const HEX2_OP_CONV_DW: u16 = 10u16
 pub const HEX2_OP_CROSS_ATTN: u16 = 11u16
 pub const HEX2_OP_SHORTCONV: u16 = 12u16
+pub const HEX2_OP_DELTANET: u16 = 13u16
 pub const HEX2_SC_NO_WRITE: u16 = 1u16
 pub const HEX2_CONV_CTRL_MAGIC: u32 = 0x564E4348u32
 pub const HEX2_CONV_ACT_RW: u32 = 0
@@ -42,6 +43,55 @@ pub const HEX2_CONV_ACT_RESTORE: u32 = 2
 pub const HEX2_CONV_ACT_ZERO: u32 = 3
 pub const HEX2_CONV_ACT_ZERO_SNAP: u32 = 4
 pub const HEX2_CONV_SLOTS: u32 = 18
+pub const HEX2_DELTANET_SLOTS: u32 = 4
+
+pub fn recurrent_slots(spec: u32) -> u32 {
+    if spec == 0 { HEX2_CONV_SLOTS } else { HEX2_DELTANET_SLOTS }
+}
+
+// Check before narrowing or multiplying GGUF dimensions. A key head may
+// serve several value heads, but the reverse has no defined mapping.
+pub fn valid_deltanet_dims(hv: u32, hk: u32, dh: u32) -> bool {
+    hv > 0 && hv <= 255 && hk > 0 && hv % hk == 0 &&
+        dh >= 32 && dh <= 256 && dh % 32 == 0 && deltanet_conv_dim(hv, hk, dh) <= 65536
+}
+
+pub fn deltanet_pack_spec(hv: u32, hk: u32, dh: u32) -> u32 {
+    ((hv & 0xFFu32) << 16u32) | ((hk & 0xFFu32) << 8u32) | ((dh >> 3u32) & 0xFFu32)
+}
+
+pub fn deltanet_hv(spec: u32) -> u32 { (spec >> 16u32) & 0xFFu32 }
+pub fn deltanet_hk(spec: u32) -> u32 { (spec >> 8u32) & 0xFFu32 }
+pub fn deltanet_dhead(spec: u32) -> u32 { (spec & 0xFFu32) << 3u32 }
+pub fn deltanet_conv_dim(hv: u32, hk: u32, dh: u32) -> u32 { (2u32 * hk + hv) * dh }
+pub fn deltanet_ba_stride(hv: u32) -> u32 { ((2u32 * hv) + 31u32) & ~31u32 }
+pub fn deltanet_params_floats(hv: u32, dh: u32) -> u32 { deltanet_ba_stride(hv) + dh }
+
+pub fn deltanet_conv_hist_bytes(d_conv: u32, conv_dim: u32) -> u64 {
+    (d_conv.to_u64() * conv_dim.to_u64() * 4u64 + 127u64) / 128u64 * 128u64
+}
+
+pub fn deltanet_layer_bytes(d_conv: u32, conv_dim: u32, spec: u32) -> u64 {
+    if spec == 0u32 || d_conv == 0u32 { return 0u64 }
+    let hv = deltanet_hv(spec).to_u64()
+    let dh = deltanet_dhead(spec).to_u64()
+    let b = deltanet_conv_hist_bytes(d_conv, conv_dim) + hv * dh * dh * 4u64
+    (b + 4095u64) / 4096u64 * 4096u64
+}
+
+pub fn deltanet_stage_bytes(d_conv: u32, conv_dim: u32, spec: u32) -> u64 {
+    if spec == 0u32 || d_conv == 0u32 { return 0u64 }
+    let hv = deltanet_hv(spec)
+    let dh = deltanet_dhead(spec).to_u64()
+    // 128-wide states are stored as scaled FP16 tiles. The DSP keeps up
+    // to sixteen in one wave, then streams groups of eight through two banks.
+    let sh = if dh != 128 { std.num.min(hv, 4) } else if hv <= 16 { hv } else { 8u32 }
+    let nbufs = if hv > sh { 2u64 } else { 1u64 }
+    let head_b = if dh == 128u64 { 32768u64 } else { dh * dh * 4u64 }
+    let scale_b = if dh == 128u64 { ((hv.to_u64() * 4u64 + 127u64) / 128u64) * 128u64 } else { 0u64 }
+    let b = deltanet_conv_hist_bytes(d_conv, conv_dim) + nbufs * sh.to_u64() * head_b + scale_b
+    (b + 4095u64) / 4096u64 * 4096u64
+}
 
 pub const HEX2_W4G32_Q4_0: u16 = 1u16
 pub const HEX2_W4G32_Q4_1: u16 = 2u16

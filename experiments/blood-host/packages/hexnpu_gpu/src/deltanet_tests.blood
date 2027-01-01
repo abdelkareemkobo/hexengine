@@ -1,0 +1,172 @@
+namespace hexnpu_gpu
+
+// Four value heads share two Q/K heads in the order 0, 1, 0, 1.
+priv const DN_HV: u64 = 4
+priv const DN_HK: u64 = 2
+priv const DN_BA: u64 = 32 // Padded row of beta and alpha logits.
+priv const DN_EPS: f32 = 0.000001
+
+priv fn dn_silu(x: f32) -> f32 { x / (1.0f32 + std.f32.exp(-x)) }
+
+// Scalar FP32 reference: index the whole input history directly, rather than
+// sharing the device's streaming convolution cache or its matrix layout.
+priv fn dn_reference(
+    d: u64, taps: u64, weights: [f32], a: [f32], bias: [f32], gamma: [f32],
+    qkv: [f32], z: [f32], ba: [f32],
+) -> Vec<f32> {
+    let keys = DN_HK * d
+    let values = DN_HV * d
+    let width = 2 * keys + values
+    let x = Vec.filled(width, 0.0f32)
+    let state = Vec.filled(values * d, 0.0f32)
+    let out = Vec.filled(z.len(), 0.0f32)
+    let scale = 1.0f32 / std.f32.sqrt(d.to_f32())
+    for t in 0..(z.len() / values) {
+        for c in 0..width {
+            let sum = 0.0f32
+            for lag in 0..std.num.min(taps, t + 1) {
+                sum += qkv[(t - lag) * width + c] * weights[(taps - 1 - lag) * width + c]
+            }
+            x[c] = dn_silu(sum)
+        }
+        for h in 0..(2 * DN_HK) {
+            let ss = 0.0f32
+            for i in 0..d { ss += x[h * d + i] * x[h * d + i] }
+            let inv = 1.0f32 / std.f32.sqrt(ss + DN_EPS)
+            for i in 0..d { x[h * d + i] *= inv }
+        }
+        for h in 0..DN_HV {
+            let q = (h % DN_HK) * d
+            let k = keys + q
+            let v = 2 * keys + h * d
+            let dst = t * values + h * d
+            let beta = 1.0f32 / (1.0f32 + std.f32.exp(-ba[t * DN_BA + h]))
+            let dt = ba[t * DN_BA + DN_HV + h] + bias[h]
+            let decay = std.f32.exp(a[h] * std.f32.log1p(std.f32.exp(dt)))
+            let ss = 0.0f32
+            for j in 0..d {
+                let row = (h * d + j) * d
+                let prediction = 0.0f32
+                for i in 0..d {
+                    state[row + i] *= decay
+                    prediction += state[row + i] * x[k + i]
+                }
+                let delta = beta * (x[v + j] - prediction)
+                let y = 0.0f32
+                for i in 0..d {
+                    state[row + i] += delta * x[k + i]
+                    y += state[row + i] * x[q + i]
+                }
+                out[dst + j] = y * scale
+                ss += out[dst + j] * out[dst + j]
+            }
+            let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + DN_EPS)
+            for j in 0..d { out[dst + j] *= inv * gamma[j] * dn_silu(z[dst + j]) }
+        }
+    }
+    out
+}
+
+priv fn dn_write_rows(handle: u64, slot: u16, rows: [f32], width: u64, pos: u64, m: u64) needs { AdrenoVkShim } {
+    let block = rows[pos * width..(pos + m) * width]
+    assert AdrenoVkShim.write_slot(handle, slot.to_u32(), block, block.len().to_u32()) == 0
+}
+
+test "Adreno Vulkan DeltaNet matches scalar grouped recurrence across prefill, decode and position-zero resets" {
+    provide { AdrenoVkShim } {
+        if !test_has_adreno() { return }
+        let tokens = 7u64
+        for (d, taps) in [(32u64, 2u64), (128, 4), (256, 4)] {
+            let values = DN_HV * d
+            let width = (2 * DN_HK + DN_HV) * d
+            let a = [-0.25f32, -0.875, -0.5, -1.25]
+            let bias = [0.375f32, -0.75, 0.125, -0.25]
+            let gamma = Vec.filled(d, 0.0f32)
+            for i in 0..d { gamma[i] = 0.625f32 + (i % 23).to_f32() / 32.0 }
+            let coeff = [0.25f32, -0.375, 0.5, 0.875]
+            let weights = Vec.filled(taps * width, 0.0f32)
+            for j in 0..taps {
+                for c in 0..width {
+                    weights[j * width + c] = coeff[4 - taps + j] * (0.75f32 + ((c + 7 * j) % 17).to_f32() / 32.0)
+                }
+            }
+            let qkv = Vec.filled(tokens * width, 0.0f32)
+            let z = Vec.filled(tokens * values, 0.0f32)
+            let ba = Vec.filled(tokens * DN_BA, 9.0f32)
+            for t in 0..tokens {
+                for c in 0..width {
+                    let code = (17 * c + 23 * t + 3 * c * t + 19 * (c / d) * t) % 61
+                    qkv[t * width + c] = (code.to_f32() - 24.0) / 32.0
+                }
+                for i in 0..values {
+                    z[t * values + i] = (((11 * i + 7 * t) % 37).to_f32() - 15.0) / 16.0
+                }
+                for h in 0..DN_HV {
+                    ba[t * DN_BA + h] = ((3 * t + 5 * h) % 13).to_f32() / 4.0 - 1.5
+                    ba[t * DN_BA + DN_HV + h] = ((7 * t + 2 * h) % 11).to_f32() / 4.0 - 1.25
+                }
+            }
+            let expected = dn_reference(d, taps, weights, a, bias, gamma, qkv, z, ba)
+
+            let sram = std.bytes.Bytes.new()
+            sram.resize(128, 0)
+            for w in weights { sram.push_u32_le(std.f32.to_bits(w)) }
+            let params = sram.len()
+            for w in a { sram.push_u32_le(std.f32.to_bits(w)) }
+            for w in bias { sram.push_u32_le(std.f32.to_bits(w)) }
+            sram.resize(params + 4 * DN_BA, 0)
+            for w in gamma { sram.push_u32_le(std.f32.to_bits(w)) }
+            let ops: Vec<hexnpu_ir.NpuOp> = [
+                .DeltaNet { layer: 0, hv: DN_HV.to_u8(), hk: DN_HK.to_u8(), flags: 0,
+                    val_dim: values.to_u32(), l_cache: taps.to_u32(), conv_w_off: 128, params_off: params.to_u32() },
+                .Halt { layer: 0 },
+            ]
+            let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else { assert false; return }
+            hdr.dim = 64
+            hdr.n_layers = 1
+            hdr.n_heads = 1
+            hdr.n_kv_heads = 1
+            hdr.head_dim = 64
+            hdr.ffn_dim = width.to_u32()
+            hdr.rms_eps = DN_EPS
+            let ext = gpu_ext_cfg_default(1)
+            ext.deltanet_spec = hexnpu_ir.deltanet_pack_spec(DN_HV.to_u32(), DN_HK.to_u32(), d.to_u32())
+            ext.n_conv_layers = 1
+            ext.shortconv_l_cache = taps.to_u32()
+            let sess = adreno_session_open(hdr, ops, sram, -1, 0, 0, 16, GPU_KV_FP16, ext)?
+            defer adreno_session_close(move sess)
+            let input = Vec.filled(tokens * hdr.dim.to_u64(), 0.0f32)
+            let output = Vec.filled(input.len(), 0.0f32)
+            let got = Vec.filled(expected.len(), 0.0f32)
+            assert (try adreno_session_step_multi_seq(mut sess, input, mut output, [0, 8], [0, 0])) is .Err(.StepFailed(-1))
+            assert (try adreno_session_step(mut sess, input, mut output, 1, 1)) is .Err(.StepFailed(-5))
+            // Reuse the dirty session: pos=0 must discard both history and S.
+            // The final schedule carries batched state into a one-token tail.
+            for batch in [tokens, 1, 3] {
+                let pos = 0u64
+                while pos < tokens {
+                    let m = std.num.min(batch, tokens - pos)
+                    dn_write_rows(sess.handle, hexnpu_ir.HEX2_SLOT_Q, qkv, width, pos, m)
+                    dn_write_rows(sess.handle, hexnpu_ir.HEX2_SLOT_K, z, values, pos, m)
+                    dn_write_rows(sess.handle, hexnpu_ir.HEX2_SLOT_V, ba, DN_BA, pos, m)
+                    std.slice.fill(mut got, std.f32.NAN)
+                    dn_write_rows(sess.handle, hexnpu_ir.HEX2_SLOT_XNORM, got, values, 0, m)
+                    let _ = adreno_session_step(mut sess, input, mut output, pos.to_u32(), m.to_u32())?
+                    assert AdrenoVkShim.read_slot(sess.handle, hexnpu_ir.HEX2_SLOT_XNORM.to_u32(), mut got, (m * values).to_u32()) == 0
+                    for i in 0..(m * values) {
+                        let want = expected[pos * values + i]
+                        assert std.f32.abs(got[i] - want) <= 0.0002f32 * (1.0f32 + std.f32.abs(want))
+                    }
+                    pos += m
+                    if pos < tokens {
+                        // Neither a gap nor a rewind may corrupt the committed state.
+                        assert (try adreno_session_step(mut sess, input, mut output, (pos + 1).to_u32(), 1)) is .Err(.StepFailed(-5))
+                        if pos > 1 {
+                            assert (try adreno_session_step(mut sess, input, mut output, (pos - 1).to_u32(), 1)) is .Err(.StepFailed(-5))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
