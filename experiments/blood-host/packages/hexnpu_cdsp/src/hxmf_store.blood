@@ -351,6 +351,18 @@ priv fn hxmf_save_bundle(
     (true, sk_codec, sk_disk_bytes, sk_raw_bytes)
 }
 
+// Cache writers publish by rename. Hash and decode the same mapping, then
+// release it before returning the sketch's owned tables.
+priv fn hxmf_load_sketch(
+    path: str, expected_bytes: u64, checksum: u64, dim: u64, vocab_size: u64, k_global: u64,
+) -> Option<SketchLm> needs { std.os.Libc, std.tasks.Tasks } {
+    let .Ok(map) = try std.os.mmap_ro(path) else { return .None }
+    defer close_readmap_quiet(move map)
+    let raw = map.view_of()
+    if raw.len() != expected_bytes || hxmf_hash_slice_parallel(raw) != checksum { return .None }
+    sketch_lm_deserialize_raw(raw, dim, vocab_size, k_global)
+}
+
 priv fn hxmf_try_load_cached(
     cache_dir: str,
     gguf_path: str,
@@ -382,7 +394,7 @@ priv fn hxmf_try_load_cached(
 
     // P0-4: Exact expected sketch payload size derived from validated `(dim, vocab_size)`!
     let exp_sk_raw = hexnpu_ir.hxmf_expected_sketch_raw_bytes(dim, vocab_size)
-    if want_sketch && man.sketch_raw_bytes != exp_sk_raw { return .None }
+    if want_sketch && (man.sketch_raw_bytes != exp_sk_raw || man.sketch_disk_bytes != exp_sk_raw) { return .None }
 
     // P1-1: Stat ALL required cache files BEFORE opening CDSP or allocating arenas!
     let n_arenas = man.n_arenas.to_u64()
@@ -535,18 +547,7 @@ priv fn hxmf_try_load_cached(
     // Load & checksum-verify cached 2-bit FWHT sketch!
     let t_sk0 = std.perf.now_ns()
     let sk = if want_sketch {
-        let disk_opt: Option<Vec<u8>> = try { std.sys.Fs.read(sk_path)? }
-        let .Some(disk_bytes) = disk_opt else {
-            let _ = cdsp_session_close(move sess)
-            close_gguf_vocab_source(move vsrc)
-            return .None
-        }
-        if disk_bytes.len() != man.sketch_disk_bytes || hxmf_hash_slice_parallel(disk_bytes.view_of()) != man.sketch_checksum {
-            let _ = cdsp_session_close(move sess)
-            close_gguf_vocab_source(move vsrc)
-            return .None
-        }
-        let .Some(sk_dec) = sketch_lm_deserialize_raw(disk_bytes.view_of(), dim, vocab_size, k_global) else {
+        let .Some(sk_dec) = hxmf_load_sketch(sk_path, exp_sk_raw, man.sketch_checksum, dim, vocab_size, k_global) else {
             let _ = cdsp_session_close(move sess)
             close_gguf_vocab_source(move vsrc)
             return .None
