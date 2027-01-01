@@ -43,10 +43,12 @@ pub fn process_cdsp_release(move g: ProcessCdspGuard) needs { FastrpcShim } {
 }
 
 // --- Linear Struct 1: Unmapped rpcmem buffer (compiler-enforced free or map!) ---
+// Keep the allocation identity private through mapping and release. Linear
+// ownership alone still lets other packages overwrite public fields.
 pub linear struct RpcmemBuf {
-    pub addr: u64,
-    pub fd: i32,
-    pub bytes: u64,
+    priv addr: u64,
+    priv fd: i32,
+    priv bytes: u64,
 }
 
 pub fn rpcmem_alloc_linear(bytes: u64) -> RpcmemBuf needs { FastrpcShim } fails { NpuError } {
@@ -63,9 +65,9 @@ pub fn rpcmem_free_linear(move b: RpcmemBuf) needs { FastrpcShim } {
 
 // --- Linear Struct 2: CDSP-mapped rpcmem arena (compiler-enforced munmap BEFORE free!) ---
 pub linear struct MappedArena {
-    pub addr: u64,
-    pub fd: i32,
-    pub bytes: u64,
+    priv addr: u64,
+    priv fd: i32,
+    priv bytes: u64,
 }
 
 pub fn map_arena_to_cdsp(move b: RpcmemBuf) -> MappedArena needs { FastrpcShim } fails { NpuError } {

@@ -198,12 +198,12 @@ priv fn quant_fixture(t: u32, rows: u64) -> std.bytes.Bytes {
     let data = std.bytes.Bytes.new()
     data.push_str("off")
     for block in 0..rows * 512 / bk {
-        let d = if t == 11 { 108u64 } else { 0u64 }
+        let d = if t == 11 { 108u64 } else if t == 14 { 208u64 } else { 0u64 }
         for j in 0..bb {
             if j == d { data.push_byte(0) }
-            else if j == d + 1 { data.push_byte(0x38) }
-            else if t == 13 && j == 2 { data.push_byte(0) }
-            else if t == 13 && j == 3 { data.push_byte(0x34) }
+            else if j == d + 1 { data.push_byte(if block % 2 == 0 { 0x38u8 } else { 0x3cu8 }) }
+            else if (t == 12 || t == 13) && j == 2 { data.push_byte(0) }
+            else if (t == 12 || t == 13) && j == 3 { data.push_byte(if block % 2 == 0 { 0x34u8 } else { 0x38u8 }) }
             else { data.push_byte((j * 73 + block * 151 + j * j * 7 + 53).to_u8()) }
         }
     }
@@ -211,6 +211,10 @@ priv fn quant_fixture(t: u32, rows: u64) -> std.bytes.Bytes {
 }
 
 priv fn quant_reference(t: u32, b: [u8], i: u64) -> f32 {
+    if t == 2 {
+        let q = (b[2 + i % 16] >> (4 * (i / 16)).to_u8()) & 15
+        return 0.5f32 * (q.to_i32() - 8).to_f32()
+    }
     if t == 6 {
         let lo = (b[6 + i % 16] >> (4 * (i / 16)).to_u8()) & 15
         let hi = (b[2 + i / 8] >> (i % 8).to_u8()) & 1
@@ -225,12 +229,21 @@ priv fn quant_reference(t: u32, b: [u8], i: u64) -> f32 {
         let sign = (b[i % 32] >> (i / 32).to_u8()) & 1
         return 0.5f32 * scale.to_f32() * (bits.to_i32() + 4 * sign.to_i32() - 4).to_f32()
     }
+    if t == 14 {
+        let lane = i % 32
+        let plane = i % 128 / 32
+        let lo = (b[i / 128 * 64 + plane % 2 * 32 + lane] >> (plane / 2 * 4).to_u8()) & 15
+        let hi = (b[128 + i / 128 * 32 + lane] >> (plane * 2).to_u8()) & 3
+        let scale = b[192 + i / 16].to_i8().to_f32()
+        return 0.5f32 * scale * ((lo + hi * 16).to_i32() - 32).to_f32()
+    }
     let g = i / 32
-    if t == 13 {
+    if t == 12 || t == 13 {
         let sc = if g < 4 { b[4 + g] % 64 } else { b[8 + g] % 16 + 16 * (b[g] / 64) }
         let mn = if g < 4 { b[8 + g] % 64 } else { b[8 + g] / 16 + 16 * (b[4 + g] / 64) }
-        let lo = (b[48 + g / 2 * 32 + i % 32] >> (4 * (g % 2)).to_u8()) & 15
-        let hi = (b[16 + i % 32] >> g.to_u8()) & 1
+        let start = if t == 13 { 48u64 } else { 16u64 }
+        let lo = (b[start + g / 2 * 32 + i % 32] >> (4 * (g % 2)).to_u8()) & 15
+        let hi = if t == 13 { (b[16 + i % 32] >> g.to_u8()) & 1 } else { 0u8 }
         return 0.5f32 * sc.to_f32() * (lo + hi * 16).to_f32() - 0.25f32 * mn.to_f32()
     }
     let table: [i32; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -243,8 +256,8 @@ priv fn quant_reference(t: u32, b: [u8], i: u64) -> f32 {
     0.5f32 * (lo.to_i32() + hi.to_i32() * 16 - 32).to_f32() * value.to_f32()
 }
 
-test "every GGML Q5_0, Q3_K, Q5_K, IQ4_NL and IQ4_XS lane matches its scalar equation" {
-    for t in [6u32, 11, 13, 20, 23] {
+test "every GGML Q4_0, Q5_0, Q3_K through Q6_K, IQ4_NL and IQ4_XS lane matches its scalar equation" {
+    for t in [2u32, 6, 11, 12, 13, 14, 20, 23] {
         let .Some((bk, bb)) = hexnpu_ir.ggml_block_spec(t) else { assert false; return }
         let raw = quant_fixture(t, 2)
         let row = Vec.filled<f32>(512, 0.0)
@@ -253,7 +266,9 @@ test "every GGML Q5_0, Q3_K, Q5_K, IQ4_NL and IQ4_XS lane matches its scalar equ
             dequant_ggml_row_f32(raw, start, t, 512, mut row)
             for i in 0..512u64 {
                 let b = raw.view_of()[start + (i / bk) * bb..]
-                let expected = quant_reference(t, b, i % bk)
+                // Odd blocks double both the multiplier and the minimum.
+                let factor = if (i / bk) % 2 == 0 { 1.0f32 } else { 2.0f32 }
+                let expected = factor * quant_reference(t, b, i % bk)
                 assert std.f32.to_bits(row[i]) == std.f32.to_bits(expected)
             }
         }
