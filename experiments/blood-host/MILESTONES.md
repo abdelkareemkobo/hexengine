@@ -99,6 +99,22 @@ The following changes in GPU time are medians of 60 paired samples per size and 
 
 Separate release processes gave mixed HTTP results. Median time for one streamed token with caching off fell from 96.00 to 86.90 ms for Llama (124 input tokens) and 153.27 to 138.29 ms for Qwen (122 tokens), with 16 measured requests per build and model. For exact hits, Llama went from 18.02 to 17.41 ms and Qwen from 15.19 to 17.29 ms across 48 requests each. A second Qwen run was also slower on hits, while restricting both builds to CPUs 6–11 reversed that result. Production scheduling and thermal controls are unchanged. Treat consistent end-to-end performance as an open check.
 
+### GGUF unpacking on Snapdragon X2 Elite, 2027-01-01
+
+Bounded slices let the compiler vectorize unpacking without a separate native kernel. Each Q6_K group shares one signed scale. The original comparison used `e98a0b1` as A and the new unpacker as B, Blood 0.0.30 (`--release --opt 3 --lto thin`), the same v81 library and `power-saver`. Order: A B B A B A A B per model. Run twice per pair with a fresh `XDG_CACHE_HOME` and warm OS file cache:
+
+```sh
+hexnpu run "$GGUF" "What is two plus two? Answer with one number." --n 10 --backend npu --kv q4 --ctx 1024 --temp 0 --recipe tuned
+```
+
+| GGUF | Median cold startup A → B (ms) | Median HXMF hit A → B (ms) | Median cold host peak RSS A → B (MiB) | RSS / GGUF A → B |
+|---|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct-Q4_0 | 1286 → 1270 | 108 → 106 | 406 → 406 | 0.55 → 0.55 |
+| qwen2.5-1.5b-instruct-q4_k_m | 1455 → 1424 | 122 → 121 | 364 → 363 | 0.34 → 0.34 |
+| LFM3-1.7B-QAD-Q4_0 | 1613 → 1584 | 129 → 128 | 406 → 407 | 0.41 → 0.41 |
+
+All 48 runs reproduced the baseline text per model, including Qwen’s incorrect arithmetic answer. Cache files matched byte for byte in the first A/B pair for each model. Four samples per build show a small cold-load improvement on these inputs. Warm ranges overlap. This does not establish a decode speedup.
+
 ## 2. Milestone Scoreboard & Hard Pass/Fail Gates
 
 ### ✅ M0 - Blood Host Core & Architecture Foundation (DONE)

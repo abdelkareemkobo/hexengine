@@ -682,14 +682,13 @@ pub fn dequant_ggml_row_f32(raw: [u8], row_off: u64, wtype: u32, k_cols: u64, mu
         while ib < nb {
             let bo = row_off + ib * 18u64
             let d = read_f16_le(raw, bo)
-            let j: u64 = 0u64
-            while j < 16u64 {
-                let b = raw[bo + 2u64 + j]
+            let qs = raw[bo + 2..bo + 18]
+            for j in 0..16u64 {
+                let b = qs[j]
                 let q0 = (b & 0x0Fu8).to_i32() - 8i32
                 let q1 = (b >> 4u8).to_i32() - 8i32
                 dst[ib * 32u64 + j] = d * q0.to_f32()
                 dst[ib * 32u64 + 16u64 + j] = d * q1.to_f32()
-                j += 1u64
             }
             ib += 1u64
         }
@@ -803,15 +802,14 @@ pub fn dequant_ggml_row_f32(raw: [u8], row_off: u64, wtype: u32, k_cols: u64, mu
                 let m1 = dmin * mn[ch * 2u64 + 1u64].to_f32()
                 let qso = bo + 16 + extra + ch * 32
                 let ko = ib * 256u64 + ch * 64u64
-                let l: u64 = 0u64
-                while l < 32u64 {
-                    let b = raw[qso + l]
+                let qs = raw[qso..qso + 32]
+                for l in 0..32u64 {
+                    let b = qs[l]
                     let hi = if q5 { raw[bo + 16 + l] >> (ch * 2).to_u8() } else { 0u8 }
                     let q0 = (b & 15) | ((hi & 1) << 4)
                     let q1 = (b >> 4) | ((hi & 2) << 3)
                     dst[ko + l] = d0 * q0.to_f32() - m0
                     dst[ko + 32 + l] = d1 * q1.to_f32() - m1
-                    l += 1u64
                 }
                 ch += 1u64
             }
@@ -820,40 +818,40 @@ pub fn dequant_ggml_row_f32(raw: [u8], row_off: u64, wtype: u32, k_cols: u64, mu
         return
     }
     if wtype == hexnpu_ir.GGML_T_Q6_K {
-        let nb = k_cols / 256u64
-        let ib: u64 = 0u64
-        while ib < nb {
-            let bo = row_off + ib * 210u64
-            let d = read_f16_le(raw, bo + 208u64)
-            let half: u64 = 0u64
-            while half < 2u64 {
-                let qlo = bo + half * 64u64
-                let qho = bo + 128u64 + half * 32u64
-                let sco = bo + 192u64 + half * 8u64
-                let ko = ib * 256u64 + half * 128u64
-                let l: u64 = 0u64
-                while l < 32u64 {
-                    let is = l / 16u64
-                    let ql0 = raw[qlo + l]
-                    let ql1 = raw[qlo + 32u64 + l]
-                    let qh = raw[qho + l]
-                    let q1 = ((ql0 & 0x0Fu8) | (((qh >> 0u8) & 3u8) << 4u8)).to_i32() - 32i32
-                    let q2 = ((ql1 & 0x0Fu8) | (((qh >> 2u8) & 3u8) << 4u8)).to_i32() - 32i32
-                    let q3 = ((ql0 >> 4u8) | (((qh >> 4u8) & 3u8) << 4u8)).to_i32() - 32i32
-                    let q4 = ((ql1 >> 4u8) | (((qh >> 6u8) & 3u8) << 4u8)).to_i32() - 32i32
-                    let s0 = raw[sco + is].to_i8().to_f32()
-                    let s2 = raw[sco + is + 2u64].to_i8().to_f32()
-                    let s4 = raw[sco + is + 4u64].to_i8().to_f32()
-                    let s6 = raw[sco + is + 6u64].to_i8().to_f32()
-                    dst[ko + l] = d * s0 * q1.to_f32()
-                    dst[ko + 32u64 + l] = d * s2 * q2.to_f32()
-                    dst[ko + 64u64 + l] = d * s4 * q3.to_f32()
-                    dst[ko + 96u64 + l] = d * s6 * q4.to_f32()
-                    l += 1u64
+        for ib in 0..k_cols / 256 {
+            let bo = row_off + ib * 210
+            let d = read_f16_le(raw, bo + 208)
+            for half in 0..2u64 {
+                let qlo = bo + half * 64
+                let qho = bo + 128 + half * 32
+                let sco = bo + 192 + half * 8
+                let ko = ib * 256 + half * 128
+                let lo = raw[qlo..qlo + 64]
+                let hi = raw[qho..qho + 32]
+                let scales = raw[sco..sco + 8]
+                // Each scale covers 16 lanes. Keep the scale fixed while unpacking
+                // each group so the compiler can vectorize the four output streams.
+                for group in 0..2u64 {
+                    let d0 = d * scales[group].to_i8().to_f32()
+                    let d2 = d * scales[group + 2].to_i8().to_f32()
+                    let d4 = d * scales[group + 4].to_i8().to_f32()
+                    let d6 = d * scales[group + 6].to_i8().to_f32()
+                    for j in 0..16u64 {
+                        let l = group * 16 + j
+                        let a = lo[l]
+                        let b = lo[32 + l]
+                        let h = hi[l]
+                        let q1 = ((a & 15) | ((h & 3) << 4)).to_i32() - 32
+                        let q2 = ((b & 15) | (((h >> 2) & 3) << 4)).to_i32() - 32
+                        let q3 = ((a >> 4) | (((h >> 4) & 3) << 4)).to_i32() - 32
+                        let q4 = ((b >> 4) | ((h >> 6) << 4)).to_i32() - 32
+                        dst[ko + l] = d0 * q1.to_f32()
+                        dst[ko + 32 + l] = d2 * q2.to_f32()
+                        dst[ko + 64 + l] = d4 * q3.to_f32()
+                        dst[ko + 96 + l] = d6 * q4.to_f32()
+                    }
                 }
-                half += 1u64
             }
-            ib += 1u64
         }
         return
     }

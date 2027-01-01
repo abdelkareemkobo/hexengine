@@ -63,13 +63,13 @@ Which parts of the Blood host can wake the dragon? Start with the tokenizer. Its
 
 ### Give each resource an owner
 
-An unmapped DMA buffer has a file descriptor and a length. Copying that descriptor into a second struct wouldn’t give you a second allocation. A `linear struct` makes the owner responsible for consuming it exactly once.
+An unmapped DMA buffer has one owner. Blood’s `linear struct` makes the owner consume it exactly once, either by freeing it or by mapping it to the DSP. Only `hexnpu_cdsp` can set the address, file descriptor and size, both before mapping (`RpcmemBuf`) and after (`MappedArena`). Other packages can pass the owner along without being able to substitute a different allocation.
 
 ```blood
 pub linear struct RpcmemBuf {
-    pub addr: u64,
-    pub fd: i32,
-    pub bytes: u64,
+    priv addr: u64,
+    priv fd: i32,
+    priv bytes: u64,
 }
 ```
 
