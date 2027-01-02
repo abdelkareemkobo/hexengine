@@ -172,6 +172,12 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/v1/messages \
   }'
 ```
 
+### Ask follow-up questions about the same state
+
+On a recurrent NPU model with full KV history, `/v1/decisions` and `/v1/systemone` can reuse the last matching state prefix. The server still evaluates the questions and scores the answers. Watch `shared_prefix_tokens` and `total_prefill_tokens` in the response to see how much work was reused.
+
+Pass the same `X-HexEngine-Session` header for related requests. Give separate conversations different values; requests without the header share the default session. A chat, model change or idle release discards the saved state. Start the server with `--no-prefix-cache` to disable reuse between requests.
+
 ### Get embeddings
 
 The host pools token embedding rows directly. This path can read a GGUF without waking an idle CDSP.

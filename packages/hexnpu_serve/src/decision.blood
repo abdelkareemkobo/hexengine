@@ -592,13 +592,15 @@ priv fn prefill_pass(
             if n < work.rewind_floor { 0u64 } else { n }
         }
     } else { hexnpu_ir.common_token_prefix_len(work.active, prompt) }
-    let first = work.conv_slots > 0 && work.active.len() == reuse
+    // A snapshot built for this request was paid for once, unlike a resident hit.
+    let paid = work.conv_slots > 0 && work.prefilled > 0 && work.active.len() == reuse
     work.active = prompt
     if sequence && work.conv_slots > 0 { work.command.active_slot = 2 }
-    if !first { work.reused += reuse }
-    if rt.prefix_cache_enabled && !work.ring && !first {
+    let shared = if paid { 0u64 } else { reuse }
+    work.reused += shared
+    if rt.prefix_cache_enabled && !work.ring {
         rt.prefix_lookups += 1
-        if reuse > 0 { rt.prefix_hits += 1; rt.reused_tokens += reuse }
+        if shared > 0 { rt.prefix_hits += 1; rt.reused_tokens += shared }
     }
     thermal_pause(mut rt, true)
     decision_step(mut dev.active_eng, mut work, reuse, row)?
@@ -667,17 +669,25 @@ priv fn prepare_decisions(
     prepared
 }
 
-priv fn checkpoint_prefix(
+// A ShortConv wave can absorb the shared tail at no extra HMX tile cost.
+// Never move a singleton: it uses quantized decode, not FP16 prefill.
+priv fn fits_prefill_tail(len: u64, shared: u64, tile: u64) -> bool {
+    let tail = shared % tile
+    let suffix = (len - 1 - shared) % tile
+    let rows = hexnpu_ir.HEX2_TILE_ROWS.to_u64()
+    tail > 1 && suffix > 1 && (suffix - 1) / rows == (suffix + tail - 1) / rows
+}
+
+priv fn checkpoint_len(
     tok: hexnpu_tok.BpeTokenizer, state: str, contract: hexnpu_ir.DecisionContract, batch: std.NonEmptyVec<PreparedDecision>,
-    tile: u64 = 0, window: u64 = 0,
-) -> Vec<u32> {
-    // Use the same state boundary for a single native question. This also
-    // keeps quantized prefill chunk boundaries identical to a batch.
+    tile: u64 = 0, window: u64 = 0, shortconv: bool = false,
+) -> u64 {
+    // Start singles and batches at the same native state boundary.
     let first = batch.first().prompt.view_of()
     let n = if contract.dialect == .NativeSystemOne && !state.is_empty() {
         let native = hexnpu_tok.tokenizer_encode(tok, native_prefix(state), false)
         hexnpu_ir.common_token_prefix_len(native, first)
-    } else if batch.len() > 1 { first.len() - 1 } else { return [] }
+    } else if batch.len() > 1 { first.len() - 1 } else { return 0 }
     for item in batch.as_slice() {
         n = hexnpu_ir.common_token_prefix_len(first[..n], item.prompt)
         if !item.reverse.is_empty() { n = hexnpu_ir.common_token_prefix_len(first[..n], item.reverse) }
@@ -693,8 +703,14 @@ priv fn checkpoint_prefix(
                 break
             }
         }
+    } else if shortconv && window == 0 && tile > 1 && n > tile && tile % hexnpu_ir.HEX2_TILE_ROWS.to_u64() == 0 {
+        for item in batch.as_slice() {
+            if !fits_prefill_tail(item.prompt.len(), n, tile) ||
+               (!item.reverse.is_empty() && !fits_prefill_tail(item.reverse.len(), n, tile)) { return n }
+        }
+        return n - n % tile
     }
-    std.slice.to_vec(first[..n])
+    n
 }
 
 priv fn needs_whole_tile(len: u64, prefix: u64, tile: u64, window: u64) -> bool {
@@ -703,9 +719,11 @@ priv fn needs_whole_tile(len: u64, prefix: u64, tile: u64, window: u64) -> bool 
 }
 
 priv fn checkpoint_prefill(
-    mut engines: Vec<ChatEngine>, mut work: DecisionWork, move prefix: Vec<u32>,
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, prefix: [u32],
 ) needs { ChatDevices } fails { DecisionFailure } {
     if prefix.is_empty() { return }
+    work.checkpoint = hexnpu_ir.DecisionCheckpoint { prefix_len: prefix.len(), valid: true }
+    if std.slice.eq(work.active, prefix) { return }
     let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
     match move engine {
         .Npu(eng) => {
@@ -721,9 +739,8 @@ priv fn checkpoint_prefill(
             fail .Invalid("Recurrent checkpoints require the NPU backend")
         }
     }
-    work.checkpoint = hexnpu_ir.DecisionCheckpoint { prefix_len: prefix.len(), valid: true }
     work.prefilled += prefix.len()
-    work.active = prefix
+    work.active = std.slice.to_vec(prefix)
 }
 
 priv fn execute_decisions(
@@ -753,8 +770,10 @@ priv fn execute_decisions(
         rt.last_activity_ms = std.sys.Clock.now() / 1_000_000
     }
     let ns = request_namespace(rt, cpu_r, tenant)
-    let active: Vec<u32> = if !rt.prefix_cache_enabled || ring || hybrid { [] }
-        else if rt.max_cc <= 1 && rt.active_namespace == ns.digest { std.mem.take(mut rt.active_kv_tokens) }
+    let active: Vec<u32> = if !rt.prefix_cache_enabled || ring { [] }
+        else if rt.max_cc <= 1 && rt.active_namespace == ns.digest {
+            if hybrid { std.mem.take(mut rt.decision_prefix) } else { std.mem.take(mut rt.active_kv_tokens) }
+        }
         else if rt.max_cc > 1 && rt.slot_namespaces[slot.index] == ns.digest { std.mem.take(mut rt.slot_kv_tokens[slot.index]) }
         else { [] }
     errdefer {
@@ -778,9 +797,9 @@ priv fn execute_decisions(
         input: Vec.filled(std.num.min(tile, cap) * dim, 0.0f32), hidden: Vec.filled(rows * dim, 0.0f32),
     }
     if hybrid {
-        let prefix = checkpoint_prefix(rt.tok, req.state, contract, batch, tile, window)
+        let n = checkpoint_len(rt.tok, req.state, contract, batch, tile, window, conv_slots == hexnpu_ir.HEX2_CONV_SLOTS)
         thermal_pause(mut rt, true)
-        checkpoint_prefill(mut dev.active_eng, mut work, move prefix)?
+        checkpoint_prefill(mut dev.active_eng, mut work, batch.first().prompt[..n])?
     }
     let decisions: Vec<DecisionEntry> = Vec.with_capacity(req.questions.len())
     let items = std.NonEmptyVec.into_vec(move batch)
@@ -810,7 +829,16 @@ priv fn execute_decisions(
         }
         decisions.push(decision_entry(q, move labels, plan.mode, move result))
     }
-    if ring || hybrid { clear_all_kv_state(mut rt) } else { remember_prompt(mut rt, slot.index, ns, move work.active) }
+    if ring || hybrid {
+        clear_all_kv_state(mut rt)
+        if !ring && rt.prefix_cache_enabled && work.checkpoint.valid {
+            // Only publish after every branch succeeds. Slot 1 survives the
+            // depth-first walk; the suffix of the last branch does not.
+            work.active.truncate(work.checkpoint.prefix_len)
+            rt.decision_prefix = work.active
+            rt.active_namespace = ns.digest
+        }
+    } else { remember_prompt(mut rt, slot.index, ns, move work.active) }
     let dialect = match contract.dialect {
         .RawCompletion => "raw_completion"
         .ChatStructured => "chat_structured"
