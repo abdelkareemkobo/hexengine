@@ -185,7 +185,7 @@ test "KV packs repeated physical windows in visit order across exact slab bounda
     for (fmt, local, full) in [(KvFmt.Q4_0, 40960u64, 163840u64), (KvFmt.Q8_0, 73728u64, 294912u64)] {
         let caps = HwCaps { max_arenas: 2, arena_max_bytes: local + full, ..snapdragon_x2_elite_caps() }
         let .Some(plan) = plan_kv(caps, 513, 256, fmt, 4, visits, heads, windows, 1) else { assert false; return }
-        assert plan.ring_kv && plan.kv_bytes == 2 * (local + full)
+        assert plan.ring_window == windows[0] && plan.kv_bytes == 2 * (local + full)
         assert plan.slabs == [local + full, local + full]
         for i in 0..2u64 {
             assert plan.slots[2 * i].arena == (HEX2_KV_RING | i.to_u32()) && plan.slots[2 * i].off == 0
@@ -195,7 +195,7 @@ test "KV packs repeated physical windows in visit order across exact slab bounda
         assert plan_kv(caps, 513, 256, fmt, 4, visits, heads, windows).is_none()
         let .Some(multi) = plan_kv(snapdragon_x2_elite_caps(), 513, 256, fmt, 4, visits, heads, windows, 2)
             else { assert false; return }
-        assert !multi.ring_kv && multi.kv_bytes == 4 * full && multi.slots[2].off == 2 * full
+        assert multi.ring_window == 0 && multi.kv_bytes == 4 * full && multi.slots[2].off == 2 * full
     }
     visits[2].kv_slot = 1
     assert plan_kv(snapdragon_x2_elite_caps(), 513, 256, .Q8_0, 4, visits, heads, windows).is_none()
@@ -208,7 +208,9 @@ test "KV keeps W-1 history plus a full batch and rejects unmappable geometry" {
     assert kv_rows(std.u32.MAX, std.u32.MAX) == std.u32.MAX
     let .Some(edge) = plan_kv(caps, 127, 256, .Q4_0, 1, [], [], [64]) else { assert false; return }
     let .Some(ring) = plan_kv(caps, 128, 256, .Q4_0, 1, [], [], [64]) else { assert false; return }
-    assert !edge.ring_kv && edge.slots[0].arena == 0 && ring.slots[0].arena == HEX2_KV_RING
+    assert edge.ring_window == 0 && edge.slots[0].arena == 0 && ring.slots[0].arena == HEX2_KV_RING
+    let .Some(mixed) = plan_kv(caps, 512, 256, .Q4_0, 4, [], [], [128, 0, 64, 96]) else { assert false; return }
+    assert mixed.ring_window == 64
     assert edge.kv_bytes == ring.kv_bytes
     assert plan_kv(caps, 0, 256, .Q8_0, 1).is_none()
     assert plan_kv(caps, 128, 256, .Q8_0, 129).is_none()

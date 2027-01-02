@@ -100,7 +100,7 @@ pub linear struct CdspSession {
     pub arenas: Vec<MappedArena>,
     pub kv_slabs: Vec<MappedArena>,
     pub conv_slots: u32, // Zero for sessions without recurrent state.
-    pub ring_kv: bool = false,
+    pub ring_window: u32 = 0,
     priv ring: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     pub dim: u64,
     pub max_seq: u32,
@@ -163,7 +163,7 @@ pub fn cdsp_step_post_with_taps(
     tap_layers: [u32; 3],
     n_taps: u32,
 ) needs { FastrpcShim } fails { NpuError } {
-    if m == 0 || (sess.ring_kv && (flags & hexnpu_ir.HEX2_STEP_MULTI_SEQ) != 0) {
+    if m == 0 || (sess.ring_window > 0 && (flags & hexnpu_ir.HEX2_STEP_MULTI_SEQ) != 0) {
         fail NpuError.StepFailed { code: -1i32 }
     }
     let is_pf = (flags & hexnpu_ir.HEX2_STEP_PREFILL) != 0u32
@@ -236,7 +236,7 @@ pub fn cdsp_step_post_multi_seq(
     flags: u32,
 ) needs { FastrpcShim } fails { NpuError } {
     let m_u = seq_base.len()
-    if sess.ring_kv || m_u == 0u64 || m_u > hexnpu_ir.HEX2_MAX_SEQ_BATCH || seq_pos.len() != m_u {
+    if sess.ring_window > 0 || m_u == 0u64 || m_u > hexnpu_ir.HEX2_MAX_SEQ_BATCH || seq_pos.len() != m_u {
         fail NpuError.StepFailed { code: -1i32 }
     }
     let m = m_u.to_u32()
@@ -371,13 +371,22 @@ pub fn cdsp_wait_export(sess: CdspSession, want_evt: u32, mut out_exp: [f32]) ne
     cdsp_wait_export_batch(sess, want_evt, 1u32, mut out_exp)?
 }
 
-// P0-7: Bounds-checked output reader preventing any unchecked `@ptr` slice length into `rpcmem_read_f32`!
+// Validate the whole DSP result before computing the byte offset of its requested suffix.
+priv fn cdsp_out_tail_offset(n_f32: u64, tail_f32: u64) -> u64 fails { NpuError } {
+    let max_out_f32 = (hexnpu_ir.HEX2_WORK_EXP_OFF - hexnpu_ir.HEX2_WORK_OUT_OFF) / 4
+    if tail_f32 > n_f32 || n_f32 > max_out_f32 { fail .StepFailed(-6) }
+    hexnpu_ir.HEX2_WORK_OUT_OFF + (n_f32 - tail_f32) * 4
+}
+
+priv fn cdsp_read_out_tail_checked(work_addr: u64, mut dst: [f32], n_f32: u64) needs { FastrpcShim } fails { NpuError } {
+    let tail = dst.len()
+    let off = cdsp_out_tail_offset(n_f32, tail)?
+    fastrpc_rpcmem_read_f32(work_addr, off, mut dst, tail)
+}
+
 pub fn cdsp_read_out_checked(work_addr: u64, mut out_h: [f32], n_f32: u64) needs { FastrpcShim } fails { NpuError } {
-    let max_out_bytes = hexnpu_ir.HEX2_WORK_EXP_OFF - hexnpu_ir.HEX2_WORK_OUT_OFF
-    if out_h.len() < n_f32 || n_f32 * 4u64 > max_out_bytes {
-        fail NpuError.StepFailed { code: -6i32 }
-    }
-    fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_OUT_OFF, mut out_h, n_f32)
+    if out_h.len() < n_f32 { fail .StepFailed(-6) }
+    cdsp_read_out_tail_checked(work_addr, mut out_h[..n_f32], n_f32)?
 }
 
 // Publish Pure Blood's computed FFN partial sum `[m x dim]` to Hexagon CDSP with bounds check, cache clean, and barrier!

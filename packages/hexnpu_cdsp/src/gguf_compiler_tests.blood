@@ -729,7 +729,7 @@ test "LFM2 signed and unsigned layer maps, transposed taps, sparse KV, split dec
         assert plan.hdr.ext_off == 192 && plan.output.file_off == plan.emb.file_off
         assert plan.hdr.n_instructions == 26 && plan.hdr.pf_n_instructions == 24
         assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == hexnpu_ir.estimate_kv_bytes(1, 128, 128, 8)
-        assert !plan.kv.ring_kv && plan.kv.slots[0].arena == std.u32.MAX
+        assert plan.kv.ring_window == 0 && plan.kv.slots[0].arena == std.u32.MAX
         assert plan.kv.slots[1].arena == 0 && plan.kv.slots[1].off == 0
         let off = plan.sram.layers[0].conv_w_off
         assert off % 128 == 0 && off > 0
@@ -826,12 +826,12 @@ test "NPU uses maximum KV width for mixed windows and reserves full context for 
         let plan = plan_dense_gguf(bytes, caps, opts)?
         let local = hexnpu_ir.kv_layer_bytes_u64(319, 256, fmt)
         let full = hexnpu_ir.kv_layer_bytes_u64(512, 256, fmt)
-        assert plan.hdr.max_seq == 512 && plan.kv.ring_kv && plan.kv.slabs == [local + full]
+        assert plan.hdr.max_seq == 512 && plan.kv.ring_window == 256 && plan.kv.slabs == [local + full]
         assert plan.kv.slots[0].arena == std.u32.MAX && plan.kv.slots[1].arena == hexnpu_ir.HEX2_KV_RING
         assert plan.kv.slots[2].arena == 0 && plan.kv.slots[2].off == local
         assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == local + full
         let multi = plan_dense_gguf(bytes, caps, CompileOptions { cc: 2, ..opts })?
-        assert multi.hdr.max_seq == 512 && !multi.kv.ring_kv && multi.kv.slots[1].arena == 0
+        assert multi.hdr.max_seq == 512 && multi.kv.ring_window == 0 && multi.kv.slots[1].arena == 0
         assert multi.fit is .PureNpu { kv_bytes, .. } && kv_bytes == 2 * full
     }
 }
@@ -840,7 +840,7 @@ test "compact sessions reject both raw and explicit multi-sequence posts before 
     provide { CdspHw } {
         let sess = test_session(512)
         defer close_test_session(move sess)
-        sess.ring_kv = true
+        sess.ring_window = 256
         assert (try cdsp_step_post(mut sess, [], 1, 0, hexnpu_ir.HEX2_STEP_MULTI_SEQ)) is .Err(NpuError.StepFailed(-1))
         assert (try cdsp_step_post_multi_seq(mut sess, [], [0], [0], 0)) is .Err(NpuError.StepFailed(-1))
     }

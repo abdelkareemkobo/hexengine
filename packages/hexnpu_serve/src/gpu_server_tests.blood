@@ -154,7 +154,7 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
             (t.history.len().to_u32(), t.ring_kv)
         }
         eng.sess.conv_slots = slots
-        eng.sess.ring_kv = ring_kv
+        if ring_kv { eng.sess.ring_window = eng.sess.pf_cap }
         eng
     }
 

@@ -58,6 +58,7 @@ pub linear struct ActiveServerEngine {
     pub sk: SketchLm,
     priv workers: ServerWorkers,
     priv cm: CostreamMain,
+    priv monitor: ThermalMonitor,
     pub rope_neox: bool,
     pub cpu_r: u32,
     pub pf_full: bool,
@@ -73,7 +74,7 @@ pub fn active_engine_max_seq(eng: ActiveServerEngine) -> u32 {
 }
 
 pub fn active_engine_max_cc_m(eng: ActiveServerEngine) -> u32 {
-    if eng.sess.ring_kv || eng.sess.conv_slots > 0 { return 1 }
+    if eng.sess.ring_window > 0 || eng.sess.conv_slots > 0 { return 1 }
     let dim = eng.vocab.hdr.dim.to_u64()
     let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
     let use_hmx = eng.sess.pf_cap >= 2u32 && eng.has_native_hmx && (eng.cpu_r == 0u32 || eng.pf_full)
@@ -129,7 +130,7 @@ pub fn active_engine_step_multi_seq(
     mut out_h: [f32],
 ) needs { CdspHw } fails { NpuError } {
     // Even a one-row wave at base zero carries MULTI_SEQ.
-    if eng.sess.ring_kv || eng.sess.conv_slots > 0 { fail .StepFailed(-5) }
+    if eng.sess.ring_window > 0 || eng.sess.conv_slots > 0 { fail .StepFailed(-5) }
     let m = seq_base.len().to_u32()
     if m == 0 || seq_pos.len() != seq_base.len() { fail .StepFailed(-1) }
     // Use 82.7 TOPS HMX path when native HMX (`pf_full`) is active and M >= 2 (or single-slot prefill);
@@ -193,7 +194,9 @@ pub fn active_engine_open(
             fail e
         }}
     }
-    ActiveServerEngine { proc_guard, permit, sess, vocab, sk, workers, cm: main, rope_neox, cpu_r, pf_full, has_native_hmx }
+    let cap = prefill_capacity(sess.dim, sess.pf_cap)
+    let monitor = prefill_monitor(cpu_r > 0 && (!pf_full || cap <= 1))
+    ActiveServerEngine { proc_guard, permit, sess, vocab, sk, workers, cm: main, monitor, rope_neox, cpu_r, pf_full, has_native_hmx }
 }
 
 pub fn active_engine_close(slot: CdspSlot, move eng: ActiveServerEngine) needs { CdspHw } {
@@ -395,6 +398,11 @@ priv fn prefill_plan(
     PrefillPlan { cap, helpers, split, full }
 }
 
+// The actual prefill tile, including the host workspace and co-stream limits.
+pub fn active_engine_prefill_capacity(eng: ActiveServerEngine) -> u64 {
+    prefill_plan(prefill_capacity(eng.sess.dim, eng.sess.pf_cap), 1, eng.cpu_r > 0, eng.pf_full, false, 0).cap
+}
+
 pub fn active_engine_prefill_suffix(
     mut eng: ActiveServerEngine,
     prompt_ids: [u32],
@@ -414,7 +422,7 @@ pub fn active_engine_prefill_slot(
     mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
     // A cached prompt does not prove its window survived subsequent generation.
-    let start = if eng.sess.ring_kv || eng.sess.conv_slots > 0 { 0u64 } else { reuse_n }
+    let start = if eng.sess.ring_window > 0 || eng.sess.conv_slots > 0 { 0u64 } else { reuse_n }
     active_engine_prefill_slot_conv(mut eng, prompt_ids, start, kv_base, hexnpu_ir.RingState {}, mut step_in, mut step_out)?
 }
 
@@ -423,60 +431,76 @@ pub fn active_engine_prefill_slot_conv(
     mut step_in: [f32], mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
     // Unlike prefix reuse, a chronological decision descent appends at reuse_n.
-    if kv_base != 0 && (eng.sess.ring_kv || eng.sess.conv_slots > 0) { fail .StepFailed(-5) }
+    if kv_base != 0 && (eng.sess.ring_window > 0 || eng.sess.conv_slots > 0) { fail .StepFailed(-5) }
     if reuse_n > prompt_ids.len() { fail NpuError.StepFailed(-5) }
     if reuse_n == prompt_ids.len() { return }
     let dim = active_engine_dim(eng)
     if step_in.len() < dim || step_out.len() < dim { fail NpuError.StepFailed(-5) }
     let plan = prefill_plan(prefill_capacity(dim, eng.sess.pf_cap), eng.workers.threads.len() + 1,
         eng.cpu_r > 0, eng.pf_full, kv_base != 0, prompt_ids.len() - reuse_n)
-    let vocab = eng.vocab
-    with_server_workers(eng.workers, plan.helpers, mut eng.sess, mut eng.cm) { sh, ctrl, mut sess, mut cm =>
-        try { prefill_slot(mut sess, sh, mut cm, ctrl, vocab, plan, prompt_ids, reuse_n, kv_base, ring, mut step_out)? }
+    let elements = std.num.min(plan.cap, prompt_ids.len() - reuse_n) * dim
+    if step_in.len() >= elements {
+        prefill_wave(eng.workers, mut eng.sess, mut eng.cm, eng.vocab, mut eng.monitor,
+            plan, prompt_ids, reuse_n, kv_base, ring, mut step_in, mut step_out)?
+    } else {
+        let input = Vec.filled(elements, 0.0f32)
+        prefill_wave(eng.workers, mut eng.sess, mut eng.cm, eng.vocab, mut eng.monitor,
+            plan, prompt_ids, reuse_n, kv_base, ring, mut input, mut step_out)?
+    }
+}
+
+priv fn prefill_wave(
+    workers: ServerWorkers, mut sess: CdspSession, mut cm: CostreamMain, vocab: CompiledVocab, mut monitor: ThermalMonitor,
+    plan: PrefillPlan, ids: [u32], reuse: u64, base: u32, ring: hexnpu_ir.RingState, mut input: [f32], mut output: [f32],
+) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
+    with_server_workers(workers, plan.helpers, mut sess, mut cm) { sh, ctrl, mut s, mut main =>
+        try prefill_slot(mut s, sh, mut main, ctrl, vocab, plan, ids, reuse, base, ring, mut input, mut output, mut monitor)
     }?
 }
 
 priv fn prefill_slot(
     mut sess: CdspSession, sh: CostreamShared, mut cm: CostreamMain, ctrl: SoCWaveControl,
-    vocab: CompiledVocab, plan: PrefillPlan, prompt_ids: [u32], reuse_n: u64, kv_base: u32, ring: hexnpu_ir.RingState, mut step_out: [f32],
+    vocab: CompiledVocab, plan: PrefillPlan, prompt_ids: [u32], reuse_n: u64, kv_base: u32, ring: hexnpu_ir.RingState,
+    mut input: [f32], mut step_out: [f32], mut monitor: ThermalMonitor,
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
     let dim = vocab.hdr.dim.to_u64()
-    let elements = std.num.min(plan.cap, prompt_ids.len() - reuse_n) * dim
-    let input = Vec.filled<f32>(elements, 0.0)
-    let output = Vec.filled<f32>(elements, 0.0)
-    let bases = Vec.filled<u32>(plan.cap, kv_base)
-    let positions = Vec.filled<u32>(plan.cap, 0)
-    let monitor = prefill_monitor(plan.split && (!plan.full || plan.cap == 1))
     let pos = reuse_n
     while pos < prompt_ids.len() {
         prefill_check_temperature(mut monitor)?
         let m = std.num.min(plan.cap, prompt_ids.len() - pos)
         for k in 0..m {
             compiled_vocab_read_emb(vocab, prompt_ids[pos + k], mut input[k * dim..(k + 1) * dim])?
-            positions[k] = (pos + k).to_u32()
         }
         if sess.conv_slots > 0 { sess.ring = ring.chunk(pos - reuse_n, pos + m - reuse_n, prompt_ids.len() - reuse_n) }
         let chunk = input[..m * dim]
         let flags = if m > 1 { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }
-        let multi = flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ
-        let (_, addr, count) = if plan.split && (!plan.full || m == 1) {
-            let step: WaveStep = if kv_base != 0 {
-                .Multi { bases: bases[..m], positions: positions[..m], flags: multi }
-            } else if m == 1 {
+        let split = plan.split && (!plan.full || m == 1)
+        let (_, addr, count) = if kv_base != 0 {
+            // Only nonzero KV bases need a sequence table, even for a one-row tail.
+            let seq = hexnpu_ir.Hex2SeqTable { kv_base: [kv_base; 64], kv_pos: [0; 64] }
+            for k in 0..m { seq.kv_pos[k] = (pos + k).to_u32() }
+            let bases = seq.kv_base[..m]
+            let positions = seq.kv_pos[..m]
+            let multi = flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ
+            if split {
+                costream_wave(mut sess, sh, mut cm, ctrl, chunk, .Multi { bases, positions, flags: multi })?
+            } else {
+                cdsp_step_sync_multi_seq_addr(mut sess, chunk, bases, positions, multi)?
+            }
+        } else if split {
+            let step: WaveStep = if m == 1 {
                 .Decode(pos.to_u32())
             } else {
                 .Batch { rows: m.to_u32(), pos: pos.to_u32(), flags, layers: [0, 0, 0], taps: 0 }
             }
             costream_wave(mut sess, sh, mut cm, ctrl, chunk, step)?
-        } else if kv_base != 0 {
-            cdsp_step_sync_multi_seq_addr(mut sess, chunk, bases[..m], positions[..m], multi)?
         } else {
             cdsp_step_sync_addr(mut sess, chunk, m.to_u32(), pos.to_u32(), flags)?
         }
         pos += m
         if pos == prompt_ids.len() {
-            cdsp_read_out_checked(addr, mut output[..m * dim], count)?
-            for d in 0..dim { step_out[d] = output[(m - 1) * dim + d] }
+            if count != m * dim { fail .StepFailed(-6) }
+            cdsp_read_out_tail_checked(addr, mut step_out[..dim], count)?
         }
     }
 }

@@ -279,7 +279,8 @@ test "decision branches replay from retained recurrent slots and preserve exact 
         let z = std.f64.ln(std.f64.exp(1.0) + 7.0)
         let scores = [1.0 - z, 2.0 - 2.0 * z, 1.0 - 2.0 * z, 2.0 - 3.0 * z, -3.0 * z]
         let (expected, _, _, _, _) = hexnpu_ir.calibrate_candidate_logits(scores, 1.0)?
-        for (count, compact) in [(hexnpu_ir.HEX2_DELTANET_SLOTS, false), (hexnpu_ir.HEX2_CONV_SLOTS, false), (hexnpu_ir.HEX2_CONV_SLOTS, true)] {
+        for (count, compact) in [(hexnpu_ir.HEX2_DELTANET_SLOTS, false), (hexnpu_ir.HEX2_CONV_SLOTS, false),
+            (hexnpu_ir.HEX2_DELTANET_SLOTS, true), (hexnpu_ir.HEX2_CONV_SLOTS, true)] {
             let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: compact, history: Vec.filled(count.to_u64(), []) })
             defer release_trace(move trace)
             provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
@@ -290,7 +291,9 @@ test "decision branches replay from retained recurrent slots and preserve exact 
                 assert rt.max_cc == 1
                 let contract = hexnpu_ir.resolve_decision_contract(rt.tok.arch, false)
                 let prepared = prepare_decisions(rt.tok, req, contract, rt.slot_cap.to_u64())?
-                let prefix = checkpoint_prefix(rt.tok, req.state, contract, prepared)
+                let .Npu(eng) = dev.active_eng.view_linear()[0] else { assert false; return }
+                let tile = hexnpu_cdsp.active_engine_prefill_capacity(eng)
+                let prefix = checkpoint_prefix(rt.tok, req.state, contract, prepared, tile, eng.sess.ring_window.to_u64())
                 let prompts = prepared.first().prompt.len() + prepared.as_slice()[1].prompt.len() - prefix.len()
                 // Six distinct continuations; with four slots the forks at
                 // xxy and xx replay two and one intervening rows respectively.
@@ -298,16 +301,9 @@ test "decision branches replay from retained recurrent slots and preserve exact 
                 for request in 1..=2u64 {
                     let batch = execute_decisions(mut rt, mut dev, req, "", request)?
                     assert batch.decisions.len() == req.questions.len()
-                    if compact {
-                        // Each prompt descends four rows, then replays two siblings of depths four and three.
-                        assert batch.shared_prefix_tokens == 0
-                        assert batch.total_prefill_tokens == 3 * (prompts + prefix.len()) + 2 * (4 + 4 + 3)
-                        assert Shared.with_mutex(trace) { t => t.history[1].is_empty() }
-                    } else {
-                        assert batch.shared_prefix_tokens == prefix.len() && prefix.len() >= 8
-                        assert batch.total_prefill_tokens == prompts + 2 * rows
-                        assert Shared.with_mutex(trace) { t => t.history[1] == prefix }
-                    }
+                    assert batch.shared_prefix_tokens == prefix.len() && prefix.len() >= 8
+                    assert batch.total_prefill_tokens == prompts + 2 * rows
+                    assert Shared.with_mutex(trace) { t => t.history[1] == prefix }
                     assert rt.active_kv_tokens.is_empty() && rt.scheduler.is_slot_free(0)
                     for answer in batch.decisions {
                         for i in 0..expected.len() { assert std.f64.abs(answer.probs[i] - expected[i]) < 1.0e-12 }
@@ -318,7 +314,59 @@ test "decision branches replay from retained recurrent slots and preserve exact 
     }
 }
 
-test "decision ring KV suppresses prefix reuse and clears all history" {
+test "ring checkpoints expire only after the last retained row and never revive on a shorter branch" {
+    let step = hexnpu_ir.HEX2_MAX_SEQ_BATCH
+    let p = 3 * step
+    let work = DecisionWork {
+        base: 0, cap: 8 * step, ring: true, window: 2 * step, conv_slots: hexnpu_ir.HEX2_CONV_SLOTS, tile: step, dim: 128,
+        checkpoint: hexnpu_ir.DecisionCheckpoint { prefix_len: p, valid: true }, active: [], input: [], hidden: [],
+    }
+    advance_decision(mut work, 0, work.window + step - 1)
+    assert work.rewind_floor == 0
+    advance_decision(mut work, 0, work.window + step)
+    assert work.rewind_floor == work.window
+    let prefix = Vec.filled(p, 2u32)
+    let next = Vec.filled(p + 2, 2u32)
+    advance_decision(mut work, p, p + step)
+    assert hexnpu_ir.decision_hybrid_transition(prefix, next, work.checkpoint).0 == p
+    advance_decision(mut work, p, p + step + 1)
+    advance_decision(mut work, p + 1, p + 2)
+    let (n, command) = hexnpu_ir.decision_hybrid_transition(prefix, next, work.checkpoint)
+    assert n == 0 && command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO
+}
+
+test "ring decision batches replay overwritten history and keep distinct sketch rows in order" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_wrap_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: true,
+            history: Vec.filled(hexnpu_ir.HEX2_CONV_SLOTS.to_u64(), []) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            rt.tok = decision_test_tokenizer()
+            let .Ok(req) = parse_decision_request(DECISION_PAIR) else { assert false; return }
+            for _ in 0..hexnpu_ir.HEX2_MAX_SEQ_BATCH { req.questions[0].text.push("x") }
+            let batch = execute_decisions(mut rt, mut dev, req, "a", 1)?
+            assert batch.shared_prefix_tokens == 0
+            let cold = 0u64
+            for i in 0..2u64 {
+                let .Ok(one) = parse_decision_request(DECISION_PAIR) else { assert false; return }
+                one.questions = [req.questions[i].clone()]
+                let solo = execute_decisions(mut rt, mut dev, one, "b", 2 + i)?
+                cold += solo.total_prefill_tokens
+                assert batch.decisions[i].probs == solo.decisions[0].probs
+                assert batch.decisions[i].z_mass == solo.decisions[0].z_mass
+                assert batch.decisions[i].top_outside_token == solo.decisions[0].top_outside_token
+            }
+            assert batch.total_prefill_tokens == cold && rt.active_kv_tokens.is_empty()
+        }
+    }
+}
+
+test "GPU decision ring KV suppresses prefix reuse and clears all history" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
         let dir = std.r#test.TempDir.with_prefix("decision_ring_")?
         defer std.r#test.TempDir.close_quiet(move dir)

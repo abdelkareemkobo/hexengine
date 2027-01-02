@@ -37,6 +37,7 @@ priv linear struct UnitCommon {
     pub spec_accepted: u64 = 0,
     pub spec_verify_calls: u64 = 0,
     pub tok: hexnpu_tok.BpeTokenizer,
+    priv cached_decision: Option<hexnpu_ir.DecisionContract> = .None,
     pub gv_list: Vec<hexnpu_tok.GrammarVocab>,
     priv asr_active: bool = false,
     priv thermal: Shared<Mutex<hexnpu_ir.SocThermalState>>,
@@ -244,6 +245,7 @@ priv fn server_ensure_active(mut rt: UnitCommon, mut dev: UnitDevice, now_ms: u6
 priv fn release_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice) -> bool needs { hexnpu_cdsp.Runtime, ChatDevices } {
     rt.eagle3 = .None
     let .Ok(eng) = try { dev.active_eng.pop_linear()? } else { return false }
+    rt.cached_decision = .None
     close_chat_engine(dev.slots, move eng)
     true
 }

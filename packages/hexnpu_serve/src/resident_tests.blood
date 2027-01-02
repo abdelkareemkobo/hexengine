@@ -1,0 +1,26 @@
+namespace hexnpu_serve
+
+test "decision dialect follows the resident GGUF through switches and idle reloads" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("resident_decision_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Npu, true)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            assert decision_contract(mut rt, dev).dialect == .NativeSystemOne
+            std.sys.Fs.write(std.path.join(dir.path(), "second.gguf"), gpu_fixture())?
+            assert server_switch_model(mut rt, mut dev, "second", 2) is .Ok(_)
+            assert decision_contract(mut rt, dev).dialect == .ChatStructured
+
+            let now = rt.last_activity_ms + rt.idle_timeout_ms
+            release_idle(mut rt, mut dev, now)
+            assert dev.active_eng.is_empty()
+            std.sys.Fs.write(rt.gguf_path, gpu_fixture(true))?
+            server_ensure_active(mut rt, mut dev, now + 1)?
+            assert decision_contract(mut rt, dev).dialect == .NativeSystemOne
+        }
+    }
+}

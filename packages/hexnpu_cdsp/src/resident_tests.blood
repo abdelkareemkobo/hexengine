@@ -19,7 +19,7 @@ priv fn close_test_session(move sess: CdspSession) {
 }
 
 pub fn test_server_engine(slot: CdspSlot, move vocab: CompiledVocab, ctx: u32)
-    -> ActiveServerEngine needs { CdspHw, std.tasks.Tasks } fails { NpuError } {
+    -> ActiveServerEngine needs { CdspHw, std.tasks.Tasks, std.sys.Fs } fails { NpuError } {
     errdefer compiled_vocab_close(move vocab)
     let proc_guard = process_cdsp_acquire()?
     errdefer process_cdsp_release(move proc_guard)
@@ -30,7 +30,7 @@ pub fn test_server_engine(slot: CdspSlot, move vocab: CompiledVocab, ctx: u32)
     let sk = compiled_vocab_build_sketch(vocab, 256)
     ActiveServerEngine {
         proc_guard, permit, sess: test_session(ctx), vocab, sk, workers, cm: main, rope_neox: false,
-        cpu_r: 0, pf_full: false, has_native_hmx: false,
+        cpu_r: 0, pf_full: false, has_native_hmx: false, monitor: prefill_monitor(false),
     }
 }
 

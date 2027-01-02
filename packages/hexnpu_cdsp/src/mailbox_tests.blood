@@ -133,6 +133,18 @@ test "verify: Hexagon CDSP mailbox & FastRPC lifecycle exhaustively proved + mut
     verify.breaks("overlap_go_seq", p2, verify.BreakOptions { op: .Some("PostStep") }).assert_caught()
 }
 
+test "prefill reads the final hidden row only within the DSP output region" {
+    let start = hexnpu_ir.HEX2_WORK_OUT_OFF
+    let end = hexnpu_ir.HEX2_WORK_EXP_OFF
+    let capacity = (end - start) / 4
+    assert cdsp_out_tail_offset(128, 128)? == start
+    assert cdsp_out_tail_offset(3 * 128, 128)? == start + 2 * 128 * 4
+    assert cdsp_out_tail_offset(capacity, 128)? == end - 128 * 4
+    assert (try cdsp_out_tail_offset(127, 128)) is .Err(.StepFailed(-6))
+    assert (try cdsp_out_tail_offset(capacity + 1, 128)) is .Err(.StepFailed(-6))
+    assert (try cdsp_out_tail_offset(std.u64.MAX, 128)) is .Err(.StepFailed(-6))
+}
+
 test "verify: ActiveCdspSlot enforces single live CDSP session and linear release" {
     let slot = cdsp_slot_new()
     let p1 = cdsp_slot_acquire(slot)?

@@ -239,7 +239,8 @@ pub struct KvPlan {
     pub slots: Vec<KvSlot>,
     pub slabs: Vec<u64>,
     pub kv_bytes: u64,
-    pub ring_kv: bool,
+    // Smallest retained sliding window, or zero for entirely linear storage.
+    pub ring_window: u32,
     pub n_conv_layers: u32,
     priv ctx_len: u32,
     priv kv_dim: u32,
@@ -266,7 +267,7 @@ pub fn plan_kv(
     let slabs: Vec<u64> = []
     let kv_bytes = 0u64
     let n_conv_layers = 0u32
-    let ring_kv = false
+    let ring_window = 0u32
     for i in 0..n {
         let physical = if visits.is_empty() { i } else {
             let visit = visits[i]
@@ -290,14 +291,15 @@ pub fn plan_kv(
         let arena = slab.to_u32()
         if rows < ctx_len {
             arena = arena | HEX2_KV_RING
-            ring_kv = true
+            let window = windows[physical]
+            if ring_window == 0 || window < ring_window { ring_window = window }
         }
         slots.push(KvSlot { arena, off: slabs[slab].to_u32() })
         slabs[slab] += bytes
         kv_bytes += bytes
     }
     if slabs.is_empty() { return .None }
-    .Some(KvPlan { slots, slabs, kv_bytes, ring_kv, n_conv_layers, ctx_len, kv_dim, fmt })
+    .Some(KvPlan { slots, slabs, kv_bytes, ring_window, n_conv_layers, ctx_len, kv_dim, fmt })
 }
 
 // Uniform full-context estimate for callers without a layer schedule.

@@ -150,7 +150,7 @@ priv fn server_begin_flight(
 
     let (eff_max_seq, dim, cpu_r, replay) = match dev.active_eng.view_linear()[0] {
         .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r,
-            eng.sess.ring_kv || eng.sess.conv_slots > 0)
+            eng.sess.ring_window > 0 || eng.sess.conv_slots > 0)
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
     }
     rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)

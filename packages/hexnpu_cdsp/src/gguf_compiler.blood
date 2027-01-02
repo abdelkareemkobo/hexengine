@@ -2908,7 +2908,7 @@ priv fn cdsp_init_planned(
         serve_ctx: serve_ctx,
         work: work,
         arenas: arenas,
-        kv_slabs, conv_slots, ring_kv: kv.ring_kv,
+        kv_slabs, conv_slots, ring_window: kv.ring_window,
         dim: dim.to_u64(),
         max_seq: ctx_len,
         m_cap: info_out[1],

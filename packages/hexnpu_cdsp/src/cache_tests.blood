@@ -54,14 +54,14 @@ test "HXMF rejects stale KV totals, changed windows and mismatched local slots i
     let hdr = plan.hdr
     let .PureNpu { kv_bytes, .. } = plan.fit else { assert false; return }
     let .Some((kv, state)) = hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, kv_bytes) else { assert false; return }
-    assert kv.ring_kv && kv.slabs == plan.kv.slabs && state > 0
+    assert kv.ring_window == meta.sliding_window && kv.slabs == plan.kv.slabs && state > 0
     let full = hexnpu_ir.estimate_kv_bytes(2, opts.ctx_len, 256, 8)
     assert hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, full).is_none()
     assert hxmf_cached_kv(caps, meta, opts, plan.arena_sizes, kv_bytes + state).is_none()
     let multi = CompileOptions { cc: 2, ..opts }
     assert hxmf_cached_kv(caps, meta, multi, plan.arena_sizes, kv_bytes).is_none()
     let .Some((unmarked, _)) = hxmf_cached_kv(caps, meta, multi, plan.arena_sizes, full) else { assert false; return }
-    assert !unmarked.ring_kv && unmarked.slots[1].arena == 0
+    assert unmarked.ring_window == 0 && unmarked.slots[1].arena == 0
     let tight = hexnpu_ir.HwCaps { cdsp_va_budget: hexnpu_ir.HEX2_WORK_KV_OFF + plan.arena_sizes[0] + kv_bytes + state - 1, ..caps }
     assert hxmf_cached_kv(tight, meta, opts, plan.arena_sizes, kv_bytes).is_none()
 

@@ -247,7 +247,7 @@ priv fn install_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice, move engine
         if rt.max_cc > 1 { allocate_wave(mut rt, hexnpu_gpu.ADRENO_MAX_TOKENS.to_u64(), eng.sess.dim.to_u64()) }
     }
     if engine is .Npu(eng) {
-        if eng.sess.ring_kv || eng.sess.conv_slots > 0 { rt.max_cc = 1 }
+        if eng.sess.ring_window > 0 || eng.sess.conv_slots > 0 { rt.max_cc = 1 }
         if rt.max_cc > 1 {
             allocate_wave(mut rt, hexnpu_cdsp.active_engine_max_cc_m(eng).to_u64(), hexnpu_cdsp.active_engine_dim(eng))
         } else if eng.sess.conv_slots == 0 && rt.spec_mode == .Eagle3 && !rt.eagle3_path.is_empty() {
