@@ -1,0 +1,1388 @@
+namespace hexnpu_serve
+
+// ============================================================================
+// Pure-Blood Direct `.gguf -> Adreno X2-90` Vulkan `dp4acc` Runner!
+//   - Compiles GGUF weights directly into Adreno <= 1 GiB SSBO weight chunks
+//     using `pkg/gguf`, `hexnpu_cdsp` 18C parallel HVX/dp4acc tile packers, and
+//     `hexnpu_gpu.plan_weight_chunks` + `adreno_session_upload_chunk`.
+//   - Plans uniform or mixed sliding-window and full-attention KV on Adreno.
+//   - Implements `hexnpu_cdsp.ComputeBackend` (`LiveAdrenoGpuBackend`) with:
+//       * Batched prefill (`M = min(rem, 32)` with 8- or 16-token dp4acc tiles)
+//       * M=1 decode (`BM=1` dp4acc pipelines)
+//       * `forward_batch(M = 1..32)` for GPU `Suffix64` `StepBatch(M)`!
+//   - Composes directly with `hexnpu_cdsp.ThermalWrap`, `LiveHex2Embed`,
+//     `Sketch2BitLmHead`, `OracleGateLayer`, `ExactInt8LmHead`, and
+//     `generate_stream_with_stops` / `generate_stream_spec`.
+// ============================================================================
+
+priv fn gpu_write(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
+}
+
+priv fn configure_gpu_kv(mut ext: hexnpu_gpu.GpuExtCfg, opts: hexnpu_cdsp.CompileOptions) -> (u32, str) {
+    let kv_type = match opts.kv_fmt {
+        .Q4_0 => hexnpu_gpu.GPU_KV_Q4_0
+        .Q8_0 => hexnpu_gpu.GPU_KV_Q8_0
+    }
+    if opts.kv_explicit {
+        ext.kv_types.clear()
+    } else if hexnpu_gpu.gpu_ext_cfg_apply_hybrid_kv(mut ext, hexnpu_gpu.GPU_KV_Q8_0, hexnpu_gpu.GPU_KV_Q4_0) {
+        return (kv_type, "mixed(SWA:Q8_0, Full:Q4_0)")
+    }
+    (kv_type, hexnpu_ir.kv_fmt_name(opts.kv_fmt))
+}
+
+@inline @overflow(wrap)
+priv fn gpu_align_up_u64(v: u64, a: u64) -> u64 {
+    (v + a - 1u64) & (0u64 - a)
+}
+
+priv fn gpu_adreno_err_to_npu(e: hexnpu_gpu.AdrenoError) -> hexnpu_cdsp.NpuError {
+    match e {
+        hexnpu_gpu.AdrenoError.ProbeFailed { code } => hexnpu_cdsp.NpuError.OpenFailed { code: code }
+        hexnpu_gpu.AdrenoError.PlanRejected { .. } => hexnpu_cdsp.NpuError.InvalidHex2 { code: -70i32 }
+        hexnpu_gpu.AdrenoError.CreateFailed => hexnpu_cdsp.NpuError.InitFailed { code: -71i32 }
+        hexnpu_gpu.AdrenoError.UploadFailed { code } => hexnpu_cdsp.NpuError.StepFailed { code: code }
+        hexnpu_gpu.AdrenoError.SlotFailed { code } => hexnpu_cdsp.NpuError.StepFailed { code: code }
+        hexnpu_gpu.AdrenoError.StepFailed { code } => hexnpu_cdsp.NpuError.StepFailed { code: code }
+        hexnpu_gpu.AdrenoError.InfoFailed { code } => hexnpu_cdsp.NpuError.StepFailed { code: code }
+    }
+}
+
+priv fn gpu_read_rss_line() -> str needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try { std.sys.Fs.read_text("/proc/self/status")? }
+    let .Some(txt) = raw_opt else { return "" }
+    let rss = ""
+    let hwm = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= txt.len() {
+        let is_nl = if i == txt.len() { true } else { txt[i..i + 1u64] == "\n" }
+        if is_nl {
+            let line = txt[start..i]
+            if line.starts_with("VmRSS:") { rss = line.trim() }
+            if line.starts_with("VmHWM:") { hwm = line.trim() }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if rss.len() > 0u64 && hwm.len() > 0u64 {
+        "${rss} | ${hwm}"
+    } else if rss.len() > 0u64 {
+        rss
+    } else {
+        hwm
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Composable `ComputeBackend` Layer over Linear `hexnpu_gpu.AdrenoSession`
+// ----------------------------------------------------------------------------
+
+priv const GPU_STEP_ROWS: u32 = 32
+
+pub linear struct GpuStepState {
+    pub sess: hexnpu_gpu.AdrenoSession,
+    pub scratch_out: Vec<f32>,
+}
+
+// Prefill is chronological. Reject speculative suffixes that would require recurrent rollback.
+priv fn gpu_verify_cap(state: std.sync.Mutex<GpuStepState>) -> u32 {
+    state.with { st => if st.sess.recurrent { 1u32 } else { GPU_STEP_ROWS } }
+}
+
+priv fn gpu_step(
+    state: std.sync.Mutex<GpuStepState>, input: [f32], pos: u32, rows: u32, mut output: [f32],
+) -> hexnpu_cdsp.StepMetrics needs { hexnpu_gpu.AdrenoVkShim } fails { hexnpu_cdsp.NpuError } {
+    let capacity = output.len()
+    let (sm, chunk) = try {
+        state.with { mut st =>
+            let need = rows.to_u64() * st.sess.dim.to_u64()
+            // The shim sees scratch space, not the caller's output. Reject either
+            // short buffer before reserving a ring slice or advancing KV state.
+            if input.len() < need { fail hexnpu_gpu.AdrenoError.StepFailed(-1) }
+            if capacity < need { fail hexnpu_gpu.AdrenoError.StepFailed(-5) }
+            let metrics = hexnpu_gpu.adreno_session_step(mut st.sess, input, mut st.scratch_out, pos, rows)?
+            (metrics, st.scratch_out.view_of()[..need].to_vec())
+        }
+    } catch {
+        e => fail gpu_adreno_err_to_npu(e)
+    }
+    let _ = std.slice.copy_from(mut output, chunk)
+    hexnpu_cdsp.StepMetrics { dsp_us: sm.gpu_ns / 1000 }
+}
+
+priv fn gpu_drop_therm_shared(move s: std.sync.Shared<std.sync.Mutex<hexnpu_cdsp.ThermalMonitor>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub layer LiveAdrenoGpuBackend(
+    state_m: view std.sync.Mutex<GpuStepState>,
+    move therm_s: std.sync.Shared<std.sync.Mutex<hexnpu_cdsp.ThermalMonitor>>,
+    thermal_enabled: bool,
+): hexnpu_cdsp.ComputeBackend needs { hexnpu_gpu.AdrenoVkShim, std.sys.Fs, std.sys.Clock } {
+    defer gpu_drop_therm_shared(move therm_s)
+    let verify_cap: u32 = gpu_verify_cap(state_m)
+
+    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> hexnpu_cdsp.StepMetrics fails { hexnpu_cdsp.NpuError } {
+        let dim = state_m.with { st => st.sess.dim.to_u64() }
+        let need = n_prompt.to_u64() * dim
+        if in_h.len() < need || out_h.len() < need {
+            fail hexnpu_cdsp.NpuError.StepFailed { code: -5i32 }
+        }
+        let tot_us: u64 = 0u64
+        let done: u32 = 0u32
+        while done < n_prompt {
+            if done > 0u32 && thermal_enabled {
+                let _ = std.sync.Shared.with_mutex(therm_s) { mut m =>
+                    hexnpu_cdsp.thermal_monitor_step(mut m, true)
+                }
+            }
+            let m = std.num.min(n_prompt - done, GPU_STEP_ROWS)
+            let off = done.to_u64() * dim
+            let len = m.to_u64() * dim
+            let step = gpu_step(state_m, in_h[off..off + len], done, m, mut out_h[off..off + len])?
+            tot_us += step.dsp_us
+            done += m
+        }
+        hexnpu_cdsp.StepMetrics { dsp_us: tot_us }
+    }
+
+    fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> hexnpu_cdsp.StepMetrics fails { hexnpu_cdsp.NpuError } {
+        gpu_step(state_m, in_h, pos, 1, mut out_h)?
+    }
+
+    fn forward_batch(
+        in_h: [f32],
+        m: u32,
+        pos0: u32,
+        _flags: u32,
+        _tap_layers: [u32; 3],
+        n_taps: u32,
+        mut out_h: [f32],
+        mut _out_taps: [f32],
+    ) -> hexnpu_cdsp.StepMetrics fails { hexnpu_cdsp.NpuError } {
+        if m == 0 || m > verify_cap || n_taps > 0 {
+            fail hexnpu_cdsp.NpuError.StepFailed { code: -46 }
+        }
+        gpu_step(state_m, in_h, pos0, m, mut out_h)?
+    }
+
+    fn max_verify_m() -> u32 { verify_cap }
+
+    fn last_profile() -> hexnpu_cdsp.StepProfile {
+        hexnpu_cdsp.empty_step_profile()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Direct `.gguf -> Adreno X2-90` Compiler & Chunked Weight Uploader
+// ----------------------------------------------------------------------------
+
+pub linear struct CompiledGgufGpu {
+    pub sess: hexnpu_gpu.AdrenoSession,
+    priv kv_name: str,
+    priv ring_kv: bool,
+    pub vocab: hexnpu_cdsp.CompiledVocab,
+    pub info: hexnpu_gpu.AdrenoSessionInfo,
+    pub n_ops: u32,
+    pub n_matmuls: u32,
+    pub mixed_tensors: u32,
+    pub mixed_saved_bytes: u64,
+}
+
+priv fn gpu_find_chunk_for_range(
+    chunks: [hexnpu_gpu.WeightChunk],
+    w_off: u64,
+    nbytes: u64,
+) -> Option<(u32, u64)> {
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        let cs = chunks[ci].seg_off
+        let ce = cs + chunks[ci].seg_bytes
+        if w_off >= cs && w_off <= ce && nbytes <= ce - w_off {
+            return .Some((ci.to_u32(), w_off - cs))
+        }
+        ci += 1u64
+    }
+    .None
+}
+
+priv fn gpu_program_ext(n_layers: u32, hdr: hexnpu_ir.Hex2ExtHdr) -> hexnpu_gpu.GpuExtCfg {
+    let ext = hexnpu_gpu.gpu_ext_cfg_default(n_layers)
+    ext.post_norm_eps = hdr.post_norm_eps
+    ext.attn_logit_softcap = hdr.attn_logit_softcap
+    ext.sram_rope_freq_swa_off = hdr.sram_rope_freq_swa_off
+    ext.deltanet_spec = hdr.pad
+    ext.n_conv_layers = hdr.n_conv_layers
+    ext.shortconv_l_cache = hdr.shortconv_l_cache
+    ext
+}
+
+pub fn compile_gguf_to_adreno(
+    gguf_path: str,
+    opts_in: hexnpu_cdsp.CompileOptions,
+) -> CompiledGgufGpu needs { std.os.Libc, std.tasks.Tasks, hexnpu_cdsp.ArmOryonIsa, hexnpu_gpu.AdrenoVkShim } fails { hexnpu_cdsp.NpuError } {
+    let ar = hexnpu_cdsp.gguf_archive_open(gguf_path)?
+    errdefer hexnpu_cdsp.gguf_archive_close(move ar)
+    let maps = ar.maps.view_linear()
+    let gbytes = maps[0].view_of()
+    let meta = hexnpu_cdsp.parse_dense_gguf_meta(gbytes, ar.tensors, false)?
+    let n_layers = meta.visits.len().to_u32()
+    if n_layers > hexnpu_gpu.ADRENO_MAX_LAYERS { fail hexnpu_cdsp.NpuError.GgufFailed(-32) }
+    let opts = opts_in.for_arch(meta.arch)
+    let ctx_len = opts.ctx_len
+    let kv_fmt = opts.kv_fmt
+    let mixed_prec = if opts.has_custom_policy {
+        opts.quant_policy.downpack_mid_q6k
+    } else { hexnpu_ir.hxmf_policy_uses_mixed_q6k(opts.policy) }
+    let dim = meta.dim
+    let ffn_dim = meta.ffn_dim
+    let vocab_size = meta.vocab_size
+    let vocab_rows = meta.vocab_rows
+    let exact_rows = if opts.need_exact_vocab { vocab_rows.to_u64() } else { 0u64 }
+    let scales_off = gpu_align_up_u64(exact_rows * dim.to_u64(), 128)
+    if scales_off > std.u32.MAX { fail hexnpu_cdsp.NpuError.GgufFailed(-42) }
+    let nl = meta.n_layers.to_u64()
+    let sram = hexnpu_cdsp.build_gguf_sram_archive(
+        gbytes, .Some(ar), ar.tensors, meta.arch, nl, meta.sram_est, meta.rope_dim, meta.rope_theta, meta.layout,
+    )?
+    let plan = hexnpu_cdsp.plan_dense_gpu_weights(meta, ar.tensors, mixed_prec)?
+    let ir_ops = hexnpu_cdsp.dense_program(
+        meta.visits, plan.jobs, sram, dim, meta.n_heads * meta.head_dim, meta.n_kv_heads * meta.head_dim,
+        ffn_dim, ffn_dim, false, meta.windows,
+    )
+    // Weights are physical. Each visit has a distinct KV slot and window.
+    let ext = gpu_program_ext(n_layers, sram.ext)
+    if !meta.windows.is_empty() {
+        for v in meta.visits { ext.sliding_window[v.kv_slot.to_u64()] = meta.windows[v.physical_layer.to_u64()] }
+    }
+    let (gpu_kv_type, kv_name) = configure_gpu_kv(mut ext, opts)
+    let tiles_bytes = plan.bytes
+
+    // Optional exact INT8 `b8`/`s8` vocab for `exact-lm` / `verify-sketch` (`OracleGateLayer`)
+    let (b8, s8): (Vec<u8>, Vec<u8>) = if opts.need_exact_vocab {
+        let output = meta.output
+        let bytes = maps[output.shard.to_u64()].view_of()
+        let pair = hexnpu_cdsp.build_exact_b8_s8_from_gguf(
+            bytes, output.file_off, output.elem_type, vocab_size.to_u64(), vocab_rows.to_u64(), dim.to_u64(),
+        )
+        hexnpu_cdsp.safe_madv_dontneed(bytes, output.file_off, output.file_bytes)
+        pair
+    } else {
+        (Vec.new(), Vec.new())
+    }
+
+    let vocab_scales_off = scales_off.to_u32()
+    let vocab_emb_off = gpu_align_up_u64(scales_off + s8.len(), 4096u64)
+    let hdr = hexnpu_ir.Hex2Header {
+        magic: hexnpu_ir.HEX2_MAGIC, version: hexnpu_ir.HEX2_VERSION, n_layers: n_layers, dim: dim, ffn_dim: ffn_dim,
+        n_heads: meta.n_heads, n_kv_heads: meta.n_kv_heads, head_dim: meta.head_dim, vocab_size: vocab_size, max_seq: ctx_len,
+        rms_eps: meta.rms_eps, rope_theta: meta.rope_theta,
+        manifest_off: 0u64, manifest_bytes: ir_ops.len() * 40u64,
+        sram_off: 0u64, sram_bytes: sram.bytes.len(),
+        tiles_off: 0u64, tiles_bytes: tiles_bytes,
+        vocab_off: 0u64, vocab_bytes: 0u64,
+        n_instructions: ir_ops.len().to_u32(), rope_dim: meta.rope_dim,
+        sram_rope_freq_off: sram.rope, vocab_scales_off: vocab_scales_off,
+        vocab_emb_off: vocab_emb_off, vocab_rows: vocab_rows,
+        bos_id: meta.bos_id, eos_id: meta.eos_id, eot_id: meta.eot_id, max_k: plan.max_k,
+        pf_n_instructions: 0u32, runtime_flags: hexnpu_ir.kv_fmt_flag(kv_fmt), ext_off: 0u32,
+    }
+
+    // Open linear `AdrenoSession` (`hex2_fd = -1` -> mapped SSBOs ready for chunk upload)
+    let sess = try {
+        hexnpu_gpu.adreno_session_open(
+            hdr, ir_ops.view_of(), sram.bytes.view_of(), -1i32, 0u64, tiles_bytes, ctx_len, gpu_kv_type, ext,
+        )?
+    } catch {
+        e => {
+            fail gpu_adreno_err_to_npu(e)
+        }
+    }
+
+    // Use the exact SSBO boundaries accepted at open, including padded and fused matrices.
+    let tile_scratch: Vec<u8> = Vec.new()
+    for jb in plan.jobs {
+        let size = jb.nrows / hexnpu_ir.tile_fmt_rows(jb.fmt) * jb.tile_bytes
+        let .Some((cidx, dst_off)) = gpu_find_chunk_for_range(sess.upload_chunks, jb.dst_off, size) else {
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail hexnpu_cdsp.NpuError.InvalidHex2(-72)
+        }
+        if size > tile_scratch.len() { tile_scratch.resize_u8(size, 0) }
+        let dst = tile_scratch.items.slice_mut(0, size)
+        hexnpu_cdsp.pack_dense_archive_job(jb, ar, mut dst)
+        hexnpu_gpu.adreno_session_upload_chunk(mut sess, cidx, dst_off, tile_scratch[..size]) catch { e => {
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail gpu_adreno_err_to_npu(e)
+        }}
+    }
+
+    let fin_res: Result<(), hexnpu_gpu.AdrenoError> = try {
+        hexnpu_gpu.adreno_session_finalize_weights(mut sess)?
+    }
+    if fin_res is .Err(e) {
+        hexnpu_gpu.adreno_session_close(move sess)
+        fail gpu_adreno_err_to_npu(e)
+    }
+    for m in maps { hexnpu_cdsp.safe_madv_dontneed(m.view_of(), 0, m.len()) }
+
+    let sinfo = match try { hexnpu_gpu.adreno_session_info(sess)? } {
+        .Ok(si) => si
+        .Err(e) => {
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail gpu_adreno_err_to_npu(e)
+        }
+    }
+
+    let vocab = hexnpu_cdsp.compiled_vocab_from_gguf_archive(hdr, move b8, move s8, move ar, meta.emb, meta.output)
+    vocab.emb_scale = meta.emb_scale
+    vocab.final_logit_softcap = sram.ext.final_logit_softcap
+    let ring_kv = sess.recurrent || ext.sliding_window.any { sw => sw > 0 }
+    CompiledGgufGpu {
+        sess: sess,
+        kv_name,
+        ring_kv,
+        vocab: vocab,
+        info: sinfo,
+        n_ops: ir_ops.len().to_u32(),
+        n_matmuls: ir_ops.count { op => op is .MatMul { .. } }.to_u32(),
+        mixed_tensors: plan.mixed_tensors,
+        mixed_saved_bytes: plan.mixed_saved_bytes,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Live GPU CLI Runner (Unified `hexnpu_cdsp` Pipeline + `ThermalWrap`!)
+// ----------------------------------------------------------------------------
+
+priv fn run_with_lm_stack_gpu(
+    prompt: [u32],
+    dim: u64,
+    n_gen: u32,
+    max_seq: u32,
+    stop_ids: [u32],
+    use_sketch: bool,
+    verify_sketch: bool,
+    spec_cfg: hexnpu_cdsp.SpecRunConfig,
+    opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>>,
+    assets_s: std.sync.Shared<std.sync.Mutex<hexnpu_cdsp.LmHeadAssets>>,
+    mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
+    cancel: std.tasks.CancelToken,
+) -> hexnpu_cdsp.SpecRunSummary needs {
+    hexnpu_cdsp.ArmOryonIsa,
+    hexnpu_cdsp.EmbedService,
+    hexnpu_cdsp.ComputeBackend,
+    hexnpu_cdsp.SamplerService,
+    hexnpu_cdsp.TelemetrySink,
+    std.tasks.Tasks,
+    std.os.Libc,
+} fails { hexnpu_cdsp.NpuError, hexnpu_cdsp.SamplerError } {
+    let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None || opt_grammar.len() > 0u64
+    if !use_spec {
+        let toks = if use_sketch && verify_sketch {
+            provide {
+                hexnpu_cdsp.Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+                hexnpu_cdsp.OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+            } {
+                hexnpu_cdsp.generate_stream_with_stops(prompt, dim, n_gen, stop_ids, cancel)?
+            }
+        } else if use_sketch {
+            provide { hexnpu_cdsp.Sketch2BitLmHead(std.sync.Shared.share(assets_s)) } {
+                hexnpu_cdsp.generate_stream_with_stops(prompt, dim, n_gen, stop_ids, cancel)?
+            }
+        } else {
+            provide { hexnpu_cdsp.ExactInt8LmHead(std.sync.Shared.share(assets_s)) } {
+                hexnpu_cdsp.generate_stream_with_stops(prompt, dim, n_gen, stop_ids, cancel)?
+            }
+        }
+        return hexnpu_cdsp.SpecRunSummary {
+            tokens: toks,
+            stats: hexnpu_ir.spec_stats_new(),
+            pf_ns: 0u64, pf_dsp_us: 0u64, draft_ns: 0u64, verify_ns: 0u64, verify_dsp_us: 0u64, lm_ns: 0u64,
+        }
+    }
+    let eff_k = if spec_cfg.spec_k > 0u64 { spec_cfg.spec_k } else { hexnpu_ir.SPEC_DEFAULT_K }
+    let no_e3: Vec<hexnpu_cdsp.Eagle3Drafter> = Vec.new()
+    if use_sketch && verify_sketch {
+        provide {
+            hexnpu_cdsp.Sketch2BitLmHead(std.sync.Shared.share(assets_s)),
+            hexnpu_cdsp.OracleGateLayer(std.sync.Shared.share(assets_s), std.sync.Shared.share(mm_s), false),
+        } {
+            hexnpu_cdsp.generate_stream_spec(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg.mode, eff_k, mut no_e3, opt_grammar, cancel)?
+        }
+    } else if use_sketch {
+        provide { hexnpu_cdsp.Sketch2BitLmHead(std.sync.Shared.share(assets_s)) } {
+            hexnpu_cdsp.generate_stream_spec(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg.mode, eff_k, mut no_e3, opt_grammar, cancel)?
+        }
+    } else {
+        provide { hexnpu_cdsp.ExactInt8LmHead(std.sync.Shared.share(assets_s)) } {
+            hexnpu_cdsp.generate_stream_spec(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg.mode, eff_k, mut no_e3, opt_grammar, cancel)?
+        }
+    }
+}
+
+priv fn gpu_release_grammar_vec(move gs_vec: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>>) {
+    gs_vec.drain_with { move s =>
+        std.sync.Shared.release_mutex_with(move s) { move gs => hexnpu_tok.grammar_session_close(move gs) }
+    }
+}
+
+pub fn run_live_gpu_gguf(
+    gguf_path: str,
+    prompt_override: [u32],
+    prompt_text_override: str,
+    lm_mode: hexnpu_cdsp.LmMode,
+    spec_cfg: hexnpu_cdsp.SpecRunConfig,
+    opts_in: hexnpu_cdsp.CompileOptions,
+    n_gen: u32,
+    report: bool = true,
+) -> hexnpu_cdsp.RunMeasurement needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    hexnpu_cdsp.ArmOryonIsa,
+    hexnpu_gpu.AdrenoVkShim,
+} fails { hexnpu_cdsp.NpuError } {
+    if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
+        if report { gpu_write("Error: --spec eagle3 is not supported on --backend gpu yet (use --spec suffix or --spec none)\n") }
+        fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -73i32 }
+    }
+    let use_sketch = lm_mode != hexnpu_cdsp.LmMode.Exact
+    let verify_sketch = lm_mode == hexnpu_cdsp.LmMode.SketchVerified
+    let opts = hexnpu_cdsp.CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..opts_in }
+
+    let t_c0 = std.perf.now_ns()
+    let compiled = compile_gguf_to_adreno(gguf_path, opts)?
+    let compile_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
+
+    let CompiledGgufGpu { sess, kv_name, vocab, info: sinfo, n_ops, n_matmuls, mixed_tensors, mixed_saved_bytes, .. } = compiled
+    let hdr = vocab.hdr.clone()
+    let dim = hdr.dim.to_u64()
+    let vocab_size = hdr.vocab_size.to_u64()
+    let vocab_rows = hdr.vocab_rows.to_u64()
+    let max_seq = sess.max_seq
+
+    let t_sk0 = std.perf.now_ns()
+    let sk = if use_sketch {
+        hexnpu_cdsp.compiled_vocab_build_sketch(vocab, 256u64)
+    } else {
+        hexnpu_cdsp.sketch_lm_init_scratch(128u64, 32u64, 32u64, Vec.new(), Vec.new(), Vec.new())
+    }
+    let sketch_ms = (std.perf.now_ns() - t_sk0).to_f64() / 1.0e6
+
+    let startup_ms = compile_ms + sketch_ms
+    if report {
+        let w_gib = sinfo.total_weight_bytes.to_f64() / 1073741824.0
+        let kv_mib = sinfo.total_kv_bytes.to_f64() / 1048576.0
+        let uma_gib = sinfo.uma_heap_bytes.to_f64() / 1073741824.0
+        gpu_write("=== HexEngine-Blood [Direct Pure-Blood GGUF -> Adreno X2-90 Vulkan dp4acc] ===\n")
+        gpu_write("  GPU Device: ${sinfo.device_name} | sg=${sinfo.subgroup_size} | UMA=${uma_gib} GiB | dp4a_ext_enabled=${sinfo.dp4a_ext_enabled} (reported_accel=${sinfo.dp4a_reported_accel})\n")
+        gpu_write("  Weights: ${sinfo.n_weight_chunks} SSBO chunks, ${sinfo.total_weight_bytes} B (${w_gib} GiB) | IR: ${n_ops} ops (${n_matmuls} matmuls)\n")
+        gpu_write("  KV Cache [${kv_name}, ctx=${max_seq}]: ${sinfo.n_kv_chunks} SSBO chunks, ${sinfo.total_kv_bytes} B (${kv_mib} MiB)\n")
+        gpu_write("  Startup: compile+upload=${compile_ms} ms, sketch=${sketch_ms} ms | total=${startup_ms} ms\n")
+        if mixed_tensors > 0u32 {
+            gpu_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB)\n")
+        }
+        gpu_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} H=${hdr.n_heads}/${hdr.n_kv_heads}x${hdr.head_dim} V=${vocab_size} (rows=${vocab_rows}) | Vocab RAM: mmap_ro (b8=${vocab.b8.len() / 1048576u64} MiB)\n")
+    }
+
+    let ex_scratch = if !use_sketch || verify_sketch {
+        hexnpu_cdsp.exact_lm_scratch_new(dim, vocab_rows)
+    } else {
+        hexnpu_cdsp.exact_lm_scratch_new(128u64, 32u64)
+    }
+
+    let (prompt_buf, tokenizer) = hexnpu_cdsp.prepare_gguf_prompt(
+        gguf_path, prompt_override, prompt_text_override, vocab_size, spec_cfg,
+    )
+
+    let stop_ids: Vec<u32> = Vec.new()
+    let opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+    if (spec_cfg.print_text || !spec_cfg.json_schema.is_empty()) && tokenizer.is_none() {
+        gpu_release_grammar_vec(move opt_grammar)
+        hexnpu_cdsp.compiled_vocab_close(move vocab)
+        hexnpu_gpu.adreno_session_close(move sess)
+        fail hexnpu_cdsp.NpuError.GgufFailed { code: -50i32 }
+    }
+    if tokenizer is .Some(tok) && !spec_cfg.json_schema.is_empty() {
+        stop_ids.append_copy(tok.stop_ids)
+        let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+        let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, spec_cfg.json_schema)? } {
+            .Ok(g) => g
+            .Err(_) => {
+                hexnpu_tok.grammar_vocab_close(move gv)
+                gpu_release_grammar_vec(move opt_grammar)
+                hexnpu_cdsp.compiled_vocab_close(move vocab)
+                hexnpu_gpu.adreno_session_close(move sess)
+                fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -61i32 }
+            }
+        }
+        hexnpu_tok.grammar_vocab_close(move gv)
+        opt_grammar.push_linear(std.sync.Shared.new_mutex(move gs))
+    }
+
+    let assets_s = std.sync.Shared.new_mutex(hexnpu_cdsp.lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
+    let samp_s = std.sync.Shared.new_mutex(hexnpu_cdsp.sampler_new(hexnpu_cdsp.default_greedy_params()))
+    let stats_m = std.sync.Mutex.new(hexnpu_cdsp.stream_stats_new())
+    let mm_s = std.sync.Shared.new_atomic(0u64)
+    let therm_s = std.sync.Shared.new_mutex(hexnpu_cdsp.thermal_monitor_init_domain(4u32, .Gpu))
+    let ev_ch = std.sync.Channel.new<hexnpu_cdsp.TokenEvent>(512u64)
+    let ev_sink_m = std.sync.Mutex.new(ev_ch.sink())
+    let cancel_src = std.tasks.CancelSource.new()
+    let cancel_tok = cancel_src.token()
+    let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None || opt_grammar.len() > 0u64
+    let has_grammar = opt_grammar.len() > 0u64
+
+    let state_m = std.sync.Mutex.new(GpuStepState {
+        sess: sess,
+        scratch_out: Vec.filled<f32>(GPU_STEP_ROWS.to_u64() * dim, 0.0f32),
+    })
+    let gen_res: Result<hexnpu_cdsp.SpecRunSummary, hexnpu_cdsp.NpuError> = try {
+        provide {
+            hexnpu_cdsp.LiveHex2Embed(std.sync.Shared.share(assets_s)),
+            LiveAdrenoGpuBackend(state_m, std.sync.Shared.share(therm_s), true),
+            hexnpu_cdsp.PureSamplerLayer(std.sync.Shared.share(samp_s)),
+            hexnpu_cdsp.ChannelTelemetry(ev_sink_m),
+            hexnpu_cdsp.TelemetryStatsWrap(stats_m),
+        } {
+            provide { hexnpu_cdsp.ThermalWrap(std.sync.Shared.share(therm_s), true) } {
+                if has_grammar {
+                    let gv = opt_grammar.view_linear()
+                    provide { hexnpu_cdsp.GrammarMaskSamplerLayer(std.sync.Shared.share(gv[0])) } {
+                        try {
+                            run_with_lm_stack_gpu(prompt_buf, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, opt_grammar, assets_s, mm_s, cancel_tok)?
+                        } catch {
+                            hexnpu_cdsp.NpuError.OpenFailed { code } => fail hexnpu_cdsp.NpuError.OpenFailed { code: code }
+                            hexnpu_cdsp.NpuError.AllocFailed { bytes } => fail hexnpu_cdsp.NpuError.AllocFailed { bytes: bytes }
+                            hexnpu_cdsp.NpuError.MapFailed { code } => fail hexnpu_cdsp.NpuError.MapFailed { code: code }
+                            hexnpu_cdsp.NpuError.InitFailed { code } => fail hexnpu_cdsp.NpuError.InitFailed { code: code }
+                            hexnpu_cdsp.NpuError.ServeFailed => fail hexnpu_cdsp.NpuError.ServeFailed
+                            hexnpu_cdsp.NpuError.StepFailed { code } => fail hexnpu_cdsp.NpuError.StepFailed { code: code }
+                            hexnpu_cdsp.NpuError.InvalidHex2 { code } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: code }
+                            hexnpu_cdsp.NpuError.GgufFailed { code } => fail hexnpu_cdsp.NpuError.GgufFailed { code: code }
+                            hexnpu_cdsp.SamplerError.EmptyInput => fail hexnpu_cdsp.NpuError.StepFailed { code: -40i32 }
+                            hexnpu_cdsp.SamplerError.NanLogit { .. } => fail hexnpu_cdsp.NpuError.StepFailed { code: -41i32 }
+                        }
+                    }
+                } else {
+                    try {
+                        run_with_lm_stack_gpu(prompt_buf, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, opt_grammar, assets_s, mm_s, cancel_tok)?
+                    } catch {
+                        hexnpu_cdsp.NpuError.OpenFailed { code } => fail hexnpu_cdsp.NpuError.OpenFailed { code: code }
+                        hexnpu_cdsp.NpuError.AllocFailed { bytes } => fail hexnpu_cdsp.NpuError.AllocFailed { bytes: bytes }
+                        hexnpu_cdsp.NpuError.MapFailed { code } => fail hexnpu_cdsp.NpuError.MapFailed { code: code }
+                        hexnpu_cdsp.NpuError.InitFailed { code } => fail hexnpu_cdsp.NpuError.InitFailed { code: code }
+                        hexnpu_cdsp.NpuError.ServeFailed => fail hexnpu_cdsp.NpuError.ServeFailed
+                        hexnpu_cdsp.NpuError.StepFailed { code } => fail hexnpu_cdsp.NpuError.StepFailed { code: code }
+                        hexnpu_cdsp.NpuError.InvalidHex2 { code } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: code }
+                        hexnpu_cdsp.NpuError.GgufFailed { code } => fail hexnpu_cdsp.NpuError.GgufFailed { code: code }
+                        hexnpu_cdsp.SamplerError.EmptyInput => fail hexnpu_cdsp.NpuError.StepFailed { code: -40i32 }
+                        hexnpu_cdsp.SamplerError.NanLogit { .. } => fail hexnpu_cdsp.NpuError.StepFailed { code: -41i32 }
+                    }
+                }
+            }
+        }
+    }
+    let rss_str = if report { gpu_read_rss_line() } else { "" }
+    let GpuStepState { sess: sess_done, scratch_out: _ } = std.sync.Mutex.into_inner(move state_m)
+
+    gpu_release_grammar_vec(move opt_grammar)
+    let ev_sink = std.sync.Mutex.into_inner(move ev_sink_m)
+    std.sync.Sink.close(ev_sink)
+    std.sync.Sink.release(move ev_sink)
+    let streamed_events = std.sync.Channel.into_vec(move ev_ch)
+    std.tasks.CancelSource.close(move cancel_src)
+
+    let st = std.sync.Mutex.into_inner(move stats_m)
+    let mm_total = std.sync.Shared.with(mm_s) { mm => mm.load(std.sync.Ordering.Acquire) }
+    std.sync.Shared.release_atomic(move mm_s)
+    std.sync.Shared.release_mutex(move samp_s)
+
+    let (t_npu, t_cpu, t_gpu, t_surf, t_guard, t_ms) = std.sync.Shared.with_mutex(therm_s) { mut m =>
+        let _ = hexnpu_cdsp.thermal_monitor_poll(mut m)
+        (m.peak_npu_c, m.peak_cpu_c, m.peak_gpu_c, m.surf_events, m.guard_events, m.total_backoff_ms)
+    }
+    std.sync.Shared.release_mutex(move therm_s)
+
+    hexnpu_gpu.adreno_session_close(move sess_done)
+    hexnpu_cdsp.drop_lm_assets_shared(move assets_s)
+
+    let summary = match move gen_res {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+    if report {
+        let gen_toks = summary.tokens.view_of()
+
+        if use_spec {
+            let n_out = if gen_toks.len() > 1u64 { (gen_toks.len() - 1u64).to_f64() } else { 1.0 }
+            let pf_ms = summary.pf_ns.to_f64() / 1.0e6
+            let pf_gpu_ms = summary.pf_dsp_us.to_f64() / 1000.0
+            let total_dec_ms = (summary.draft_ns + summary.verify_ns + summary.lm_ns).to_f64() / 1.0e6
+            let ms_per_tok = total_dec_ms / n_out
+            let tps = 1000.0 / ms_per_tok
+            let rounds = summary.stats.verify_calls + summary.stats.fallback_calls
+            let tok_per_round = if rounds > 0u64 { summary.stats.emitted_tokens.to_f64() / rounds.to_f64() } else { 1.0 }
+            let acc_pct = if summary.stats.drafted_tokens > 0u64 {
+                100.0 * summary.stats.accepted_tokens.to_f64() / summary.stats.drafted_tokens.to_f64()
+            } else {
+                0.0
+            }
+            let m_label = match spec_cfg.mode {
+                hexnpu_ir.SpecMode.Suffix64 => "Suffix64"
+                hexnpu_ir.SpecMode.Eagle3 => "EAGLE-3"
+                hexnpu_ir.SpecMode.None => "ForcedGrammar"
+            }
+            gpu_write("  Prefill (${st.n_prompt} tok, Adreno): ${pf_ms} ms (GPU ${pf_gpu_ms} ms)\n")
+            gpu_write("  StepBatch(M) [${m_label}]: ${gen_toks.len()} toks in ${rounds} rounds (${summary.stats.verify_calls} verify + ${summary.stats.fallback_calls} M=1) | ${tok_per_round} tok/round | accept=${summary.stats.accepted_tokens}/${summary.stats.drafted_tokens} (${acc_pct}%) | forced_grammar=${summary.stats.forced_grammar_tokens}\n")
+            gpu_write("  StepBatch breakdown: draft=${summary.draft_ns.to_f64() / 1.0e6} ms + verify=${summary.verify_ns.to_f64() / 1.0e6} ms (GPU ${summary.verify_dsp_us.to_f64() / 1000.0} ms) + lm=${summary.lm_ns.to_f64() / 1.0e6} ms\n")
+            gpu_write("  TOTAL GPU StepBatch decode: ${ms_per_tok} ms/tok -> ${tps} tok/s\n")
+            if use_sketch && verify_sketch {
+                gpu_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${gen_toks.len()} tokens\n")
+            }
+            if tokenizer is .Some(tok) && !spec_cfg.json_schema.is_empty() {
+                let txt = hexnpu_tok.tokenizer_decode(tok, gen_toks, true)
+                gpu_write("  JSON Output: ${txt}\n")
+            }
+        } else {
+            let steps = if st.n_decode_steps > 0u32 { st.n_decode_steps.to_f64() } else { 1.0 }
+            let pf_ms = st.pf_ns.to_f64() / 1.0e6
+            let pf_gpu_ms = st.pf_dsp_us.to_f64() / 1000.0
+            let gpu_ms = (st.sum_dsp_us.to_f64() / 1000.0) / steps
+            let wall_ms = (st.sum_wall_ns.to_f64() / 1.0e6) / steps
+            let lm_ms = (st.sum_lm_ns.to_f64() / 1.0e6) / steps
+            let tot_ms = wall_ms + lm_ms
+            gpu_write("  Prefill (${st.n_prompt} tok, Adreno): ${pf_ms} ms (GPU ${pf_gpu_ms} ms)\n")
+            gpu_write("  Decode layers (${st.n_decode_steps} steps, ${streamed_events.len()} Channel<TokenEvent> msgs): ${gpu_ms} ms GPU (${wall_ms} ms Blood host wall)\n")
+            gpu_write("  Decode LM head (Pure Blood): ${lm_ms} ms\n")
+            gpu_write("  TOTAL GPU M=1 decode: ${tot_ms} ms/tok -> ${1000.0 / tot_ms} tok/s\n")
+            if use_sketch && verify_sketch {
+                gpu_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${st.n_decode_steps + 1u32} steps\n")
+            }
+        }
+        if t_gpu >= 0i32 || t_cpu >= 0i32 || t_npu >= 0i32 {
+            gpu_write("  ThermalWrap: peak GPU=${t_gpu} C / CPU=${t_cpu} C / NPU=${t_npu} C | surf=${t_surf} guard=${t_guard} backoff=${t_ms} ms (0 CDSP sessions)\n")
+        }
+        if rss_str.len() > 0u64 {
+            gpu_write("  Memory: ${rss_str}\n")
+        }
+        if gen_toks.len() >= 16u64 {
+            gpu_write("  First 16 tokens: ${gen_toks[0]} ${gen_toks[1]} ${gen_toks[2]} ${gen_toks[3]} ${gen_toks[4]} ${gen_toks[5]} ${gen_toks[6]} ${gen_toks[7]} ${gen_toks[8]} ${gen_toks[9]} ${gen_toks[10]} ${gen_toks[11]} ${gen_toks[12]} ${gen_toks[13]} ${gen_toks[14]} ${gen_toks[15]}\n")
+        }
+        if tokenizer is .Some(tok) && spec_cfg.print_text && spec_cfg.json_schema.is_empty() {
+            gpu_write("\n${hexnpu_tok.tokenizer_decode(tok, gen_toks, true)}\n")
+        }
+    }
+    let peak_c = std.num.max(t_gpu, std.num.max(t_cpu, t_npu))
+    hexnpu_cdsp.measure_generation(
+        startup_ms, "none", sinfo.total_kv_bytes, st, move summary, use_spec, mm_total, peak_c, t_ms,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 4. Live `.hex2` v3 & Pure-Blood Streaming `.safetensors` Runner (Muse-Glimmer-1.5-30B!)
+// ----------------------------------------------------------------------------
+
+// Wrapping SamplerService layer applying `output_multiplier` (when > 0 and != 1) and
+// `hexnpu_gpu.apply_logit_softcap` when `temp > 0`
+// (strictly monotone `cap * tanh(z / cap)` is argmax-invariant for greedy `temp <= 0`!).
+pub layer SoftcapSamplerLayer(
+    output_multiplier: f32,
+    softcap: f32,
+    temp: f32,
+): hexnpu_cdsp.SamplerService needs { hexnpu_cdsp.SamplerService } {
+    fn pick_and_accept(cands: [hexnpu_ir.LogitPair]) -> u32 fails { hexnpu_cdsp.SamplerError } {
+        let apply_mul = output_multiplier > 0.0f32 && output_multiplier != 1.0f32
+        let apply_cap = softcap > 0.0f32 && temp > 0.0f32
+        if (!apply_mul && !apply_cap) || cands.len() == 0u64 {
+            return hexnpu_cdsp.SamplerService.pick_and_accept(cands)?
+        }
+        let n = cands.len()
+        let logits: Vec<f32> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            let v = if apply_mul { cands[i].logit * output_multiplier } else { cands[i].logit }
+            logits.push(v)
+            i += 1u64
+        }
+        if apply_cap {
+            hexnpu_gpu.apply_logit_softcap(mut logits, softcap)
+        }
+        let capped: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(n)
+        i = 0u64
+        while i < n {
+            capped.push(hexnpu_ir.LogitPair { id: cands[i].id, logit: logits[i] })
+            i += 1u64
+        }
+        hexnpu_cdsp.SamplerService.pick_and_accept(capped.view_of())?
+    }
+
+    fn accept_only(tok: u32) {
+        hexnpu_cdsp.SamplerService.accept_only(tok)
+    }
+
+    fn replace_last_accepted(tok: u32) {
+        hexnpu_cdsp.SamplerService.replace_last_accepted(tok)
+    }
+}
+
+priv fn gpu_read_exact_fd(
+    fd: std.os.Fd,
+    at: u64,
+    len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { hexnpu_cdsp.NpuError } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = 0u64
+    while got < len {
+        let n = try { std.sys.Fs.read_at(fd, at + got, len - got, mut buf)? } catch {
+            std.sys.IoError { .. } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -10i32 }
+        }
+        if n == 0u64 {
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -11i32 }
+        }
+        got += n
+    }
+    let out = Vec.filled<u8>(len, 0u8)
+    let v = buf.view_of()
+    let i: u64 = 0u64
+    while i < len { out[i] = v[i]; i += 1u64 }
+    out
+}
+
+@overflow(wrap)
+priv fn gpu_fnv_str(h_in: u64, s: str) -> u64 {
+    let h = h_in
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn gpu_u64_hex(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let sh: u64 = 60u64
+    let step: u64 = 0u64
+    while step < 16u64 {
+        let nib = ((v >> sh) & 0xFu64).to_u8()
+        b.push_byte(if nib < 10u8 { 48u8 + nib } else { 87u8 + nib })
+        if sh >= 4u64 { sh -= 4u64 }
+        step += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+@overflow(wrap)
+priv fn gpu_hex2_sketch_cache_path(hex2_path: str, dim: u64, vocab_size: u64, k_global: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = hexnpu_cdsp.resolve_hxmf_cache_root()
+    if root.len() == 0u64 { return "" }
+    let resolved = try { std.sys.Fs.resolve(hex2_path)? } catch { std.sys.IoError { .. } => hex2_path.clone() }
+    let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return "" }
+    let h: u64 = 14695981039346656037u64
+    h = gpu_fnv_str(h, "hex2-sketch-v1:")
+    h = gpu_fnv_str(h, resolved)
+    h = (h ^ st.len) * 1099511628211u64
+    h = (h ^ st.modified.ns.to_u64()) * 1099511628211u64
+    h = (h ^ dim) * 1099511628211u64
+    h = (h ^ vocab_size) * 1099511628211u64
+    h = (h ^ k_global) * 1099511628211u64
+    "${root}/hex2_sk_${gpu_u64_hex(h ^ (h >> 33u64))}.bin"
+}
+
+priv fn gpu_try_load_cached_sketch(
+    cache_path: str,
+    dim: u64,
+    vocab_size: u64,
+    k_global: u64,
+) -> Option<hexnpu_cdsp.SketchLm> needs { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+    if cache_path.len() == 0u64 { return .None }
+    let rm = try { std.os.mmap_ro(cache_path)? } catch { std.os.Errno { .. } => return .None }
+    defer hexnpu_cdsp.close_readmap_quiet(move rm)
+    let raw = rm.view_of()
+    let sk_opt = hexnpu_cdsp.sketch_lm_deserialize_raw(raw, dim, vocab_size, k_global)
+    hexnpu_cdsp.safe_madv_dontneed(raw, 0u64, raw.len())
+    match sk_opt {
+        .Some(sk) => {
+            sk.meta.magic = 0x534B4331u32
+            .Some(sk)
+        }
+        .None => .None
+    }
+}
+
+priv fn gpu_save_cached_sketch(cache_path: str, sk: hexnpu_cdsp.SketchLm) -> bool needs { std.sys.Fs } {
+    if cache_path.len() == 0u64 { return false }
+    if try { std.path.parent(cache_path)? } is .Ok(parent) {
+        if parent.len() > 0u64 {
+            let mk_ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+            if !mk_ok { return false }
+        }
+    }
+    let tmp = "${cache_path}.tmp.${std.os.current_pid()}"
+    let raw = hexnpu_cdsp.sketch_lm_serialize_raw(sk)
+    let ok_w = try { std.sys.Fs.write(tmp, raw)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_w {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let ok_r = try { std.sys.Fs.rename(tmp, cache_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_r {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    ok_r
+}
+
+priv fn gpu_load_hf_tokenizer(model_dir: str) -> Option<hexnpu_tok.BpeTokenizer> needs { std.sys.Fs, std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+    if model_dir.len() == 0u64 { return .None }
+    let tok_path = "${model_dir}/tokenizer.json"
+    let exists = try { std.sys.Fs.exists(tok_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let tmap = try { std.os.mmap_ro(tok_path)? } catch { std.os.Errno { .. } => return .None }
+    defer hexnpu_cdsp.close_readmap_quiet(move tmap)
+    let raw = tmap.view_of()
+    let parsed = try { hexnpu_tok.tokenizer_from_hf_json_bytes(raw)? }
+    hexnpu_cdsp.safe_madv_dontneed(raw, 0u64, raw.len())
+    match parsed {
+        .Ok(tok) => .Some(tok)
+        .Err(_) => .None
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Hex2RunOpts {
+    pub ctx_explicit: bool,
+    pub temp: f32,
+    pub n_gen: u32,
+    pub cache_sketch: bool,
+}
+
+pub fn run_live_gpu_hex2(
+    hex2_path: str,
+    model_dir: str,
+    prompt_override: [u32],
+    prompt_text_override: str,
+    lm_mode: hexnpu_cdsp.LmMode,
+    spec_cfg: hexnpu_cdsp.SpecRunConfig,
+    opts_in: hexnpu_cdsp.CompileOptions,
+    run_opts: Hex2RunOpts,
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    hexnpu_cdsp.ArmOryonIsa,
+    hexnpu_gpu.AdrenoVkShim,
+} fails { hexnpu_cdsp.NpuError } {
+    if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
+        gpu_write("Error: --spec eagle3 is not supported on --backend gpu yet (use --spec suffix or --spec none)\n")
+        fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -73i32 }
+    }
+    let ctx_explicit = run_opts.ctx_explicit
+    let temp = run_opts.temp
+    let n_gen = run_opts.n_gen
+    let cache_sketch = run_opts.cache_sketch
+    let use_sketch = lm_mode != hexnpu_cdsp.LmMode.Exact
+    let verify_sketch = lm_mode == hexnpu_cdsp.LmMode.SketchVerified
+
+    let t_load0 = std.perf.now_ns()
+    let st_file = try { std.sys.Fs.stat(hex2_path)? } catch {
+        std.sys.IoError { .. } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -1i32 }
+    }
+    let file_len = st_file.len
+    if file_len < 168u64 {
+        fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -2i32 }
+    }
+    let fd = try { std.sys.Fs.open(hex2_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -3i32 }
+    }
+
+    // 1. Parse 168-B Hex2Header + 128-B HEX3 Hex2ExtHdr + SEG_MANIFEST + SEG_SRAM
+    let meta_res = try {
+        let hdr_raw = gpu_read_exact_fd(fd, 0u64, 168u64)?
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header(hdr_raw.view_of()) else {
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -4i32 }
+        }
+        if hdr.magic != hexnpu_ir.HEX2_MAGIC || hdr.version != hexnpu_ir.HEX2_VERSION {
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -5i32 }
+        }
+        if hdr.n_layers == 0u32 || hdr.n_layers > hexnpu_gpu.ADRENO_MAX_LAYERS {
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -5i32 }
+        }
+        let ext_hdr = if hdr.ext_off >= 168u32 && hdr.ext_off.to_u64() + 128u64 <= file_len {
+            let ext_raw = gpu_read_exact_fd(fd, hdr.ext_off.to_u64(), 128u64)?
+            hexnpu_ir.parse_hex2_ext_hdr(ext_raw.view_of()) ?? hexnpu_ir.hex2_ext_hdr_empty()
+        } else {
+            hexnpu_ir.hex2_ext_hdr_empty()
+        }
+        if hdr.manifest_off > file_len || hdr.manifest_bytes > file_len - hdr.manifest_off ||
+           hdr.sram_off > file_len || hdr.sram_bytes > file_len - hdr.sram_off ||
+           hdr.tiles_off > file_len || hdr.tiles_bytes > file_len - hdr.tiles_off ||
+           hdr.vocab_off > file_len || hdr.vocab_bytes > file_len - hdr.vocab_off {
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -6i32 }
+        }
+        let man_raw = gpu_read_exact_fd(fd, hdr.manifest_off, hdr.manifest_bytes)?
+        let .Some(insts) = hexnpu_ir.parse_hex2_vm_insts(man_raw.view_of(), hdr.n_instructions) else {
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -7i32 }
+        }
+        let ir_ops: Vec<hexnpu_ir.NpuOp> = Vec.with_capacity(insts.len())
+        let ext_cfg = gpu_program_ext(hdr.n_layers, ext_hdr)
+        let swa_cnt: u32 = 0u32
+        let full_cnt: u32 = 0u32
+        let n_matmuls: u32 = 0u32
+        let ii: u64 = 0u64
+        while ii < insts.len() {
+            let op = hexnpu_ir.lift_vm_inst(insts[ii])
+            match op {
+                hexnpu_ir.NpuOp.MatMul { .. } => { n_matmuls += 1u32 }
+                hexnpu_ir.NpuOp.Attention { layer, flags, .. } => {
+                    let lu = layer.to_u64()
+                    if lu < ext_cfg.sliding_window.len() {
+                        if (flags & hexnpu_ir.HEX2_ATT_SWA) != 0u16 && ext_hdr.sliding_window > 0u32 {
+                            ext_cfg.sliding_window[lu] = ext_hdr.sliding_window
+                            swa_cnt += 1u32
+                        } else {
+                            full_cnt += 1u32
+                        }
+                        if (flags & hexnpu_ir.HEX2_ATT_NO_ROPE) != 0u16 {
+                            ext_cfg.no_rope[lu] = 1u8
+                        }
+                    }
+                }
+                _ => ()
+            }
+            ir_ops.push(op)
+            ii += 1u64
+        }
+        let sram_raw = gpu_read_exact_fd(fd, hdr.sram_off, hdr.sram_bytes)?
+        (hdr, ext_hdr, ir_ops, ext_cfg, sram_raw, n_matmuls, swa_cnt, full_cnt)
+    }
+    let (hdr, ext_hdr, ir_ops, ext_cfg, sram_raw, n_matmuls, swa_cnt, full_cnt) = match meta_res {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+
+    // 2. Open AdrenoSession passing `hex2_fd` so `avk_create` streams SEG_TILES straight into <=1 GiB SSBOs!
+    let (gpu_kv_type, kv_name) = configure_gpu_kv(mut ext_cfg, opts_in)
+    let eff_ctx = if ctx_explicit { opts_in.ctx_len } else if hdr.max_seq > 0u32 { hdr.max_seq } else { 4096u32 }
+    let sess = match try {
+        hexnpu_gpu.with_weight_fd(std.os.Fd.borrow(fd)) { raw_fd =>
+            hexnpu_gpu.adreno_session_open(
+                hdr, ir_ops.view_of(), sram_raw.view_of(), raw_fd, hdr.tiles_off, hdr.tiles_bytes, eff_ctx, gpu_kv_type, ext_cfg,
+            )?
+        }?
+    } {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail gpu_adreno_err_to_npu(e)
+        }
+    }
+
+    // 3. Zero-copy mmap `SEG_VOCAB` (`b8` + `s8` + `emb`) and close `fd` immediately!
+    let aligned_vocab = (hdr.vocab_off & 4095u64) == 0u64
+    let vmap_base = if aligned_vocab { hdr.vocab_off } else { 0u64 }
+    let map_res: Result<std.ReadMap, std.os.Errno> = try {
+        if aligned_vocab {
+            std.os.mmap_ro_fd_at(std.os.Fd.borrow(fd), hdr.vocab_off, hdr.vocab_bytes)?
+        } else {
+            std.os.mmap_ro(hex2_path)?
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    let vmap = match map_res {
+        .Ok(rm) => rm
+        .Err(std.os.Errno { code }) => {
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail hexnpu_cdsp.NpuError.MapFailed { code: code }
+        }
+    }
+    let vocab = match try { hexnpu_cdsp.compiled_vocab_from_hex2_map(hdr, move vmap, vmap_base)? } {
+        .Ok(v) => v
+        .Err(e) => {
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail e
+        }
+    }
+    let sinfo = match try { hexnpu_gpu.adreno_session_info(sess)? } {
+        .Ok(si) => si
+        .Err(e) => {
+            hexnpu_cdsp.compiled_vocab_close(move vocab)
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail gpu_adreno_err_to_npu(e)
+        }
+    }
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1.0e6
+
+    let dim = hdr.dim.to_u64()
+    let vocab_size = hdr.vocab_size.to_u64()
+    let vocab_rows = hdr.vocab_rows.to_u64()
+    let max_seq = sess.max_seq
+
+    // 4. Load pure-Blood HF `tokenizer.json`, encode prompt, then drop encode maps to minimize peak RSS!
+    let t_tok0 = std.perf.now_ns()
+    let stop_ids: Vec<u32> = Vec.new()
+    let opt_grammar: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+    let opt_tok_for_print: Vec<hexnpu_tok.BpeTokenizer> = Vec.new()
+    let tok_stats_line = ""
+    let prompt_buf: Vec<u32> = Vec.new()
+
+    match gpu_load_hf_tokenizer(model_dir) {
+        .Some(tok) => {
+            let tok_ms = (std.perf.now_ns() - t_tok0).to_f64() / 1.0e6
+            let ts = hexnpu_tok.hf_tokenizer_stats(tok)
+            tok_stats_line = "  HF Tokenizer: vocab=${ts.vocab_size}, added=${ts.added_tokens}, merges=${ts.merge_count}, ignore_merges=${ts.ignore_merges}, bos=${ts.bos_id}, eos=${ts.eos_id} (${tok_ms} ms)\n"
+            if prompt_override.len() > 0u64 {
+                let pi: u64 = 0u64
+                while pi < prompt_override.len() { prompt_buf.push(prompt_override[pi]); pi += 1u64 }
+            } else if prompt_text_override.len() > 0u64 {
+                prompt_buf = hexnpu_tok.tokenizer_encode(tok, prompt_text_override, tok.add_bos)
+            } else if tok.template == hexnpu_tok.ChatTemplate.MuseGlimmer {
+                let msgs: Vec<hexnpu_tok.ChatMessage> = [
+                    hexnpu_tok.ChatMessage {
+                        role: "user",
+                        content: "What is the capital of France? Answer in one short sentence.",
+                    },
+                ]
+                prompt_buf = hexnpu_tok.tokenizer_encode_chat(tok, msgs.view_of(), true)
+            } else {
+                prompt_buf = hexnpu_tok.tokenizer_encode(tok, "The capital of France is", tok.add_bos)
+            }
+            // Populate stop_ids whenever a text/chat prompt or grammar constraint is active!
+            if prompt_override.len() == 0u64 || spec_cfg.json_schema.len() > 0u64 {
+                let si: u64 = 0u64
+                while si < tok.stop_ids.len() { stop_ids.push(tok.stop_ids[si]); si += 1u64 }
+            }
+            if spec_cfg.json_schema.len() > 0u64 {
+                let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+                let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, spec_cfg.json_schema)? } {
+                    .Ok(g) => g
+                    .Err(_) => {
+                        hexnpu_tok.grammar_vocab_close(move gv)
+                        gpu_release_grammar_vec(move opt_grammar)
+                        hexnpu_cdsp.compiled_vocab_close(move vocab)
+                        hexnpu_gpu.adreno_session_close(move sess)
+                        fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -61i32 }
+                    }
+                }
+                hexnpu_tok.grammar_vocab_close(move gv)
+                opt_grammar.push_linear(std.sync.Shared.new_mutex(move gs))
+            }
+            // Free large BPE encode maps (`token_to_id` + `merge_rank`) before SketchLm alloc; `tokenizer_decode` only needs `vocab`!
+            tok.token_to_id = Map.new()
+            tok.merge_rank = Map.new()
+            opt_tok_for_print.push(tok)
+        }
+        .None => {
+            if spec_cfg.json_schema.len() > 0u64 {
+                gpu_write("Error: --json-schema requires a tokenizer (pass a model directory containing tokenizer.json)\n")
+                gpu_release_grammar_vec(move opt_grammar)
+                hexnpu_cdsp.compiled_vocab_close(move vocab)
+                hexnpu_gpu.adreno_session_close(move sess)
+                fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -60i32 }
+            }
+            if prompt_override.len() > 0u64 {
+                let pi: u64 = 0u64
+                while pi < prompt_override.len() { prompt_buf.push(prompt_override[pi]); pi += 1u64 }
+            } else if hdr.bos_id >= 0i32 {
+                prompt_buf.push(hdr.bos_id.to_u32())
+            } else {
+                prompt_buf.push(1u32)
+            }
+        }
+    }
+
+    // Build or load cached 2-bit FWHT `SketchLm` (low-RSS streaming builder + optional cache!)
+    let t_sk0 = std.perf.now_ns()
+    let sk_cache_tag = "exact"
+    let sk = if use_sketch {
+        let sk_cpath = if cache_sketch && opts_in.use_cache {
+            gpu_hex2_sketch_cache_path(hex2_path, dim, vocab_size, 256u64)
+        } else {
+            ""
+        }
+        match gpu_try_load_cached_sketch(sk_cpath, dim, vocab_size, 256u64) {
+            .Some(cached) => {
+                sk_cache_tag = "cache HIT"
+                cached
+            }
+            .None => {
+                let built = hexnpu_cdsp.compiled_vocab_build_sketch(vocab, 256u64)
+                if sk_cpath.len() > 0u64 {
+                    if gpu_save_cached_sketch(sk_cpath, built) {
+                        sk_cache_tag = "built + cached"
+                    } else {
+                        sk_cache_tag = "built"
+                    }
+                } else {
+                    sk_cache_tag = "built (no-cache)"
+                }
+                built
+            }
+        }
+    } else {
+        hexnpu_cdsp.sketch_lm_init_scratch(128u64, 32u64, 32u64, Vec.new(), Vec.new(), Vec.new())
+    }
+    let sketch_ms = (std.perf.now_ns() - t_sk0).to_f64() / 1.0e6
+
+    let w_gib = sinfo.total_weight_bytes.to_f64() / 1073741824.0
+    let kv_mib = sinfo.total_kv_bytes.to_f64() / 1048576.0
+    let uma_gib = sinfo.uma_heap_bytes.to_f64() / 1073741824.0
+    gpu_write("=== HexEngine-Blood [Live .hex2 v3 -> Adreno X2-90 Vulkan dp4acc] ===\n")
+    gpu_write("  Hex2 Image: ${hex2_path} (${file_len.to_f64() / 1073741824.0} GiB)\n")
+    gpu_write("  GPU Device: ${sinfo.device_name} | sg=${sinfo.subgroup_size} | UMA=${uma_gib} GiB | dp4a_ext_enabled=${sinfo.dp4a_ext_enabled} (reported_accel=${sinfo.dp4a_reported_accel})\n")
+    gpu_write("  Weights: ${sinfo.n_weight_chunks} SSBO chunks, ${sinfo.total_weight_bytes} B (${w_gib} GiB) | IR: ${ir_ops.len()} ops (${n_matmuls} matmuls)\n")
+    gpu_write("  KV Cache [${kv_name}, ctx=${max_seq}]: ${sinfo.n_kv_chunks} SSBO chunks, ${sinfo.total_kv_bytes} B (${kv_mib} MiB) | Attention: ${swa_cnt}x SWA-${ext_hdr.sliding_window} + ${full_cnt}x Full\n")
+    gpu_write("  HEX3 Ext: post_norm_eps=${ext_hdr.post_norm_eps} | output_mul=${ext_hdr.output_multiplier} | logit_softcap=${ext_hdr.final_logit_softcap} (temp=${temp}; greedy argmax invariant)\n")
+    if tok_stats_line.len() > 0u64 { gpu_write(tok_stats_line) }
+    gpu_write("  Startup: hex2_fd_stream=${load_ms} ms, sketch[${sk_cache_tag}]=${sketch_ms} ms | total=${load_ms + sketch_ms} ms\n")
+    gpu_write("  Model ${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} H=${hdr.n_heads}/${hdr.n_kv_heads}x${hdr.head_dim} V=${vocab_size} (rows=${vocab_rows}) | SEG_VOCAB: zero-copy mmap_ro\n")
+
+    let ex_scratch = if !use_sketch || verify_sketch {
+        hexnpu_cdsp.exact_lm_scratch_new(dim, vocab_rows)
+    } else {
+        hexnpu_cdsp.exact_lm_scratch_new(128u64, 32u64)
+    }
+
+    let samp_p = hexnpu_cdsp.SamplerParams { temp: temp, ..hexnpu_cdsp.default_greedy_params() }
+    let assets_s = std.sync.Shared.new_mutex(hexnpu_cdsp.lm_assets_from_compiled(move vocab, move sk, move ex_scratch))
+    let samp_s = std.sync.Shared.new_mutex(hexnpu_cdsp.sampler_new(samp_p))
+    let stats_m = std.sync.Mutex.new(hexnpu_cdsp.stream_stats_new())
+    let mm_s = std.sync.Shared.new_atomic(0u64)
+    let therm_s = std.sync.Shared.new_mutex(hexnpu_cdsp.thermal_monitor_init_domain(4u32, .Gpu))
+    let ev_ch = std.sync.Channel.new<hexnpu_cdsp.TokenEvent>(512u64)
+    let ev_sink_m = std.sync.Mutex.new(ev_ch.sink())
+    let cancel_src = std.tasks.CancelSource.new()
+    let cancel_tok = cancel_src.token()
+    let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None || opt_grammar.len() > 0u64
+    let has_grammar = opt_grammar.len() > 0u64
+
+    let state_m = std.sync.Mutex.new(GpuStepState {
+        sess: sess,
+        scratch_out: Vec.filled<f32>(GPU_STEP_ROWS.to_u64() * dim, 0.0f32),
+    })
+    let gen_res: Result<hexnpu_cdsp.SpecRunSummary, hexnpu_cdsp.NpuError> = try {
+        provide {
+            hexnpu_cdsp.LiveHex2Embed(std.sync.Shared.share(assets_s)),
+            LiveAdrenoGpuBackend(state_m, std.sync.Shared.share(therm_s), true),
+            hexnpu_cdsp.PureSamplerLayer(std.sync.Shared.share(samp_s)),
+            hexnpu_cdsp.ChannelTelemetry(ev_sink_m),
+            hexnpu_cdsp.TelemetryStatsWrap(stats_m),
+        } {
+            provide {
+                hexnpu_cdsp.ThermalWrap(std.sync.Shared.share(therm_s), true),
+                SoftcapSamplerLayer(ext_hdr.output_multiplier, ext_hdr.final_logit_softcap, temp),
+            } {
+                if has_grammar {
+                    let gv = opt_grammar.view_linear()
+                    provide { hexnpu_cdsp.GrammarMaskSamplerLayer(std.sync.Shared.share(gv[0])) } {
+                        try {
+                            run_with_lm_stack_gpu(prompt_buf, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, opt_grammar, assets_s, mm_s, cancel_tok)?
+                        } catch {
+                            hexnpu_cdsp.NpuError.OpenFailed { code } => fail hexnpu_cdsp.NpuError.OpenFailed { code: code }
+                            hexnpu_cdsp.NpuError.AllocFailed { bytes } => fail hexnpu_cdsp.NpuError.AllocFailed { bytes: bytes }
+                            hexnpu_cdsp.NpuError.MapFailed { code } => fail hexnpu_cdsp.NpuError.MapFailed { code: code }
+                            hexnpu_cdsp.NpuError.InitFailed { code } => fail hexnpu_cdsp.NpuError.InitFailed { code: code }
+                            hexnpu_cdsp.NpuError.ServeFailed => fail hexnpu_cdsp.NpuError.ServeFailed
+                            hexnpu_cdsp.NpuError.StepFailed { code } => fail hexnpu_cdsp.NpuError.StepFailed { code: code }
+                            hexnpu_cdsp.NpuError.InvalidHex2 { code } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: code }
+                            hexnpu_cdsp.NpuError.GgufFailed { code } => fail hexnpu_cdsp.NpuError.GgufFailed { code: code }
+                            hexnpu_cdsp.SamplerError.EmptyInput => fail hexnpu_cdsp.NpuError.StepFailed { code: -40i32 }
+                            hexnpu_cdsp.SamplerError.NanLogit { .. } => fail hexnpu_cdsp.NpuError.StepFailed { code: -41i32 }
+                        }
+                    }
+                } else {
+                    try {
+                        run_with_lm_stack_gpu(prompt_buf, dim, n_gen, max_seq, stop_ids, use_sketch, verify_sketch, spec_cfg, opt_grammar, assets_s, mm_s, cancel_tok)?
+                    } catch {
+                        hexnpu_cdsp.NpuError.OpenFailed { code } => fail hexnpu_cdsp.NpuError.OpenFailed { code: code }
+                        hexnpu_cdsp.NpuError.AllocFailed { bytes } => fail hexnpu_cdsp.NpuError.AllocFailed { bytes: bytes }
+                        hexnpu_cdsp.NpuError.MapFailed { code } => fail hexnpu_cdsp.NpuError.MapFailed { code: code }
+                        hexnpu_cdsp.NpuError.InitFailed { code } => fail hexnpu_cdsp.NpuError.InitFailed { code: code }
+                        hexnpu_cdsp.NpuError.ServeFailed => fail hexnpu_cdsp.NpuError.ServeFailed
+                        hexnpu_cdsp.NpuError.StepFailed { code } => fail hexnpu_cdsp.NpuError.StepFailed { code: code }
+                        hexnpu_cdsp.NpuError.InvalidHex2 { code } => fail hexnpu_cdsp.NpuError.InvalidHex2 { code: code }
+                        hexnpu_cdsp.NpuError.GgufFailed { code } => fail hexnpu_cdsp.NpuError.GgufFailed { code: code }
+                        hexnpu_cdsp.SamplerError.EmptyInput => fail hexnpu_cdsp.NpuError.StepFailed { code: -40i32 }
+                        hexnpu_cdsp.SamplerError.NanLogit { .. } => fail hexnpu_cdsp.NpuError.StepFailed { code: -41i32 }
+                    }
+                }
+            }
+        }
+    }
+    let rss_str = gpu_read_rss_line()
+    let GpuStepState { sess: sess_done, scratch_out: _ } = std.sync.Mutex.into_inner(move state_m)
+
+    gpu_release_grammar_vec(move opt_grammar)
+    let ev_sink = std.sync.Mutex.into_inner(move ev_sink_m)
+    std.sync.Sink.close(ev_sink)
+    std.sync.Sink.release(move ev_sink)
+    let streamed_events = std.sync.Channel.into_vec(move ev_ch)
+    std.tasks.CancelSource.close(move cancel_src)
+
+    let st = std.sync.Mutex.into_inner(move stats_m)
+    let mm_total = std.sync.Shared.with(mm_s) { mm => mm.load(std.sync.Ordering.Acquire) }
+    std.sync.Shared.release_atomic(move mm_s)
+    std.sync.Shared.release_mutex(move samp_s)
+
+    let (t_npu, t_cpu, t_gpu, t_surf, t_guard, t_ms) = std.sync.Shared.with_mutex(therm_s) { mut m =>
+        let _ = hexnpu_cdsp.thermal_monitor_poll(mut m)
+        (m.peak_npu_c, m.peak_cpu_c, m.peak_gpu_c, m.surf_events, m.guard_events, m.total_backoff_ms)
+    }
+    std.sync.Shared.release_mutex(move therm_s)
+
+    hexnpu_gpu.adreno_session_close(move sess_done)
+    hexnpu_cdsp.drop_lm_assets_shared(move assets_s)
+
+    let summary = match gen_res {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+    let gen_toks = summary.tokens
+
+    if use_spec {
+        let n_out = if gen_toks.len() > 1u64 { (gen_toks.len() - 1u64).to_f64() } else { 1.0 }
+        let pf_ms = summary.pf_ns.to_f64() / 1.0e6
+        let pf_gpu_ms = summary.pf_dsp_us.to_f64() / 1000.0
+        let pf_tps = if pf_ms > 0.0 { st.n_prompt.to_f64() * 1000.0 / pf_ms } else { 0.0 }
+        let total_dec_ms = (summary.draft_ns + summary.verify_ns + summary.lm_ns).to_f64() / 1.0e6
+        let ms_per_tok = total_dec_ms / n_out
+        let tps = 1000.0 / ms_per_tok
+        let rounds = summary.stats.verify_calls + summary.stats.fallback_calls
+        let tok_per_round = if rounds > 0u64 { summary.stats.emitted_tokens.to_f64() / rounds.to_f64() } else { 1.0 }
+        let acc_pct = if summary.stats.drafted_tokens > 0u64 {
+            100.0 * summary.stats.accepted_tokens.to_f64() / summary.stats.drafted_tokens.to_f64()
+        } else {
+            0.0
+        }
+        let m_label = match spec_cfg.mode {
+            hexnpu_ir.SpecMode.Suffix64 => "Suffix64"
+            hexnpu_ir.SpecMode.Eagle3 => "EAGLE-3"
+            hexnpu_ir.SpecMode.None => "ForcedGrammar"
+        }
+        gpu_write("  Prefill (${st.n_prompt} tok, Adreno): ${pf_ms} ms (GPU ${pf_gpu_ms} ms) -> ${pf_tps} tok/s\n")
+        gpu_write("  StepBatch(M) [${m_label}]: ${gen_toks.len()} toks in ${rounds} rounds (${summary.stats.verify_calls} verify + ${summary.stats.fallback_calls} M=1) | ${tok_per_round} tok/round | accept=${summary.stats.accepted_tokens}/${summary.stats.drafted_tokens} (${acc_pct}%) | forced_grammar=${summary.stats.forced_grammar_tokens}\n")
+        gpu_write("  StepBatch breakdown: draft=${summary.draft_ns.to_f64() / 1.0e6} ms + verify=${summary.verify_ns.to_f64() / 1.0e6} ms (GPU ${summary.verify_dsp_us.to_f64() / 1000.0} ms) + lm=${summary.lm_ns.to_f64() / 1.0e6} ms\n")
+        gpu_write("  TOTAL GPU StepBatch decode: ${ms_per_tok} ms/tok -> ${tps} tok/s\n")
+        if use_sketch && verify_sketch {
+            gpu_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${gen_toks.len()} tokens\n")
+        }
+    } else {
+        let steps = if st.n_decode_steps > 0u32 { st.n_decode_steps.to_f64() } else { 1.0 }
+        let pf_ms = st.pf_ns.to_f64() / 1.0e6
+        let pf_gpu_ms = st.pf_dsp_us.to_f64() / 1000.0
+        let pf_tps = if pf_ms > 0.0 { st.n_prompt.to_f64() * 1000.0 / pf_ms } else { 0.0 }
+        let gpu_ms = (st.sum_dsp_us.to_f64() / 1000.0) / steps
+        let wall_ms = (st.sum_wall_ns.to_f64() / 1.0e6) / steps
+        let lm_ms = (st.sum_lm_ns.to_f64() / 1.0e6) / steps
+        let tot_ms = wall_ms + lm_ms
+        gpu_write("  Prefill (${st.n_prompt} tok, Adreno): ${pf_ms} ms (GPU ${pf_gpu_ms} ms) -> ${pf_tps} tok/s\n")
+        gpu_write("  Decode layers (${st.n_decode_steps} steps, ${streamed_events.len()} Channel<TokenEvent> msgs): ${gpu_ms} ms GPU (${wall_ms} ms Blood host wall)\n")
+        gpu_write("  Decode LM head (Pure Blood): ${lm_ms} ms\n")
+        gpu_write("  TOTAL GPU M=1 decode: ${tot_ms} ms/tok -> ${1000.0 / tot_ms} tok/s\n")
+        if use_sketch && verify_sketch {
+            gpu_write("  OracleGateLayer (Sketch vs Exact INT8 parity): ${mm_total} mismatches / ${st.n_decode_steps + 1u32} steps\n")
+        }
+    }
+    if t_gpu >= 0i32 || t_cpu >= 0i32 || t_npu >= 0i32 {
+        gpu_write("  ThermalWrap: peak GPU=${t_gpu} C / CPU=${t_cpu} C / NPU=${t_npu} C | surf=${t_surf} guard=${t_guard} backoff=${t_ms} ms (0 CDSP sessions)\n")
+    }
+    if rss_str.len() > 0u64 {
+        gpu_write("  Memory: ${rss_str}\n")
+    }
+    if gen_toks.len() > 0u64 {
+        let show_n = if gen_toks.len() < 16u64 { gen_toks.len() } else { 16u64 }
+        let ids_str = ""
+        let ti: u64 = 0u64
+        while ti < show_n {
+            ids_str = if ti == 0u64 { "${gen_toks[ti]}" } else { "${ids_str} ${gen_toks[ti]}" }
+            ti += 1u64
+        }
+        gpu_write("  First ${show_n} tokens: ${ids_str}\n")
+    }
+    if opt_tok_for_print.len() > 0u64 {
+        let decoded = hexnpu_tok.tokenizer_decode(opt_tok_for_print[0], gen_toks, true)
+        gpu_write("  Decoded Output: ${decoded}\n")
+    }
+}
+
+pub fn run_live_gpu_safetensors(
+    model_dir: str,
+    hex2_cache_path: str,
+    hex2_out_path: str,
+    layers_limit: u32,
+    prompt_override: [u32],
+    prompt_text_override: str,
+    lm_mode: hexnpu_cdsp.LmMode,
+    spec_cfg: hexnpu_cdsp.SpecRunConfig,
+    opts_in: hexnpu_cdsp.CompileOptions,
+    ctx_explicit: bool,
+    temp: f32,
+    n_gen: u32,
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    hexnpu_cdsp.ArmOryonIsa,
+    hexnpu_gpu.AdrenoVkShim,
+} fails { hexnpu_cdsp.NpuError } {
+    // Fast path: reuse existing prebuilt `.hex2` cache when `--no-cache`, `--layers`, and `--hex2-out` are NOT passed!
+    if hex2_cache_path.len() > 0u64 && opts_in.use_cache && layers_limit == 0u32 && hex2_out_path.len() == 0u64 {
+        let exists = try { std.sys.Fs.exists(hex2_cache_path)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            run_live_gpu_hex2(
+                hex2_cache_path, model_dir, prompt_override, prompt_text_override,
+                lm_mode, spec_cfg, opts_in,
+                Hex2RunOpts { ctx_explicit: ctx_explicit, temp: temp, n_gen: n_gen, cache_sketch: true },
+            )?
+            return
+        }
+    }
+
+    if model_dir.len() == 0u64 {
+        gpu_write("Error: no safetensors model directory or existing .hex2 cache provided\n")
+        fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -74i32 }
+    }
+
+    let compile_ctx = if ctx_explicit { opts_in.ctx_len } else { 4096u32 }
+    let t_c0 = std.perf.now_ns()
+    let rep = match try {
+        hexnpu_gpu.compile_safetensors_dir_to_hex2_opts(
+            model_dir, hex2_out_path, compile_ctx, layers_limit, opts_in.use_cache,
+        )?
+    } {
+        .Ok(r) => r
+        .Err(e) => {
+            gpu_write("Pure-Blood safetensors compiler failed: ${e}\n")
+            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -75i32 }
+        }
+    }
+    let compile_s = (std.perf.now_ns() - t_c0).to_f64() / 1.0e9
+    let rss_after_compile = gpu_read_rss_line()
+    gpu_write("=== Pure-Blood Streaming Safetensors -> .hex2 v3 Compiler ===\n")
+    gpu_write("  Source: ${model_dir} -> ${rep.out_path}\n")
+    gpu_write("  Compiled: ${rep.n_layers}L (${rep.swa_layers} SWA + ${rep.full_layers} Full), ${rep.n_instructions} insts, ${rep.total_bytes.to_f64() / 1073741824.0} GiB (tiles=${rep.tiles_bytes.to_f64() / 1073741824.0} GiB, vocab=${rep.vocab_bytes.to_f64() / 1073741824.0} GiB) | cache_hit=${rep.cache_hit} | time=${compile_s} s\n")
+    if rss_after_compile.len() > 0u64 {
+        gpu_write("  Post-Compile Memory: ${rss_after_compile}\n")
+    }
+
+    let cache_sk = layers_limit == 0u32 && hex2_out_path.len() == 0u64
+    run_live_gpu_hex2(
+        rep.out_path, model_dir, prompt_override, prompt_text_override,
+        lm_mode, spec_cfg, opts_in,
+        Hex2RunOpts { ctx_explicit: ctx_explicit, temp: temp, n_gen: n_gen, cache_sketch: cache_sk },
+    )?
+}

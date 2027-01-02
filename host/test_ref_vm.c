@@ -1014,6 +1014,39 @@ static void test_geglu_post_norm(void) {
     puts("[PASS] GeGLU and FP32 sandwich residual with post epsilon and fallback");
 }
 
+/* Match the DSP's write-before-attend order against a linear history. The
+ * first query of a 64-row block still needs all W-1 preceding positions. */
+static void test_kv_ring(void) {
+    enum { W = 256, C = W - 1 + HEX2_MAX_SEQ_BATCH };
+    static const unsigned ends[] = {64, 128, 192, 255, 256, 257, 321, 385, 449, 513, 577, 641, 705};
+    uint32_t linear[705], ring[C] = {0};
+    hex2_kv_history_t h = {0};
+    unsigned pos = 0;
+    for (unsigned i = 0; i < sizeof(ends) / sizeof(*ends); ++i) {
+        const unsigned end = ends[i], rows = end - pos;
+        assert(hex2_kv_advance(&h, W, pos, end));
+        for (unsigned r = pos; r < end; ++r) linear[r] = r + 1;
+        const hex2_kv_span_t wr = hex2_kv_span(pos, rows, C);
+        memcpy(ring + wr.row, linear + pos, wr.first * sizeof(*ring));
+        memcpy(ring, linear + pos + wr.first, (rows - wr.first) * sizeof(*ring));
+        const unsigned first = pos >= W ? pos - W + 1 : 0;
+        const hex2_kv_span_t rd = hex2_kv_span(first, end - first, C);
+        assert(!memcmp(ring + rd.row, linear + first, rd.first * sizeof(*ring)));
+        assert(!memcmp(ring, linear + first + rd.first, (end - first - rd.first) * sizeof(*ring)));
+        pos = end;
+    }
+    /* Rejection can rewind a complete block, but not a second block by
+     * repeatedly rewinding after shorter replacement writes. */
+    assert(hex2_kv_advance(&h, W, 641, 649));
+    assert(!hex2_kv_advance(&h, W, 640, 641));
+    assert(!hex2_kv_advance(&h, W, 650, 651));
+    assert(hex2_kv_advance(&h, W, 649, 650));
+    assert(hex2_kv_advance(&h, W, 0, 1));
+    assert(hex2_kv_advance(&h, W, 1, 2));
+    const hex2_kv_span_t full = hex2_kv_span(641, 64, 0);
+    assert(full.row == 641 && full.first == 64);
+}
+
 static void test_window_gate(uint32_t fmt, int swa, int per_head, int scale_embd) {
     enum { D = 64, HD = 256, Q = 2 * HD, W = 256, M = W + 3 };
     const unsigned stride = per_head ? 32 : Q;
@@ -1092,6 +1125,7 @@ int main(int argc, char **argv) {
     test_dense_kv_q8_vs_q4();
     test_shortconv();
     test_geglu_post_norm();
+    test_kv_ring();
     for (int local = 0; local <= 1; ++local) {
         test_window_gate(HEX2_KV_Q8_0, local, 1, 0);
         test_window_gate(HEX2_KV_Q4_0, local, local, 0);

@@ -84,7 +84,6 @@ Build from source with [Blood 0.0.30](https://github.com/anomalyco/blood/release
 Blood keeps its workspace store in the user cache. The commands below use `.blood/` for build outputs, so a warning about ignoring that directory as a workspace store is expected.
 
 ```sh
-cd experiments/blood-host
 blood pkg fetch && blood check && blood lint packages/ && blood test
 blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu
 blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
@@ -97,11 +96,15 @@ For Windows ARM64 cross-builds on Linux, install Zig and use `BLOOD_CC="$PWD/scr
 <details>
 <summary><strong>Build a Hexagon DSP skeleton (v73, v79 or v81)</strong></summary>
 
+The skeleton uses Blood for VM planning. Generate its header and scalar LLVM IR on the host with Blood, Clang, `wasm-ld` and Python 3.10+. Run both commands from the repository root.
+
 ```bash
+bash experiments/blood-dsp/scripts/generate_vm_core.sh experiments/blood-dsp/build
 podman run --rm -v "$PWD:/work:Z" -w /work/dsp \
   ghcr.io/snapdragon-toolchain/arm64-linux:v0.8 \
   bash -c '
     cmake -B build \
+      -DBLOOD_VM_CORE_DIR=/work/experiments/blood-dsp/build \
       -DCMAKE_TOOLCHAIN_FILE=/opt/hexagon/6.7.0.0/build/cmake/hexagon_toolchain.cmake \
       -DHEXAGON_SDK_ROOT=/opt/hexagon/6.7.0.0 \
       -DHEXAGON_TOOLS_ROOT=/opt/hexagon/6.7.0.0/tools/HEXAGON_Tools/21.0.04 \

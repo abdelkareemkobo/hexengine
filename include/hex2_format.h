@@ -298,6 +298,39 @@ typedef struct {
 typedef Hex2ArenaTable hex2_arena_table_t;
 typedef Hex2KvTable hex2_kv_table_t;
 
+/* arena[l] == UINT32_MAX denotes a recurrent slot. Otherwise the high bit
+ * opts a causal SWA slot into W-1 prior rows plus one maximum-size step. */
+#define HEX2_KV_RING 0x80000000U
+static inline uint32_t hex2_kv_ring_rows(uint32_t window) {
+    return window - 1U + HEX2_MAX_TOKENS;
+}
+
+/* Split a live span (count <= capacity) at the DDR wrap. The remainder
+ * starts at physical row zero. Capacity zero selects ordinary linear KV. */
+typedef struct { uint32_t row, first; } hex2_kv_span_t;
+static inline hex2_kv_span_t hex2_kv_span(uint32_t pos, uint32_t count, uint32_t capacity) {
+    hex2_kv_span_t span = { pos, count };
+    if (capacity) {
+        if (pos >= capacity) span.row = pos % capacity;
+        if (count > capacity - span.row) span.first = capacity - span.row;
+    }
+    return span;
+}
+
+/* Only [oldest, end) is still valid. A speculative rewind shortens the
+ * prefix but cannot resurrect rows lost on a previous trip around the ring. */
+typedef struct { uint32_t end, oldest; } hex2_kv_history_t;
+static inline int hex2_kv_advance(hex2_kv_history_t *history, uint32_t window, uint32_t pos0, uint32_t end) {
+    if (!window || window > HEX2_MAX_SEQ || end <= pos0 || end - pos0 > HEX2_MAX_TOKENS) return 0;
+    const uint32_t first = pos0 < window ? 0U : pos0 - window + 1U;
+    if (pos0 && (pos0 > history->end || first < history->oldest)) return 0;
+    const uint32_t rows = hex2_kv_ring_rows(window);
+    if (!pos0) history->oldest = 0U;
+    if (end > rows && end - rows > history->oldest) history->oldest = end - rows;
+    history->end = end;
+    return 1;
+}
+
 /* KV split planes in one layer (or one DMA window), each starting on a page:
  *   Q8_0: kq [rows x dim],     ks [rows x dim/16], vq [rows x dim],     vs [rows x dim/16] (1.0625 B/elem)
  *   Q4_0: kq [rows x dim / 2], ks [rows x dim/16], vq [rows x dim / 2], vs [rows x dim/16] (0.5625 B/elem)

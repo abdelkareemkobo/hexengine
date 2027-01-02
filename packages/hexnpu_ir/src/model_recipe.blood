@@ -1,0 +1,175 @@
+namespace hexnpu_ir
+
+@derive(Copy, Eq, std.Show)
+pub enum RecipeMode { Auto, Standard, Tuned }
+
+@derive(Copy, Eq, std.Show)
+pub enum ArchFamily {
+    DenseLlama, DenseQwen2, DenseQwen3, DenseMistral, DensePhi, HybridLfm2, HybridLfm3, HybridQwen35,
+    DenseGemma2, DenseGemma3, DenseCommandR, CohereAsr, Unsupported,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum NormKind { Rms, RmsUnitOffset, LayerNorm }
+
+@derive(Copy, Eq, std.Show)
+pub enum ActKind { SwiGlu, GeGlu }
+
+@derive(Copy, Eq, std.Show)
+pub enum WeightLayout { SeparateQkvGateUp, FusedQkvGateUp }
+
+pub const BCAP_QK_NORM: u32 = 1u32
+pub const BCAP_SWA_RING: u32 = 2u32
+pub const BCAP_SANDWICH_NORM: u32 = 4u32
+pub const BCAP_SOFTCAP: u32 = 8u32
+pub const BCAP_PARALLEL_RES: u32 = 16u32
+pub const BCAP_GEGLU: u32 = 32u32
+
+pub const BCAP_SHORTCONV: u32 = 64u32
+pub const BCAP_ATTN_GATE: u32 = 128u32
+pub const BCAP_DELTANET: u32 = 256u32
+
+pub const GPU_SUPPORTED_BCAPS: u32 = BCAP_QK_NORM | BCAP_SWA_RING | BCAP_SANDWICH_NORM |
+    BCAP_SOFTCAP | BCAP_GEGLU | BCAP_ATTN_GATE | BCAP_DELTANET
+pub const NPU_SUPPORTED_BCAPS: u32 = GPU_SUPPORTED_BCAPS | BCAP_SHORTCONV
+
+@derive(Copy, Eq, std.Show)
+pub struct BlockContract {
+    pub family: ArchFamily,
+    pub norm: NormKind,
+    pub act: ActKind,
+    pub layout: WeightLayout,
+    pub rope_neox: bool,
+    pub required_caps: u32,
+}
+
+pub fn classify_arch_family(arch: str) -> ArchFamily {
+    match arch {
+        "llama" | "nanbeige" | "smollm" | "smollm2" | "deepseek" | "yi" | "internlm2" => .DenseLlama
+        "qwen2" => .DenseQwen2
+        "qwen3" => .DenseQwen3
+        "mistral" => .DenseMistral
+        "phi3" | "phi4" => .DensePhi
+        "lfm2" => .HybridLfm2
+        "lfm3" => .HybridLfm3
+        "qwen35" => .HybridQwen35
+        "gemma2" => .DenseGemma2
+        "gemma3" => .DenseGemma3
+        "command-r" => .DenseCommandR
+        "cohere_asr" | "cohere_v2" => .CohereAsr
+        _ => .Unsupported
+    }
+}
+
+pub fn ArchFamily.block_contract(family: ArchFamily) -> BlockContract {
+    let base = BlockContract {
+        family, norm: .Rms, act: .SwiGlu, layout: .SeparateQkvGateUp, rope_neox: false, required_caps: 0,
+    }
+    match family {
+        .DenseLlama | .DenseMistral | .CohereAsr | .Unsupported => base
+        .DenseQwen2 => BlockContract { rope_neox: true, ..base }
+        .DenseQwen3 => BlockContract { rope_neox: true, required_caps: BCAP_QK_NORM, ..base }
+        .HybridLfm2 => BlockContract { rope_neox: true, required_caps: BCAP_QK_NORM | BCAP_SHORTCONV, ..base }
+        .HybridLfm3 => BlockContract {
+            rope_neox: true, required_caps: BCAP_QK_NORM | BCAP_SHORTCONV | BCAP_SWA_RING |
+                BCAP_SANDWICH_NORM | BCAP_ATTN_GATE, ..base
+        }
+        .HybridQwen35 => BlockContract {
+            rope_neox: true, required_caps: BCAP_QK_NORM | BCAP_DELTANET | BCAP_ATTN_GATE, ..base
+        }
+        .DensePhi => BlockContract { layout: .FusedQkvGateUp, rope_neox: true, ..base }
+        .DenseGemma2 | .DenseGemma3 => BlockContract {
+            act: .GeGlu, rope_neox: true,
+            required_caps: BCAP_SWA_RING | BCAP_SANDWICH_NORM | BCAP_GEGLU |
+                (if family == .DenseGemma2 { BCAP_SOFTCAP } else { BCAP_QK_NORM }),
+            ..base
+        }
+        .DenseCommandR => BlockContract {
+            norm: .LayerNorm, required_caps: BCAP_QK_NORM | BCAP_PARALLEL_RES, ..base
+        }
+    }
+}
+
+pub fn block_contract_for_arch(arch: str) -> BlockContract {
+    classify_arch_family(arch).block_contract()
+}
+
+pub fn BlockContract.is_recurrent(c: BlockContract) -> bool {
+    (c.required_caps & (BCAP_SHORTCONV | BCAP_DELTANET)) != 0
+}
+
+pub fn BlockContract.missing_caps(c: BlockContract, npu: bool) -> u32 {
+    let supported = if npu { NPU_SUPPORTED_BCAPS } else { GPU_SUPPORTED_BCAPS }
+    c.required_caps & ~supported
+}
+
+pub fn BlockContract.supports_backend(c: BlockContract, npu: bool) -> bool {
+    !(c.family is .Unsupported | .CohereAsr) && c.missing_caps(npu) == 0
+}
+
+pub fn describe_bcaps(mask: u32) -> str {
+    let names: Vec<str> = []
+    for (bit, name) in [
+        (BCAP_QK_NORM, "QK-norm"), (BCAP_SWA_RING, "sliding-window attention"),
+        (BCAP_SANDWICH_NORM, "sandwich norm"), (BCAP_SOFTCAP, "logit softcap"),
+        (BCAP_PARALLEL_RES, "parallel residual"), (BCAP_GEGLU, "GeGLU"), (BCAP_SHORTCONV, "ShortConv"),
+        (BCAP_ATTN_GATE, "attention gate"), (BCAP_DELTANET, "DeltaNet"),
+    ] {
+        if (mask & bit) != 0 { names.push(name.clone()) }
+    }
+    std.text.join(names, ", ")
+}
+
+pub fn npu_only_arch(arch: str) -> bool {
+    let c = block_contract_for_arch(arch)
+    c.supports_backend(true) && !c.supports_backend(false)
+}
+
+pub fn is_supported_dense_arch(arch: str) -> bool {
+    let c = block_contract_for_arch(arch)
+    c.supports_backend(true) || c.supports_backend(false)
+}
+
+pub struct ModelRecipe {
+    pub name: str,
+    pub family: ArchFamily,
+    pub runnable_chat: bool,
+    pub runnable_asr: bool,
+    pub kv_fmt: KvFmt,
+    pub disable_costream_on_cc: bool,
+    pub quant_policy: QuantPolicy,
+    pub prefer_hmx: bool,
+}
+
+pub fn resolve_model_recipe(arch: str, ctx_len: u32, cc: u16, mode: RecipeMode) -> ModelRecipe {
+    classify_arch_family(arch).recipe(ctx_len, cc, mode)
+}
+
+pub fn ArchFamily.recipe(family: ArchFamily, ctx_len: u32, cc: u16, mode: RecipeMode) -> ModelRecipe {
+    let contract = family.block_contract()
+    let dense = contract.supports_backend(true) || contract.supports_backend(false)
+    let tuned = mode == .Tuned && dense
+    let q4 = tuned && (ctx_len > 8192 || (family == .DenseQwen3 && cc >= 2))
+    let (name, quant_policy) = match family {
+        .DenseCommandR | .Unsupported => ("unsupported", quant_policy_from_preset(.Standard))
+        _ if mode == .Standard => ("standard", quant_policy_from_preset(.Standard))
+        .CohereAsr => ("cohere-asr-hmx", quant_policy_for_asr(true))
+        _ if mode == .Auto => ("auto", quant_policy_from_preset(.Standard))
+        .DenseQwen3 => ("qwen3-tuned", quant_policy_from_preset(.HmxA1Mixed))
+        .DenseQwen2 => ("qwen2-tuned", quant_policy_from_preset(.HmxA1))
+        .DenseMistral => ("mistral-tuned", quant_policy_from_preset(.HmxA1))
+        .HybridLfm2 => ("lfm2-tuned", quant_policy_from_preset(.HmxA1))
+        .HybridLfm3 => ("lfm3-tuned", quant_policy_from_preset(.HmxA1))
+        .HybridQwen35 => ("qwen35-tuned", quant_policy_from_preset(.HmxA1))
+        .DenseGemma2 => ("gemma2-tuned", quant_policy_from_preset(.HmxA1))
+        .DenseGemma3 => ("gemma3-tuned", quant_policy_from_preset(.HmxA1))
+        .DensePhi => ("phi-tuned", quant_policy_from_preset(.HmxA1))
+        .DenseLlama => ("llama-tuned", quant_policy_from_preset(.HmxA1))
+    }
+    ModelRecipe {
+        name, family, runnable_chat: dense, runnable_asr: family == .CohereAsr,
+        kv_fmt: if q4 { .Q4_0 } else { .Q8_0 },
+        disable_costream_on_cc: tuned || (dense && mode == .Auto && cc >= 2),
+        prefer_hmx: quant_policy.use_hmx, quant_policy,
+    }
+}

@@ -1,0 +1,185 @@
+namespace hexnpu_serve
+
+test "JSON flags work before or after the operands without becoming model names, texts or directories" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert parse_command(["status"]) is .Ok(.Status(s)) && !s.json && s.state_file.is_none()
+        assert parse_command(["--json", "status"]) is .Ok(.Status(s)) && s.json
+        assert parse_command(["list", "--json"]) is .Ok(.List(l)) && l.json && l.dirs.is_empty()
+        assert parse_command(["list", "/a", "--json", "/b"]) is .Ok(.List(l)) && l.dirs == ["/a", "/b"]
+        let .Ok(.Pull(p)) = parse_command(["pull", "--json", "o/r", "m.gguf", "--dir", "/d"]) else { assert false; return }
+        assert p.json && p.repo == "o/r" && p.filename == "m.gguf" && p.dir is .Some("/d")
+        assert parse_command(["plan-moe", "model", "--json"]) is .Ok(.PlanMoe(p)) && p.json && p.model == "model"
+        let .Ok(.Embed(e)) = parse_command(["embed", "m", "a", "b", "--pooling", "last", "--json"]) else { assert false; return }
+        assert e.json && e.model == "m" && e.texts == ["a", "b"] && e.pooling == "last"
+        assert parse_command(["embed", "--json", "m", "t"]) is .Ok(.Embed(e)) && e.json && e.pooling == "mean"
+        assert parse_command(["doctor", "--json", "m"]) is .Ok(.Doctor(d)) && d.json && d.model is .Some("m")
+        assert parse_command(["--json", "bench", "m.gguf"]) is .Ok(.Bench(b)) && b.json
+        let .Ok(.Bench(b)) = parse_command(["bench", "m.gguf", "--json", "backend=gpu", "--repeat", "1"]) else { assert false; return }
+        assert b.json && b.repeat == 1 && b.run.args.prompt == "backend=gpu" && b.run.backend == .Npu
+    }
+}
+
+priv fn assert_cli_failure(output: str, code: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(output)
+    assert !root.field("ok")?.as_bool()?
+    assert root.field("code")?.as_str()? == code
+    assert !root.field("error")?.as_str()?.is_empty()
+    assert !root.field("hint")?.as_str()?.is_empty()
+    assert output.lines().len() == 1
+}
+
+test "invalid usage emits structured JSON before backend dispatch even when an option is missing a value" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let invalid: Vec<Vec<str>> = [
+            ["--json"], ["unknown", "--json"], ["run", "--json"], ["serve", "--bad", "--json"],
+            ["status", "--state-file", "--json"], ["status", "--json", "--state-file="],
+            ["status", "--state-file", "--bad", "--json"], ["pull", "o/r", "f.gguf", "--dir", "--bad", "--json"],
+            ["status", "extra", "--json"], ["list", "--bad", "--json"], ["doctor", "--json", "a", "b"],
+            ["doctor", "--ctx", "0", "--json"], ["doctor", "--ctx", "bad", "--json"],
+            ["doctor", "--json", "--ctx"], ["pull", "--json"], ["pull", "o/r", "file.gguf", "--dir", "--json"],
+            ["pull", "o/r", "f.gguf", "--json", "--bad"], ["plan-moe", "--json"], ["plan-moe", "a", "b", "--json"],
+            ["embed", "m", "--json"], ["embed", "m", "t", "--pooling", "--json"],
+            ["bench", "--json"], ["bench", "m.gguf", "--n", "--json"], ["bench", "--json", "m.gguf", "--ctx"],
+            ["bench", "m.gguf", "--expect-ids", "--json"], ["--json", "bench", "m.gguf", "--repeat=21"],
+            ["embed", "--json", "m", "t", "--pooling", "bad\"\nvalue"],
+        ]
+        for argv in invalid {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert parse_cli(argv) is .Err(1)
+            assert_cli_failure(std.sys.Stdio.Capture.stdout_text()?, "usage")?
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "list JSON reuses GGUF metadata and reports byte and fractional MiB sizes" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/models/shards")?
+        std.sys.write_text("/models/shards/config.json", r#"{"model_type":"outer","text_config":{"model_type":"llama"}}"#)?
+        std.sys.write_text("/models/shards/a.safetensors", "weights")?
+        let model = hub_gguf("qwen3", 2, 1)
+        std.sys.Fs.write("/models/a\"b.gguf", model)?
+        let .Ok(.List(opts)) = parse_cli(["list", "/models", "--json"]) else { assert false; return }
+        assert run_list(opts) == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        let report = std.json.decode<ListReport>(output)?
+        assert report.ok && report.models.len() == 2
+        assert report.models[1].arch == "llama" && report.models[1].family == "DenseLlama"
+        let item = report.models[0]
+        assert item.name == "a\"b" && item.path == "/models/a\"b.gguf"
+        assert item.size_bytes == model.len() && item.size_mib == model.len().to_f64() / 1_048_576.0
+        assert item.arch == "qwen3" && item.family == "DenseQwen3" && item.kind == "llm"
+        assert format_models_json([]) == r#"{"ok":true,"models":[]}"#
+    }
+}
+
+test "pull JSON reports a simulated failed transfer then the saved file after resume" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        provide { HubCurl } {
+            let .Ok(.Pull(opts)) = parse_cli(["pull", "o/n", "m.gguf", "--dir", "/model dir;test", "--json"]) else { assert false; return }
+            assert run_pull(opts) == 1
+            assert_cli_failure(std.sys.Stdio.Capture.stdout_text()?, "pull_failed")?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_pull(opts) == 0
+            let report = std.json.decode<PullReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.ok && report.repo == "o/n" && report.filename == "m.gguf"
+            assert report.saved == "/model dir;test/m.gguf" && std.sys.Fs.read_text(report.saved)? == "GGUF-resumed"
+        }
+    }
+}
+
+test "doctor JSON preserves diagnostic fields when a model is missing" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let .Ok(.Doctor(opts)) = parse_command(["doctor", "--json", "missing", "--ctx", "512"]) else { assert false; return }
+        let output = std.json.encode(doctor_report(opts, offline_probe()))
+        assert_cli_failure(output, "invalid_model")?
+        let root = std.json.Cursor.new(output)
+        assert !root.field("ready")?.as_bool()? && root.field("ctx")?.as_u64()? == 512
+        assert !root.field("fastrpc")?.field("cdsp_open_ok")?.as_bool()?
+        assert root.field("model_fit")?.field("verdict")?.as_str()? == "InvalidModel"
+        std.sys.Fs.write("/ok.gguf", hub_gguf("bert", 12, 1))?
+        let ok = cli.parse<DoctorArgs>(["/ok.gguf", "--json"])?
+        let ready = doctor_report(ok, offline_probe())
+        assert ready.ok && ready.ready && !std.json.encode(ready).contains("\"error\"")
+    }
+}
+
+// One layer, two experts, a router and three stacked matrices of F32 weights.
+priv fn cli_moe_gguf() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let fields: Vec<(str, u32)> = [
+        ("block_count", 1), ("embedding_length", 4), ("context_length", 1024),
+        ("attention.head_count", 1), ("expert_count", 2), ("expert_used_count", 1), ("vocab_size", 8),
+    ]
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(4)
+    b.push_u64_le(fields.len() + 1)
+    hub_gguf_string(mut b, "general.architecture")
+    b.push_u32_le(gguf.ValueType.String.to_u32())
+    hub_gguf_string(mut b, "qwen3moe")
+    for (key, value) in fields {
+        hub_gguf_string(mut b, "qwen3moe.$key")
+        b.push_u32_le(gguf.ValueType.Uint32.to_u32())
+        b.push_u32_le(value)
+    }
+    let offset: u64 = 0
+    for role in ["gate_inp", "gate_exps", "up_exps", "down_exps"] {
+        hub_gguf_string(mut b, "blk.0.ffn_${role}.weight")
+        let router = role == "gate_inp"
+        b.push_u32_le(if router { 2 } else { 3 })
+        b.push_u64_le(4)
+        if !router { b.push_u64_le(4) }
+        b.push_u64_le(2)
+        b.push_u32_le(hexnpu_ir.GGML_T_F32)
+        b.push_u64_le(offset)
+        offset += if router { 32 } else { 128 }
+    }
+    b.resize((b.len() + 31) / 32 * 32 + offset, 0)
+    b.into_vec()
+}
+
+test "plan-moe JSON contains numeric memory estimates for a synthetic GGUF" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("plan_json_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "m.gguf")
+        std.sys.Fs.write(path, cli_moe_gguf())?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+            let .Ok(.PlanMoe(opts)) = parse_cli(["plan-moe", path, "--json"]) else { assert false; return }
+            assert run_plan_moe_cli(opts) == 0
+            let report = std.json.decode<MoeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.ok && report.model == opts.model && report.arch == "qwen3moe"
+            assert report.n_layers == 1 && report.n_experts == 2 && report.top_k == 1
+            assert report.router_bytes == 32 && report.routed_expert_bytes == 384 && report.total_bytes == 416
+            assert report.fits_npu_va && !report.recommended_regime.is_empty()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.write_text(opts.model, "bad GGUF")?
+            assert run_plan_moe_cli(opts) == 1
+            assert_cli_failure(std.sys.Stdio.Capture.stdout_text()?, "plan_failed")?
+        }
+    }
+}
+
+test "embed JSON returns only vectors and metadata for a tiny CPU fixture and a structured load error" {
+    provide { std.sys.Host, std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+        let dir = std.r#test.TempDir.with_prefix("embed_json_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "m.gguf")
+        let model = hub_gguf("qwen3", 1, 1)
+        let n = model.len()
+        model[n - 2] = 128
+        model[n - 1] = 63
+        std.sys.Fs.write(path, model)?
+        provide { std.sys.Stdio.Capture } {
+            assert run_embed_cli_texts(path, ["a", "aa"], true, true) == 0
+            let report = std.json.decode<EmbedReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.ok && report.model == path && report.pooling == "last"
+            assert report.dim == 1 && report.total_tokens == 3 && report.embeddings.len() == 2
+            assert report.embeddings[0] == [1.0f32] && report.embeddings[1] == [1.0f32]
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_embed_cli_texts("$path.missing", ["a"], false, true) == 1
+            assert_cli_failure(std.sys.Stdio.Capture.stdout_text()?, "embed_failed")?
+        }
+    }
+}

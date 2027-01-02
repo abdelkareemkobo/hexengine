@@ -119,6 +119,12 @@ let (sizes, tile_bytes) = hexnpu_ir.ArenaPacker.finish(move p)
 
 A weight stays within one arena. The packer aligns each placement to 128 or 1,024 bytes and rounds the final allocations to 64 KiB. It accounts separately for physical space and decode tiles so that padding and prefill-only data don’t inflate the decode count.
 
+### Keep only the attention history a layer can use
+
+For a single NPU sequence, `--ctx` still limits the length of the conversation. A sliding-window layer needs less storage. With a 256-token window, the first query in a 64-token batch needs the preceding 255 rows. Reserving 319 rows keeps those rows intact even when the DSP writes the whole batch before reading them. Only the storage addresses wrap. Positions used for rotation and masking keep increasing.
+
+Global layers still keep the full context. So do separate sequences served with `--cc` greater than one. A rejected speculative batch can reuse the retained history, but switching to an older prompt branch requires replay. Install the CLI and DSP library together: older DSP libraries do not recognize compact slots.
+
 ## Derive the interfaces
 
 The batch planner’s positional path and concurrency option fit in one declaration. The same idea gives the chat server a JSON representation for a function call.

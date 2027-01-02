@@ -1,0 +1,248 @@
+namespace hexnpu_cdsp
+
+// Live CLI workloads for bench-cc and bench-dyn.
+
+/// Live Hexagon v81 silicon proof & benchmark for multi-sequence continuous batching (`--cc N`):
+///   1. Prefills `cc` distinct prompts into disjoint KV slots `[s * slot_cap .. (s+1)*slot_cap)`
+///   2. Decodes `steps` rounds in lockstep `StepBatch(M=cc)` via `HEX2_STEP_MULTI_SEQ`
+///   3. Re-runs each prompt isolated at `M=1` and compares every token (exact parity + `M=1` vs `M=cc` aggregate tok/s!)
+pub fn run_live_multi_seq_bench(
+    slot: CdspSlot,
+    gguf_path: str,
+    opts: CompileOptions,
+    req_cc: u16,
+    steps: u32,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let tok = match try { load_gguf_tokenizer(gguf_path)? } {
+        .Ok(t) => t
+        .Err(_) => fail NpuError.GgufFailed { code: -50i32 }
+    }
+    let cache_root = resolve_hxmf_cache_root()
+    // Even a request for one stream benchmarks at least two disjoint KV slots.
+    let batch = CompileOptions { cc: std.num.max(req_cc, 2), ..opts }
+    let eng = active_engine_open(slot, gguf_path, cache_root, batch.for_arch(tok.arch))?
+    let cc_u = std.num.min(batch.cc.to_u64(), active_engine_max_cc_m(eng).to_u64())
+    if cc_u < 2 {
+        active_engine_close(slot, move eng)
+        fail .StepFailed(-5)
+    }
+    let max_seq = active_engine_max_seq(eng)
+    let slot_cap = ((max_seq / cc_u.to_u32()) / 128u32) * 128u32
+    if slot_cap < 128u32 {
+        active_engine_close(slot, move eng)
+        fail NpuError.StepFailed { code: -2i32 }
+    }
+    let dim = active_engine_dim(eng)
+    let base_prompts: Vec<str> = [
+        "Explain how a CPU cache works in two sentences.",
+        "What is the capital of France and why is it famous?",
+        "Write a short haiku about silicon chips and fire.",
+        "List three differences between TCP and UDP.",
+        "Describe how a binary search tree inserts a key.",
+        "What causes rainbows after a rainstorm?",
+        "Summarize the purpose of a virtual memory page table.",
+        "Give two tips for writing fast C code.",
+    ]
+    let prompts: Vec<Vec<u32>> = Vec.with_capacity(cc_u)
+    let s: u64 = 0u64
+    while s < cc_u {
+        let txt = base_prompts[s % base_prompts.len()].clone()
+        let msgs = [hexnpu_tok.ChatMessage { role: "user", content: txt }]
+        let ids = hexnpu_tok.tokenizer_encode_chat(tok, msgs, true)
+        prompts.push(ids)
+        s += 1u64
+    }
+
+    let step_in = Vec.filled<f32>(dim, 0.0f32)
+    let step_out = Vec.filled<f32>(dim, 0.0f32)
+    let cur_toks: Vec<u32> = Vec.with_capacity(cc_u)
+    let seq_base: Vec<u32> = Vec.with_capacity(cc_u)
+    let seq_pos: Vec<u32> = Vec.with_capacity(cc_u)
+    let batch_gen: Vec<Vec<u32>> = Vec.with_capacity(cc_u)
+    let empty_gs: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
+
+    let t_pf0 = std.perf.now_ns()
+    s = 0u64
+    while s < cc_u {
+        let kb = s.to_u32() * slot_cap
+        let p_ids = prompts[s].view_of()
+        let pf_res = try { active_engine_prefill_slot(mut eng, p_ids, 0u64, kb, mut step_in, mut step_out)? }
+        if pf_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+        let t0 = active_engine_pick_token(mut eng, step_out, mut g, mut empty_gs) ?? 0u32
+        cur_toks.push(t0)
+        seq_base.push(kb)
+        seq_pos.push(p_ids.len().to_u32())
+        let gv: Vec<u32> = Vec.with_capacity(steps.to_u64() + 1u64)
+        gv.push(t0)
+        batch_gen.push(gv)
+        s += 1u64
+    }
+    let t_pf_ms = (std.perf.now_ns() - t_pf0).to_f64() / 1.0e6
+
+    let batch_in = Vec.filled<f32>(cc_u * dim, 0.0f32)
+    let batch_out = Vec.filled<f32>(cc_u * dim, 0.0f32)
+    let t_b0 = std.perf.now_ns()
+    let st: u32 = 0u32
+    while st < steps {
+        s = 0u64
+        while s < cc_u {
+            let rd = try { active_engine_read_emb(eng, cur_toks[s], mut step_in)? }
+            if rd is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let d: u64 = 0u64
+            while d < dim { batch_in[s * dim + d] = step_in[d]; d += 1u64 }
+            s += 1u64
+        }
+        let step_res = try { active_engine_step_multi_seq(mut eng, batch_in, seq_base, seq_pos, mut batch_out)? }
+        if step_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let n = if cc_u > 1 { compiled_vocab_sketch_scan_batch(eng.vocab, mut eng.sk, batch_out, cc_u) } else { 0u64 }
+        s = 0u64
+        while s < cc_u {
+            let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+            let row = batch_out[s * dim..(s + 1) * dim]
+            let nc = if n > 0 { compiled_vocab_sketch_rerank_row(eng.vocab, mut eng.sk, row, s, n) } else { 0u64 }
+            let nt = pick_greedy(eng.vocab, mut eng.sk, row, mut g, mut empty_gs, nc) ?? 0u32
+            cur_toks[s] = nt
+            seq_pos[s] = seq_pos[s] + 1u32
+            batch_gen[s].push(nt)
+            s += 1u64
+        }
+        st += 1u32
+    }
+    let t_b_ms = (std.perf.now_ns() - t_b0).to_f64() / 1.0e6
+    let agg_tps = (cc_u * steps.to_u64()).to_f64() * 1000.0 / t_b_ms
+
+    // Isolated M=1 reference parity check across ALL `cc_u` prompts!
+    let total_toks: u64 = 0u64
+    let mismatches: u64 = 0u64
+    let ref_ms_sum = 0.0f64
+    s = 0u64
+    while s < cc_u {
+        let p_ids = prompts[s].view_of()
+        let pf_res = try { active_engine_prefill_suffix(mut eng, p_ids, 0u64, mut step_in, mut step_out)? }
+        if pf_res is .Err(e) {
+            empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            active_engine_close(slot, move eng)
+            fail e
+        }
+        let g0 = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+        let cur = active_engine_pick_token(mut eng, step_out, mut g0, mut empty_gs) ?? 0u32
+        total_toks += 1u64
+        if cur != batch_gen[s][0] { mismatches += 1u64 }
+        let t_r0 = std.perf.now_ns()
+        let pos = p_ids.len().to_u32()
+        st = 0u32
+        while st < steps {
+            let r_emb = try { active_engine_read_emb(eng, cur, mut step_in)? }
+            if r_emb is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let r_st = try { active_engine_step_m1(mut eng, step_in, pos, mut step_out)? }
+            if r_st is .Err(e) {
+                empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+                active_engine_close(slot, move eng)
+                fail e
+            }
+            let g1 = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
+            cur = active_engine_pick_token(mut eng, step_out, mut g1, mut empty_gs) ?? 0u32
+            pos += 1u32
+            total_toks += 1u64
+            if cur != batch_gen[s][st.to_u64() + 1u64] { mismatches += 1u64 }
+            st += 1u32
+        }
+        ref_ms_sum += (std.perf.now_ns() - t_r0).to_f64() / 1.0e6
+        s += 1u64
+    }
+    let m1_tps = (cc_u * steps.to_u64()).to_f64() * 1000.0 / ref_ms_sum
+    let gain = if m1_tps > 0.0 { agg_tps / m1_tps } else { 0.0 }
+
+    empty_gs.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+    active_engine_close(slot, move eng)
+    cdsp_write("=== Live Multi-Seq Continuous Batching Proof (cc=${cc_u}, slot_cap=${slot_cap}, steps=${steps}) ===\n")
+    cdsp_write("  Prefill (${cc_u} slots): ${t_pf_ms} ms\n")
+    cdsp_write("  Batched M=${cc_u} decode: ${agg_tps} tok/s aggregate (${t_b_ms / steps.to_f64()} ms/step, ${agg_tps / cc_u.to_f64()} tok/s/stream)\n")
+    cdsp_write("  Isolated M=1 decode:   ${m1_tps} tok/s (${ref_ms_sum / (cc_u * steps.to_u64()).to_f64()} ms/step)\n")
+    cdsp_write("  Aggregate speedup:     ${gain}x | Exact parity: ${mismatches}/${total_toks} token mismatches\n")
+}
+
+// Both schedulers steal work dynamically. Only par_map_dynamic allocates the result.
+@overflow(wrap)
+priv fn bench_work(i: u64) -> u64 {
+    let x = i + 1
+    for _ in 0..8000 { x = (x * 6364136223846793005u64 + 1442695040888963407u64) ^ (x >> 17) }
+    x
+}
+
+pub fn bench_oryon_par_map_dynamic(iters: u32) needs { std.sys.Stdio, std.tasks.Tasks, ArmOryonIsa } {
+    let work: Vec<u64> = Vec.with_capacity(256)
+    for i in 0..256 { work.push(i) }
+    let out = Vec.filled(256, 0u64)
+    std.tasks.par_for_chunks_mut(mut out, 1) { i, mut sl => sl[0] = bench_work(i) }
+    let t0 = std.perf.now_ns()
+    for _ in 0u32..iters {
+        std.tasks.par_for_chunks_mut(mut out, 1) { i, mut sl => sl[0] = bench_work(i) }
+    }
+    let t1 = std.perf.now_ns()
+    let mapped: Vec<u64> = []
+    for _ in 0u32..iters { mapped = std.tasks.par_map_dynamic(work, 2) { i => bench_work(i) } }
+    let t2 = std.perf.now_ns()
+    let scale = iters.to_f64() * 1.0e6
+    cdsp_write("Oryon scheduler (${iters} iterations, ${std.tasks.Tasks.width()} workers)\n")
+    cdsp_write("  par_for_chunks_mut (chunk=1) ${(t1 - t0).to_f64() / scale} ms/iter\n")
+    cdsp_write("  par_map_dynamic (chunk=2) ${(t2 - t1).to_f64() / scale} ms/iter, match=${out == mapped}\n")
+    bench_lm_rows(128256, 2048)
+    bench_lm_rows(151936, 4096)
+}
+
+priv fn bench_round(x: f64) -> f64 { std.f64.round(x * 1000.0) / 1000.0 }
+
+@overflow(wrap)
+priv fn bench_lm_rows(v: u64, d: u64) needs { std.sys.Stdio, std.tasks.Tasks, ArmOryonIsa } {
+    let b8 = Vec.filled(v * d, 0u8)
+    std.tasks.par_for_chunks_mut(mut b8, 65536) { ci, mut bytes =>
+        let x = ci + 1
+        for j in 0..bytes.len() {
+            x = x * 6364136223846793005u64 + 1
+            bytes[j] = (x >> 56).to_u8()
+        }
+    }
+    let s8: Vec<u8> = Vec.with_capacity(v * 4)
+    for i in 0..v { s8.push_u32_le(std.f32.to_bits(0.01f32 + (i % 17).to_f32() * 0.001f32)) }
+    let h = Vec.filled(64 * d, 0.0f32)
+    for i in 0..h.len() { h[i] = (b8[i].to_f32() - 128.0f32) / 128.0f32 }
+    let path = if ArmOryonIsa.has_sme() != 0 { "SME" } else { "packed NEON fallback" }
+    cdsp_write("Exact INT8 V=$v D=$d ($path vs NEON, ms/batch and ms/row, mean of 3 after warmup)\n")
+    for m in [1u64, 2, 4, 6, 8, 16, 32, 64] {
+        let mismatches = 0u64
+        let neon = 0u64
+        let packed = 0u64
+        // Exercise the packed leaf even at M=1 to measure the crossover.
+        for rep in 0..4 {
+            let t0 = std.perf.now_ns()
+            let reference = lm_neon_rows(b8, s8, h, m, d, v, v, 0.0)
+            let t1 = std.perf.now_ns()
+            let result = lm_packed_rows(b8, s8, h, m, d, v, v)
+            let t2 = std.perf.now_ns()
+            if rep > 0 { neon += t1 - t0; packed += t2 - t1 }
+            for r in 0..m { if reference[r] != result[r] { mismatches += 1 } }
+        }
+        let a = neon.to_f64() / 3.0e6
+        let b = packed.to_f64() / 3.0e6
+        let width = m.to_f64()
+        cdsp_write("  M=$m $path ${bench_round(b)} / ${bench_round(b / width)}  NEON ${bench_round(a)} / ${bench_round(a / width)}  speedup=${bench_round(a / b)}x  mismatches=$mismatches\n")
+    }
+}

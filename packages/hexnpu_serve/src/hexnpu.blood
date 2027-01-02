@@ -1,0 +1,36 @@
+namespace hexnpu_serve
+
+// Keep main as the single build entry in this file.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match parse_cli(std.os.args()) {
+            .Err(code) => code
+            .Ok(.Help) => { write_line("$HELP\n"); 0u8 }
+            .Ok(.Status(opts)) => if std.os.target() is .Windows {
+                provide { hexnpu_cdsp.ProcessProbe } {
+                    run_status(opts) { pid => hexnpu_cdsp.ProcessProbe.pid_alive(pid) }
+                }
+            } else { run_status(opts, proc_pid_alive) }
+            .Ok(.Doctor(opts)) => provide { hexnpu_cdsp.Runtime } { run_doctor(opts) }
+            .Ok(.List(opts)) => run_list(opts)
+            .Ok(.Pull(opts)) => run_pull(opts)
+            .Ok(.PlanMoe(opts)) => provide { std.os.Libc } { run_plan_moe_cli(opts) }
+            .Ok(.Embed(opts)) => provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+                run_embed_cli_texts(resolve_cli_model_path(opts.model), opts.texts, opts.pooling != "mean", opts.json)
+            }
+            .Ok(.Decide(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim, LiveChatDevices } {
+                run_decide_cli(opts)
+            }
+            .Ok(.Bench(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+                run_bench(move opts)
+            }
+            .Ok(.Run(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+                execute_run(opts.clone())
+            }
+            .Ok(plan) => match offline_plan(plan) {
+                .Ok(summary) => { write_line("$summary\n"); 0u8 }
+                .Err(msg) => cli_error(msg)
+            }
+        }
+    }
+}

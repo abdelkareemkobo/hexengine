@@ -2,15 +2,14 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-host="$root/experiments/blood-host"
-bin="$host/.blood/hexnpu"
-lib="$host/.blood/libhexengine.so"
-header="$host/.blood/hexengine.h"
+bin="$root/.blood/hexnpu"
+lib="$root/.blood/libhexengine.so"
+header="$root/.blood/hexengine.h"
 dsp="$root/dsp/out"
 archive=hexengine-linux-aarch64.tar.gz
 
 if [[ $# == 0 ]]; then
-    (cd "$host" && blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu)
+    (cd "$root" && blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu)
 elif [[ $1 == --skip-build && $# -le 2 ]]; then
     bin=${2:-$bin}
 else
@@ -18,7 +17,7 @@ else
     exit 2
 fi
 if [[ $# == 0 || ! -f $lib || ! -f $header ]]; then
-    (cd "$host" && blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
+    (cd "$root" && blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
         --emit cdylib --rt-prefix hexengine --emit-header .blood/hexengine.h -o .blood/libhexengine.so)
 fi
 

@@ -35,7 +35,7 @@ The pages work without JavaScript, external fonts or a CDN. The browser’s nati
 - Keep navigation labels, order, icons and descriptions in [src/pages.blood](src/pages.blood). The generator fills the overview’s `<!-- directory -->` marker and builds the page outline from level-two headings. Check fragment links after renaming headings.
 - [src/render.blood](src/render.blood) uses official `pkg/md` in document mode for tables, lists, fenced code and unique heading IDs. The dependency lock also pins `pkg/ansi` and `pkg/html`. Document mode keeps SVG titles that the strict GFM tag filter escapes. Raw HTML is enabled for trusted repository content only.
 - Keep each SVG inside its Markdown figure with a `viewBox`, accessible title and description. [static/style.css](static/style.css) repositions the labeled groups for narrow containers. Inspect both sizes when changing a diagram.
-- Check measurements against the [project README](../README.md) and CLI examples against the [server source](../experiments/blood-host/packages/hexnpu_serve/src/). Keep per-stream results separate from totals and host RSS separate from device allocations.
+- Check measurements against the [project README](../README.md) and CLI examples against the [server source](../packages/hexnpu_serve/src/). Keep per-stream results separate from totals and host RSS separate from device allocations.
 
 ## Verify
 

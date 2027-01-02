@@ -1,0 +1,834 @@
+namespace hexnpu_serve
+
+priv struct DecisionQuestion {
+    id: str,
+    text: str,
+    kind: hexnpu_ir.DecisionKind,
+}
+
+priv struct DecisionRequest {
+    backend: Option<str> = .None,
+    model: str,
+    state: str,
+    questions: Vec<DecisionQuestion>,
+    scoring: hexnpu_ir.ScoringMode,
+    policy: hexnpu_ir.CalibrationPolicy,
+}
+
+@derive(std.Json)
+priv struct DecisionSettings {
+    temperature: f64 = 1.0,
+    length_norm_alpha: f64 = 1.0,
+    min_z_mass_warn: f64 = 0.25,
+    debiased_order: bool = false,
+    scoring: str = "auto",
+    z_mass_mode: str = "sketch_top256",
+}
+
+priv fn score_values(levels: [str]) -> Vec<f64> {
+    let values: Vec<f64> = []
+    for level in levels {
+        let .Ok(x) = try std.num.parse_f64(level.trim()) else {
+            values.clear()
+            for i in 0..levels.len() { values.push((i + 1).to_f64()) }
+            return values
+        }
+        values.push(x)
+    }
+    values
+}
+
+priv fn decision_request(
+    model: str, move state: str, move questions: Vec<DecisionQuestion>, settings: DecisionSettings,
+) -> Result<DecisionRequest, str> {
+    let scoring: hexnpu_ir.ScoringMode = match settings.scoring {
+        "auto" => .Auto
+        "single" | "single_token" => .SingleToken
+        "canonical" | "canonical_key" => .CanonicalKey
+        "seq" | "sequence_log_prob" => .SequenceLogProb
+        _ => return .Err("Invalid scoring mode")
+    }
+    let z_mass_mode: hexnpu_ir.ZMassMode = match settings.z_mass_mode {
+        "fast" => .Fast
+        "sketch" | "sketch_top256" => .SketchTop256
+        "exact" | "exact_vocab" => .ExactVocab
+        _ => return .Err("Invalid z_mass_mode")
+    }
+    let policy = hexnpu_ir.CalibrationPolicy {
+        temperature: settings.temperature, length_norm_alpha: settings.length_norm_alpha,
+        min_z_mass_warn: settings.min_z_mass_warn, debiased_order: settings.debiased_order, z_mass_mode,
+    }
+    hexnpu_ir.validate_calibration_policy(policy) catch { e => return .Err("$e") }
+    if questions.is_empty() || questions.len() > 64 { return .Err("Expected 1 to 64 questions") }
+    let ids: Set<str> = Set.new()
+    for q in questions {
+        if q.id.trim().is_empty() || q.text.trim().is_empty() || !ids.insert(q.id.clone()) {
+            return .Err("Expected a unique id and a non-empty question")
+        }
+        let _ = hexnpu_ir.decision_kind_labels(q.kind) catch { e => return .Err("${q.id}: $e") }
+    }
+    .Ok(DecisionRequest { model: model.clone(), state, questions, scoring, policy })
+}
+
+priv fn parse_decision_request(body: [u8]) -> Result<DecisionRequest, str> {
+    let stream = std.json.Cursor.new(body)
+    try {
+        let .Some(root) = stream.next_doc()? else { return .Err("Expected a JSON object") }
+        if !stream.at_end() { return .Err("Trailing JSON data") }
+        let model = if root.get_field("model")? is .Some(m) { m.as_str()? } else { "" }
+        let state = if root.get_field("state")? is .Some(s) { s.as_str()? } else { "" }
+        let settings = (root.get_field("calibration")? ?? root).decode<DecisionSettings>()?
+        let source = root.field("questions")?
+        let array = source.kind()? == .Array
+        let questions: Vec<DecisionQuestion> = []
+        loop {
+            let (id, q) = if array {
+                let .Some(item) = source.next_elem()? else { break }
+                (item.field("id")?.as_str()?, item)
+            } else {
+                let .Some(field) = source.next_field()? else { break }
+                (field.key_str()?, field.value)
+            }
+            if questions.len() >= 64 { return .Err("Too many questions (maximum 64)") }
+            let name = (q.get_field("type")? ?? q.field("kind")?).as_str()?
+            let text = (q.get_field("question")? ?? q.field("prompt")?).as_str()?
+            let kind: hexnpu_ir.DecisionKind = match name {
+                "noul" | "boolean" | "yes_no" => .Noul
+                "choice" => .Choice { options: q.field("options")?.decode<Vec<str>>()? }
+                "score" => {
+                    let levels = q.field("levels")?.decode<Vec<str>>()?
+                    let values = if q.get_field("values")? is .Some(v) { v.decode<Vec<f64>>()? }
+                        else { score_values(levels) }
+                    .Score { levels, values }
+                }
+                _ => return .Err("Unknown decision kind")
+            }
+            questions.push(DecisionQuestion { id, text, kind })
+        }
+        let result = decision_request(model, move state, move questions, settings)?
+        result.backend = json_backend(root)?
+        .Ok(move result)
+    } catch { std.json.Bad { .. } => .Err("Malformed JSON or invalid decision fields") }
+}
+
+@derive(std.Json)
+priv struct DecisionEntry {
+    id: str,
+    kind: str,
+    scoring_mode: str,
+    labels: Vec<str>,
+    probs: Vec<f64>,
+    winner_index: u64,
+    winner_label: str,
+    confidence: f64,
+    margin: f64,
+    entropy_nats: f64,
+    z_mass: Option<f64>,
+    low_z_mass: bool,
+    expected_score: Option<f64>,
+    top_outside_token: Option<str>,
+}
+
+@derive(std.Json)
+priv struct DecisionBatch {
+    object: str = "decision.batch",
+    model: str,
+    backend: str,
+    dialect: str,
+    shared_prefix_tokens: u64,
+    total_prefill_tokens: u64,
+    wall_ms: f64,
+    decisions: Vec<DecisionEntry>,
+}
+
+priv fn decision_entry(
+    q: DecisionQuestion, move labels: Vec<str>, mode: hexnpu_ir.ScoringMode, move result: hexnpu_ir.DecisionResult,
+) -> DecisionEntry {
+    let kind = match q.kind { .Noul => "noul", .Choice { .. } => "choice", .Score { .. } => "score" }
+    let scoring_mode = match mode {
+        .SingleToken | .Auto => "single_token"
+        .CanonicalKey => "canonical_key"
+        .SequenceLogProb => "sequence_log_prob"
+    }
+    let hexnpu_ir.DecisionResult { probs, winner_index, winner_label, confidence, margin, entropy_nats,
+        z_mass, low_z_mass, expected_score, top_outside_token } = result
+    DecisionEntry { id: q.id.clone(), kind, scoring_mode, labels, probs, winner_index, winner_label,
+        confidence, margin, entropy_nats, z_mass, low_z_mass, expected_score, top_outside_token }
+}
+
+priv struct DecisionPlan {
+    mode: hexnpu_ir.ScoringMode,
+    groups: Vec<Vec<u32>>,
+    keys: Vec<str> = [],
+}
+
+priv fn variant_ids(tok: hexnpu_tok.BpeTokenizer, labels: [str], canonical: bool)
+    -> Vec<Vec<u32>> fails { hexnpu_ir.DecisionError } {
+    let groups: Vec<Vec<u32>> = []
+    let used: Set<u32> = Set.new()
+    for label in labels {
+        let ids: Vec<u32> = []
+        let forms = hexnpu_ir.option_surface_forms(label)
+        for i in 0..forms.len() {
+            if canonical && i >= 2 { break }
+            let tokens = hexnpu_tok.tokenizer_encode(tok, forms[i], false)
+            if tokens.len() != 1 || ids.contains(tokens[0]) { continue }
+            // Sparse vocabularies may silently drop unknown bytes. A token
+            // for the surviving suffix alone cannot represent the label.
+            if hexnpu_tok.tokenizer_decode(tok, tokens, false).trim() != forms[i].trim() { continue }
+            if !used.insert(tokens[0]) { fail .VariantCollision }
+            ids.push(tokens[0])
+        }
+        if ids.is_empty() { fail .MultiTokenNotAllowed }
+        groups.push(ids)
+    }
+    groups
+}
+
+priv fn decision_plan(
+    tok: hexnpu_tok.BpeTokenizer, contract: hexnpu_ir.DecisionContract, labels: [str], mode: hexnpu_ir.ScoringMode,
+) -> DecisionPlan fails { hexnpu_ir.DecisionError } {
+    if mode == .SequenceLogProb {
+        if labels.len() > contract.max_seq_options { fail .TooManyOptions }
+        let groups: Vec<Vec<u32>> = []
+        for label in labels {
+            let seq = hexnpu_tok.tokenizer_encode(tok, label, false)
+            if seq.is_empty() || seq.len() > contract.max_seq_tokens_per_option { fail .MultiTokenNotAllowed }
+            if groups.contains(seq) { fail .VariantCollision }
+            groups.push(seq)
+        }
+        return DecisionPlan { mode, groups }
+    }
+    if mode != .CanonicalKey {
+        match try variant_ids(tok, labels, false) {
+            .Ok(groups) => return DecisionPlan { mode: .SingleToken, groups }
+            .Err(e) => if mode == .SingleToken { fail e }
+        }
+    }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if labels.len() > contract.max_canonical_options { fail .TooManyOptions }
+    let keys: Vec<str> = []
+    for i in 0..labels.len() { keys.push(alphabet[i..i + 1].clone()) }
+    let groups = variant_ids(tok, keys, true)?
+    DecisionPlan { mode: .CanonicalKey, groups, keys }
+}
+
+priv fn native_plan(
+    tok: hexnpu_tok.BpeTokenizer, q: DecisionQuestion, labels: [str],
+) -> DecisionPlan fails { hexnpu_ir.DecisionError } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let keys: Vec<str> = []
+    match q.kind {
+        .Choice { .. } => {
+            if labels.len() > alphabet.len() { fail .TooManyOptions }
+            for i in 0..labels.len() { keys.push(alphabet[i..i + 1].clone()) }
+        }
+        .Score { .. } => {
+            if labels.len() > 10 { fail .InvalidScale }
+            for i in 0..labels.len() { keys.push("$i") }
+        }
+        .Noul => keys = ["yes", "no"]
+    }
+    let groups: Vec<Vec<u32>> = []
+    for key in keys {
+        let ids = hexnpu_tok.tokenizer_encode(tok, key, false)
+        if ids.len() != 1 || hexnpu_tok.tokenizer_decode(tok, ids, false) != key { fail .MultiTokenNotAllowed }
+        groups.push(ids)
+    }
+    DecisionPlan { mode: if q.kind is .Choice { .. } { .CanonicalKey } else { .SingleToken }, keys, groups }
+}
+
+priv fn native_prefix(state: str) -> str {
+    let text = "<|startoftext|><|im_start|>user\n"
+    if !state.is_empty() { text.push("$state\n\n\nQUESTION:\n") }
+    text
+}
+
+priv fn native_prompt(state: str, q: DecisionQuestion, labels: [str], keys: [str]) -> str {
+    let text = native_prefix(state)
+    text.push(q.text)
+    match q.kind {
+        .Choice { .. } => {
+            text.push("\n\nOptions:\n")
+            for i in 0..labels.len() {
+                if i != 0 { text.push("\n") }
+                text.push("${keys[i]} ${labels[i]}")
+            }
+            text.push("\n\nReply with the option code only.")
+        }
+        .Noul => text.push("\n\nReply with yes or no only.")
+        .Score { .. } => {
+            text.push("\n\n")
+            for i in 0..labels.len() { text.push("$i ${labels[i]}\n") }
+            text.push("\nReply with a single digit 0-${labels.len() - 1} only.")
+        }
+    }
+    text.push("<|im_end|>\n<|im_start|>assistant\n")
+    text
+}
+
+priv fn decision_prompt(
+    tok: hexnpu_tok.BpeTokenizer, contract: hexnpu_ir.DecisionContract, state: str, q: DecisionQuestion,
+    labels: Vec<str>, plan: DecisionPlan,
+) -> Vec<u32> {
+    if contract.dialect == .NativeSystemOne {
+        let text = native_prompt(state, q, labels, plan.keys)
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, false)
+        if tok.arch == "lfm3" { hexnpu_tok.append_lfm3_thinking(tok, false, mut ids) }
+        return ids
+    }
+    let system = "You are a precise classification engine. Reply with ONLY the single requested answer label and nothing else."
+    let user = "Context:\n$state\n\nQuestion: ${q.text}\n"
+    if plan.mode == .CanonicalKey {
+        user.push("Options:\n")
+        for i in 0..labels.len() { user.push("${plan.keys[i]}) ${labels[i]}\n") }
+        let letters = std.text.join(plan.keys, ", ")
+        user.push("Answer with only the single letter ($letters).")
+    } else if q.kind is .Noul {
+        user.push("Answer with only ${labels[0]} or ${labels[1]}.")
+    } else {
+        let choices = std.text.join(labels, ", ")
+        user.push("Choose one of: $choices. Answer with only the chosen label.")
+    }
+    let msgs = [hexnpu_tok.ChatMessage { role: "system", content: system },
+        hexnpu_tok.ChatMessage { role: "user", content: user }]
+    hexnpu_tok.tokenizer_encode_chat_opts(tok, msgs, hexnpu_tok.ChatEncodeOptions {
+        add_gen_prompt: true, enable_thinking: !contract.force_disable_thinking,
+    })
+}
+
+@derive(std.Show)
+priv enum DecisionFailure { Invalid(str), Busy, Backend(str, str) }
+
+priv fn decision_invalid(e: hexnpu_ir.DecisionError) -> DecisionFailure { .Invalid("$e") }
+
+priv fn decision_device_error(gpu: bool, e: hexnpu_cdsp.NpuError) -> DecisionFailure {
+    .Backend(if gpu { "gpu_error" } else { "npu_error" }, "Decision prefill or scoring failed ($e)")
+}
+
+priv fn decision_score_error(gpu: bool, e: hexnpu_ir.DecisionError) -> DecisionFailure {
+    if e == .NonFiniteLogit { decision_device_error(gpu, .StepFailed(-42)) }
+    else { decision_invalid(e) }
+}
+
+priv struct DecisionRows {
+    logits: Vec<f32>,
+    mass: Option<f64> = .None,
+    outside: Option<u32> = .None,
+    peak: f64 = 0.0,
+    ln_sum: f64 = 0.0,
+}
+
+// For sequences the conditional log probabilities need a denominator even
+// when the client opts out of mass diagnostics. Temperature applies once,
+// to the final length-normalized scores.
+priv fn decision_rows(
+    vocab: hexnpu_cdsp.CompiledVocab, mut sk: hexnpu_cdsp.SketchLm, mut work: DecisionWork, row: u64, ids: [u32],
+    policy: hexnpu_ir.CalibrationPolicy, sequence: bool, gpu: bool,
+) -> DecisionRows needs { std.tasks.Tasks } fails { DecisionFailure } {
+    let hidden = work.hidden[row * work.dim..(row + 1) * work.dim]
+    let rows = DecisionRows { logits: [] }
+    let full: Vec<hexnpu_ir.LogitPair> = []
+    let bg = if policy.z_mass_mode == .ExactVocab {
+        let logits = hexnpu_cdsp.compiled_vocab_all_logits(vocab, sk, hidden)
+        for id in ids {
+            let .Some(x) = logits.get_cloned(id.to_u64()) else { fail decision_device_error(gpu, .StepFailed(-42)) }
+            rows.logits.push(x)
+        }
+        full.reserve(logits.len())
+        for i in 0..logits.len() { full.push(hexnpu_ir.LogitPair { id: i.to_u32(), logit: logits[i] }) }
+        full.view_of()
+    } else {
+        rows.logits = hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, ids) catch {
+            e => fail decision_device_error(gpu, e)
+        }
+        if !sequence && policy.z_mass_mode == .Fast { return rows }
+        // One parallel SIMD scan across the independent hidden rows. Only
+        // shortlist IDs persist; each exact rerank reuses the same scratch.
+        if row == 0 {
+            work.shortlist = hexnpu_cdsp.compiled_vocab_sketch_scan_batch(vocab, mut sk, work.hidden, work.hidden.len() / work.dim)
+        }
+        let n = hexnpu_cdsp.compiled_vocab_sketch_rerank_row(vocab, mut sk, hidden, row, work.shortlist)
+        sk.top_pairs.view_of()[..n]
+    }
+    if bg.is_empty() { fail decision_device_error(gpu, .StepFailed(-42)) }
+    if sequence {
+        let (z, outside, peak, ln_sum) = hexnpu_ir.decision_partition(ids, rows.logits, bg, 1.0) catch {
+            e => fail decision_score_error(gpu, e)
+        }
+        rows.peak = peak
+        rows.ln_sum = ln_sum
+        if policy.z_mass_mode == .Fast { return rows }
+        if policy.temperature == 1.0 {
+            rows.mass = .Some(z)
+            rows.outside = outside
+            return rows
+        }
+    }
+    let (z, outside) = hexnpu_ir.compute_z_mass(ids, rows.logits, bg, policy.temperature) catch {
+        e => fail decision_score_error(gpu, e)
+    }
+    rows.mass = .Some(z)
+    rows.outside = outside
+    rows
+}
+
+priv struct DecisionWork {
+    base: u32,
+    cap: u64,
+    ring: bool,
+    window: u64,
+    conv_slots: u32,
+    tile: u64,
+    dim: u64,
+    rewind_floor: u64 = 0,
+    shortlist: u64 = 0,
+    checkpoint: hexnpu_ir.DecisionCheckpoint = hexnpu_ir.DecisionCheckpoint {},
+    command: hexnpu_ir.RingState = hexnpu_ir.RingState {},
+    active: Vec<u32>,
+    input: Vec<f32>,
+    hidden: Vec<f32>,
+    reused: u64 = 0,
+    prefilled: u64 = 0,
+}
+
+// A CDSP ring holds W-1 history rows plus one full step. A rewind by at
+// most that step is safe for every W, even after wrap. A shorter branch
+// cannot resurrect older rows; only a fresh prefill resets the floor.
+priv fn advance_decision(mut work: DecisionWork, reuse: u64, end: u64) {
+    work.prefilled += end - reuse
+    if !work.ring { return }
+    if reuse == 0 { work.rewind_floor = 0 }
+    // Until the first overwrite even the oldest rows remain available.
+    let floor = if work.window == 0 { end } else { end.saturating_sub(hexnpu_ir.HEX2_MAX_SEQ_BATCH) }
+    if floor >= work.window { work.rewind_floor = std.num.max(work.rewind_floor, floor) }
+    if work.checkpoint.prefix_len < work.rewind_floor { work.checkpoint.valid = false }
+}
+
+// The final row and continuation tokens use the decode kernel. Preserve
+// a one-row tail of the original prefill when splitting a ring checkpoint.
+priv fn prefill_end(end: u64, tile: u64) -> u64 {
+    if tile > 1 && end % tile == 1 { end - 1 } else { end }
+}
+
+priv fn decision_step(
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, reuse: u64, row: u64, depth: u64 = 0,
+) needs { std.sys.Fs, std.sys.Clock, ChatDevices } fails { DecisionFailure } {
+    if work.active.is_empty() || work.active.len() > work.cap { fail .Invalid("Decision exceeds model context") }
+    let end = work.active.len()
+    advance_decision(mut work, reuse, end)
+    let end_prompt = end - depth - 1
+    let bulk = if work.ring && reuse > 0 { prefill_end(end_prompt, work.tile) } else { end_prompt }
+    let hidden = work.hidden.items.slice_mut(row * work.dim, (row + 1) * work.dim)
+    let start = reuse
+    let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
+    match move engine {
+        .Npu(eng) => {
+            let result = try {
+                while start < work.active.len() {
+                    let end = std.num.max(start + 1, bulk)
+                    let command = work.command.chunk(start - reuse, end - reuse, work.active.len() - reuse)
+                    ChatDevices.prefill_npu(
+                        mut eng, work.active[..end], start, work.base, command, mut work.input, mut hidden,
+                    ) catch { e => fail decision_device_error(false, e) }
+                    start = end
+                }
+            }
+            engines.push_linear(.Npu(move eng))
+            result?
+        }
+        .Gpu(eng) => {
+            let result = try {
+                while start < work.active.len() {
+                    let end = std.num.max(start + 1, bulk)
+                    prefill_gpu(mut eng, work.active[..end], start, work.base, mut hidden) catch { e => fail decision_device_error(true, e) }
+                    start = end
+                }
+            }
+            engines.push_linear(.Gpu(move eng))
+            result?
+        }
+    }
+    for x in hidden { if !std.f32.is_finite(x) { fail decision_device_error(work.tile == 0, .StepFailed(-42)) } }
+}
+
+priv fn project_decision(
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, row: u64, ids: [u32],
+    policy: hexnpu_ir.CalibrationPolicy, sequence: bool,
+) -> DecisionRows needs { std.tasks.Tasks } fails { DecisionFailure } {
+    let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
+    match move engine {
+        .Npu(eng) => {
+            let result = try decision_rows(eng.vocab, mut eng.sk, mut work, row, ids, policy, sequence, false)
+            engines.push_linear(.Npu(move eng))
+            result?
+        }
+        .Gpu(eng) => {
+            let result = try decision_rows(eng.vocab, mut eng.sk, mut work, row, ids, policy, sequence, true)
+            engines.push_linear(.Gpu(move eng))
+            result?
+        }
+    }
+}
+
+priv fn direct_scores(
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, row: u64, plan: DecisionPlan,
+    policy: hexnpu_ir.CalibrationPolicy, gpu: bool,
+) -> (Vec<f64>, Option<f64>, Option<u32>)
+    needs { std.tasks.Tasks } fails { DecisionFailure } {
+    let ids: Vec<u32> = []
+    for group in plan.groups { for id in group { ids.push(id) } }
+    let rows = project_decision(mut engines, mut work, row, ids, policy, false)?
+    let groups: Vec<Vec<(u32, f32)>> = []
+    let i: u64 = 0
+    for group in plan.groups {
+        let pairs: Vec<(u32, f32)> = []
+        for id in group { pairs.push((id, rows.logits[i])); i += 1 }
+        groups.push(pairs)
+    }
+    let (scores, _, _) = hexnpu_ir.fold_variant_groups(groups) catch { e => fail decision_score_error(gpu, e) }
+    (scores, rows.mass, rows.outside)
+}
+
+priv struct Continuation {
+    depth: u64,
+    options: Vec<u64>,
+}
+
+// Slot 1 holds the shared prompt checkpoint, 2 holds this question's root.
+// Keep as many ancestors as fit, then extend slot 0 in place. Only a fork
+// below the last saved ancestor needs to replay the intervening tokens.
+priv fn continuation_start(mut work: DecisionWork, root: u64, depth: u64) -> u64 {
+    let parent = root + depth - 1
+    // In a depth-first walk only a direct descent grows the active path.
+    let descending = work.active.len() == parent
+    if work.conv_slots == 0 { return if parent < work.rewind_floor { 0 } else { parent } }
+    let slot = 2 + depth.to_u32()
+    if slot > work.conv_slots && descending {
+        work.command = hexnpu_ir.RingState {}
+        return parent
+    }
+    let saved = std.num.min(slot, work.conv_slots) - 1
+    let start = root + (saved - 2).to_u64()
+    if start < work.rewind_floor {
+        work.command = hexnpu_ir.RingState { action: hexnpu_ir.HEX2_CONV_ACT_ZERO }
+        return 0
+    }
+    work.command = hexnpu_ir.RingState {
+        active_slot: if slot < work.conv_slots { slot } else { 0 },
+        action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: saved,
+    }
+    start
+}
+
+// Options sharing a prefix share both prefill and LM head.
+priv fn sequence_scores(
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, plan: DecisionPlan, policy: hexnpu_ir.CalibrationPolicy,
+) -> (Vec<f64>, Option<f64>, Option<u32>)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { DecisionFailure } {
+    let root = work.active.len()
+    let scores = Vec.filled(plan.groups.len(), 0.0f64)
+    let options: Vec<u64> = []
+    for i in 0..plan.groups.len() {
+        if root > work.cap || plan.groups[i].len() - 1 > work.cap - root { fail .Invalid("Sequence exceeds model context") }
+        options.push(i)
+    }
+    let stack: Vec<Continuation> = [Continuation { depth: 0, options }]
+    let mass: Option<f64> = .None
+    let outside: Option<u32> = .None
+    while (try stack.pop()) is .Ok(branch) {
+        let depth = branch.depth
+        let step_policy = policy
+        if depth > 0 {
+            let start = continuation_start(mut work, root, depth)
+            let keep = std.num.max(start, root)
+            work.active.truncate(keep)
+            let tokens = plan.groups[branch.options[0]].view_of()
+            for i in (keep - root)..depth { work.active.push(tokens[i]) }
+            decision_step(mut engines, mut work, start, 0, depth)?
+            if step_policy.z_mass_mode == .SketchTop256 { step_policy.z_mass_mode = .Fast }
+            step_policy.temperature = 1.0
+        }
+        let ids: Vec<u32> = []
+        for i in branch.options {
+            let id = plan.groups[i][depth]
+            if !ids.contains(id) { ids.push(id) }
+        }
+        let rows = project_decision(mut engines, mut work, 0, ids, step_policy, true)?
+        if depth == 0 { mass = rows.mass; outside = rows.outside }
+        for j in 0..ids.len() {
+            let children: Vec<u64> = []
+            let lp = (rows.logits[j].to_f64() - rows.peak) - rows.ln_sum
+            for i in branch.options {
+                if plan.groups[i][depth] != ids[j] { continue }
+                scores[i] += lp
+                if depth + 1 < plan.groups[i].len() { children.push(i) }
+            }
+            if !children.is_empty() {
+                stack.push(Continuation { depth: depth + 1, options: children })
+            }
+        }
+    }
+    for i in 0..scores.len() {
+        scores[i] /= std.f64.pow(plan.groups[i].len().to_f64(), policy.length_norm_alpha)
+    }
+    (scores, mass, outside)
+}
+
+priv fn prefill_pass(
+    mut rt: UnitCommon, mut dev: UnitDevice, mut work: DecisionWork, move prompt: Vec<u32>, row: u64, sequence: bool,
+) needs { std.sys.Fs, std.sys.Clock, ChatDevices } fails { DecisionFailure } {
+    let reuse = if work.conv_slots > 0 {
+        let (n, command) = hexnpu_ir.decision_hybrid_transition(work.active, prompt, work.checkpoint)
+        work.command = command
+        if n == 0 { work.checkpoint.valid = false }
+        n
+    } else if work.ring {
+        // Without a paired recurrent checkpoint reuse only whole CDSP
+        // prefill tiles; GPU rings only support chronological appends.
+        if work.tile == 0 || sequence || work.active.is_empty() { 0u64 } else {
+            let common = hexnpu_ir.common_token_prefix_len(work.active, prompt)
+            let n = std.num.min(common, work.active.len() - 1) / work.tile * work.tile
+            if n < work.rewind_floor { 0u64 } else { n }
+        }
+    } else { hexnpu_ir.common_token_prefix_len(work.active, prompt) }
+    let first = work.conv_slots > 0 && work.active.len() == reuse
+    work.active = prompt
+    if sequence && work.conv_slots > 0 { work.command.active_slot = 2 }
+    if !first { work.reused += reuse }
+    if rt.prefix_cache_enabled && !work.ring && !first {
+        rt.prefix_lookups += 1
+        if reuse > 0 { rt.prefix_hits += 1; rt.reused_tokens += reuse }
+    }
+    thermal_pause(mut rt, true)
+    decision_step(mut dev.active_eng, mut work, reuse, row)?
+}
+
+priv fn score_pass(
+    rt: UnitCommon, mut dev: UnitDevice, mut work: DecisionWork, row: u64,
+    req: DecisionRequest, q: DecisionQuestion, plan: DecisionPlan, reversed: bool,
+) -> hexnpu_ir.DecisionResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { DecisionFailure } {
+    let gpu = rt.backend == .Gpu
+    let (scores, mass, outside) = if plan.mode == .SequenceLogProb {
+        sequence_scores(mut dev.active_eng, mut work, plan, req.policy)?
+    } else {
+        direct_scores(mut dev.active_eng, mut work, row, plan, req.policy, gpu)?
+    }
+    if reversed { scores.reverse() }
+    let token: Option<str> = if outside is .Some(id) { .Some(hexnpu_tok.tokenizer_decode(rt.tok, [id], false)) } else { .None }
+    hexnpu_ir.build_decision_result(q.kind, scores, req.policy, mass, token) catch { e => fail decision_score_error(gpu, e) }
+}
+
+priv fn decision_contract(mut rt: UnitCommon, dev: UnitDevice) -> hexnpu_ir.DecisionContract {
+    if rt.cached_decision is .Some(contract) { return contract }
+    // Both engines retain the GGUF archive for vocabulary rows. Metadata lives on shard zero.
+    let sources = match dev.active_eng.view_linear()[0] {
+        .Npu(eng) => eng.vocab.gguf_src.view_linear()
+        .Gpu(eng) => eng.vocab.gguf_src.view_linear()
+    }
+    let native = !sources.is_empty() && hexnpu_cdsp.gguf_native_decision(sources[0].maps.view_linear()[0].view_of())
+    let contract = hexnpu_ir.resolve_decision_contract(rt.tok.arch, native)
+    rt.cached_decision = .Some(contract)
+    contract
+}
+
+priv struct PreparedDecision {
+    labels: Vec<str>,
+    plan: DecisionPlan,
+    prompt: Vec<u32>,
+    reverse: Vec<u32>,
+}
+
+priv fn prepare_decisions(
+    tok: hexnpu_tok.BpeTokenizer, req: DecisionRequest, contract: hexnpu_ir.DecisionContract, cap: u64,
+) -> std.NonEmptyVec<PreparedDecision> fails { DecisionFailure } {
+    let batch: Vec<PreparedDecision> = Vec.with_capacity(req.questions.len())
+    for q in req.questions {
+        let labels = hexnpu_ir.decision_kind_labels(q.kind) catch { e => fail decision_invalid(e) }
+        let plan = if contract.dialect == .NativeSystemOne {
+            let native = native_plan(tok, q, labels) catch { e => fail decision_invalid(e) }
+            if req.scoring != .Auto && req.scoring != native.mode {
+                fail .Invalid("Scoring mode conflicts with the native System One question type")
+            }
+            native
+        } else { decision_plan(tok, contract, labels, req.scoring) catch { e => fail decision_invalid(e) } }
+        let prompt = decision_prompt(tok, contract, req.state, q, labels, plan)
+        let reverse: Vec<u32> = if req.policy.debiased_order {
+            labels.reverse()
+            let ids = decision_prompt(tok, contract, req.state, q, labels, plan)
+            labels.reverse()
+            ids
+        } else { [] }
+        if prompt.is_empty() || prompt.len() > cap || reverse.len() > cap { fail .Invalid("Decision exceeds model context") }
+        batch.push(PreparedDecision { labels, plan, prompt, reverse })
+    }
+    let .Ok(prepared) = std.NonEmptyVec.from_vec(move batch) else { fail .Invalid("Empty decision batch") }
+    prepared
+}
+
+priv fn checkpoint_prefix(
+    tok: hexnpu_tok.BpeTokenizer, state: str, contract: hexnpu_ir.DecisionContract, batch: std.NonEmptyVec<PreparedDecision>,
+    tile: u64 = 0, window: u64 = 0,
+) -> Vec<u32> {
+    // Use the same state boundary for a single native question. This also
+    // keeps quantized prefill chunk boundaries identical to a batch.
+    let first = batch.first().prompt.view_of()
+    let n = if contract.dialect == .NativeSystemOne && !state.is_empty() {
+        let native = hexnpu_tok.tokenizer_encode(tok, native_prefix(state), false)
+        hexnpu_ir.common_token_prefix_len(native, first)
+    } else if batch.len() > 1 { first.len() - 1 } else { return [] }
+    for item in batch.as_slice() {
+        n = hexnpu_ir.common_token_prefix_len(first[..n], item.prompt)
+        if !item.reverse.is_empty() { n = hexnpu_ir.common_token_prefix_len(first[..n], item.reverse) }
+    }
+    if window > 0 && tile > 1 && n % tile != 0 {
+        // Sliding attention rebases its reductions at the start of a wave.
+        // Keep original tile boundaries after the window starts moving and
+        // never turn a quantized prefill row into a singleton decode row.
+        for item in batch.as_slice() {
+            if needs_whole_tile(item.prompt.len(), n, tile, window) ||
+               (!item.reverse.is_empty() && needs_whole_tile(item.reverse.len(), n, tile, window)) {
+                n -= n % tile
+                break
+            }
+        }
+    }
+    std.slice.to_vec(first[..n])
+}
+
+priv fn needs_whole_tile(len: u64, prefix: u64, tile: u64, window: u64) -> bool {
+    let end = prefill_end(len - 1, tile)
+    end > window || prefix % tile == 1 || (end - prefix) % tile == 1
+}
+
+priv fn checkpoint_prefill(
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, move prefix: Vec<u32>,
+) needs { ChatDevices } fails { DecisionFailure } {
+    if prefix.is_empty() { return }
+    let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
+    match move engine {
+        .Npu(eng) => {
+            let command = hexnpu_ir.RingState { action: hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP, aux_slot: 1 }
+            let result = try ChatDevices.prefill_npu(
+                mut eng, prefix, 0, work.base, command, mut work.input, mut work.hidden.items.slice_mut(0, work.dim),
+            )
+            engines.push_linear(.Npu(move eng))
+            if result is .Err(e) { fail decision_device_error(false, e) }
+        }
+        .Gpu(eng) => {
+            engines.push_linear(.Gpu(move eng))
+            fail .Invalid("Recurrent checkpoints require the NPU backend")
+        }
+    }
+    work.checkpoint = hexnpu_ir.DecisionCheckpoint { prefix_len: prefix.len(), valid: true }
+    work.prefilled += prefix.len()
+    work.active = prefix
+}
+
+priv fn execute_decisions(
+    mut rt: UnitCommon, mut dev: UnitDevice, req: DecisionRequest, tenant: str, request_id: u64,
+) -> DecisionBatch needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices }
+    fails { DecisionFailure } {
+    if !rt.active_flight.is_empty() { fail .Busy }
+    let start = std.sys.Clock.now()
+    let now_ms = start / 1_000_000
+    if !rt.no_model_switch && !req.model.is_empty() && !matches_chat(rt, req.model) {
+        if server_switch_model(mut rt, mut dev, req.model, now_ms) is .Err(message) { fail .Invalid(message) }
+    }
+    server_ensure_active(mut rt, mut dev, now_ms) catch {
+        e => fail .Backend(if e.backend == .Gpu { "gpu_error" } else { "npu_error" }, chat_open_message(e))
+    }
+    let contract = decision_contract(mut rt, dev)
+    let (max_seq, dim, cpu_r, ring, conv_slots, tile, window) = match dev.active_eng.view_linear()[0] {
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r,
+            eng.sess.ring_window > 0, eng.sess.conv_slots, hexnpu_cdsp.active_engine_prefill_capacity(eng), eng.sess.ring_window.to_u64())
+        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, 0u32, 0u64, 0u64)
+    }
+    let hybrid = conv_slots > 0
+    rt.slot_cap = compute_slot_cap(max_seq, rt.max_cc)
+    let slot = rt.scheduler.admit(request_id) catch { _ => fail .Busy }
+    defer {
+        scheduler_release_slot(mut rt.scheduler, slot)
+        rt.last_activity_ms = std.sys.Clock.now() / 1_000_000
+    }
+    let ns = request_namespace(rt, cpu_r, tenant)
+    let active: Vec<u32> = if !rt.prefix_cache_enabled || ring || hybrid { [] }
+        else if rt.max_cc <= 1 && rt.active_namespace == ns.digest { std.mem.take(mut rt.active_kv_tokens) }
+        else if rt.max_cc > 1 && rt.slot_namespaces[slot.index] == ns.digest { std.mem.take(mut rt.slot_kv_tokens[slot.index]) }
+        else { [] }
+    errdefer {
+        if rt.max_cc <= 1 { clear_active_kv(mut rt) } else { clear_slot_kv(mut rt, slot.index) }
+    }
+    // Target-only prefill cannot keep a speculative drafter's KV in sync.
+    if rt.eagle3.take() is .Some(e3) {
+        hexnpu_cdsp.eagle3_reset_state(mut e3)
+        rt.eagle3 = .Some(move e3)
+    }
+    let cap = rt.slot_cap.to_u64()
+    let batch = prepare_decisions(rt.tok, req, contract, cap)?
+    // Sequence branches depend on their live root. Fast and exact heads
+    // do not scan a sketch, so they need only one output row.
+    let sequence = req.scoring == .SequenceLogProb
+    let rows = if !sequence && !req.policy.debiased_order && req.policy.z_mass_mode == .SketchTop256 {
+        batch.len()
+    } else { 1u64 }
+    let work = DecisionWork {
+        base: slot.index.to_u32() * rt.slot_cap, cap, ring, window, conv_slots, tile, dim, active,
+        input: Vec.filled(std.num.min(tile, cap) * dim, 0.0f32), hidden: Vec.filled(rows * dim, 0.0f32),
+    }
+    if hybrid {
+        let prefix = checkpoint_prefix(rt.tok, req.state, contract, batch, tile, window)
+        thermal_pause(mut rt, true)
+        checkpoint_prefill(mut dev.active_eng, mut work, move prefix)?
+    }
+    let decisions: Vec<DecisionEntry> = Vec.with_capacity(req.questions.len())
+    let items = std.NonEmptyVec.into_vec(move batch)
+    if rows > 1 {
+        for row in 0..rows {
+            let prompt = std.mem.take(mut items[row].prompt)
+            prefill_pass(mut rt, mut dev, mut work, move prompt, row, false)?
+        }
+    }
+    for item in move items {
+        let q = req.questions[decisions.len()]
+        let PreparedDecision { labels, plan, prompt, reverse } = item
+        let row = if rows == 1 { 0u64 } else { decisions.len() }
+        if rows == 1 { prefill_pass(mut rt, mut dev, mut work, move prompt, row, sequence)? }
+        let result = score_pass(rt, mut dev, mut work, row, req, q, plan, false)?
+        if req.policy.debiased_order {
+            if plan.mode != .CanonicalKey && !(contract.dialect == .NativeSystemOne && q.kind is .Score { .. }) {
+                plan.groups.reverse()
+            }
+            prefill_pass(mut rt, mut dev, mut work, move reverse, 0, sequence)?
+            let other = score_pass(rt, mut dev, mut work, 0, req, q, plan, true)?
+            let mass: Option<f64> = if result.z_mass is .Some(a) && other.z_mass is .Some(b) { .Some((a + b) * 0.5) } else { .None }
+            let gpu = rt.backend == .Gpu
+            result = hexnpu_ir.combine_debiased_probs(
+                q.kind, result.probs, other.probs, req.policy, mass, result.top_outside_token,
+            ) catch { e => fail decision_score_error(gpu, e) }
+        }
+        decisions.push(decision_entry(q, move labels, plan.mode, move result))
+    }
+    if ring || hybrid { clear_all_kv_state(mut rt) } else { remember_prompt(mut rt, slot.index, ns, move work.active) }
+    let dialect = match contract.dialect {
+        .RawCompletion => "raw_completion"
+        .ChatStructured => "chat_structured"
+        .NativeSystemOne => "native_systemone"
+    }
+    DecisionBatch {
+        model: rt.model_name.clone(), backend: backend_label(rt.backend), dialect, decisions,
+        shared_prefix_tokens: work.reused, total_prefill_tokens: work.prefilled,
+        wall_ms: (std.sys.Clock.now() - start).to_f64() / 1_000_000.0,
+    }
+}
+
+priv fn decision_reply(mut rt: UnitCommon, mut dev: UnitDevice, parsed: DecisionRequest, tenant: str, request_id: u64)
+    -> http.Outcome needs { RequestRuntime } {
+    match try execute_decisions(mut rt, mut dev, parsed, tenant, request_id) {
+        .Ok(batch) => .Reply(http.Response.json(200, batch))
+        .Err(.Busy) => busy_reply("A generation is active")
+        .Err(.Invalid(msg)) => .Reply(http.Response.error_json(400, "invalid_request_error", msg))
+        .Err(.Backend(code, msg)) => .Reply(http.Response.error_json(503, code, msg))
+    }
+}

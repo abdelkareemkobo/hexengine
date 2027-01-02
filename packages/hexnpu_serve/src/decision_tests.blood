@@ -1,0 +1,624 @@
+namespace hexnpu_serve
+
+test "decision request accepts maps, arrays, aliases and calibration overrides" {
+    let raw = r#"{"model":"demo","state":"café","questions":{"q1":{"kind":"yes_no","prompt":"Ready?"},"q2":{"type":"choice","question":"Pick","options":["low","high"]},"q3":{"type":"score","question":"Rate","levels":["poor","good"],"values":[0,5]}},"calibration":{"temperature":0.7,"scoring":"canonical_key","z_mass_mode":"exact_vocab","length_norm_alpha":0.5,"min_z_mass_warn":0.2,"debiased_order":true}}"#
+    let .Ok(req) = parse_decision_request(raw) else { assert false; return }
+    assert req.model == "demo" && req.state == "café" && req.questions.len() == 3
+    assert req.questions[0].id == "q1" && req.questions[0].kind is .Noul && req.questions[0].text == "Ready?"
+    assert req.questions[1].kind is .Choice { options } && options == ["low", "high"]
+    assert req.questions[2].kind is .Score { values, .. } && values == [0.0, 5.0]
+    assert req.scoring == .CanonicalKey && req.policy.temperature == 0.7 && req.policy.z_mass_mode == .ExactVocab
+    assert req.policy.length_norm_alpha == 0.5 && req.policy.min_z_mass_warn == 0.2 && req.policy.debiased_order
+    let array = r#"{"questions":[{"id":"a","type":"boolean","question":"A?"},{"id":"b","type":"score","question":"B?","levels":["-1","3.5"]},{"id":"c","type":"score","question":"C?","levels":["none","some"]}],"temperature":2,"z_mass_mode":"fast","scoring":"single","debiased_order":true}"#
+    let .Ok(top) = parse_decision_request(array) else { assert false; return }
+    assert top.policy.temperature == 2.0 && top.policy.z_mass_mode == .Fast && top.policy.debiased_order
+    assert top.scoring == .SingleToken && top.questions[0].kind is .Noul
+    assert top.questions[1].kind is .Score { values, .. } && values == [-1.0, 3.5]
+    assert top.questions[2].kind is .Score { values, .. } && values == [1.0, 2.0]
+}
+
+test "decision request fails closed on bad JSON, shape, scale, aliases and limits" {
+    for body in ["", "{}", "{", r#"{"questions":{}}"#, r#"{"questions":[]}"#, r#"{"questions":true}"#,
+        r#"{"questions":[{"type":"noul","question":"?"}]}"#,
+        r#"{"questions":{"x":{"type":"choice","question":"?","options":["a","A"]}}}"#,
+        r#"{"questions":{"x":{"type":"score","question":"?","levels":["a","b"],"values":[0]}}}"#,
+        r#"{"questions":{"x":{"type":"noul","question":""}}}"#,
+        r#"{"questions":{"x":{"type":"bad","question":"?"}}}"#,
+        r#"{"questions":{"x":{"type":"noul","question":"?"},"x":{"type":"noul","question":"?"}}}"#] {
+        assert parse_decision_request(body).is_err()
+    }
+    for key in [r#""scoring":"invalid""#, r#""calibration":{"length_norm_alpha":-1}"#, r#""temperature":0"#,
+        r#""z_mass_mode":"invalid""#, r#""debiased_order":1"#, r#""model":null"#, r#""calibration":[] "#] {
+        let body = "{\"questions\":{\"x\":{\"type\":\"noul\",\"question\":\"?\"}},$key}"
+        assert parse_decision_request(body).is_err()
+    }
+    let many = "{\"questions\":["
+    for i in 0..65u64 {
+        if i != 0 { many.push(",") }
+        many.push("{\"id\":\"$i\",\"type\":\"noul\",\"question\":\"?\"}")
+    }
+    many.push("]}")
+    assert parse_decision_request(many).is_err()
+}
+
+test "decision contracts close Qwen thinking and resolve single tokens or canonical keys" {
+    for arch in ["llama", "qwen3"] {
+        let chat = hexnpu_ir.resolve_decision_contract(arch, false)
+        assert chat.dialect == .ChatStructured && chat.force_disable_thinking
+    }
+    assert hexnpu_ir.resolve_decision_contract("lfm3", false).dialect == .ChatStructured
+    assert hexnpu_ir.resolve_decision_contract("raw", true).dialect == .NativeSystemOne
+    assert !hexnpu_ir.resolve_decision_contract("", false).force_disable_thinking
+    assert hexnpu_ir.resolve_decision_contract("raw", false).dialect == .RawCompletion
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "Ċ", "ĊĊ", "A", "B", "x", "y", "X", "ĠX", "Ġ"],
+        ["Ċ Ċ", "Ġ X"], [1], .Qwen3ChatMl)
+    let contract = hexnpu_ir.resolve_decision_contract("qwen3", false)
+    let direct = decision_plan(tok, contract, ["X", "y"], .Auto)?
+    assert direct.mode == .SingleToken && direct.groups[0] == [10u32, 11, 8]
+    assert try { decision_plan(tok, contract, ["X", "x"], .SingleToken)? } is .Err(.VariantCollision)
+    assert decision_plan(tok, contract, ["X", "x"], .Auto)?.mode == .CanonicalKey
+    let labels: Vec<str> = ["xx", "yy"]
+    let plan = decision_plan(tok, contract, labels, .Auto)?
+    assert plan.mode == .CanonicalKey && plan.keys == ["A", "B"]
+    assert try { decision_plan(tok, contract, labels, .SingleToken)? } is .Err(.MultiTokenNotAllowed)
+    assert try { decision_plan(tok, contract, Vec.filled(17, "x"), .SequenceLogProb)? } is .Err(.TooManyOptions)
+    assert try { decision_plan(tok, contract, ["xxxxxxxxxxxxxxxxx", "y"], .SequenceLogProb)? } is .Err(.MultiTokenNotAllowed)
+    let q = DecisionQuestion { id: "1", text: "x", kind: .Choice { options: labels.clone() } }
+    let prompt = decision_prompt(tok, contract, "x", q, labels, plan)
+    assert hexnpu_tok.tokenizer_decode(tok, prompt, false).ends_with("<think>\n\n</think>\n\n")
+    tok.arch = "lfm3"
+    for native in [false, true] {
+        let c = hexnpu_ir.resolve_decision_contract(tok.arch, native)
+        let ids = decision_prompt(tok, c, "x", q, labels, plan)
+        assert hexnpu_tok.tokenizer_decode(tok, ids, false).ends_with("\n<think></think>")
+    }
+}
+
+priv fn decision_test_tokenizer() -> hexnpu_tok.BpeTokenizer {
+    // Token IDs match the eight one-hot output rows in gpu_fixture.
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(
+        ["</s>", "x", "y", "A", "B", "Yes", "No", "Ċ"], [], [0], .Raw)
+    tok.arch = "llama"
+    tok.ignore_merges = true
+    tok
+}
+
+priv const DECISION_PAIR: str = r#"{"state":"xxxxxxxx","questions":{"long":{"type":"choice","question":"xxxxxxx","options":["x","y"]},"short":{"type":"score","question":"y","levels":["x","y"],"values":[-1,3]}}}"#
+
+priv fn decision_test_prompts() -> (Vec<u32>, Vec<u32>) fails { hexnpu_ir.DecisionError } {
+    let .Ok(req) = parse_decision_request(DECISION_PAIR) else { fail .InvalidScale }
+    let tok = decision_test_tokenizer()
+    let contract = hexnpu_ir.resolve_decision_contract(tok.arch, false)
+    let labels: Vec<str> = ["x", "y"]
+    let plan = decision_plan(tok, contract, labels, .Auto)?
+    (decision_prompt(tok, contract, req.state, req.questions[0], labels, plan),
+        decision_prompt(tok, contract, req.state, req.questions[1], labels, plan))
+}
+
+test "decision HTTP aliases reuse only the matching prefix and keep the exact shorter KV history" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_http_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 2) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            rt.tok = decision_test_tokenizer()
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let (first, last) = decision_test_prompts()?
+                    let reuse = hexnpu_ir.common_token_prefix_len(first, last)
+                    assert first.len() > last.len() && reuse >= 8 && reuse < last.len()
+                    let state = read_state(std.path.join(dir.path(), "state.json"))?
+                    for path in ["/v1/decisions", "/v1/systemone"] {
+                        assert state.endpoints.contains(path)
+                        let res = api.call(http.TestReq.post(path).header("x-hexengine-session", path).body_json(DECISION_PAIR))
+                        assert res.status == 200 && res.content_type() == .Some("application/json")
+                        let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                        assert batch.object == "decision.batch" && batch.backend == "gpu" && batch.model == "first"
+                        assert batch.dialect == "chat_structured" && batch.decisions.len() == 2
+                        assert batch.shared_prefix_tokens == reuse && batch.total_prefill_tokens == first.len() + last.len() - reuse
+                        let d = batch.decisions[1]
+                        assert d.kind == "score" && d.id == "short" && d.scoring_mode == "single_token"
+                        assert d.labels == ["x", "y"] && d.probs[1] == d.confidence && d.winner_index == 1
+                        assert d.winner_label == "y" && d.expected_score == .Some(3.0) && !d.low_z_mass
+                        assert d.z_mass == .Some(1.0) && d.top_outside_token.is_some()
+                        assert Shared.with_mutex(shared.gpu) { g =>
+                            let r: view UnitCommon = g.state.common.view_linear()[0]
+                            r.slot_kv_tokens[0] == last && r.scheduler.is_slot_free(0) && g.eng.len() == 1
+                        }
+                        let single = r#"{"state":"xxxxxxxx","questions":{"short":{"type":"score","question":"y","levels":["x","y"],"values":[-1,3]}}}"#
+                        let hit = api.call(http.TestReq.post(path).header("x-hexengine-session", path).body_json(single))
+                        let warm = std.json.decode_bytes<DecisionBatch>(hit.body)?
+                        assert warm.total_prefill_tokens == 1 && warm.shared_prefix_tokens == last.len() - 1
+                        assert warm.decisions[0].probs == d.probs
+                    }
+                    let bad = api.call(http.TestReq.post("/v1/decisions").body_json("{"))
+                    assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
+                    let invalid = r#"{"scoring":"single","questions":{"q":{"type":"choice","question":"x","options":["xx","y"]}}}"#
+                    assert api.call(http.TestReq.post("/v1/decisions").body_json(invalid)).status == 400
+                    // Fail the isolated final row after a successful batched prefill.
+                    Shared.with_mutex(trace) { mut t => t.fail_at = .Some(first.len().to_u32() - 1) }
+                    let failed = api.call(http.TestReq.post("/v1/decisions").body_json(DECISION_PAIR))
+                    assert failed.status == 503 && failed.body_text()?.contains("gpu_error")
+                    assert Shared.with_mutex(shared.gpu) { g =>
+                        let r: view UnitCommon = g.state.common.view_linear()[0]
+                        g.eng.len() == 1 && r.slot_kv_tokens[0].is_empty() && r.scheduler.is_slot_free(0)
+                    }
+                    Shared.with_mutex(trace) { mut t => t.fail_at = .None }
+                    assert api.call(http.TestReq.post("/v1/decisions").body_json(DECISION_PAIR)).status == 200
+                }
+            }
+        }
+    }
+}
+
+test "decision HTTP reports non-finite LM head logits as device failures" {
+    assert decision_score_error(false, .NonFiniteLogit) is .Backend("npu_error", _)
+    assert decision_score_error(true, .VariantCollision) is .Invalid(_)
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_logits_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 2) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            rt.tok = decision_test_tokenizer()
+            assert release_chat_engine(mut rt, mut dev)
+            let path = rt.gguf_path.clone()
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    // Keep the hidden vector finite. Poison the weight for token x
+                    // (row 1) at the component selected by the mock device (column 2).
+                    let data = gpu_fixture()
+                    let at = gguf.inspect(data, data.len()).data_offset + (128 + 2) * 4
+                    let weights = std.bytes.Bytes.with_capacity(data.len())
+                    weights.push_bytes(data[..at])
+                    weights.push_u32_le(std.f32.NAN.to_bits())
+                    weights.push_bytes(data[at + 4..])
+                    std.sys.Fs.write(path, weights.into_vec())?
+                    let api = http.TestServer.new()?
+                    let questions = r#"{"q":{"type":"choice","question":"x","options":["x","y"]}}"#
+                    for (scoring, mass) in [("single", "fast"), ("single", "exact"), ("seq", "exact")] {
+                        let body = "{\"scoring\":\"$scoring\",\"z_mass_mode\":\"$mass\",\"questions\":$questions}"
+                        let res = api.call(http.TestReq.post("/v1/decisions").body_json(body))
+                        assert res.status == 503 && res.body_text()?.contains("gpu_error")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "decision reversed keys average in label order and sequences prefill a shared continuation once" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_seq_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 3) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            rt.tok = decision_test_tokenizer()
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let keys = r#"{"state":"xxxx","debiased_order":true,"z_mass_mode":"fast","questions":{"q":{"type":"score","question":"x","levels":["xx","yy"],"values":[1,5]}}}"#
+                    let res = api.call(http.TestReq.post("/v1/decisions").body_json(keys))
+                    assert res.status == 200 && res.body_text()?.contains(r#""z_mass":null"#)
+                    let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                    let d = batch.decisions[0]
+                    assert d.scoring_mode == "canonical_key" && d.winner_label == "xx"
+                    assert d.probs == [0.5, 0.5] && d.expected_score == .Some(3.0) && d.margin == 0.0
+                    assert d.top_outside_token.is_none() && batch.shared_prefix_tokens >= 4
+                    // Two prompt passes, each with a batched prefix and one final row.
+                    assert Shared.with_mutex(trace) { t => t.steps == 4 }
+                    Shared.with_mutex(trace) { mut t => t.tokens = Vec.filled(512, 2); t.steps = 0 }
+                    let seq = r#"{"calibration":{"scoring":"seq","z_mass_mode":"exact"},"questions":[{"id":"s","type":"choice","question":"x","options":["xx","xy"]}]}"#
+                    let response = api.call(http.TestReq.post("/v1/systemone").body_json(seq))
+                    assert response.status == 200
+                    let b = std.json.decode_bytes<DecisionBatch>(response.body)?
+                    let answer = b.decisions[0]
+                    assert answer.scoring_mode == "sequence_log_prob" && answer.winner_label == "xy"
+                    assert answer.confidence > 0.999 && answer.low_z_mass && answer.top_outside_token == .Some("y")
+                    // Two prompt chunks plus one step for the shared first token.
+                    assert Shared.with_mutex(trace) { t => t.steps == 3 }
+                    let .Ok(req) = parse_decision_request(seq) else { assert false; return }
+                    assert decision_table(b, req.questions).contains("LOW Z_MASS")
+                    let switch_req = r#"{"model":"second","scoring":"seq","questions":{"q":{"type":"choice","question":"x","options":["x","xx"]}}}"#
+                    let switched = api.call(http.TestReq.post("/v1/decisions").body_json(switch_req))
+                    assert switched.status == 200 && std.json.decode_bytes<DecisionBatch>(switched.body)?.model == "second"
+                }
+            }
+        }
+    }
+}
+
+priv const BRANCHED_DECISIONS: str = r#"{"state":"xxxxxxxx","scoring":"seq","z_mass_mode":"exact","length_norm_alpha":0,"questions":{"a":{"type":"choice","question":"x","options":["xxx","xxxx","xxxy","xxyxy","xxyyx"]},"b":{"type":"choice","question":"y","options":["xxx","xxxx","xxxy","xxyxy","xxyyx"]}}}"#
+
+// Track the actual history in each device slot. A one-token delay feeds the
+// tied GGUF head the penultimate embedding, never a prescribed logit or winner.
+priv fn decision_history_step(
+    mut slots: Vec<Vec<u32>>, ids: [u32], reuse: u64, base: u32, command: hexnpu_ir.RingState,
+) -> u32 {
+    let dst = command.active_slot.to_u64()
+    let aux = command.aux_slot.to_u64()
+    assert base == 0 && dst < slots.len() && aux < slots.len()
+    // As on CDSP, an ordinary step at position zero starts a fresh history.
+    if (reuse == 0 && command.action == hexnpu_ir.HEX2_CONV_ACT_RW) ||
+        command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO || command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP {
+        slots[dst].clear()
+    } else if command.action == hexnpu_ir.HEX2_CONV_ACT_RESTORE {
+        let saved = slots[aux].clone()
+        slots[dst] = saved
+    }
+    assert slots[dst].len() == reuse
+    for i in reuse..ids.len() { slots[dst].push(ids[i]) }
+    assert std.slice.eq(slots[dst], ids)
+    if command.action == hexnpu_ir.HEX2_CONV_ACT_SNAP || command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP {
+        let saved = slots[dst].clone()
+        slots[aux] = saved
+    }
+    if ids.len() < 2 { 0u32 } else { slots[dst][ids.len() - 2] }
+}
+
+test "decision branches replay from retained recurrent slots and preserve exact scores on a warm session" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_slots_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Ok(req) = parse_decision_request(BRANCHED_DECISIONS) else { assert false; return }
+        // Every row has one unit logit and seven zeros. The first two tokens
+        // are common, then a match with the token two positions back scores 1.
+        let z = std.f64.ln(std.f64.exp(1.0) + 7.0)
+        let scores = [1.0 - z, 2.0 - 2.0 * z, 1.0 - 2.0 * z, 2.0 - 3.0 * z, -3.0 * z]
+        let (expected, _, _, _, _) = hexnpu_ir.calibrate_candidate_logits(scores, 1.0)?
+        for (count, compact) in [(hexnpu_ir.HEX2_DELTANET_SLOTS, false), (hexnpu_ir.HEX2_CONV_SLOTS, false),
+            (hexnpu_ir.HEX2_DELTANET_SLOTS, true), (hexnpu_ir.HEX2_CONV_SLOTS, true)] {
+            let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: compact, history: Vec.filled(count.to_u64(), []) })
+            defer release_trace(move trace)
+            provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+                let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
+                defer close_common(move rt)
+                defer close_device(move dev)
+                rt.tok = decision_test_tokenizer()
+                assert rt.max_cc == 1
+                let contract = hexnpu_ir.resolve_decision_contract(rt.tok.arch, false)
+                let prepared = prepare_decisions(rt.tok, req, contract, rt.slot_cap.to_u64())?
+                let .Npu(eng) = dev.active_eng.view_linear()[0] else { assert false; return }
+                let tile = hexnpu_cdsp.active_engine_prefill_capacity(eng)
+                let prefix = checkpoint_prefix(rt.tok, req.state, contract, prepared, tile, eng.sess.ring_window.to_u64())
+                let prompts = prepared.first().prompt.len() + prepared.as_slice()[1].prompt.len() - prefix.len()
+                // Six distinct continuations; with four slots the forks at
+                // xxy and xx replay two and one intervening rows respectively.
+                let rows = if count == hexnpu_ir.HEX2_DELTANET_SLOTS { 9u64 } else { 6u64 }
+                for request in 1..=2u64 {
+                    let batch = execute_decisions(mut rt, mut dev, req, "", request)?
+                    assert batch.decisions.len() == req.questions.len()
+                    assert batch.shared_prefix_tokens == prefix.len() && prefix.len() >= 8
+                    assert batch.total_prefill_tokens == prompts + 2 * rows
+                    assert Shared.with_mutex(trace) { t => t.history[1] == prefix }
+                    assert rt.active_kv_tokens.is_empty() && rt.scheduler.is_slot_free(0)
+                    for answer in batch.decisions {
+                        for i in 0..expected.len() { assert std.f64.abs(answer.probs[i] - expected[i]) < 1.0e-12 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ring checkpoints expire only after the last retained row and never revive on a shorter branch" {
+    let step = hexnpu_ir.HEX2_MAX_SEQ_BATCH
+    let p = 3 * step
+    let work = DecisionWork {
+        base: 0, cap: 8 * step, ring: true, window: 2 * step, conv_slots: hexnpu_ir.HEX2_CONV_SLOTS, tile: step, dim: 128,
+        checkpoint: hexnpu_ir.DecisionCheckpoint { prefix_len: p, valid: true }, active: [], input: [], hidden: [],
+    }
+    advance_decision(mut work, 0, work.window + step - 1)
+    assert work.rewind_floor == 0
+    advance_decision(mut work, 0, work.window + step)
+    assert work.rewind_floor == work.window
+    let prefix = Vec.filled(p, 2u32)
+    let next = Vec.filled(p + 2, 2u32)
+    advance_decision(mut work, p, p + step)
+    assert hexnpu_ir.decision_hybrid_transition(prefix, next, work.checkpoint).0 == p
+    advance_decision(mut work, p, p + step + 1)
+    advance_decision(mut work, p + 1, p + 2)
+    let (n, command) = hexnpu_ir.decision_hybrid_transition(prefix, next, work.checkpoint)
+    assert n == 0 && command.action == hexnpu_ir.HEX2_CONV_ACT_ZERO
+}
+
+test "ring decision batches replay overwritten history and keep distinct sketch rows in order" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_wrap_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: true,
+            history: Vec.filled(hexnpu_ir.HEX2_CONV_SLOTS.to_u64(), []) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            rt.tok = decision_test_tokenizer()
+            let .Ok(req) = parse_decision_request(DECISION_PAIR) else { assert false; return }
+            for _ in 0..hexnpu_ir.HEX2_MAX_SEQ_BATCH { req.questions[0].text.push("x") }
+            let batch = execute_decisions(mut rt, mut dev, req, "a", 1)?
+            assert batch.shared_prefix_tokens == 0
+            let cold = 0u64
+            for i in 0..2u64 {
+                let .Ok(one) = parse_decision_request(DECISION_PAIR) else { assert false; return }
+                one.questions = [req.questions[i].clone()]
+                let solo = execute_decisions(mut rt, mut dev, one, "b", 2 + i)?
+                cold += solo.total_prefill_tokens
+                assert batch.decisions[i].probs == solo.decisions[0].probs
+                assert batch.decisions[i].z_mass == solo.decisions[0].z_mass
+                assert batch.decisions[i].top_outside_token == solo.decisions[0].top_outside_token
+            }
+            assert batch.total_prefill_tokens == cold && rt.active_kv_tokens.is_empty()
+        }
+    }
+}
+
+test "GPU decision ring KV suppresses prefix reuse and clears all history" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decision_ring_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { ring_kv: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            rt.tok = decision_test_tokenizer()
+            assert rt.max_cc == 1
+            let (first, last) = decision_test_prompts()?
+            let ns = request_namespace(rt, 0, "")
+            remember_prompt(mut rt, 0, ns, first.clone())
+            let .Ok(req) = parse_decision_request(DECISION_PAIR) else { assert false; return }
+            let batch = execute_decisions(mut rt, mut dev, req, "", 1)?
+            assert batch.shared_prefix_tokens == 0 && batch.total_prefill_tokens == first.len() + last.len()
+            assert rt.active_kv_tokens.is_empty() && rt.prefix_trie.len() == 0 && rt.scheduler.is_slot_free(0)
+            Shared.with_mutex(trace) { mut t => t.gpu_rows.clear() }
+            let .Ok(seq) = parse_decision_request(BRANCHED_DECISIONS) else { assert false; return }
+            let branches = execute_decisions(mut rt, mut dev, seq, "", 2)?
+            assert branches.shared_prefix_tokens == 0 && rt.active_kv_tokens.is_empty()
+            let rows = Shared.with_mutex(trace) { mut t => std.mem.take(mut t.gpu_rows) }
+            assert rows.len() == branches.total_prefill_tokens
+            let resets = 0u64
+            let next = 0u32
+            for (base, pos) in rows {
+                if pos == 0 { resets += 1; next = 0 }
+                assert base == 0 && pos == next
+                next += 1
+            }
+            // Each question has an initial prompt and two sibling forks.
+            assert resets == 3 * seq.questions.len()
+        }
+    }
+}
+
+test "decision endpoints reject an active stream before opening a device" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, TestServerRuntime } {
+        let .Ok(chat) = parse_chat_request(r#"{"messages":[{"content":"x"}],"stream":true}"#, .OpenAi) else { assert false; return }
+        let rt = test_runtime(2)?
+        let slot = rt.scheduler.admit(11) catch { _ => { close_common(move rt); assert false; return } }
+        rt.active_flight.push_linear(ready_flight(chat, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi))
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+            let api = http.TestServer.new()?
+            for path in ["/v1/decisions", "/v1/systemone"] {
+                let res = api.call(http.TestReq.post(path).body_json(DECISION_PAIR))
+                assert res.status == 429 && res.body_text()?.contains("npu_busy")
+            }
+        }
+    }
+}
+
+test "decide preserves mixed CLI order, reads UTF-8 and rejects invalid flags" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/state.txt", "a café\n")?
+        let args: Vec<str> = ["decide", "m.gguf", "--state", "@/state.txt", "--score", "when:1, 3, 5",
+            "--noul", "ready?", "--choice", "Pick: priority: low, high", "--noul", "done?",
+            "--temp", "0.5", "--z-mass", "exact", "--scoring", "canonical", "--debiased",
+            "--backend", "gpu", "--ctx", "4096", "--json"]
+        let .Ok(.Decide(opts)) = parse_command(args) else { assert false; return }
+        let req = opts.request
+        assert opts.json && opts.run.ctx == 4096 && opts.run.backend == .Gpu && opts.run.model == "m.gguf"
+        assert req.state == "a café\n" && req.scoring == .CanonicalKey && req.policy.debiased_order
+        assert req.policy.z_mass_mode == .ExactVocab && req.policy.temperature == 0.5
+        assert req.questions.len() == 4 && req.questions[0].kind is .Score { values, .. } && values == [1.0, 3.0, 5.0]
+        assert req.questions[1].kind is .Noul && req.questions[3].kind is .Noul
+        assert req.questions[2].id == "q3" && req.questions[2].text == "Pick: priority"
+        assert req.questions[2].kind is .Choice { options } && options == ["low", "high"]
+        let bad: Vec<Vec<str>> = [
+            ["decide"], ["decide", "m", "--state", "abc"], ["decide", "m", "--state", "@bad", "--noul", "ok"],
+            ["decide", "m", "--state", "", "--choice", "no colon"], ["decide", "m", "--state", "", "--score", "q:a,A"],
+            ["decide", "m", "--state", "", "--noul", "?", "--bad", "v"], ["decide", "m", "--state", "", "--noul", "?", "--temp", "0"],
+            ["decide", "m", "--state", "", "--noul", "?", "--ctx", "oops"], ["decide", "m", "--state", "", "--noul", "?", "--backend", "oops"],
+        ]
+        for a in bad { assert parse_command(a).is_err() }
+        assert parse_cli(["--json", "decide", "m", "--state", "", "--noul", "?", "--scoring", "bad"]).is_err()
+        assert_cli_failure(std.sys.Stdio.Capture.stdout_text()?, "usage")?
+    }
+}
+
+test "decide CLI runs the resident engine and releases it on success and failure" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("decide_cli_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "demo.gguf")
+        std.sys.Fs.write(path, gpu_fixture())?
+        let trace = Shared.new_mutex(DeviceTrace {})
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()) } {
+            let .Ok(.Decide(opts)) = parse_command(["decide", "--model", path.clone(), "--state", "x", "--choice", "x:x,xx",
+                "--scoring", "seq", "--backend", "gpu", "--json"]) else { assert false; return }
+            provide { std.sys.Stdio.Capture } {
+                assert run_decide_cli(opts) == 0
+                let batch = std.json.decode<DecisionBatch>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert batch.decisions.len() == 1 && batch.model == "demo" && batch.backend == "gpu"
+            }
+            Shared.with_mutex(trace) { mut t => t.fail_at = .Some(0) }
+            provide { std.sys.Stdio.Capture } {
+                assert run_decide_cli(opts) == 1
+                assert_cli_failure(std.sys.Stdio.Capture.stdout_text()?, "gpu_error")?
+            }
+            assert Shared.with_mutex(trace) { t => t.opens == 2 && t.closes == 2 }
+        }
+    }
+}
+
+test "decision targeted GGUF rows require a supported type and a complete output tensor" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("decision_gguf_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else { assert false; return }
+        hdr.dim = 16
+        hdr.vocab_size = 2
+        let sk = hexnpu_cdsp.sketch_lm_init_scratch(16, 2, 2, [], [], [])
+        let hidden = [1.0f32; 16]
+        let path = std.path.join(dir.path(), "rows.gguf")
+        let f32_type = hexnpu_ir.GGML_T_F32
+        let row_bytes = hidden.len() * 4
+        let size = 4 + 2 * row_bytes
+        std.sys.Fs.write(path, Vec.filled(size, 0u8))?
+        let valid = hexnpu_cdsp.compiled_vocab_from_gguf_map(hdr, [], [], std.os.mmap_ro(path)?,
+            4, f32_type, row_bytes, 4, f32_type, row_bytes)
+        defer hexnpu_cdsp.compiled_vocab_close(move valid)
+        assert hexnpu_cdsp.compiled_vocab_score_tokens(valid, sk, hidden, [1])? == [0.0f32]
+        let invalid: Vec<(u64, u32, u64)> = [
+            (size + 1, f32_type, row_bytes),
+            (5, f32_type, row_bytes), // One byte missing from the last row.
+            (4, f32_type, row_bytes - 1),
+            (4, f32_type, 0),
+            (4, std.u32.MAX, row_bytes),
+        ]
+        for (offset, wtype, stride) in invalid {
+            let vocab = hexnpu_cdsp.compiled_vocab_from_gguf_map(hdr, [], [], std.os.mmap_ro(path)?,
+                4, f32_type, row_bytes, offset, wtype, stride)
+            defer hexnpu_cdsp.compiled_vocab_close(move vocab)
+            // Even a request for row zero must reject a truncated second row.
+            assert try { hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, [0])? } is .Err(.StepFailed(-42))
+        }
+    }
+}
+
+test "decision targeted INT8 rows match the vocabulary and reject invalid dimensions and ids" {
+    provide { std.sys.Host, std.os.Libc, hexnpu_cdsp.ArmOryonIsa, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("decision_rows_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else { assert false; return }
+        hdr.dim = 128
+        hdr.vocab_rows = 32
+        hdr.vocab_size = 32
+        let weights = Vec.filled(32 * 128 * 2, 3u8)
+        weights[4] = 7
+        let path = std.path.join(dir.path(), "test.hex2")
+        std.sys.Fs.write(path, weights)?
+        let vocab = hexnpu_cdsp.compiled_vocab_from_hex2_map(hdr, std.os.mmap_ro(path)?, 0)?
+        defer hexnpu_cdsp.compiled_vocab_close(move vocab)
+        let sk = hexnpu_cdsp.sketch_lm_init_scratch(128, 32, 32, [], [], Vec.filled(32, 1.0))
+        let hidden = [0.03f32; 128]
+        hidden[0] = 1.0
+        let all = hexnpu_cdsp.compiled_vocab_all_logits(vocab, sk, hidden)
+        let rows = hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, [31, 1, 31])?
+        assert rows == [all[31], all[1], all[31]] && rows[0] < rows[1]
+        assert hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, [])?.is_empty()
+        assert try { hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, [32])? } is .Err(.StepFailed(-42))
+        assert try { hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden[..127], [0])? } is .Err(.StepFailed(-42))
+    }
+}
+
+test "native System One matches the template and scores letters, digits and lowercase replies" {
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(
+        ["<|startoftext|>", "<|im_start|>", "<|im_end|>", "A", "B", "yes", "no", "0", "1", "Ċ", "x", "y"], [], [2], .Raw)
+    tok.ignore_merges = true
+    tok.has_bos = true
+    tok.bos_id = 0
+    let contract = hexnpu_ir.resolve_decision_contract("lfm2", true)
+    let .Ok(req) = parse_decision_request(r#"{"state":"x","questions":{"a":{"type":"choice","question":"x","options":["x","y"]},"b":{"type":"score","question":"y","levels":["x","y"]},"c":{"type":"noul","question":"x"}}}"#) else {
+        assert false
+        return
+    }
+    let batch = prepare_decisions(tok, req, contract, 128)?
+    let items = batch.as_slice()
+    let prefix = "<|startoftext|><|im_start|>user\nx\n\n\nQUESTION:\n"
+    let end = "<|im_end|>\n<|im_start|>assistant\n"
+    assert items[0].plan.mode == .CanonicalKey && items[0].plan.groups == [[3u32], [4u32]]
+    assert items[1].plan.groups == [[7u32], [8u32]] && items[2].plan.groups == [[5u32], [6u32]]
+    for i in 0..items.len() {
+        assert items[i].prompt[0] == 0 && items[i].prompt[1] == 1
+    }
+    assert native_prompt("x", req.questions[0], items[0].labels, items[0].plan.keys) ==
+        "${prefix}x\n\nOptions:\nA x\nB y\n\nReply with the option code only.$end"
+    assert native_prompt("x", req.questions[1], items[1].labels, items[1].plan.keys) ==
+        "${prefix}y\n\n0 x\n1 y\n\nReply with a single digit 0-1 only.$end"
+    assert native_prompt("", req.questions[2], [], []) ==
+        "<|startoftext|><|im_start|>user\nx\n\nReply with yes or no only.$end"
+    assert checkpoint_prefix(tok, "x", contract, batch) == hexnpu_tok.tokenizer_encode(tok, prefix, false)
+}
+
+test "native choices accept auto or canonical scoring and leave a token for duplicate prompts" {
+    let tok = decision_test_tokenizer()
+    let contract = hexnpu_ir.resolve_decision_contract("lfm3", true)
+    let q = r#"{"type":"choice","question":"x","options":["x","y"]}"#
+    let .Ok(req) = parse_decision_request("{\"scoring\":\"auto\",\"questions\":{\"a\":$q,\"b\":$q}}") else { assert false; return }
+    let batch = prepare_decisions(tok, req, contract, 128)?
+    assert checkpoint_prefix(tok, "", contract, batch).len() == batch.first().prompt.len() - 1
+    req.scoring = .CanonicalKey
+    assert prepare_decisions(tok, req, contract, 128)?.len() == 2
+    req.scoring = .SequenceLogProb
+    assert try { prepare_decisions(tok, req, contract, 128)? } is .Err(.Invalid(_))
+}
+
+test "both decision routes score five native choices by code and agree with an isolated request" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("native_decisions_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 3) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu, true)?
+            rt.tok = decision_test_tokenizer()
+            rt.tok.arch = "lfm3"
+            rt.prefix_cache_enabled = false
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let questions = ""
+                    for i in 0..5u64 {
+                        if i != 0 { questions.push(",") }
+                        let q = if i % 2 == 0 { "x" } else { "y" }
+                        questions.push("\"q$i\":{\"type\":\"choice\",\"question\":\"$q\",\"options\":[\"x\",\"y\"]}")
+                    }
+                    let body = "{\"state\":\"xxxxx\",\"questions\":{$questions}}"
+                    let one = r#"{"state":"xxxxx","questions":{"q":{"type":"choice","question":"x","options":["x","y"]}}}"#
+                    for path in ["/v1/decisions", "/v1/systemone"] {
+                        let bad = api.call(http.TestReq.post(path).body_json("{\"scoring\":\"seq\",\"questions\":{$questions}}"))
+                        assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
+                        let cold = api.call(http.TestReq.post(path).body_json(one))
+                        let res = api.call(http.TestReq.post(path).body_json(body))
+                        assert cold.status == 200 && res.status == 200
+                        let reference = std.json.decode_bytes<DecisionBatch>(cold.body)?
+                        let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                        assert batch.dialect == "native_systemone" && batch.decisions.len() == 5
+                        for d in batch.decisions {
+                            assert d.scoring_mode == "canonical_key" && d.winner_label == "x"
+                            assert d.probs == reference.decisions[0].probs
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

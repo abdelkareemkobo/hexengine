@@ -1,0 +1,544 @@
+namespace hexnpu_serve
+
+test "auto retries only NPU availability errors and explicit devices stay strict" (seed: u64) {
+    verify.property(seed: seed, trials: 128, name: "chat backend retry") { mut t =>
+        let code = t.draw<i32>()
+        let size = t.draw<u64>()
+        let errors: Vec<(hexnpu_cdsp.NpuError, bool)> = [
+            (.OpenFailed(code), true), (.InitFailed(code), code == -2 || code == AEE_EUNABLETOLOAD),
+            (.MapFailed(code), code == -2 || code == AEE_EUNABLETOLOAD),
+            (.OpenFailed(-2), true), (.OpenFailed(AEE_EUNABLETOLOAD), true),
+            (.InitFailed(AEE_EUNABLETOLOAD), true), (.MapFailed(AEE_EUNABLETOLOAD), true),
+            (.GgufFailed(code), false), (.InvalidHex2(code), false), (.StepFailed(code), false),
+            (.AllocFailed(size), false), (.ServeFailed, false),
+        ]
+        for (err, recoverable) in errors {
+            if retry_on_gpu(.Auto, .Npu, err) != recoverable { return false }
+            if retry_on_gpu(.Npu, .Npu, err) || retry_on_gpu(.Gpu, .Gpu, err) { return false }
+            if retry_on_gpu(.Auto, .AsrNpu, err) || retry_on_gpu(.Auto, .Gpu, err) { return false }
+        }
+        let ctx = t.draw<u32>()
+        let auto = choose_optimal_backend(.Auto, size, ctx, BackendHints {})
+        let explicit = choose_optimal_backend(.Gpu, size, ctx, BackendHints {})
+        explicit.backend == .Gpu && (auto.backend == .Npu) == (size <= 5_600_000_000 && ctx <= 8192)
+    }
+}
+
+test "Windows catalog error hints and fallback diagnostics go to stderr" {
+    let err = hexnpu_cdsp.NpuError.OpenFailed(0x80000406u32.to_i32())
+    assert catalog_required(err)
+    provide { std.sys.Stdio.Capture } {
+        assert backend_error(err, false) == 1
+        let msg = std.sys.Stdio.Capture.stderr_text()?
+        assert msg.contains("0x80000406") && msg.contains(".cat") && !msg.contains("falling back")
+    }
+    provide { std.sys.Stdio.Capture } {
+        log_gpu_fallback(err)
+        let msg = std.sys.Stdio.Capture.stderr_text()?
+        assert msg.contains("0x80000406") && msg.contains(".cat") && msg.contains("falling back to Adreno GPU")
+    }
+}
+
+// Tied one-hot embeddings let the driver select a hidden row while exercising
+// the real GGUF mapping, tokenizer, sketch, exact logits and grammar sampler.
+priv fn gpu_fixture(native: bool = false, arch: str = "llama") -> Vec<u8> {
+    let tokens: Vec<str> = ["</s>", "x", "hi", "<think>", "why", "</think>", "{}",
+        r#"{"name":"sun","arguments":{}}"#]
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(if native { 4u64 } else { 3u64 })
+    if native {
+        hub_gguf_string(mut b, "lfm3.decision.type")
+        b.push_u32_le(8)
+        hub_gguf_string(mut b, "lfm3-d1")
+    }
+    hub_gguf_string(mut b, "general.architecture")
+    b.push_u32_le(8)
+    hub_gguf_string(mut b, arch)
+    hub_gguf_string(mut b, "$arch.block_count")
+    b.push_u32_le(4)
+    b.push_u32_le(1)
+    hub_gguf_string(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(tokens.len())
+    for t in tokens { hub_gguf_string(mut b, t) }
+    hub_gguf_string(mut b, "token_embd.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(128)
+    b.push_u64_le(tokens.len())
+    b.push_u32_le(hexnpu_ir.GGML_T_F32)
+    b.push_u64_le(0)
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for row in 0..tokens.len() {
+        for col in 0..128u64 { b.push_u32_le(if row == col { 0x3f800000 } else { 0 }) }
+    }
+    b.into_vec()
+}
+
+priv struct DeviceTrace {
+    npu: u64 = 0,
+    mock_npu: bool = false,
+    single_chat: bool = false,
+    npu_opens: u64 = 0,
+    npu_closes: u64 = 0,
+    npu_steps: u64 = 0,
+    history: Vec<Vec<u32>> = [],
+    asr_opens: u64 = 0,
+    asr_closes: u64 = 0,
+    transcriptions: u64 = 0,
+    opens: u64 = 0,
+    closes: u64 = 0,
+    steps: u64 = 0,
+    gpu_cc: u16 = 0,
+    ring_kv: bool = false,
+    gpu_rows: Vec<(u32, u32)> = [],
+    fail_at: Option<u32> = .None,
+    nan_at: Option<u32> = .None,
+    tokens: Vec<u64> = [2, 2, 2, 0],
+}
+
+priv fn release_trace(move trace: Shared<Mutex<DeviceTrace>>) { Shared.release_mutex(move trace) }
+
+priv fn mock_vocab(path: str, ctx: u32) -> hexnpu_cdsp.CompiledVocab needs { hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    let map = std.os.mmap_ro(path) catch { std.os.Errno { code } => fail .GgufFailed(code) }
+    errdefer hexnpu_cdsp.close_readmap_quiet(move map)
+    let info = gguf.inspect(map.view_of(), map.len())
+    let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else { fail .InvalidHex2(-1) }
+    hdr.dim = 128
+    hdr.vocab_size = 8
+    hdr.max_seq = ctx
+    hexnpu_cdsp.compiled_vocab_from_gguf_map(hdr, [], [], move map,
+        info.data_offset, hexnpu_ir.GGML_T_F32, 512, info.data_offset, hexnpu_ir.GGML_T_F32, 512)
+}
+
+priv fn mock_npu_step(trace: Shared<Mutex<DeviceTrace>>, pos: u32, mut output: [f32]) fails { hexnpu_cdsp.NpuError } {
+    let id = Shared.with_mutex(trace) { mut t =>
+        t.npu_steps += 1
+        if t.fail_at == .Some(pos) { 128u64 } else { t.tokens.get_cloned(pos.to_u64()) ?? 0 }
+    }
+    if id == 128 { fail .StepFailed(-5) }
+    for f in mut output { f = 0.0 }
+    output[id] = 100.0
+}
+
+priv fn mock_gpu_row(trace: Shared<Mutex<DeviceTrace>>, base: u32, pos: u32, mut output: [f32])
+    fails { hexnpu_cdsp.NpuError } {
+    let (id, value) = Shared.with_mutex(trace) { mut t =>
+        t.gpu_rows.push((base, pos))
+        let id = t.tokens.get_cloned(pos.to_u64()) ?? 0
+        (if t.fail_at == .Some(pos) { 128u64 } else { id }, if t.nan_at == .Some(pos) { std.f32.NAN } else { 100.0f32 })
+    }
+    if id == 128 { fail .StepFailed(-5) }
+    for f in mut output { f = 0.0 }
+    output[id] = value
+}
+
+priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
+    needs { std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+    defer release_trace(move trace)
+    fn open_npu(slot: hexnpu_cdsp.CdspSlot, path: str, _root: str, opts: hexnpu_cdsp.CompileOptions)
+        -> hexnpu_cdsp.ActiveServerEngine fails { hexnpu_cdsp.NpuError } {
+        let enabled = Shared.with_mutex(trace) { mut t =>
+            if t.single_chat { assert t.opens == t.closes }
+            t.npu += 1
+            t.mock_npu
+        }
+        if path.ends_with("broken.gguf") { fail .GgufFailed(-37) }
+        if !enabled { fail .OpenFailed(AEE_EUNABLETOLOAD) }
+        let eng = hexnpu_cdsp.test_server_engine(slot, mock_vocab(path, opts.ctx_len)?, opts.ctx_len)?
+        let (slots, ring_kv) = Shared.with_mutex(trace) { mut t =>
+            t.npu_opens += 1
+            (t.history.len().to_u32(), t.ring_kv)
+        }
+        eng.sess.conv_slots = slots
+        if ring_kv { eng.sess.ring_window = eng.sess.pf_cap }
+        eng
+    }
+
+    fn close_npu(slot: hexnpu_cdsp.CdspSlot, move eng: hexnpu_cdsp.ActiveServerEngine) {
+        hexnpu_cdsp.test_server_close(slot, move eng)
+        Shared.with_mutex(trace) { mut t => t.npu_closes += 1 }
+    }
+
+    fn prefill_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], reuse: u64, base: u32, command: hexnpu_ir.RingState,
+        mut _input: [f32], mut output: [f32]) fails { hexnpu_cdsp.NpuError } {
+        if eng.sess.conv_slots > 0 {
+            let token = Shared.with_mutex(trace) { mut t => decision_history_step(mut t.history, ids, reuse, base, command) }
+            hexnpu_cdsp.active_engine_read_emb(eng, token, mut output)?
+        } else { mock_npu_step(trace, ids.len().to_u32() - 1, mut output)? }
+    }
+
+    fn step_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, _input: [f32], rows: u32, pos: u32, mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        for i in 0..rows.to_u64() { mock_npu_step(trace, pos + i.to_u32(), mut output[i * 128..(i + 1) * 128])? }
+    }
+
+    fn wave_npu(mut _eng: hexnpu_cdsp.ActiveServerEngine, _input: [f32], _bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        for i in 0..positions.len() { mock_npu_step(trace, positions[i], mut output[i * 128..(i + 1) * 128])? }
+    }
+
+    fn open_asr(slot: hexnpu_cdsp.CdspSlot, path: str, fmt: hexnpu_ir.KvFmt, policy: hexnpu_ir.QuantPolicy)
+        -> hexnpu_cdsp.ActiveAsrEngine fails { hexnpu_cdsp.NpuError } {
+        let eng = hexnpu_cdsp.test_asr_engine(slot, path, fmt, policy)?
+        Shared.with_mutex(trace) { mut t => t.asr_opens += 1 }
+        eng
+    }
+
+    fn close_asr(slot: hexnpu_cdsp.CdspSlot, move eng: hexnpu_cdsp.ActiveAsrEngine) {
+        hexnpu_cdsp.test_asr_close(slot, move eng)
+        Shared.with_mutex(trace) { mut t => t.asr_closes += 1 }
+    }
+
+    fn transcribe(mut _eng: hexnpu_cdsp.ActiveAsrEngine, req: ParsedTranscriptionReq)
+        -> hexnpu_cdsp.AsrResult fails { hexnpu_cdsp.NpuError } {
+        Shared.with_mutex(trace) { mut t => t.transcriptions += 1 }
+        hexnpu_cdsp.AsrResult {
+            text: "hello", language: req.language.clone(), style: req.transcript_style.clone(), audio_s: 1.0, t_enc: 1,
+            n_tokens: 1, fe_ms: 0.0, enc_wall_ms: 0.0, enc_dsp_ms: 0.0, dec_wall_ms: 0.0, dec_dsp_ms: 0.0,
+            npu_c: 0, peak_npu_c: 0, cpu_c: 0, peak_cpu_c: 0,
+        }
+    }
+
+    fn open_gpu(path: str, opts: hexnpu_cdsp.CompileOptions) -> ResidentGpu fails { hexnpu_cdsp.NpuError } {
+        Shared.with_mutex(trace) { t =>
+            assert t.opens == t.closes
+            if t.single_chat { assert t.npu_opens == t.npu_closes }
+        }
+        if path.ends_with("broken.gguf") { fail .GgufFailed(-37) }
+        let vocab = mock_vocab(path, opts.ctx_len)?
+        let sess = hexnpu_gpu.test_adreno_session(128, opts.ctx_len) catch { _ => {
+            hexnpu_cdsp.compiled_vocab_close(move vocab)
+            fail .InitFailed(-71)
+        }}
+        let sk = hexnpu_cdsp.compiled_vocab_build_sketch(vocab, 256)
+        let ring_kv = Shared.with_mutex(trace) { mut t => t.opens += 1; t.gpu_cc = opts.cc; t.ring_kv }
+        ResidentGpu { sess, vocab, sk, monitor: hexnpu_cdsp.thermal_monitor_init(4), ring_kv }
+    }
+
+    fn step_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], mut output: [f32], pos: u32, rows: u32)
+        fails { hexnpu_cdsp.NpuError } {
+        assert rows > 0 && rows <= 32 && rows <= sess.max_seq - pos
+        assert input.len() == rows.to_u64() * 128 && output.len() == input.len()
+        Shared.with_mutex(trace) { mut t => t.steps += 1 }
+        for i in 0..rows.to_u64() {
+            mock_gpu_row(trace, 0, pos + i.to_u32(), mut output[i * 128..(i + 1) * 128])?
+        }
+        sess.step_count += 1
+    }
+
+    fn wave_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        assert !bases.is_empty() && bases.len() == positions.len() && bases.len() <= hexnpu_gpu.ADRENO_MAX_TOKENS
+        assert input.len() == bases.len() * 128 && output.len() == input.len()
+        Shared.with_mutex(trace) { mut t => t.steps += 1; assert !t.ring_kv }
+        for i in 0..bases.len() {
+            assert bases[i] < sess.max_seq && positions[i] < sess.max_seq - bases[i]
+            mock_gpu_row(trace, bases[i], positions[i], mut output[i * 128..(i + 1) * 128])?
+        }
+        sess.step_count += 1
+    }
+
+    fn close_gpu(move sess: hexnpu_gpu.AdrenoSession) {
+        Shared.with_mutex(trace) { mut t => t.closes += 1 }
+        hexnpu_gpu.adreno_session_close(move sess)
+    }
+}
+
+priv fn gpu_test_runtime(root: str, requested: TargetBackend, native: bool = false) -> (UnitCommon, UnitDevice)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices }
+    fails { std.sys.IoError, hexnpu_cdsp.NpuError, ChatOpenError } {
+    let path = std.path.join(root, "first.gguf")
+    let data = gpu_fixture(native)
+    for p in [path.clone(), std.path.join(root, "second.gguf"), std.path.join(root, "broken.gguf")] {
+        std.sys.Fs.write(p, data)?
+    }
+    let .Ok(opts) = parse_run(["serve", "--cc", "4"]) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
+    let .Ok(compile) = compile_options(opts) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
+    let rt = prepare_runtime(path, "", asr_policy(opts, compile), compile, 6000, .None, 0, 4, true, "", false, requested)?
+    errdefer close_common(move rt)
+    rt.model_dirs = [root.clone()]
+    let dev = unit_device(requested != .Gpu)
+    errdefer close_device(move dev)
+    server_ensure_active(mut rt, mut dev, 1)?
+    (move rt, move dev)
+}
+
+test "compact NPU chat replays repeated prompts but retains suffix history across a rejected draft" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("chat_ring_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, ring_kv: true, tokens: [1, 1, 1, 1, 2, 1] })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Npu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
+            rt.tok = decision_test_tokenizer()
+            rt.spec_mode = .Suffix64
+            let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"xxxx"}],"max_tokens":3,"temperature":0}"#, .OpenAi)
+                else { assert false; return }
+            for id in 1..=2u64 {
+                let meta = http.RequestMeta { route_id: 3, request_id: id, conn_id: http.ConnId { slot: 1, gen: 1 } }
+                let fl = server_begin_flight(mut rt, mut dev, id, req, .OpenAi, meta, "", 0)?
+                defer sse_flight_close(move fl)
+                while !flight_is_done(fl) { let _ = server_advance_flight(mut rt, mut dev, mut fl, 0) }
+                scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+                // The target replaces the proposed x with y, then overwrites the rejected row.
+                assert fl.emitted_ids == [1, 2, 1] && fl.kv_pos == 6
+                assert rt.active_kv_tokens == [1, 1, 1, 1, 1, 2]
+                assert rt.spec_drafted == id && rt.spec_accepted == 0
+                assert rt.prefix_hits == 0 && rt.prefix_trie.len() == 0 && rt.max_cc == 1
+            }
+        }
+    }
+}
+
+priv fn gpu_slots(move rt: UnitCommon, move dev: UnitDevice)
+    -> ServerSlots needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices }
+    fails { hexnpu_cdsp.NpuError } {
+    errdefer close_common(move rt)
+    errdefer close_device(move dev)
+    let path = std.path.join(rt.model_dirs[0], "state.json")
+    let n = test_runtime(1)?
+    n.model_dirs = rt.model_dirs.clone()
+    let slots = assemble_slots(move n, unit_device(true), move rt, move dev, .Gpu)
+    slots.cfg.state_file = publish_state(path, server_record(slots, "127.0.0.1", 8080, 42, 1))
+    slots
+}
+
+priv fn gpu_chat(api: http.TestServer, path: str, extra: str) -> http.TestRes needs { http.Exchange } {
+    let body = "{\"messages\":[{\"content\":\"x\"}],\"max_tokens\":2$extra}"
+    api.call(http.TestReq.post(path).body_json(body))
+}
+
+test "resident GPU serves both HTTP protocols and releases weights before reload and shutdown" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_http_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace {})
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let h = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                    assert h.backend == "gpu" && h.max_cc == 4 && !h.cdsp_active && h.model == "first"
+                    let models = std.json.decode_bytes<HubModelList>(api.get("/v1/models").body)?
+                    assert models.data.len() == 3
+                    assert models.data.any { m => m.id == "first" && m.active && m.backend_hint == "gpu" }
+                    let chat = "/v1/chat/completions"
+                    let msg = "/v1/messages"
+                    let buffered = gpu_chat(api, chat, r#","temperature":0.2,"logprobs":true"#)
+                    assert buffered.status == 200 && buffered.body_text()?.contains(r#""content":"hihi""#)
+                    assert buffered.body_text()?.contains(r#""completion_tokens":2"#) && buffered.body_text()?.contains("logprob")
+                    let stream = gpu_chat(api, chat, r#","stream":true"#).body_text()?
+                    assert stream.contains("chat.completion.chunk") && stream.contains("hi") && stream.contains("[DONE]")
+                    let message = gpu_chat(api, msg, "").body_text()?
+                    assert message.contains("hihi") && message.contains(r#""stop_reason":"max_tokens""#)
+                    let events = gpu_chat(api, msg, r#","stream":true"#).body_text()?
+                    assert events.contains("event: message_start") && events.contains("event: message_stop") && events.contains("text_delta")
+                    assert !events.contains("[DONE]")
+                    assert gpu_chat(api, chat, r#","response_format":{"type":"bad"}"#).status == 400
+                    assert api.call(http.TestReq.post("/v1/embeddings").body_json(r#"{"input":"x"}"#)).status == 200
+                    assert Shared.with_mutex(trace) { t => t.npu == 0 && t.opens == 1 && t.closes == 0 && t.steps == 8 }
+                    let load = "/v1/models/load"
+                    assert api.call(http.TestReq.post(load).body_json(r#"{"model":"second"}"#)).status == 200
+                    let after = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                    assert after.model == "second" && after.backend == "gpu" && after.prefix_entries == 0
+                    let saved = read_state(std.path.join(dir.path(), "state.json"))?
+                    assert saved.model == after.model && saved.backend == after.backend
+                    assert gpu_chat(api, chat, "").body_text()?.contains("second")
+                    assert Shared.with_mutex(trace) { t => t.opens == 2 && t.closes == 1 }
+                }
+            }
+            assert Shared.with_mutex(trace) { t => t.opens == 2 && t.closes == 2 && t.npu == 0 }
+        }
+    }
+}
+
+test "resident auto reports GPU after fallback and retries the policy for each model" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("auto_http_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { single_chat: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let strict = try {
+                let (unexpected, device) = gpu_test_runtime(dir.path(), .Npu)?
+                close_common(move unexpected)
+                close_device(move device)
+                false
+            } catch {
+                ChatOpenError { backend, cause } => backend == .Npu && catalog_required(cause)
+                other => fail other
+            }
+            assert strict
+            assert Shared.with_mutex(trace) { t => t.npu == 1 && t.opens == 0 }
+            let path = std.path.join(dir.path(), "state.json")
+            assert !std.sys.Fs.exists(path)?
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Auto)?
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let h = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                    assert h.backend == "gpu" && !h.cdsp_active && read_state(path)?.backend == h.backend
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("0x80000406")
+                    let load = "/v1/models/load"
+                    assert api.call(http.TestReq.post(load).body_json(r#"{"model":"second.gguf"}"#)).status == 200
+                    let saved = read_state(path)?
+                    assert saved.model == "second" && saved.backend == "gpu"
+                    assert Shared.with_mutex(trace) { t => t.npu == 3 && t.opens == 2 && t.closes == 1 }
+                    assert api.call(http.TestReq.post(load).body_json(r#"{"model":"missing"}"#)).status == 400
+                    std.sys.write_text(std.path.join(dir.path(), "invalid.gguf"), "bad header")?
+                    assert api.call(http.TestReq.post(load).body_json(r#"{"model":"invalid"}"#)).status == 400
+                    assert Shared.with_mutex(trace) { t => t.npu == 3 && t.opens == 2 && t.closes == 1 }
+                    let broken = api.call(http.TestReq.post(load).body_json(r#"{"model":"broken"}"#))
+                    assert broken.status == 400 && broken.body_text()?.contains("GgufFailed")
+                    assert Shared.with_mutex(trace) { t => t.npu == 4 && t.opens == 3 && t.closes == 2 }
+                    assert read_state(path)? == saved
+                    let after = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                    assert after.model == "second" && after.backend == "gpu"
+                    assert gpu_chat(api, "/v1/chat/completions", "").status == 200
+                }
+            }
+            assert Shared.with_mutex(trace) { t => t.npu == 4 && t.opens == 3 && t.closes == 3 }
+        }
+    }
+}
+
+test "resident GPU shares constrained JSON, tool calls and reasoning output" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_grammar_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: [6, 0] })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let path = "/v1/chat/completions"
+                    let obj = gpu_chat(api, path, r#","response_format":{"type":"json_object"}"#)
+                    assert obj.body_text()?.contains(r#""content":"{}""#)
+                    Shared.with_mutex(trace) { mut t => t.tokens = [7, 0] }
+                    let tools = r#","tools":[{"type":"function","function":{"name":"sun"}}],"tool_choice":"required""#
+                    let calls = gpu_chat(api, path, tools).body_text()?
+                    assert calls.contains("tool_calls") && calls.contains(r#""name":"sun""#)
+                    let streamed = gpu_chat(api, path, "$tools,\"stream\":true").body_text()?
+                    assert streamed.contains("tool_calls") && streamed.contains("[DONE]")
+                    Shared.with_mutex(trace) { mut t => t.tokens = [3, 4, 5, 2, 0] }
+                    let body = r#"{"messages":[{"content":"x"}],"max_tokens":5}"#
+                    let reasoning = api.call(http.TestReq.post(path).body_json(body)).body_text()?
+                    assert reasoning.contains(r#""reasoning_content":"why""#) && reasoning.contains(r#""content":"hi""#)
+                    assert !reasoning.contains("<think>")
+                }
+            }
+        }
+    }
+}
+
+// Abort after the first real pull, so pkg/http runs on_close on a live slot.
+priv layer DisconnectAfterToken: http.Exchange needs { http.Exchange } {
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        assert http.Exchange.pull(meta, flight, mut out) is .More
+        assert !out.is_empty()
+        .Abort
+    }
+    ..
+}
+
+test "resident GPU releases slots after disconnect, step errors and failed picks" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_cancel_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace {})
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let path = "/v1/chat/completions"
+                    provide { DisconnectAfterToken } {
+                        let _ = gpu_chat(api, path, r#","stream":true"#)
+                    }
+                    assert std.json.decode_bytes<HealthReply>(api.get("/health").body)?.active_flights == 0
+                    assert Shared.with_mutex(trace) { t => t.steps == 2 }
+                    assert Shared.with_mutex(shared.gpu) { g => !g.state.common.view_linear()[0].slot_kv_tokens[0].is_empty() }
+                    // A bad first pick precedes the SSE headers. A later one aborts the open stream.
+                    for at in [0u32, 1] {
+                        Shared.with_mutex(trace) { mut t => t.nan_at = .Some(at) }
+                        for stream in [false, true] {
+                            let failed = gpu_chat(api, path, if stream { r#","stream":true"# } else { "" })
+                            if stream && at == 1 { assert failed.error is .Some(.IncompleteResponse) }
+                            else { assert failed.status == 503 && failed.body_text()?.contains("gpu_error") }
+                            assert Shared.with_mutex(shared.gpu) { g =>
+                                let rt: view UnitCommon = g.state.common.view_linear()[0]
+                                rt.scheduler.is_slot_free(0) && rt.active_flight.is_empty() &&
+                                rt.slot_kv_tokens[0].is_empty() && rt.prefix_trie.len() == 0
+                            }
+                        }
+                    }
+                    Shared.with_mutex(trace) { mut t => t.nan_at = .None }
+                    for at in [0u32, 1] {
+                        Shared.with_mutex(trace) { mut t => t.fail_at = .Some(at) }
+                        let failed = gpu_chat(api, path, "")
+                        assert failed.status == 503 && failed.body_text()?.contains("gpu_error")
+                        let h = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                        assert h.active_flights == 0 && h.prefix_entries == 0
+                    }
+                    Shared.with_mutex(trace) { mut t => t.fail_at = .None }
+                    assert gpu_chat(api, path, "").status == 200
+                    let long = r#"{"messages":[{"content":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"max_tokens":1}"#
+                    assert api.call(http.TestReq.post(path).body_json(long)).status == 200
+                    let before = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                    assert api.call(http.TestReq.post(path).body_json(long)).status == 200
+                    let h = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                    assert h.prefix_hits == before.prefix_hits + 1 && h.reused_tokens == before.reused_tokens + 35
+                }
+            }
+            assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 1 }
+        }
+    }
+}
+
+test "Gemma 2 and 3 GPU compilation preserves scaled embeddings, final softcap and SWA rings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let header = gpu_fixture(false, "gemma2")
+        let sw = hexnpu_cdsp.gguf_sliding_window(header, "gemma2")
+        assert hexnpu_cdsp.gguf_windows(header, "gemma2", 2, sw)? == [4096u32, 0]
+        if !hexnpu_gpu.test_has_adreno() { return }
+        let dir = std.r#test.TempDir.with_prefix("gpu_gemma_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Ok(args) = parse_run(["serve", "--ctx", "512", "--cc", "4"]) else { assert false; return }
+        let .Ok(opts) = compile_options(args) else { assert false; return }
+        for arch in ["gemma2", "gemma3"] {
+            let path = std.path.join(dir.path(), "$arch.gguf")
+            std.sys.Fs.write(path, hexnpu_cdsp.gemma_fixture(arch).into_vec())?
+            let CompiledGgufGpu { sess, vocab, ring_kv, .. } = compile_gguf_to_adreno(path, opts)?
+            defer hexnpu_gpu.adreno_session_close(move sess)
+            defer hexnpu_cdsp.compiled_vocab_close(move vocab)
+            assert ring_kv && vocab.hdr.head_dim == 256 && vocab.emb_scale == 16.0 && vocab.final_logit_softcap == 2.0
+            let input = [0.0f32; 256]
+            let output = [0.0f32; 256]
+            hexnpu_cdsp.compiled_vocab_read_emb(vocab, 0, mut input)?
+            assert input[0] == 16.0
+            assert (try hexnpu_gpu.adreno_session_step_multi_seq(mut sess, input, mut output, [0], [0])) is .Err(.StepFailed(-5))
+            let _ = hexnpu_gpu.adreno_session_step(mut sess, input, mut output, 0, 1)?
+            for x in output { assert std.f32.is_finite(x) }
+        }
+    }
+}

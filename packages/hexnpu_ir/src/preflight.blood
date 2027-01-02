@@ -1,0 +1,493 @@
+namespace hexnpu_ir
+
+// ============================================================================
+// Pure `needs {}` Pre-Flight Model Safety Estimator!
+//   - Zero IO, zero FFI, 100% pure - runs BEFORE touching FastRPC, CDSP, or DMA!
+//   - Checks 8 MiB VTCM peak, 24 x 256 MiB arena limit, 3.8 GiB CDSP VA budget,
+//     KV cache budget, and host RAM budget from `Hex2Header` or `gguf.Info`!
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TileFmt {
+    Q4_0,
+    Q4_1,
+    Q4_K,
+    Q6_K,
+    Q8_0,
+    HxmfV2,
+    WeightF8,
+    HmxN2x,
+    HmxSc,
+    HmxC,
+}
+
+pub fn tile_fmt_wire(fmt: TileFmt) -> u32 {
+    match fmt {
+        TileFmt.Q4_0 => HEX2_W4G32_Q4_0.to_u32()
+        TileFmt.Q4_1 => HEX2_W4G32_Q4_1.to_u32()
+        TileFmt.Q4_K => HEX2_W4G32_Q4_K.to_u32()
+        TileFmt.Q6_K => HEX2_W6G16_Q6_K.to_u32()
+        TileFmt.Q8_0 => HEX2_W8G32_Q8_0.to_u32()
+        TileFmt.HxmfV2 => HEX2_W4G32_Q4_0.to_u32()
+        TileFmt.WeightF8 => HEX2_W8G32_Q8_0.to_u32()
+        TileFmt.HmxN2x => HEX2_W4_HMX_N2X.to_u32()
+        TileFmt.HmxSc => HEX2_W2_HMX_SC.to_u32()
+        TileFmt.HmxC => HEX2_W2_HMX_C.to_u32()
+    }
+}
+
+pub fn tile_fmt_rows(fmt: TileFmt) -> u64 {
+    match fmt {
+        TileFmt.HmxN2x => 64u64
+        TileFmt.HmxSc => 64u64
+        TileFmt.HmxC => 64u64
+        _ => HEX2_TILE_ROWS.to_u64()
+    }
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn tile_fmt_tile_bytes(fmt: TileFmt, k_cols: u64) -> u64 {
+    match fmt {
+        TileFmt.Q4_0 => sat_mul_u64(k_cols / 64u64, 1152u64)
+        TileFmt.Q4_1 => sat_mul_u64(k_cols / 64u64, 1280u64)
+        TileFmt.Q4_K => sat_mul_u64(k_cols / 256u64, 4736u64)
+        TileFmt.Q6_K => sat_mul_u64(k_cols / 256u64, 6784u64)
+        TileFmt.Q8_0 => sat_mul_u64(k_cols / 64u64, 2176u64)
+        TileFmt.HxmfV2 => sat_mul_u64(k_cols / 64u64, 1152u64)
+        TileFmt.WeightF8 => sat_mul_u64(k_cols / 64u64, 2176u64)
+        TileFmt.HmxN2x => sat_add_u64(sat_mul_u64(32u64, k_cols), 1024u64)
+        TileFmt.HmxSc => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
+        TileFmt.HmxC => sat_add_u64(sat_mul_u64(16u64, k_cols), 384u64)
+    }
+}
+
+pub fn tile_fmt_tensor_bytes(fmt: TileFmt, n_rows: u64, k_cols: u64) -> u64 {
+    let tr = tile_fmt_rows(fmt)
+    sat_mul_u64(n_rows / tr, tile_fmt_tile_bytes(fmt, k_cols))
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HxmfPolicyMode {
+    Standard,
+    LegacyMixed,
+    HmxA1,
+    HmxA1Mixed,
+    HmxScUp,
+    HmxScFull,
+}
+
+pub fn hxmf_policy_uses_mixed_q6k(policy: HxmfPolicyMode) -> bool {
+    match policy {
+        HxmfPolicyMode.LegacyMixed => true
+        HxmfPolicyMode.HmxA1Mixed => true
+        HxmfPolicyMode.HmxScUp => true
+        HxmfPolicyMode.HmxScFull => true
+        _ => false
+    }
+}
+
+pub fn hxmf_policy_label(policy: HxmfPolicyMode) -> str {
+    match policy {
+        HxmfPolicyMode.Standard => "standard"
+        HxmfPolicyMode.LegacyMixed => "--hxmf-mixed (M4c)"
+        HxmfPolicyMode.HmxA1 => "--hxmf-hmx (A1)"
+        HxmfPolicyMode.HmxA1Mixed => "--hxmf-hmx --hxmf-mixed (A1-Mixed 4-bit)"
+        HxmfPolicyMode.HmxScUp => "--hxmf-hmx --hxmf-sc (Unsloth 2-bit ffn_up)"
+        HxmfPolicyMode.HmxScFull => "--hxmf-hmx --hxmf-sc-full (2-bit gate+up)"
+    }
+}
+
+// Single source of truth for `pf_full` (full-DSP prefill alongside CoStream decode):
+// flips true whenever full-FFN DSP tiles + SRAM + KV + work fit inside CDSP VA and <= 16 arenas.
+pub fn preflight_pf_full_eligible(
+    caps: HwCaps,
+    pure_tiles_bytes: u64,
+    sram_bytes: u64,
+    kv_bytes: u64,
+    r_cpu: u32,
+) -> bool {
+    if r_cpu == 0 || kv_bytes > caps.cdsp_va_budget || HEX2_WORK_KV_OFF > caps.cdsp_va_budget - kv_bytes { return false }
+    let available = caps.cdsp_va_budget - kv_bytes - HEX2_WORK_KV_OFF
+    let limit = std.num.min(caps.max_arenas, 16u32).to_u64() * std.num.min(caps.arena_max_bytes, HEX2_ARENA_MAX_BYTES)
+    let budget = std.num.min(available, limit)
+    sram_bytes <= budget && pure_tiles_bytes <= budget - sram_bytes
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HwCaps {
+    pub vtcm_bytes: u64,
+    pub max_arenas: u32,
+    pub arena_max_bytes: u64,
+    pub cdsp_va_budget: u64,
+    pub host_ram_bytes: u64,
+    pub has_adreno_gpu: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChipProfile {
+    pub name: str,
+    pub caps: HwCaps,
+    pub supports_weight_f8: bool,
+    pub supports_hxmf_v2: bool,
+    pub sku: SocSku = .UnknownArm64,
+}
+
+pub fn snapdragon_x2_elite_caps() -> HwCaps {
+    HwCaps {
+        vtcm_bytes: 8388608u64,          // 8 MiB Hexagon v81 VTCM
+        max_arenas: HEX2_MAX_ARENAS.to_u32(),
+        arena_max_bytes: HEX2_ARENA_MAX_BYTES,
+        cdsp_va_budget: 3984588800u64,   // ~3.71 GiB safe 32-bit CDSP VA window
+        host_ram_bytes: 34359738368u64,  // 32 GiB LPDDR5X
+        has_adreno_gpu: true,
+    }
+}
+
+pub fn snapdragon_x2_elite_profile() -> ChipProfile {
+    ChipProfile {
+        name: "Snapdragon X2 Elite (Hexagon v81 + Oryon Gen-3 18C + Adreno X2-90)",
+        sku: .X2EliteV81,
+        caps: snapdragon_x2_elite_caps(),
+        supports_weight_f8: true,
+        supports_hxmf_v2: true,
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 1099511628211u64
+}
+
+@overflow(wrap)
+pub fn chip_profile_hash(profile: ChipProfile) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < profile.name.len() {
+        h = fnv_mix_u64(h, profile.name.byte(i).to_u64())
+        i += 1u64
+    }
+    h = fnv_mix_u64(h, profile.caps.vtcm_bytes)
+    h = fnv_mix_u64(h, profile.caps.max_arenas.to_u64())
+    h = fnv_mix_u64(h, profile.caps.arena_max_bytes)
+    h = fnv_mix_u64(h, profile.caps.cdsp_va_budget)
+    h = fnv_mix_u64(h, if profile.supports_weight_f8 { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, if profile.supports_hxmf_v2 { 1u64 } else { 0u64 })
+    if !profile.sku.cdsp_target().supports_hmx_bits() {
+        h = fnv_mix_u64(h, 0x484D5830u64)
+    }
+    h
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ModelSpec {
+    pub n_layers: u32,
+    // Physical layers own tiles. Zero selects one KV slot per layer.
+    pub kv_slots: u32 = 0,
+    pub n_conv_layers: u32 = 0,
+    pub shortconv_l_cache: u32 = 0,
+    pub deltanet_spec: u32 = 0,
+    pub dim: u32,
+    pub ffn_dim: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub sram_bytes: u64,
+    pub tiles_bytes: u64,
+    pub vocab_bytes: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FitFailure {
+    VtcmOverflow { peak: u64, limit: u64 },
+    HostRamOverflow { need: u64, limit: u64 },
+    ArenaLimitExceeded { need: u32, limit: u32 },
+    CdspVaOverflow { need: u64, limit: u64 },
+    InvalidModelDims,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelFit {
+    PureNpu { dsp_bytes: u64, arenas: u32, kv_bytes: u64, vtcm_peak: u64 },
+    CoStream { cpu_r: u32, dsp_bytes: u64, cpu_bytes: u64, arenas: u32, kv_bytes: u64, vtcm_peak: u64 },
+    HybridGpu { gpu_layers: u32, dsp_bytes: u64, kv_bytes: u64 },
+    Unsafe { reason: FitFailure },
+}
+
+// All fresh K/V rows are written before the first query in a batch. Retain
+// W-1 older rows alongside that whole batch, never shortening logical context.
+pub fn kv_rows(ctx_len: u32, window: u32, cc: u16 = 0) -> u32 {
+    if window == 0 || cc > 1 { return ctx_len }
+    std.num.min(ctx_len, window.saturating_add((HEX2_MAX_SEQ_BATCH - 1).to_u32()))
+}
+
+@derive(Copy)
+pub struct KvSlot {
+    pub arena: u32,
+    pub off: u32,
+}
+
+pub struct KvPlan {
+    pub slots: Vec<KvSlot>,
+    pub slabs: Vec<u64>,
+    pub kv_bytes: u64,
+    // Smallest retained sliding window, or zero for entirely linear storage.
+    pub ring_window: u32,
+    pub n_conv_layers: u32,
+    priv ctx_len: u32,
+    priv kv_dim: u32,
+    priv fmt: KvFmt,
+}
+
+// Visits are in KV slot order, but the head and window maps belong to
+// physical layers. A missing schedule denotes identity (including ASR).
+pub fn plan_kv(
+    caps: HwCaps, ctx_len: u32, kv_dim: u32, fmt: KvFmt, slot_count: u32,
+    visits: [LayerVisit] = [], layer_kv_heads: [u32] = [], windows: [u32] = [], cc: u16 = 0,
+) -> Option<KvPlan> {
+    let n = slot_count.to_u64()
+    if n == 0 || n > HEX2_MAX_LAYERS || ctx_len == 0 || kv_dim == 0 || kv_dim % 16 != 0 ||
+       (!visits.is_empty() && visits.len() != n) { return .None }
+    let physical_count = if !layer_kv_heads.is_empty() { layer_kv_heads.len() } else if !windows.is_empty() {
+        windows.len()
+    } else { n }
+    if physical_count > n || (visits.is_empty() && physical_count != n) ||
+       (!windows.is_empty() && windows.len() != physical_count) { return .None }
+    let limit = std.num.min(caps.arena_max_bytes, HEX2_ARENA_MAX_BYTES)
+    let count = std.num.min(caps.max_arenas.to_u64(), HEX2_MAX_ARENAS)
+    let slots: Vec<KvSlot> = Vec.with_capacity(n)
+    let slabs: Vec<u64> = []
+    let kv_bytes = 0u64
+    let n_conv_layers = 0u32
+    let ring_window = 0u32
+    for i in 0..n {
+        let physical = if visits.is_empty() { i } else {
+            let visit = visits[i]
+            if visit.kv_slot != i { return .None }
+            visit.physical_layer.to_u64()
+        }
+        if physical >= physical_count { return .None }
+        if !layer_kv_heads.is_empty() && layer_kv_heads[physical] == 0 {
+            slots.push(KvSlot { arena: std.u32.MAX, off: 0 })
+            n_conv_layers += 1
+            continue
+        }
+        let rows = if windows.is_empty() { ctx_len } else { kv_rows(ctx_len, windows[physical], cc) }
+        let bytes = kv_layer_bytes(rows, kv_dim, fmt).to_u64()
+        if bytes == 0 || bytes > limit { return .None }
+        if slabs.is_empty() || slabs[slabs.len() - 1] > limit - bytes {
+            if slabs.len() >= count { return .None }
+            slabs.push(0)
+        }
+        let slab = slabs.len() - 1
+        let arena = slab.to_u32()
+        if rows < ctx_len {
+            arena = arena | HEX2_KV_RING
+            let window = windows[physical]
+            if ring_window == 0 || window < ring_window { ring_window = window }
+        }
+        slots.push(KvSlot { arena, off: slabs[slab].to_u32() })
+        slabs[slab] += bytes
+        kv_bytes += bytes
+    }
+    if slabs.is_empty() { return .None }
+    .Some(KvPlan { slots, slabs, kv_bytes, ring_window, n_conv_layers, ctx_len, kv_dim, fmt })
+}
+
+// Uniform full-context estimate for callers without a layer schedule.
+pub fn estimate_kv_bytes(n_layers: u32, ctx_len: u32, kv_dim: u32, kv_bits: u32) -> u64 {
+    let f = if kv_bits <= 4u32 { KvFmt.Q4_0 } else { KvFmt.Q8_0 }
+    kv_layer_bytes_u64(ctx_len, kv_dim, f).saturating_mul(n_layers.to_u64())
+}
+
+// Pure VTCM peak estimator: pinned SRAM + activation slots + 2x 1920 KiB FP16 HMX tile double-buffers
+pub fn estimate_vtcm_peak(sram_bytes: u64, dim: u32, ffn_dim: u32) -> u64 {
+    let max_w = if ffn_dim > dim { ffn_dim } else { dim }
+    let act_slots = 4u64 * max_w.to_u64() * 4u64 // 4 primary FP32 activation slots for M=1..4
+    let hmx_double_buf = 3932160u64               // 2 x 1920 KiB FP16 weight tile buffers
+    sram_bytes + act_slots + hmx_double_buf
+}
+
+pub fn conv_layer_bytes(dim: u32, taps: u32) -> u64 {
+    if taps < 2 || taps > 8 { return 0 }
+    ((taps - 1).to_u64() * dim.to_u64() * 4 + 4095) / 4096 * 4096
+}
+
+// The NPU reserves page-aligned layers in each checkpoint slot. Adreno
+// keeps one FP32 state per layer and replays from the prompt on a branch.
+pub fn recurrent_state_bytes(n_layers: u32, dim: u32, taps: u32, spec: u32, gpu: bool = false) -> u64 {
+    if n_layers == 0 || n_layers > HEX2_MAX_LAYERS || taps < 2 || taps > 8 { return 0 }
+    let count = n_layers.to_u64()
+    if spec == 0 {
+        if gpu { return 0 }
+        return count * conv_layer_bytes(dim, taps) * recurrent_slots(spec).to_u64()
+    }
+    let hv = deltanet_hv(spec)
+    let hk = deltanet_hk(spec)
+    let dh = deltanet_dhead(spec)
+    if !valid_deltanet_dims(hv, hk, dh) || spec != deltanet_pack_spec(hv, hk, dh) { return 0 }
+    let width = deltanet_conv_dim(hv, hk, dh)
+    if gpu {
+        let bytes = deltanet_conv_hist_bytes(taps - 1, width) + (hv * dh * dh).to_u64() * 4
+        return count * ((bytes + 255) / 256 * 256)
+    }
+    count * deltanet_layer_bytes(taps - 1, width, spec) * recurrent_slots(spec).to_u64()
+}
+
+priv fn hybrid_vtcm_peak(sram: u64, dim: u32, ffn: u32, taps: u32, limit: u64, head_dim: u32, deltanet_spec: u32 = 0) -> u64 {
+    if taps == 0 && head_dim != 256 && deltanet_spec == 0 { return estimate_vtcm_peak(sram, dim, ffn) }
+    // On 4 MiB pages (or DeltaNet models whose SEG_SRAM > 1.5 MiB), the DSP streams
+    // immutable norms and taps from cached DDR instead of pinning SEG_SRAM in VTCM.
+    let sram_pin = if deltanet_spec != 0 && sram > 1572864u64 { 0u64 } else { sram }
+    let peak = if limit <= 4194304 {
+        estimate_vtcm_peak(0, dim, ffn) - 3932160 + 2097152
+    } else { estimate_vtcm_peak(sram_pin, dim, ffn) }
+    let width = std.num.max(dim, ffn).to_u64()
+    if deltanet_spec != 0 && taps >= 2 {
+        let hv = deltanet_hv(deltanet_spec)
+        let hk = deltanet_hk(deltanet_spec)
+        let dh = deltanet_dhead(deltanet_spec)
+        let conv_dim = deltanet_conv_dim(hv, hk, dh)
+        let extra_q = if conv_dim.to_u64() > width { conv_dim.to_u64() - width } else { 0u64 }
+        return peak + deltanet_stage_bytes(taps - 1, conv_dim, deltanet_spec) + extra_q * 4 * 4
+    }
+    let extra_q = if taps == 0 { 0u64 } else { std.num.max(width, 3 * dim.to_u64()) - width }
+    peak + conv_layer_bytes(dim, taps) + extra_q * 4 * 4
+}
+
+priv fn weight_arena_count(bytes: u64, limit: u64) -> u32 {
+    if bytes == 0 { return 0 }
+    std.num.min((bytes - 1) / limit + 1, std.u32.MAX.to_u64()).to_u32()
+}
+
+// 100% Pure `needs {}` Pre-Flight Model Safety Estimator!
+pub fn preflight_estimate(
+    caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: u32, kv_plan: Option<view KvPlan> = .None,
+) -> ModelFit {
+    if spec.n_layers == 0u32 || spec.dim == 0u32 || spec.ffn_dim == 0u32 || spec.n_kv_heads == 0u32 ||
+        !(spec.head_dim is 64 | 128 | 256) || spec.n_kv_heads > 8192 / spec.head_dim {
+        return ModelFit.Unsafe { reason: FitFailure.InvalidModelDims }
+    }
+    let slots = if spec.kv_slots == 0 { spec.n_layers } else { spec.kv_slots }
+    let state = recurrent_state_bytes(spec.n_conv_layers, spec.dim, spec.shortconv_l_cache, spec.deltanet_spec)
+    let slab_limit = std.num.min(caps.arena_max_bytes, HEX2_ARENA_MAX_BYTES)
+    let arena_limit = std.num.min(caps.max_arenas, HEX2_MAX_ARENAS.to_u32())
+    if slots < spec.n_layers || slots > HEX2_MAX_LAYERS || spec.n_conv_layers >= slots || state > slab_limit ||
+       slab_limit == 0 || spec.sram_bytes > slab_limit || arena_limit == 0 ||
+       (spec.n_conv_layers == 0 && spec.deltanet_spec != 0) || (spec.n_conv_layers > 0 && state == 0) {
+        return .Unsafe(.InvalidModelDims)
+    }
+    let vtcm_peak = hybrid_vtcm_peak(spec.sram_bytes, spec.dim, spec.ffn_dim, spec.shortconv_l_cache, caps.vtcm_bytes, spec.head_dim, spec.deltanet_spec)
+    if vtcm_peak > caps.vtcm_bytes {
+        return ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes } }
+    }
+
+    let kv_dim = spec.n_kv_heads * spec.head_dim
+    let kv_bytes = if kv_plan is .Some(plan) {
+        if plan.slots.len() != slots || plan.n_conv_layers != spec.n_conv_layers || plan.slabs.len() > arena_limit ||
+           plan.ctx_len != ctx_len || plan.kv_dim != kv_dim || kv_fmt_bits(plan.fmt) != kv_bits ||
+           (plan.slabs.any { size => size > slab_limit }) {
+            return .Unsafe(.InvalidModelDims)
+        }
+        plan.kv_bytes
+    } else {
+        let layers = slots - spec.n_conv_layers
+        let per = estimate_kv_bytes(1, ctx_len, kv_dim, kv_bits)
+        if per == 0 || per > slab_limit { return .Unsafe(.InvalidModelDims) }
+        let capacity = slab_limit / per
+        let needed = (layers.to_u64() + capacity - 1) / capacity
+        if needed > arena_limit { return .Unsafe(.ArenaLimitExceeded { need: needed.to_u32(), limit: arena_limit }) }
+        per * layers.to_u64()
+    }
+    let work_bytes = HEX2_WORK_KV_OFF + state
+    let host_need = spec.tiles_bytes.saturating_add(spec.vocab_bytes).saturating_add(kv_bytes + work_bytes + 134217728)
+    if host_need > caps.host_ram_bytes {
+        return ModelFit.Unsafe { reason: FitFailure.HostRamOverflow { need: host_need, limit: caps.host_ram_bytes } }
+    }
+
+    let weights = spec.tiles_bytes.saturating_add(spec.sram_bytes)
+    let pure_dsp_va = weights.saturating_add(kv_bytes + work_bytes)
+    let pure_arenas = weight_arena_count(weights, slab_limit)
+    if pure_dsp_va <= caps.cdsp_va_budget && pure_arenas <= arena_limit {
+        return ModelFit.PureNpu {
+            dsp_bytes: weights,
+            arenas: pure_arenas,
+            kv_bytes: kv_bytes,
+            vtcm_peak: vtcm_peak,
+        }
+    }
+
+    // Try Megatron FFN CPU Co-Streaming (prefer throughput-optimal ~30% FFN first on Snapdragon X2 Elite,
+    // e.g. R=3584 on Qwen3-8B -> ~32+ tok/s, falling back across 25/35/40/50/20%, rounded to 256!)
+    // Approximate FFN weight fraction ~75% of dense tiles_bytes
+    let ffn_frac_num: u64 = 75u64
+    let fracs: [u64; 6] = [30u64, 25u64, 35u64, 40u64, 50u64, 20u64]
+    let fi: u64 = 0u64
+    while fi < 6u64 {
+        let frac = fracs[fi]
+        let cpu_r_raw = (spec.ffn_dim.to_u64() * frac) / 100u64
+        let cpu_r = ((cpu_r_raw / 256u64) * 256u64).to_u32()
+        if cpu_r > 0u32 && cpu_r < spec.ffn_dim {
+            let factor = ffn_frac_num * frac
+            let cpu_bytes = spec.tiles_bytes / 10000 * factor + spec.tiles_bytes % 10000 * factor / 10000
+            let dsp_weights = (spec.tiles_bytes - cpu_bytes).saturating_add(spec.sram_bytes)
+            let dsp_va = dsp_weights.saturating_add(kv_bytes + work_bytes)
+            let arenas = weight_arena_count(dsp_weights, slab_limit)
+            if dsp_va <= caps.cdsp_va_budget && arenas <= arena_limit {
+                return ModelFit.CoStream {
+                    cpu_r: cpu_r,
+                    dsp_bytes: dsp_weights,
+                    cpu_bytes: cpu_bytes,
+                    arenas: arenas,
+                    kv_bytes: kv_bytes,
+                    vtcm_peak: vtcm_peak,
+                }
+            }
+        }
+        fi += 1u64
+    }
+
+    // Too large for CDSP alone: offload excess layers to Adreno GPU if available
+    if caps.has_adreno_gpu && pure_dsp_va > caps.cdsp_va_budget {
+        let per_layer_bytes = spec.tiles_bytes / spec.n_layers.to_u64()
+        if per_layer_bytes > 0u64 && caps.cdsp_va_budget > kv_bytes + work_bytes + spec.sram_bytes {
+            let dsp_avail = caps.cdsp_va_budget - kv_bytes - work_bytes - spec.sram_bytes
+            let dsp_layers = (dsp_avail / per_layer_bytes).to_u32()
+            if dsp_layers < spec.n_layers {
+                let gpu_layers = spec.n_layers - dsp_layers
+                return ModelFit.HybridGpu {
+                    gpu_layers: gpu_layers,
+                    dsp_bytes: dsp_layers.to_u64() * per_layer_bytes,
+                    kv_bytes: kv_bytes,
+                }
+            }
+        }
+    }
+
+    if pure_arenas > arena_limit {
+        return ModelFit.Unsafe { reason: FitFailure.ArenaLimitExceeded { need: pure_arenas, limit: arena_limit } }
+    }
+    ModelFit.Unsafe { reason: FitFailure.CdspVaOverflow { need: pure_dsp_va, limit: caps.cdsp_va_budget } }
+}
+
+// The selected quantization policy is already reflected in spec.tiles_bytes.
+// Only split the FFN when the full model and context do not fit.
+pub fn preflight_estimate_for_quant_policy(
+    caps: HwCaps,
+    spec: ModelSpec,
+    ctx_len: u32,
+    kv_bits: u32,
+    qp: QuantPolicy,
+    cpu_r_explicit: bool,
+    kv_plan: Option<view KvPlan> = .None,
+) -> ModelFit {
+    preflight_estimate(caps, spec, ctx_len, kv_bits, kv_plan)
+}

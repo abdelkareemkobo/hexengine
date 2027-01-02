@@ -6,22 +6,36 @@ aliasing, bounds, overflow), lowering traps to target-native @llvm.trap() and
 removing the desktop cdylib TLS/arena firewall (not used in bare-metal pure caps:[] DSP code).
 """
 
+from __future__ import annotations
+
 import glob
 import os
 import re
 import sys
 
 
+_EXPORTS = {
+    "hex2_blood_build_chunks",
+    "hex2_blood_layout_bytes",
+    "hex2_blood_pf_plan",
+    "hex2_blood_pf_roles",
+    "hex2_blood_pick_chunk_tiles",
+    "hex2_blood_pick_ksplit",
+}
+_EXPORT_RE = re.compile(r"^define\s+[^@\n]*@(hex2_blood_\w+)\(", re.MULTILINE)
+
+
 def find_export_shard(raw_dir: str) -> str:
-    matches = []
-    for path in sorted(glob.glob(os.path.join(raw_dir, "*.ll"))):
+    # Declarations and references may occur in other shards. `ccc` is optional.
+    matches = {}
+    for path in glob.glob(os.path.join(glob.escape(raw_dir), "*.ll")):
         with open(path, "r", encoding="utf-8") as f:
-            txt = f.read()
-        if "define ccc" in txt and "@hex2_blood_pick_ksplit" in txt:
-            matches.append(path)
-    if len(matches) != 1:
-        raise RuntimeError(f"Expected 1 shard with @hex2_blood_pick_ksplit, found {len(matches)}: {matches}")
-    return matches[0]
+            exports = set(_EXPORT_RE.findall(f.read()))
+        if exports:
+            matches[path] = exports
+    if len(matches) != 1 or next(iter(matches.values())) != _EXPORTS:
+        raise RuntimeError(f"Expected one complete VM export shard {_EXPORTS}, found {matches}")
+    return next(iter(matches))
 
 
 _SSA_RE = re.compile(r"%[A-Za-z0-9_.]+")
@@ -93,42 +107,43 @@ def _fn_key(define_line: str) -> str:
 
 
 def normalize_ir(src: str) -> str:
+    if not re.search(r'^target triple = "wasm32-unknown-unknown"$', src, re.MULTILINE):
+        raise RuntimeError("Expected Blood wasm32-unknown-unknown IR (32-bit pointer ABI)")
     lines = src.splitlines()
     out = []
-    skip_fn = False
     has_trap_decl = False
     cur_fn: str | None = None
+    block = ""
     # Per-function TLS-stubbed SSA roots and derived pointer aliases -> original @__blood_* symbol.
     fn_tls_roots: dict[str, set[str]] = {}
     cur_tls_sym: dict[str, str] = {}
 
     for line in lines:
-        if skip_fn:
-            if line.strip() == "}":
-                skip_fn = False
-            continue
-
         if line.startswith("target datalayout = "):
             continue
         if line.startswith("target triple = "):
             out.append('target triple = "hexagon"')
             continue
 
-        # Drop unused std.* helper definitions emitted by the Blood shard template.
-        if line.startswith("define ") and "@blood$std." in line:
-            skip_fn = True
-            continue
+        # Blood supplies inlineable std helpers (e.g. u32.checked_mul) as
+        # available_externally. There is no second shard at DSP link time:
+        # keep and audit their bodies even if clang chooses not to inline.
+        if line.startswith("define available_externally "):
+            line = line.replace("available_externally", "internal", 1)
 
         if line.startswith("define "):
             cur_fn = _fn_key(line)
+            block = ""
             fn_tls_roots.setdefault(cur_fn, set())
             cur_tls_sym = {}
         elif line.strip() == "}" and cur_fn is not None:
             cur_fn = None
             cur_tls_sym = {}
+        elif cur_fn and line.endswith(":"):
+            block = line[:-1]
 
         # Drop unused runtime globals / declarations / llvm.used.
-        if line.startswith("@.fn_") or line.startswith("@__blood_") or line.startswith("@llvm.used"):
+        if line.startswith(("@.fn_", "@__blood_", "@llvm.used", "@llvm.compiler.used")):
             continue
         if line.startswith("declare "):
             if "@llvm." in line:
@@ -149,8 +164,14 @@ def normalize_ir(src: str) -> str:
         m_tls = _TLS_CALL_RE.match(line)
         if m_tls:
             indent, ssa, sym = m_tls.group(1), m_tls.group(2), m_tls.group(3)
-            if cur_fn is not None:
-                fn_tls_roots[cur_fn].add(ssa)
+            # Blood 0.0.30 probes the drop-list head only on the export's
+            # arena-exit path. Planner bodies must remain entirely TLS-free.
+            drops_probe = sym == "@__blood_arena_drops" and block == "arena_exit"
+            if not cur_fn or cur_fn[1:] not in _EXPORTS or not (
+                drops_probe or sym in ("@__blood_arena_base", "@__blood_arena_wm", "@__blood_rt_tls")
+            ):
+                raise RuntimeError(f"Unexpected Blood TLS dependency {sym} in {cur_fn}")
+            fn_tls_roots[cur_fn].add(ssa)
             cur_tls_sym[ssa] = sym
             out.append(f"{indent}{ssa} = select i1 true, ptr null, ptr null")
             continue
@@ -172,6 +193,13 @@ def normalize_ir(src: str) -> str:
             if parsed_load is not None:
                 indent, lhs, val_ty, ptr_op = parsed_load
                 sym = cur_tls_sym.get(ptr_op)
+                # No arena, hence no pending drops. Only fold the direct
+                # pointer load; writes or other uses must still fail audit.
+                if sym == "@__blood_arena_drops" and block == "arena_exit" and line.strip() == (
+                    "%drops_head = load ptr, ptr %drops_ptr, align 4"
+                ):
+                    out.append(f"{indent}{lhs} = select i1 true, ptr null, ptr null")
+                    continue
                 if sym == "@__blood_arena_base" and val_ty == "ptr":
                     out.append(f"{indent}{lhs} = select i1 true, ptr null, ptr null")
                     continue
@@ -183,6 +211,12 @@ def normalize_ir(src: str) -> str:
             if parsed_store is not None:
                 _, ptr_op = parsed_store
                 if cur_tls_sym.get(ptr_op) == "@__blood_rt_tls":
+                    continue
+                # In 0.0.30 only the no-drops fast path restores the saved
+                # watermark inline. Do not discard allocator updates.
+                if block == "arena_fast" and cur_tls_sym.get(ptr_op) == "@__blood_arena_wm" and (
+                    line.strip() == "store i64 %wm_in, ptr %wm_ptr, align 8"
+                ):
                     continue
 
         # Strip wasm32-specific attributes and CPU features.
@@ -251,8 +285,8 @@ def normalize_ir(src: str) -> str:
 
     # Hard audit: zero wasm32, zero Blood runtime calls, zero malloc/free/libc.
     for forbidden in (
-        "wasm32",
-        "wasm-export-name",
+        "wasm",
+        "thread_local",
         "__blood_",
         "@malloc",
         "@free",
@@ -263,6 +297,13 @@ def normalize_ir(src: str) -> str:
     ):
         if forbidden in result:
             raise RuntimeError(f"Forbidden token {forbidden!r} remained in normalized Hexagon IR")
+
+    # This single-shard target must never silently import helpers from another
+    # Blood module, the host runtime or libc. Only LLVM intrinsics are external.
+    calls = set(re.findall(r"@([^\s(]+)\(", result))
+    unresolved = {name for name in calls if not name.startswith("llvm.") and "@" + name not in fn_lines}
+    if unresolved:
+        raise RuntimeError(f"External functions in normalized Hexagon IR: {sorted(unresolved)}")
 
     return result
 
