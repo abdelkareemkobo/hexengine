@@ -50,6 +50,8 @@ priv linear struct UnitCommon {
     pub prefix_cache_enabled: bool,
     pub active_namespace: u64 = 0,
     pub active_kv_tokens: Vec<u32>,
+    // Slot 1 restores recurrent state, not an arbitrary chat KV prefix.
+    priv decision_prefix: Vec<u32> = [],
     pub prefix_lookups: u64 = 0,
     pub prefix_hits: u64,
     pub reused_tokens: u64,
@@ -94,6 +96,7 @@ pub fn compute_slot_cap(max_seq: u32, cc: u16) -> u32 {
 
 priv fn clear_active_kv(mut rt: UnitCommon) {
     rt.active_kv_tokens.clear()
+    rt.decision_prefix.clear()
     rt.active_namespace = 0
     rt.prefix_trie = trie.RadixMap.new()
 }

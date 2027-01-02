@@ -189,6 +189,8 @@ priv fn server_begin_flight(
         state: hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs && protocol == .OpenAi, prompt_ids),
         top_n: req.top_logprobs, records: [],
     }
+    // Replaying a chat overwrites the KV rows paired with a decision snapshot.
+    if replay { rt.decision_prefix.clear() }
     thermal_pause(mut rt, true)
     let first = prefill_and_pick(
         mut dev.active_eng, mut rt.eagle3, prompt_ids, reuse_n, kv_base,

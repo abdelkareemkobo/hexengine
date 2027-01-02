@@ -269,11 +269,22 @@ priv fn decision_history_step(
     if ids.len() < 2 { 0u32 } else { slots[dst][ids.len() - 2] }
 }
 
+test "decision checkpoint tails fit only spare rows of an existing prefill group" {
+    // Six shared rows move before the suffix; the final row is scored separately.
+    assert fits_prefill_tail(97, 70, 64)
+    assert !fits_prefill_tail(98, 70, 64)
+    assert fits_prefill_tail(107, 70, 64)
+    assert !fits_prefill_tail(72, 70, 64) // singleton suffix
+    assert !fits_prefill_tail(90, 65, 64) // singleton prefix tail
+    assert !fits_prefill_tail(71, 70, 64) // no bulk suffix
+    assert !fits_prefill_tail(135, 70, 64) // full suffix tile
+    assert !fits_prefill_tail(90, 64, 64) // aligned prefix
+}
+
 test "decision branches replay from retained recurrent slots and preserve exact scores on a warm session" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
         let dir = std.r#test.TempDir.with_prefix("decision_slots_")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let .Ok(req) = parse_decision_request(BRANCHED_DECISIONS) else { assert false; return }
         // Every row has one unit logit and seven zeros. The first two tokens
         // are common, then a match with the token two positions back scores 1.
         let z = std.f64.ln(std.f64.exp(1.0) + 7.0)
@@ -290,20 +301,36 @@ test "decision branches replay from retained recurrent slots and preserve exact 
                 rt.tok = decision_test_tokenizer()
                 assert rt.max_cc == 1
                 let contract = hexnpu_ir.resolve_decision_contract(rt.tok.arch, false)
-                let prepared = prepare_decisions(rt.tok, req, contract, rt.slot_cap.to_u64())?
+                let .Ok(req) = parse_decision_request(BRANCHED_DECISIONS) else { assert false; return }
                 let .Npu(eng) = dev.active_eng.view_linear()[0] else { assert false; return }
                 let tile = hexnpu_cdsp.active_engine_prefill_capacity(eng)
-                let prefix = checkpoint_prefix(rt.tok, req.state, contract, prepared, tile, eng.sess.ring_window.to_u64())
-                let prompts = prepared.first().prompt.len() + prepared.as_slice()[1].prompt.len() - prefix.len()
+                let window = eng.sess.ring_window.to_u64()
                 // Six distinct continuations; with four slots the forks at
                 // xxy and xx replay two and one intervening rows respectively.
                 let rows = if count == hexnpu_ir.HEX2_DELTANET_SLOTS { 9u64 } else { 6u64 }
-                for request in 1..=2u64 {
-                    let batch = execute_decisions(mut rt, mut dev, req, "", request)?
+                let cases = [
+                    ("a", "xxxxxxxx", true, false),
+                    ("a", "xxxxxxxx", true, !compact),
+                    ("b", "xxxxxxxx", true, false),
+                    ("b", "xxxxxxxy", true, false),
+                    ("b", "xxxxxxxy", false, false),
+                    ("b", "xxxxxxxy", false, false),
+                ]
+                let request = 0u64
+                for (session, state, enabled, hit) in cases {
+                    request += 1
+                    rt.prefix_cache_enabled = enabled
+                    req.state = state.clone()
+                    let prepared = prepare_decisions(rt.tok, req, contract, rt.slot_cap.to_u64())?
+                    let prefix = checkpoint_len(rt.tok, req.state, contract, prepared, tile, window)
+                    assert prefix >= 8
+                    let shared = if hit { 2 * prefix } else { prefix }
+                    let prompts = prepared.first().prompt.len() + prepared.as_slice()[1].prompt.len()
+                    let batch = execute_decisions(mut rt, mut dev, req, session, request)?
                     assert batch.decisions.len() == req.questions.len()
-                    assert batch.shared_prefix_tokens == prefix.len() && prefix.len() >= 8
-                    assert batch.total_prefill_tokens == prompts + 2 * rows
-                    assert Shared.with_mutex(trace) { t => t.history[1] == prefix }
+                    assert batch.shared_prefix_tokens == shared
+                    assert batch.total_prefill_tokens == prompts - shared + 2 * rows
+                    assert Shared.with_mutex(trace) { t => std.slice.eq(t.history[1], prepared.first().prompt[..prefix]) }
                     assert rt.active_kv_tokens.is_empty() && rt.scheduler.is_slot_free(0)
                     for answer in batch.decisions {
                         for i in 0..expected.len() { assert std.f64.abs(answer.probs[i] - expected[i]) < 1.0e-12 }
@@ -563,7 +590,8 @@ test "native System One matches the template and scores letters, digits and lowe
         "${prefix}y\n\n0 x\n1 y\n\nReply with a single digit 0-1 only.$end"
     assert native_prompt("", req.questions[2], [], []) ==
         "<|startoftext|><|im_start|>user\nx\n\nReply with yes or no only.$end"
-    assert checkpoint_prefix(tok, "x", contract, batch) == hexnpu_tok.tokenizer_encode(tok, prefix, false)
+    let len = checkpoint_len(tok, "x", contract, batch)
+    assert std.slice.eq(batch.first().prompt[..len], hexnpu_tok.tokenizer_encode(tok, prefix, false))
 }
 
 test "native choices accept auto or canonical scoring and leave a token for duplicate prompts" {
@@ -572,7 +600,7 @@ test "native choices accept auto or canonical scoring and leave a token for dupl
     let q = r#"{"type":"choice","question":"x","options":["x","y"]}"#
     let .Ok(req) = parse_decision_request("{\"scoring\":\"auto\",\"questions\":{\"a\":$q,\"b\":$q}}") else { assert false; return }
     let batch = prepare_decisions(tok, req, contract, 128)?
-    assert checkpoint_prefix(tok, "", contract, batch).len() == batch.first().prompt.len() - 1
+    assert checkpoint_len(tok, "", contract, batch) == batch.first().prompt.len() - 1
     req.scoring = .CanonicalKey
     assert prepare_decisions(tok, req, contract, 128)?.len() == 2
     req.scoring = .SequenceLogProb
